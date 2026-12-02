@@ -1,6 +1,9 @@
 import { Info, Pause, Play, Radio } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { classNames, formatNumber } from '../domain'
+import { useStore } from '../app/store'
+import { workLabel } from '../app/workProgress'
+import { city } from '../state/city'
 import { formatServiceTime, type ScheduledVehicleDiagnostics } from '../scheduledVehicles'
 import type { ServiceVehicleFrame, ServiceVehicleMode } from '../serviceVehicles'
 
@@ -21,6 +24,7 @@ export function ServiceToolbar({ children }: { children: ReactNode }) {
 }
 
 export function ServiceStateControl({
+  projectId,
   mode,
   frame,
   vehicleCount,
@@ -38,6 +42,7 @@ export function ServiceStateControl({
   onNow,
   serviceDates,
 }: {
+  projectId: string
   mode: ServiceVehicleMode
   frame: ServiceVehicleFrame
   vehicleCount: number
@@ -56,6 +61,12 @@ export function ServiceStateControl({
   /** Published timetable dates, which bound the playback calendar. */
   serviceDates?: { first: string | null; last: string | null } | null
 }) {
+  const scheduleWork = useStore(city, state => {
+    const task = state.pendingPreparations[`${projectId}:vehicle-schedules`]
+    return mode === 'schedule' && !vehicleCount && task?.status === 'running' ? task.work : undefined
+  })
+  const readout = mode === 'live' ? diagnostics.title
+    : scheduleWork ? `Loading · ${workLabel(scheduleWork)}` : `Estimated · ${diagnostics.title}`
   const [clockInput, setClockInput] = useState(formatServiceTime(scheduleTimeMinutes))
   useEffect(() => setClockInput(formatServiceTime(scheduleTimeMinutes)), [scheduleTimeMinutes])
   const commitClock = () => {
@@ -84,10 +95,10 @@ export function ServiceStateControl({
           {playbackRunning ? <Pause size={14} fill="currentColor" /> : <Play size={14} fill="currentColor" />}
         </button>
       ) : null}
-      <div className={classNames('service-state-readout', `tone-${diagnostics.tone}`)} title={diagnostics.detail}>
+      <div className={classNames('service-state-readout', `tone-${diagnostics.tone}`)} title={scheduleWork ? `Loading route schedules for ${scheduleServiceDate}` : diagnostics.detail} aria-busy={Boolean(scheduleWork)}>
         {mode === 'live' ? <Radio size={15} aria-hidden="true" /> : null}
         {mode === 'live' ? <strong>{formatNumber(vehicleCount)} vehicles</strong> : <input className="service-clock-input" aria-label="Scheduled time (HH:MM)" value={clockInput} onChange={event => setClockInput(event.currentTarget.value)} onFocus={() => { if (playbackRunning) onTogglePlayback() }} onBlur={commitClock} onKeyDown={event => { if (event.key === 'Enter') { commitClock(); event.currentTarget.blur() } }} />}
-        <small>{mode === 'schedule' ? `Estimated · ${diagnostics.title}` : diagnostics.title}{mode === 'schedule' && onNow ? <> · <button type="button" className="service-now-button" onClick={onNow}>Now</button></> : null}</small>
+        <small>{readout}{mode === 'schedule' && onNow ? <> · <button type="button" className="service-now-button" onClick={onNow}>Now</button></> : null}</small>
       </div>
       {mode === 'schedule' ? (
         <>

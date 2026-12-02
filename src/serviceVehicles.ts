@@ -22,6 +22,7 @@ export type ServiceVehicleCard = {
     serviceDate: string
     clock: string
     stateLabel: string
+    frequencyBased?: boolean
     progress: number
     elapsedMinutes: number
     runtimeMinutes: number
@@ -368,11 +369,11 @@ function scheduledServiceVehicles(vehicles: ScheduledVehicle[], preview: MapPrev
       tripId: vehicle.tripId,
       nextStopFeatureId: stopFor(index, vehicle.nextStopId)?.id,
       card: {
-        eyebrow: 'Schedule simulation',
+        eyebrow: vehicle.frequencyBased ? 'Frequency estimate' : 'Schedule simulation',
         title: vehicle.routeShortName,
         subtitle: `Trip ${unscopedId(vehicle.tripId)} · ${vehicle.serviceDate} ${formatServiceTime(vehicle.scheduleTimeMinutes)} · ${stateLabel}`,
         schedule: {
-          tripId: unscopedId(vehicle.tripId), serviceDate: vehicle.serviceDate,
+          tripId: unscopedId(vehicle.tripId), serviceDate: vehicle.serviceDate, frequencyBased: vehicle.frequencyBased,
           clock: formatServiceTime(vehicle.scheduleTimeMinutes), stateLabel,
           progress: vehicle.progress, elapsedMinutes: vehicle.elapsedMinutes, runtimeMinutes: vehicle.runtimeMinutes,
         },
@@ -382,7 +383,7 @@ function scheduledServiceVehicles(vehicles: ScheduledVehicle[], preview: MapPrev
           arrival: vehicle.nextStopArrivalMinutes === undefined
             ? 'Not encoded'
             : formatServiceTime(vehicle.nextStopArrivalMinutes),
-          arrivalLabel: 'Scheduled arrival',
+          arrivalLabel: vehicle.frequencyBased ? 'Estimated arrival' : 'Scheduled arrival',
         },
         metrics: [
           { value: `${Math.round(vehicle.progress * 100)}%`, label: 'trip' },

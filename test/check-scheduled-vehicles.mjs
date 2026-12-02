@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { importTestModules } from './helpers/import-test-modules.mjs'
 import { readGtfsRouteAnalysis } from '../src/server/gtfs-analysis-store.mjs'
 
-const [{ scheduledVehiclesAtTime, scheduledVehicleDiagnostics }, { buildServiceVehicleFrame, serviceVehicleCount, serviceVehicleIsVisible }] = await importTestModules('scheduledVehicles.ts', 'serviceVehicles.ts')
+const [{ scheduledVehiclesAtTime, scheduledVehicleDiagnostics, scheduledServiceEndMinutes }, { buildServiceVehicleFrame, serviceVehicleCount, serviceVehicleIsVisible }, { gtfsPatternTimetable }] = await importTestModules('scheduledVehicles.ts', 'serviceVehicles.ts', 'app/gtfsPresentation.ts')
 const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'vigo-schedule-projection-'))
 const storePath = path.join(directory, 'schedule.sqlite')
 const serviceDate = '2026-09-12'
@@ -69,9 +69,47 @@ try {
   route('BROKEN')
   trip('BROKEN-TRIP', 'BROKEN', 'SPARSE', ['A', 'B', 'C'])
   db.prepare("UPDATE connections SET from_stop_id='C',to_stop_id='D' WHERE trip_id='BROKEN-TRIP' AND stop_sequence=20").run()
+  route('FREQUENT')
+  trip('TEMPLATE', 'FREQUENT', 'SPARSE', ['A', 'B', 'C'], 360)
+  trip('FIXED', 'FREQUENT', 'SPARSE', ['A', 'B', 'C'], 720)
+  db.exec(`
+    CREATE TABLE headway_connections AS SELECT * FROM connections WHERE trip_id='TEMPLATE';
+    DELETE FROM connections WHERE trip_id='TEMPLATE';
+    CREATE TABLE frequencies(trip_id TEXT, start_time INTEGER, end_time INTEGER, headway_secs INTEGER, exact_times INTEGER);
+    INSERT INTO frequencies VALUES ('TEMPLATE', 28800, 30000, 600, 0), ('TEMPLATE', 30000, 30660, 450, NULL),
+      ('TEMPLATE', 89700, 90420, 600, 0), ('FIXED', 43200, 43800, 600, 1),
+      ('SPARSE-TRIP', 28800, 30000, 300, 0);
+  `)
   db.close()
 
+  const frequent = readGtfsRouteAnalysis(storePath, 'FREQUENT', { serviceDate })
+  const active = time => scheduledVehiclesAtTime(frequent, time, serviceDate)
+  assert.equal(frequent.routes[0].scheduledTrips.length, 2, 'One stop-time sequence suffices for all six headway instances')
+  assert.equal(active(361).length, 0, 'A template time is not an extra departure')
+  assert.equal(active(499).length, 2)
+  const boundary = active(500)
+  assert.equal(boundary.length, 3, 'Two earlier buses are still running when the new window begins')
+  assert.equal(new Set(boundary.map(v => v.id)).size, 3)
+  assert.ok(boundary.every(v => v.frequencyBased && v.tripId === 'TEMPLATE'))
+  const atB = boundary.find(v => v.currentStopId === 'B')
+  assert.equal(atB.currentStopDepartureMinutes, 502)
+  assert.equal(atB.nextStopArrivalMinutes, 512)
+  assert.equal(atB.id, active(501).find(v => v.currentStopId === 'B').id)
+  const frequencyCard = buildServiceVehicleFrame({ mode: 'schedule', preview: frequent, scheduledVehicles: [atB], realtimeSnapshot: null }).vehicles[0].card
+  assert.equal(frequencyCard.journey.arrivalLabel, 'Estimated arrival')
+  assert.equal(frequencyCard.journey.arrival, '08:32')
+  assert.equal(active(531).length, 0)
+  assert.equal(active(721).length, 1, 'An exact prepared trip is never expanded again')
+  assert.ok(!active(721)[0].frequencyBased)
+  assert.equal(active(1506).length, 2)
+  assert.equal(scheduledServiceEndMinutes(frequent, serviceDate), 1527)
+  assert.equal(gtfsPatternTimetable(frequent.routes[0]).tripCount, 7)
+  assert.equal(gtfsPatternTimetable(frequent.routes[0]).spanLabel, '08:00–25:27')
+  const offDay = readGtfsRouteAnalysis(storePath, 'FREQUENT', { serviceDate: '2026-09-13' })
+  assert.equal(scheduledVehiclesAtTime(offDay, 500, '2026-09-13').length, 0)
+
   const sparse = readGtfsRouteAnalysis(storePath, 'SPARSE', { serviceDate })
+  assert.equal(scheduledVehiclesAtTime(sparse, 490, serviceDate).length, 1, 'A prepared fixed trip without headway edges keeps its original departure')
   const sparseTrip = sparse.routes[0].scheduledTrips[0]
   sparseTrip.stopTimes.forEach((stopTime, index) => near(stopTime.progress, [0.25, 0.5, 0.75][index], 'Stops project inside a sparse shape segment'))
   assert.deepEqual(sparseTrip.stopTimes.map((stopTime) => stopTime.sequence), [10, 20, 21], 'Indexed source sequences are retained; terminal sequence uses the store successor convention.')

@@ -48,6 +48,7 @@ function temporalDirectionRows(routes: RouteMetric[]) {
           ? `${gtfsServiceClock(startMinutes)}–${gtfsServiceClock(endMinutes)}`
           : timetables.every((row) => row.dated && row.tripCount === 0) ? 'No trips on this date' : 'Times unavailable',
         tripCount: timetables.reduce((sum, row) => sum + row.tripCount, 0),
+        frequencyBased: timetables.some(row => row.frequencyBased),
         patternCount: patterns.length,
         color: patterns[0]?.color ?? '#6da8ff',
       }
@@ -119,7 +120,7 @@ function TemporalServiceCanvas({
               <span className="temporal-row-label">
                 <strong>{'patternLabel' in row ? `${row.patternLabel} · ` : ''}{row.direction}</strong>
                 <small>
-                  {formatNumber(row.tripCount)} trip{row.tripCount === 1 ? '' : 's'}
+                  {row.frequencyBased ? '≈' : ''}{formatNumber(row.tripCount)} trip{row.tripCount === 1 ? '' : 's'}
                   {'patternCount' in row ? ` · ${row.patternCount} pattern${row.patternCount === 1 ? '' : 's'}` : ''}
                 </small>
                 {hasTimes || row.tripCount > 0 ? <small>{row.spanLabel}</small> : null}
@@ -143,7 +144,7 @@ function TemporalServiceCanvas({
               className={classNames('temporal-row', renderMode === 'pattern' && row.id === selectedRouteId && 'is-active')}
               onClick={() => onSelectPattern(row.id)}
               aria-pressed={renderMode === 'pattern' && row.id === selectedRouteId}
-              aria-label={`${row.direction}, ${'patternLabel' in row ? row.patternLabel : 'select main pattern'}, ${row.tripCount} scheduled trips, ${row.spanLabel}`}
+              aria-label={`${row.direction}, ${'patternLabel' in row ? row.patternLabel : 'select main pattern'}, ${row.tripCount} ${row.frequencyBased ? 'estimated' : 'scheduled'} trips, ${row.spanLabel}`}
               title={`${row.direction} · ${row.spanLabel}`}
             >
               {rowContent}

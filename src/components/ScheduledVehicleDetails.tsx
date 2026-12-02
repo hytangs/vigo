@@ -7,14 +7,14 @@ export function ScheduledVehicleDetails({ card, active }: { card: ServiceVehicle
   const progress = Math.max(0, Math.min(100, Math.round(schedule.progress * 100)))
   return <section className="scheduled-vehicle-detail" aria-label={`${card.title} scheduled trip`}>
     <header>
-      <span className="scheduled-vehicle-source"><Clock3 size={12} aria-hidden="true" />Schedule estimate</span>
+      <span className="scheduled-vehicle-source"><Clock3 size={12} aria-hidden="true" />{schedule.frequencyBased ? 'Frequency estimate' : 'Schedule estimate'}</span>
       <h3>{card.title}</h3>
       <p className="scheduled-vehicle-destination">To <strong>{card.journey.destination}</strong></p>
     </header>
     {active ? <>
       <div className="scheduled-vehicle-call">
         <div><span>Next stop</span><strong>{card.journey.nextStop}</strong></div>
-        <div><span>Scheduled</span><time>{card.journey.arrival}</time></div>
+        <div><span>{card.journey.arrivalLabel}</span><time>{card.journey.arrival}</time></div>
       </div>
       <p className="scheduled-vehicle-state">{schedule.stateLabel}</p>
       <div className="scheduled-vehicle-progress">
