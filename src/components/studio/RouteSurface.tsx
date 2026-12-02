@@ -392,6 +392,7 @@ export function RouteSurfaceView({
         {analysisFocus && reachResult ? <ReachLegend result={reachResult} cutoffMinutes={scenarioCutoffMinutes} view={scenarioView} /> : null}
         {!showAgencyLine && !routingFocus && !analysisFocus ? (
           <ServiceStateControl
+            projectId={projectId}
             onNow={() => void scheduleNow()}
             mode={vehicleMode}
             frame={vehicleFrame}
