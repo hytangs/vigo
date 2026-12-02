@@ -3,6 +3,7 @@
 ## Unreleased
 
 - The guide and the `AlternativeRanking` schema now say that `"alternativeRanking": "ranked"` puts less walking before fewer boardings at equal arrival, so a journey that walks less becomes the primary `journey`, even with one more boarding. The engine reference already said so. Routing is unchanged.
+- Studio's schedule playback shows frequency-based GTFS trips (`frequencies.txt` with `exact_times=0`): one vehicle per headway departure, labelled as a frequency estimate with estimated arrivals. Their departures count in the timetable's trips and service span. Before, these trips were missing from playback and from the route timetable.
 
 ## 1.0.0 — 2026-11-09
 
