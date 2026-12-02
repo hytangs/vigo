@@ -80,6 +80,8 @@ The runtime must advertise endpoint access before Build.
 
 `timeout` here bounds the build command. The returned City uses the default 120-second Query timeout; reopen it with `vigo.open(..., timeout=...)` when longer Query limits are needed. Runtime discovery and capability checks have their own limits. See [Runtime and loading](guide.md#runtime-and-loading).
 
+A timeout or `KeyboardInterrupt` stops the build and waits up to 30 seconds while the engine removes the unfinished City and keeps any City it was replacing; a second interruption kills it at once. A timeout raises `VigoTimeoutError` unless the City was published before the build could stop, in which case `vigo.build()` returns it. If the Python process ends, the engine stops the build itself. See [Timeouts and failures](guide.md#timeouts-and-failures).
+
 ## Points and time
 
 | Input | Example | Meaning |

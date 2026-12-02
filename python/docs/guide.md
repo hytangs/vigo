@@ -701,9 +701,9 @@ elapsed time, plus a reminder each minute during long stages. With `tqdm`
 installed (`python -m pip install ".[progress]"`), it is a single live status
 line from `tqdm.auto` showing the latest stage and elapsed Build time. The timer continues during long stages,
 including street-index preparation. It does not invent a percentage or remaining
-time when Engine has not reported a total. Build errors retain Engine's explanation; timeout or interruption stops
-the build processes and closes the display. Progress does not add work to Route
-or Matrix calls.
+time when Engine has not reported a total. Build errors retain Engine's explanation; a timeout or interruption
+stops the build, as described in [Timeouts and failures](#timeouts-and-failures), and closes the display. Progress
+does not add work to Route or Matrix calls.
 
 ### Reopen a built City
 
@@ -784,6 +784,8 @@ With an Engine advertising per-request service dates, one idle process can serve
 `vigo.open(..., timeout=120)` sets the Query timeout in seconds. Waiting for an available resident process and waiting for its response each use that limit. A timed-out resident process is stopped; a later Query can start a fresh one. `City.close()` waits for active resident queries before closing their processes.
 
 `vigo.build(..., timeout=1800)` bounds the build command. The City it returns has the default 120-second Query timeout; reopen with a different timeout if needed. Runtime discovery uses a separate 30-second capability-check timeout per candidate. Invalid or unavailable runtimes raise `VigoError`; Query timeouts raise `VigoTimeoutError`. These are per-operation limits, not a single end-to-end deadline.
+
+A build timeout or a `KeyboardInterrupt` (Ctrl-C, or interrupting a notebook cell) stops the build without leaving it half-finished. Python asks the engine to stop, then waits while it removes the unfinished City; with `replace=True`, the City being replaced stays as it was. A second interruption while it waits, or a build still running 30 seconds after the request, is killed instead, and the next build into the same directory removes what it left. A timeout raises `VigoTimeoutError`. The exception is a build that published its City before it could stop: `vigo.build()` then returns that City. The engine also stops the build if the Python process ends, for example when a notebook kernel restarts. Runtimes whose engine cannot build, such as Engine 0.5, receive SIGTERM instead (on Windows they are killed), and they keep building if the Python process ends. Engines older than 1.0.1 may leave the unfinished City for the next build to remove.
 
 If importing the package exposes none of the documented functions, inspect `vigo.__file__` and the active interpreter. A local directory named `vigo` can shadow the installed package. Install into the intended interpreter and restart the Python session after correcting its import path.
 

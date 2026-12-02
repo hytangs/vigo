@@ -34,9 +34,8 @@ from .runtime import (
     VigoError,
     VigoTimeoutError,
     _command_environment,
-    build_command,
     resolve_runtime,
-    run_json,
+    run_build,
 )
 
 Point = str | Sequence[float] | Mapping[str, Any]
@@ -1639,8 +1638,7 @@ def build(
         f"--output={output_path}",
         *(["--replace"] if replace else []),
     ]
-    run_json(runtime_info, arguments, timeout=timeout, progress=progress,
-             command=build_command(runtime_info))
+    run_build(runtime_info, arguments, timeout=timeout, progress=progress)
     return open(output_path, runtime=runtime_info)
 
 
