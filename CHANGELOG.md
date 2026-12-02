@@ -5,6 +5,7 @@
 - The guide and the `AlternativeRanking` schema now say that `"alternativeRanking": "ranked"` puts less walking before fewer boardings at equal arrival, so a journey that walks less becomes the primary `journey`, even with one more boarding. The engine reference already said so. Routing is unchanged.
 - Studio's schedule playback shows frequency-based GTFS trips (`frequencies.txt` with `exact_times=0`): one vehicle per headway departure, labelled as a frequency estimate with estimated arrivals. Their departures count in the timetable's trips and service span. Before, these trips were missing from playback and from the route timetable.
 - Dependencies: Electron 45.3.2, MapLibre GL 6.18.0, Vite 8.3.8, Prettier 3.10.1, lucide-react 1.73.0, rusqlite 0.43.0, jsonschema 0.61.2, ureq 3.5.2, syn 3.0.10 and the napi crates. MapLibre now sanitizes attribution HTML with an allow list, so a basemap attribution keeps links and simple inline markup but loses any other element and its text.
+- Desktop build tooling resolves `@electron/asar` 4.3.4, `glob` 14.0.7, `minimatch` 11.0.10 and `cross-spawn` 7.1.2, which clears the high and critical npm advisories. The `glob` and `minimatch` overrides are removed because ASAR's own ranges now include the patched versions. These packages only build the desktop app.
 
 ## 1.0.0 — 2026-11-09
 
