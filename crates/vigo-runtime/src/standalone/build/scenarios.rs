@@ -2,7 +2,7 @@
 //! prepared street network.
 use super::{
     Arguments, Options, Result, SCENARIO_CITY, absolute, compile, file_digest, link_street_base,
-    options, publish, relative_path,
+    options, print_result, publish, relative_path,
 };
 use crate::standalone::fail;
 use std::collections::HashMap;
@@ -348,8 +348,7 @@ pub(crate) fn run(arguments: &Arguments) -> Result<()> {
         let _ = fs::remove_dir_all(&staged);
     }
     let summary = result?;
-    println!("{}", summary.stringify_pretty(2));
-    Ok(())
+    print_result(&format!("{}\n", summary.stringify_pretty(2)))
 }
 
 /// The options one member City is compiled with, validated as `vigo build`

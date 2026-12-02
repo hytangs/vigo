@@ -1,4 +1,4 @@
-use super::{Result, capabilities, collection::Runtime, fail};
+use super::{Result, capabilities, collection::Runtime, fail, print_out};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -129,11 +129,14 @@ fn run() -> Result<()> {
     let mut args = env::args().skip(1);
     let command = args.next().unwrap_or("help".into());
     if ["help", "--help", "-h"].contains(&command.as_str()) {
-        print!("{HELP}");
+        print_out(HELP)?;
         return Ok(());
     }
     if ["version", "--version", "-V"].contains(&command.as_str()) {
-        println!("vigo {} (standalone Rust)", env!("CARGO_PKG_VERSION"));
+        print_out(&format!(
+            "vigo {} (standalone Rust)\n",
+            env!("CARGO_PKG_VERSION")
+        ))?;
         return Ok(());
     }
     let mut options = HashMap::new();
@@ -168,7 +171,7 @@ fn run() -> Result<()> {
         }
     }
     if options.contains_key("help") {
-        print!("{HELP}");
+        print_out(HELP)?;
         return Ok(());
     }
     if ![
@@ -299,8 +302,7 @@ fn run() -> Result<()> {
     let mut city =
         Runtime::open_store(&city_path, options.get("routing-store").map(String::as_str))?;
     if command == "_worker" {
-        println!("{}", serde_json::json!({"ready":true,"info":city.info()}));
-        io::stdout().flush()?;
+        print_out(&format!("{}\n", json!({"ready":true,"info":city.info()})))?;
     }
     if command == "stream" || command == "_worker" {
         let modes = prepare_on_open()?;
@@ -469,7 +471,7 @@ fn output(value: &Value, options: &HashMap<String, String>) -> Result<()> {
         && (format == "text" || (format == "auto" && io::stdout().is_terminal()))
         && let Some(text) = crate::presentation::text(value)
     {
-        print!("{text}");
+        print_out(&text)?;
         return Ok(());
     }
     let mut bytes = if enabled(options, "pretty")? {

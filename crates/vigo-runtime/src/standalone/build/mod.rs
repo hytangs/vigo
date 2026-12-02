@@ -613,15 +613,11 @@ pub fn main(command: &str, mut argv: Vec<String>) -> i32 {
     let result = (|| -> Result<()> {
         let arguments = Arguments::parse(command, argv)?;
         if arguments.enabled("help") {
-            print!(
-                "{}",
-                if command == "build-scenarios" {
-                    scenarios::HELP
-                } else {
-                    HELP
-                }
-            );
-            return Ok(());
+            return print_result(if command == "build-scenarios" {
+                scenarios::HELP
+            } else {
+                HELP
+            });
         }
         if let Some(mode) = arguments.value("progress") {
             if mode != "json" && mode != "text" {
@@ -630,16 +626,14 @@ pub fn main(command: &str, mut argv: Vec<String>) -> i32 {
             JSON_PROGRESS.store(mode == "json", std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(result) = internal::run(command, &arguments)? {
-            println!("{}", result.stringify());
-            return Ok(());
+            return print_result(&format!("{}\n", result.stringify()));
         }
         if command == "build-scenarios" {
             return scenarios::run(&arguments);
         }
         let options = options(command, &arguments)?;
         let manifest = build(&options, arguments.enabled("replace"))?;
-        println!("{}", manifest.stringify_pretty(2));
-        Ok(())
+        print_result(&format!("{}\n", manifest.stringify_pretty(2)))
     })();
     match result {
         Ok(()) => 0,
@@ -659,6 +653,16 @@ pub fn main(command: &str, mut argv: Vec<String>) -> i32 {
             }
             2
         }
+    }
+}
+
+/// Prints a command's result once its work is done. A reader that went away
+/// then ends the command quietly: a published City stays published. Broken
+/// pipes during the work itself still fail it.
+pub(crate) fn print_result(text: &str) -> Result<()> {
+    match super::print_out(text) {
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        result => Ok(result?),
     }
 }
 

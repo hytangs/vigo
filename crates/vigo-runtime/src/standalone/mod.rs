@@ -98,6 +98,15 @@ pub(crate) fn release_preparation_memory() {
         }
     }
 }
+/// Writes `text` to standard output. Unlike `print!`, a reader that went away
+/// is returned as a broken pipe instead of a panic, so the command can end
+/// quietly.
+pub(crate) fn print_out(text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    out.write_all(text.as_bytes())?;
+    out.flush()
+}
 pub(crate) fn fail<T>(message: impl Into<String>) -> Result<T> {
     Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, message.into()).into())
 }

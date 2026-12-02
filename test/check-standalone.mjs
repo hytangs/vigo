@@ -351,6 +351,18 @@ try {
   assert.equal(abandonedStatus, 0, abandonedStderr)
   assert.doesNotMatch(abandonedStderr, /city_unavailable/)
   count++
+  // Commands that print help, a version or text end the same way, not with a panic.
+  for (const args of [['--help'], ['--version'], ['build', '--help'], ['build-scenarios', '--help'],
+    ['route', '--city', city, '--format', 'text', '--from', 'stop:A', '--to', 'stop:B', '--service-date', base.serviceDate, '--time', base.time]]) {
+    const closed = spawn(binary, args, { env, stdio: ['ignore', 'pipe', 'pipe'] })
+    let closedStderr = ''
+    closed.stderr.on('data', chunk => { closedStderr += chunk })
+    closed.stdout.destroy()
+    const [closedStatus] = await once(closed, 'close')
+    assert.equal(closedStatus, 0, `${args.join(' ')}: ${closedStderr}`)
+    assert.doesNotMatch(closedStderr, /panicked/)
+    count++
+  }
   server = spawn(binary, ['serve', '--city', city, '--port', '0', '--max-body-bytes', '1024'], { env, stdio: ['ignore', 'pipe', 'pipe'] })
   const address = await new Promise((resolve, reject) => {
     let text = ''
