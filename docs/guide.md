@@ -398,7 +398,7 @@ vigo info --city ./city
 | `--streets-from ./other-city` | Reuse identical prepared streets from another City |
 | `--replace` | Replace an existing output |
 
-A build is staged: a failed build leaves the previous City in place. `--replace` writes and flushes the new City first, then swaps it in; if a crash interrupts the swap, the next build or compiler query of that path finishes or reverts it. Ctrl-C or a termination signal removes the unfinished build. A successful replacement removes its backup, so use a separate output directory when you need a rollback copy.
+A build is staged: a failed build leaves the previous City in place. `--replace` writes and flushes the new City first, then swaps it in; if a crash interrupts the swap, the next build or compiler query of that path finishes or reverts it. Ctrl-C, a termination signal, the end of the process that started the build or a killed compiler worker removes the unfinished build and keeps the previous City, unless the new City is already in place: that build finishes with exit 0. A successful replacement removes its backup, so use a separate output directory when you need a rollback copy.
 
 Import and street preparation happen at build time and are separate from query time.
 

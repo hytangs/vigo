@@ -76,13 +76,15 @@ try {
     console.warn = warn
   }
 
-  // Live owners, other hosts and unrelated names are all left alone.
+  // Live owners, other hosts, names without a host and unrelated names are
+  // all left alone.
   const untouched = [
-    `.city-x.vigo-building-${process.pid}-1`,
+    `.city-x.vigo-building-${hostTag}-${process.pid}-1`,
     '.city-x.vigo-previous-00000000-1-1',
+    `.city-x.vigo-building-${goneOwner}-1`,
     '.city-x.vigo-building-not-an-owner',
-    '.city-xy.vigo-building-99999999-1',
-    '.city-x.vigo-previous-1.vigo-previous-2-3',
+    `.city-xy.vigo-building-${hostTag}-${goneOwner}-1`,
+    `.city-x.vigo-previous-${hostTag}-1.vigo-previous-2-3`,
   ]
   for (const name of untouched) fs.mkdirSync(path.join(root, name))
   assert.deepEqual(recoverCityPublication(output), { restored: false, removed: 0, kept: 0 })
@@ -91,9 +93,6 @@ try {
     fs.rmSync(path.join(root, name), { recursive: true })
   }
 
-  // A build that older code abandoned is recognised without a host tag.
-  fs.mkdirSync(path.join(root, `.city-x.vigo-building-${goneOwner}-1`))
-  assert.deepEqual(recoverCityPublication(output), { restored: false, removed: 1, kept: 0 })
   assert.deepEqual(recoverCityPublication(path.join(root, 'missing/parent/city')), { restored: false, removed: 0, kept: 0 })
 
   // The engine finishes the same states before it builds: a City that lost its

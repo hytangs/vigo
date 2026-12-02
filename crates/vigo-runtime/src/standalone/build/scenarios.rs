@@ -2,7 +2,7 @@
 //! prepared street network.
 use super::{
     Arguments, Options, Result, SCENARIO_CITY, absolute, compile, file_digest, link_street_base,
-    options, publish, relative_path, signals,
+    options, publish, relative_path,
 };
 use crate::standalone::fail;
 use std::collections::HashMap;
@@ -269,8 +269,6 @@ pub(crate) fn run(arguments: &Arguments) -> Result<()> {
     }
 
     let staged = publish::staging_path(&output);
-    // Register before the directory exists: a signal may arrive at any time.
-    let _guard = signals::remove_on_termination(&staged);
     publish::create_staging_directory(&output, &staged)?;
     let result = (|| -> Result<Js> {
         fs::create_dir(staged.join("cities"))?;
@@ -292,7 +290,7 @@ pub(crate) fn run(arguments: &Arguments) -> Result<()> {
             publish::create_staging_directory(&city_path, &compiler_stage)?;
             compile(&options, &compiler_stage)?;
             // The whole collection is flushed once, before it is published.
-            publish::publish(&compiler_stage, &city_path, false, false)?;
+            publish::publish(&compiler_stage, &city_path, false, publish::Publish::Member)?;
             if first_city.is_none() {
                 share_streets(&staged, &city_path, &osm.sha256, &private_access)?;
                 first_city = Some(city_path);
@@ -338,8 +336,7 @@ pub(crate) fn run(arguments: &Arguments) -> Result<()> {
             checksums.stringify_pretty(2) + "\n",
         )?;
         publish::sync_directory_tree(&staged)?;
-        fs::rename(&staged, &output)?;
-        publish::sync_directory(output.parent().unwrap_or(Path::new(".")))?;
+        publish::publish_collection(&staged, &output)?;
         let storage_bytes: u64 = order.iter().map(|key| physical[key].0).sum();
         let mut summary = manifest;
         summary

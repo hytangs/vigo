@@ -1239,8 +1239,8 @@ async function runReach(args: CliArguments) {
 
 // Cities and scenario collections are built by the `vigo` executable. This
 // process starts it with the same arguments, forwards termination signals and
-// ends the way it ended. The engine stops when this process's end closes its
-// standard input, and the next build removes what a stopped build left.
+// ends the way it ended. When this process ends, its standard input closes and
+// the engine stops as if interrupted.
 let engineChild: ChildProcess | null = null
 function delegateToEngine(argv: string[]) {
   const executable = nativeExecutable()
