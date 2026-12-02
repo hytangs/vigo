@@ -117,7 +117,7 @@
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
-    "@electron/packager": "^20.3.0",
+    "@electron/packager": "^20.3.1",
     "@types/node": "^26.6.6",
     "@types/papaparse": "^5.3.15",
     "@types/react": "^19.3.0",
