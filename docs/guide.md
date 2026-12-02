@@ -398,7 +398,7 @@ vigo info --city ./city
 | `--streets-from ./other-city` | Reuse identical prepared streets from another City |
 | `--replace` | Replace an existing output |
 
-A build is staged: a failed build leaves the previous City in place. `--replace` writes and flushes the new City first, then swaps it in; if a crash interrupts the swap, the next build or compiler query of that path finishes or reverts it. Ctrl-C or a termination signal removes the unfinished build. A successful replacement removes its backup, so use a separate output directory when you need a rollback copy.
+A build is staged: a failed build leaves the previous City in place. `--replace` writes and flushes the new City first, then swaps it in; if a crash interrupts the swap, the next build or compiler query of that path finishes or reverts it. Ctrl-C, a termination signal, the end of the process that started the build or a killed compiler worker removes the unfinished build and keeps the previous City, unless the new City is already in place: that build finishes with exit 0. A successful replacement removes its backup, so use a separate output directory when you need a rollback copy.
 
 Import and street preparation happen at build time and are separate from query time.
 
@@ -508,7 +508,7 @@ Via-point routes compare complete journeys, so walking a segment can replace a s
 
 ### Several journeys
 
-- **Alternatives.** `"alternatives": 3` asks a depart-at transit Route for more journeys at the requested time. The default `pareto` ranking keeps genuine trade-offs between arrival, boardings and walking; `"alternativeRanking": "ranked"` lists the earliest distinct journeys, even when one beats another in every respect. See [alternative journeys](guides/rust-standalone.md#alternative-journeys).
+- **Alternatives.** `"alternatives": 3` asks a depart-at transit Route for more journeys at the requested time. The default `pareto` ranking keeps genuine trade-offs between arrival, boardings and walking; `"alternativeRanking": "ranked"` lists the earliest distinct journeys, even when one beats another in every respect. At equal arrival, ranked puts less walking before fewer boardings, so a journey that walks less becomes the primary journey, even with one more boarding. See [alternative journeys](guides/rust-standalone.md#alternative-journeys).
 - **Departure windows.** The engine's `windowMinutes` repeats the search every minute toward later departures (or earlier deadlines) and keeps up to five distinct choices. The compiler's `departureWindowMinutes` is a centered depart-at window of ±0–30 minutes. Windows sample whole minutes; they are not continuous timetable profiles. See [journey windows](guides/rust-standalone.md#journey-windows).
 - **Services on the same leg.** `sharedLegs: true` lists other trips that could replace one leg, with their observed frequency. See [shared-leg services](guides/rust-standalone.md#shared-leg-services).
 

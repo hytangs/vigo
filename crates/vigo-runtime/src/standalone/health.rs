@@ -21,7 +21,7 @@ pub(crate) fn run(options: &HashMap<String, String>) -> Result<()> {
         .unwrap_or("8080".into())
         .parse()?;
     check(SocketAddr::new(host, port), Duration::from_secs(2))?;
-    println!("ready");
+    super::print_out("ready\n")?;
     Ok(())
 }
 

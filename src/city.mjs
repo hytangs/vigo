@@ -87,7 +87,7 @@ function removeWorkingDirectory(directory) {
 }
 
 function ownerIsGone(host, pid) {
-  if (host && host !== hostTag) return false
+  if (host !== hostTag) return false
   try {
     process.kill(pid, 0)
     return false
@@ -108,8 +108,7 @@ function abandonedSiblings(output) {
   }
   return names.flatMap((name) => {
     if (!name.startsWith(prefix)) return []
-    // Older builds wrote these names without a host tag.
-    const match = /^(building|previous|removing)-(?:([0-9a-f]{8})-)?(\d+)-(\d+)$/.exec(name.slice(prefix.length))
+    const match = /^(building|previous|removing)-([0-9a-f]{8})-(\d+)-(\d+)$/.exec(name.slice(prefix.length))
     if (!match || !ownerIsGone(match[2], Number(match[3]))) return []
     return [{ role: match[1], directory: path.join(parent, name), createdAt: Number(match[4]) }]
   }).sort((a, b) => b.createdAt - a.createdAt)

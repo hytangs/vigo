@@ -4,6 +4,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -12,7 +13,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 import vigo
-from vigo.runtime import _run, run_json
+from vigo.progress import run_with_progress
+from vigo.runtime import _run, run_build
+
+
+def _progress(*arguments: str, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
+    return run_with_progress([sys.executable, *arguments], timeout=timeout,
+                             environment=os.environ, parent_pipe=False)
 
 
 class ProgressTest(unittest.TestCase):
@@ -25,7 +32,7 @@ class ProgressTest(unittest.TestCase):
         source = "import sys; print('[osm] Reading OSM nodes', file=sys.stderr); print('ready')"
         with patch.dict(sys.modules, {"tqdm": None, "tqdm.auto": None}), \
              contextlib.redirect_stderr(io.StringIO()) as display:
-            result = _run([sys.executable], "-c", source, progress=True)
+            result = _progress("-c", source)
         self.assertEqual(result.stdout.strip(), "ready")
         for label in ["Building City", "[osm] Reading OSM nodes", "City built"]:
             self.assertIn(label, display.getvalue())
@@ -53,7 +60,7 @@ print('Station 北', file=sys.stderr, flush=True)
 """
         display = io.StringIO()
         with contextlib.redirect_stderr(display):
-            result = _run([sys.executable], "-c", source, progress=True)
+            result = _progress("-c", source)
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout, 'x' * 200000 + '\n')
         self.assertIn('Station 北', result.stderr)
@@ -66,7 +73,7 @@ print('Station 北', file=sys.stderr, flush=True)
         runtime = vigo.resolve_runtime([sys.executable], verify=False)
         display = io.StringIO()
         with contextlib.redirect_stderr(display), self.assertRaisesRegex(vigo.VigoError, 'Invalid GTFS'):
-            run_json(runtime, ['-c', "import sys; print('Invalid GTFS', file=sys.stderr); sys.exit(3)"], timeout=5, progress=True)
+            run_build(runtime, ['-c', "import sys; print('Invalid GTFS', file=sys.stderr); sys.exit(3)"], timeout=5, progress=True)
         self.assertIn('City build failed', display.getvalue())
         self.assertNotIn('City built', display.getvalue())
 
@@ -81,8 +88,9 @@ print('Station 北', file=sys.stderr, flush=True)
             return process
 
         display = io.StringIO()
-        with contextlib.redirect_stderr(display), patch('vigo.progress.subprocess.Popen', side_effect=spawn), self.assertRaises(vigo.VigoTimeoutError):
-            _run([sys.executable], '-c', 'import time; time.sleep(20)', timeout=0.5, progress=True)
+        runtime = vigo.resolve_runtime([sys.executable], verify=False)
+        with contextlib.redirect_stderr(display), patch('vigo._process.subprocess.Popen', side_effect=spawn), self.assertRaises(vigo.VigoTimeoutError):
+            run_build(runtime, ['-c', 'import time; time.sleep(20)'], timeout=0.5, progress=True)
         self.assertTrue(processes)
         self.assertTrue(all(p.poll() is not None for p in processes))
         self.assertIn('City build stopped', display.getvalue())

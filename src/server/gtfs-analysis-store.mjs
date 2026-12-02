@@ -55,8 +55,7 @@ function patternToken(value) {
 }
 
 function tripPathStatements(db) {
-  return {
-    connections: db.prepare(`
+  const connectionsFrom = (table) => db.prepare(`
       SELECT connection.departure, connection.arrival, connection.stop_sequence,
         source.stop_id AS from_stop_id, source.name AS from_name,
         source.lat AS from_lat, source.lon AS from_lon,
@@ -68,12 +67,15 @@ function tripPathStatements(db) {
         target.parent_station AS to_parent_station,
         target.location_type AS to_location_type,
         target.platform_code AS to_platform_code
-      FROM connections AS connection
+      FROM ${table} AS connection
       JOIN stops AS source ON source.stop_id=connection.from_stop_id
       JOIN stops AS target ON target.stop_id=connection.to_stop_id
       WHERE connection.trip_id=?
       ORDER BY connection.stop_sequence, connection.from_stop_id, connection.to_stop_id
-    `),
+    `)
+  return {
+    connections: connectionsFrom('connections'),
+    headwayConnections: tableExists(db, 'headway_connections') ? connectionsFrom('headway_connections') : null,
     shapePoints: db.prepare(`
       SELECT lon, lat
       FROM shape_points
@@ -81,6 +83,28 @@ function tripPathStatements(db) {
       ORDER BY sequence
     `),
   }
+}
+
+function headwayWindowsForRoute(db, routeId) {
+  const byTrip = new Map()
+  if (!tableExists(db, 'frequencies')) return byTrip
+  // Some published stores have no frequency index. Read the route's windows
+  // in one scan instead of scanning the entire table for each trip.
+  const rows = db.prepare(`
+    SELECT trip_id, start_time, end_time, headway_secs FROM frequencies
+    WHERE COALESCE(exact_times,0)=0 AND trip_id IN (SELECT trip_id FROM trips WHERE route_id=?)
+    ORDER BY trip_id, start_time
+  `).all(routeId)
+  for (const row of rows) {
+    const departures = Math.ceil((row.end_time - row.start_time) / row.headway_secs)
+    if (!Number.isSafeInteger(row.start_time) || row.start_time < 0 || !Number.isSafeInteger(row.end_time)
+      || !Number.isSafeInteger(row.headway_secs) || row.headway_secs <= 0
+      || !Number.isSafeInteger(departures) || departures < 1 || departures > 100_000) continue
+    const windows = byTrip.get(row.trip_id) ?? []
+    windows.push({ startSeconds: row.start_time, headwaySeconds: row.headway_secs, departures })
+    byTrip.set(row.trip_id, windows)
+  }
+  return byTrip
 }
 
 function stopRecord(row, prefix) {
@@ -258,7 +282,7 @@ function stopProgressAlongShape(coordinates, stops) {
   })
 }
 
-function scheduledTripRecord(trip, rows, stops, progresses, patternId, serviceDay) {
+function scheduledTripRecord(trip, rows, stops, progresses, patternId, serviceDay, frequencyWindows) {
   const stopTimes = []
   const first = rows[0]
   if (!first) return null
@@ -292,6 +316,7 @@ function scheduledTripRecord(trip, rows, stops, progresses, patternId, serviceDa
     directionId: trip.direction_id ?? undefined,
     firstDepartureMinutes,
     lastArrivalMinutes,
+    ...(frequencyWindows ? { frequencyWindows } : {}),
     // Keep the active trip visible to diagnostics even if its indexed edges
     // are disconnected; never interpolate a manufactured timetable across it.
     stopTimes: stops.length === rows.length + 1
@@ -406,8 +431,13 @@ export function readGtfsRouteAnalysis(storePath, routeId, options = {}) {
     let stopTimesScanned = 0
 
     for (const member of members) {
+      const windowsByTrip = statements.headwayConnections && headwayWindowsForRoute(db, member.route_id)
       for (const trip of tripLookup.all(member.route_id)) {
-        const rows = statements.connections.all(trip.trip_id)
+        const windows = windowsByTrip?.get(trip.trip_id)
+        const template = windows && statements.headwayConnections.all(trip.trip_id)
+        // A prepared trip in the ordinary connections table already has its own times.
+        const frequencyWindows = template?.length ? windows : undefined
+        const rows = frequencyWindows ? template : statements.connections.all(trip.trip_id)
         if (!rows.length) continue
         stopTimesScanned += rows.length
         const stops = tripPath(rows)
@@ -442,20 +472,29 @@ export function readGtfsRouteAnalysis(storePath, routeId, options = {}) {
         if (Number.isFinite(firstDepartureSeconds)) {
           const serviceId = String(trip.service_id)
           const serviceDepartures = group.departuresByServiceId.get(serviceId) ?? []
-          serviceDepartures.push(firstDepartureSeconds)
+          if (frequencyWindows) {
+            for (const { startSeconds, headwaySeconds, departures } of frequencyWindows) {
+              for (let i = 0; i < departures; i++) serviceDepartures.push(startSeconds + i * headwaySeconds)
+              group.firstDepartureSeconds = Math.min(group.firstDepartureSeconds, startSeconds)
+              group.lastArrivalSeconds = Math.max(group.lastArrivalSeconds,
+                startSeconds + (departures - 1) * headwaySeconds + lastArrivalSeconds - firstDepartureSeconds)
+            }
+          } else {
+            serviceDepartures.push(firstDepartureSeconds)
+            group.firstDepartureSeconds = Math.min(group.firstDepartureSeconds, firstDepartureSeconds)
+            group.lastArrivalSeconds = Math.max(group.lastArrivalSeconds, lastArrivalSeconds)
+          }
           if (!group.departuresByServiceId.has(serviceId)) {
             group.departuresByServiceId.set(serviceId, serviceDepartures)
           }
-          group.firstDepartureSeconds = Math.min(group.firstDepartureSeconds, firstDepartureSeconds)
         }
-        if (Number.isFinite(lastArrivalSeconds)) group.lastArrivalSeconds = Math.max(group.lastArrivalSeconds, lastArrivalSeconds)
         if (Number.isFinite(firstDepartureSeconds) && Number.isFinite(lastArrivalSeconds)) {
           group.serviceSeconds += Math.max(0, lastArrivalSeconds - firstDepartureSeconds)
         }
         group.tripCount += 1
         group.tripIds.push(trip.trip_id)
         if (activeCalendar?.services.has(String(trip.service_id))) {
-          group.activeTrips.push({ trip, rows })
+          group.activeTrips.push({ trip, rows, frequencyWindows })
         }
         for (let index = 0; index < rows.length; index += 1) {
           group.runtimesByPair[index] ??= []
@@ -500,13 +539,14 @@ export function readGtfsRouteAnalysis(storePath, routeId, options = {}) {
       const progresses = stopProgressAlongShape(coordinates, group.representativeStops)
       const scheduledTrips = activeCalendar
         ? group.activeTrips
-          .map(({ trip, rows }) => scheduledTripRecord(
+          .map(({ trip, rows, frequencyWindows }) => scheduledTripRecord(
             trip,
             rows,
             group.representativeStops,
             progresses,
             patternId,
             activeCalendar.serviceDay,
+            frequencyWindows,
           ))
           .filter(Boolean)
           .sort((left, right) => left.firstDepartureMinutes - right.firstDepartureMinutes || left.tripId.localeCompare(right.tripId))

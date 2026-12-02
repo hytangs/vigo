@@ -13,6 +13,7 @@ mod publish;
 mod raw;
 mod scenarios;
 mod signals;
+mod supervise;
 mod timetable;
 
 use super::fail;
@@ -591,38 +592,32 @@ fn options(command: &str, arguments: &Arguments) -> Result<Options> {
 /// `vigo build`, `vigo build-scenarios` and the internal compiler commands.
 /// Returns the process exit status.
 pub fn main(command: &str, mut argv: Vec<String>) -> i32 {
-    // A build started by another VIGO process ends with it: the parent keeps
-    // our standard input open and never writes to it. Whatever a stopped
-    // build leaves beside its output is removed by the next build.
-    if let Some(index) = argv.iter().position(|a| a == "--parent-pipe") {
-        argv.remove(index);
-        std::thread::spawn(|| {
-            let mut sink = [0u8; 64];
-            let mut input = std::io::stdin().lock();
-            loop {
-                match input.read(&mut sink) {
-                    Ok(n) if n > 0 => {}
-                    // A termination signal interrupts this read; the signal
-                    // watcher ends the process with that signal instead.
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                    _ => break,
-                }
-            }
-            std::process::exit(1);
-        });
+    let parent_pipe = take_flag(&mut argv, "--parent-pipe");
+    let worker = take_flag(&mut argv, supervise::WORKER);
+    // Help and invalid options are answered here; a build runs in a worker.
+    if !worker
+        && (command == "build" || command == "build-scenarios")
+        && let Ok(arguments) = Arguments::parse(command, argv.clone())
+        && !arguments.enabled("help")
+        && let Some(output) = arguments.value("output").and_then(|o| absolute(o).ok())
+    {
+        return supervise::run(command, &argv, &output, parent_pipe);
+    }
+    // A process started by another VIGO process ends with it, as if interrupted.
+    if parent_pipe || worker {
+        signals::watch_parent();
+    }
+    if worker {
+        signals::install();
     }
     let result = (|| -> Result<()> {
         let arguments = Arguments::parse(command, argv)?;
         if arguments.enabled("help") {
-            print!(
-                "{}",
-                if command == "build-scenarios" {
-                    scenarios::HELP
-                } else {
-                    HELP
-                }
-            );
-            return Ok(());
+            return print_result(if command == "build-scenarios" {
+                scenarios::HELP
+            } else {
+                HELP
+            });
         }
         if let Some(mode) = arguments.value("progress") {
             if mode != "json" && mode != "text" {
@@ -631,16 +626,14 @@ pub fn main(command: &str, mut argv: Vec<String>) -> i32 {
             JSON_PROGRESS.store(mode == "json", std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(result) = internal::run(command, &arguments)? {
-            println!("{}", result.stringify());
-            return Ok(());
+            return print_result(&format!("{}\n", result.stringify()));
         }
         if command == "build-scenarios" {
             return scenarios::run(&arguments);
         }
         let options = options(command, &arguments)?;
         let manifest = build(&options, arguments.enabled("replace"))?;
-        println!("{}", manifest.stringify_pretty(2));
-        Ok(())
+        print_result(&format!("{}\n", manifest.stringify_pretty(2)))
     })();
     match result {
         Ok(()) => 0,
@@ -663,6 +656,24 @@ pub fn main(command: &str, mut argv: Vec<String>) -> i32 {
     }
 }
 
+/// Prints a command's result once its work is done. A reader that went away
+/// then ends the command quietly: a published City stays published. Broken
+/// pipes during the work itself still fail it.
+pub(crate) fn print_result(text: &str) -> Result<()> {
+    match super::print_out(text) {
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        result => Ok(result?),
+    }
+}
+
+fn take_flag(argv: &mut Vec<String>, flag: &str) -> bool {
+    let found = argv.iter().position(|a| a == flag);
+    if let Some(index) = found {
+        argv.remove(index);
+    }
+    found.is_some()
+}
+
 /// Compile into a private sibling and publish atomically.
 fn build(options: &Options, replace: bool) -> Result<Js> {
     // Before anything changes on disk: the new City must not depend on the
@@ -678,13 +689,11 @@ fn build(options: &Options, replace: bool) -> Result<Js> {
         ));
     }
     let staging = publish::staging_path(&options.output);
-    // Register before the directory exists: a signal may arrive at any time.
-    let _guard = signals::remove_on_termination(&staging);
     publish::create_staging_directory(&options.output, &staging)?;
     let result = (|| {
         let manifest = compile(options, &staging)?;
         Progress::new("city").phase("Saving City");
-        publish::publish(&staging, &options.output, replace, true)?;
+        publish::publish(&staging, &options.output, replace, publish::Publish::Build)?;
         Ok(manifest)
     })();
     if staging.exists() {

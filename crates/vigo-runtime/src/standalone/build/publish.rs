@@ -2,10 +2,13 @@
 //!
 //! A City is compiled in a sibling `.NAME.vigo-building-HOST-PID-TIME`
 //! directory and renamed into place. Replacing moves the old City to a
-//! `previous` sibling first, so an interrupted run can always be recovered:
-//! the next build restores a lost City or removes abandoned work, but never
-//! touches directories owned by a live process.
+//! `previous` sibling first. An interrupted build puts both back (see
+//! `signals`) and its supervisor removes what the worker left (see
+//! `supervise`). After a crash the next build restores a lost City or removes
+//! abandoned work, but never touches directories owned by a live process or
+//! another host.
 use super::Result;
+use super::signals::{self, Interrupted, Termination};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -301,7 +304,9 @@ struct Abandoned {
     created: u128,
 }
 
-fn abandoned_siblings(output: &Path) -> Vec<Abandoned> {
+/// Siblings of `output` whose owner is gone: a process of this host that no
+/// longer runs, or `gone`.
+fn abandoned_siblings(output: &Path, gone: Option<u32>) -> Vec<Abandoned> {
     let parent = output.parent().unwrap_or(Path::new("."));
     let prefix = format!(
         ".{}.vigo-",
@@ -319,29 +324,21 @@ fn abandoned_siblings(output: &Path) -> Vec<Abandoned> {
         let Some(rest) = name.strip_prefix(&prefix) else {
             continue;
         };
-        let parts: Vec<&str> = rest.split('-').collect();
-        let (role, host, pid, created) = match parts.as_slice() {
-            [role, host, pid, created]
-                if host.len() == 8
-                    && host
-                        .bytes()
-                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) =>
-            {
-                (*role, Some(*host), *pid, *created)
-            }
-            [role, pid, created] => (*role, None, *pid, *created),
-            _ => continue,
+        let [role, host, pid, created] = rest.split('-').collect::<Vec<_>>()[..] else {
+            continue;
         };
+        let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
         if !["building", "previous", "removing"].contains(&role)
-            || !pid.bytes().all(|b| b.is_ascii_digit())
-            || !created.bytes().all(|b| b.is_ascii_digit())
+            || host != HOST_TAG.as_str()
+            || !digits(pid)
+            || !digits(created)
         {
             continue;
         }
         let (Ok(pid), Ok(created)) = (pid.parse::<u32>(), created.parse::<u128>()) else {
             continue;
         };
-        if host.is_some_and(|h| h != HOST_TAG.as_str()) || process_alive(pid) {
+        if Some(pid) != gone && process_alive(pid) {
             continue;
         }
         found.push(Abandoned {
@@ -366,7 +363,16 @@ pub(crate) struct Recovery {
 /// its path mid-replacement is restored; an old copy is deleted only once a
 /// valid City holds the path. Directories of a live owner are untouched.
 pub(crate) fn recover(output: &Path) -> Result<Recovery> {
-    let abandoned = abandoned_siblings(output);
+    recover_from(output, None)
+}
+
+/// [`recover`] once the build worker `worker` has ended.
+pub(crate) fn recover_after(output: &Path, worker: u32) -> Result<Recovery> {
+    recover_from(output, Some(worker))
+}
+
+fn recover_from(output: &Path, gone: Option<u32>) -> Result<Recovery> {
+    let abandoned = abandoned_siblings(output, gone);
     let mut recovery = Recovery::default();
     for item in abandoned.iter().filter(|a| a.role == "previous") {
         if !output.exists() {
@@ -403,7 +409,31 @@ pub(crate) fn recover(output: &Path) -> Result<Recovery> {
     Ok(recovery)
 }
 
-pub(crate) fn publish(staged: &Path, output: &Path, replace: bool, durable: bool) -> Result<()> {
+/// What a publication is to its build.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Publish {
+    /// The build's result, flushed to disk. Once it is published, an
+    /// interruption no longer stops the build.
+    Build,
+    /// A member City moving into a staged collection, which is flushed and
+    /// published as a whole.
+    Member,
+}
+
+/// Move a validated City from `staged` to `output`, keeping a replaced City
+/// until the new one is usable at its published name. Any failure or
+/// interruption before the City is published puts everything back.
+pub(crate) fn publish(staged: &Path, output: &Path, replace: bool, kind: Publish) -> Result<()> {
+    publish_with(&signals::PROCESS, staged, output, replace, kind)
+}
+
+fn publish_with(
+    termination: &Termination,
+    staged: &Path,
+    output: &Path,
+    replace: bool,
+    kind: Publish,
+) -> Result<()> {
     if staged.parent() != output.parent() {
         return Err("The staged and published network directories must share one parent.".into());
     }
@@ -419,9 +449,10 @@ pub(crate) fn publish(staged: &Path, output: &Path, replace: bool, durable: bool
         )
         .into());
     }
-    if durable {
+    if kind == Publish::Build {
         sync_directory_tree(staged)?;
     }
+    let publication = termination.publication()?;
     let backup = unique_sibling(output, "previous");
     let mut moved = false;
     let result = (|| -> std::io::Result<()> {
@@ -437,13 +468,22 @@ pub(crate) fn publish(staged: &Path, output: &Path, replace: bool, durable: bool
         }
         return Err(error.into());
     }
-    if durable {
-        sync_directory(output.parent().unwrap_or(Path::new(".")))?;
-    }
     // Validate the City at its published name before the previous copy goes:
     // shared streets are links, and must resolve without the old copy.
     let retiring = moved.then_some(backup.as_path());
-    if let Err(error) = validate_city(output).and_then(|_| check_street_links(output, retiring)) {
+    let settled = (|| -> Result<()> {
+        if kind == Publish::Build {
+            sync_directory(output.parent().unwrap_or(Path::new(".")))?;
+        }
+        validate_city(output)?;
+        check_street_links(output, retiring)?;
+        match kind {
+            Publish::Build => publication.commit()?,
+            Publish::Member => publication.check()?,
+        }
+        Ok(())
+    })();
+    if let Err(error) = settled {
         let restore = (|| -> std::io::Result<()> {
             fs::rename(output, staged)?;
             if moved {
@@ -458,10 +498,26 @@ pub(crate) fn publish(staged: &Path, output: &Path, replace: bool, durable: bool
             )
             .into());
         }
+        if error.is::<Interrupted>() {
+            return Err(error);
+        }
         return Err(format!("The published City was rolled back: {error}").into());
     }
     if moved {
         discard_previous(&backup, output);
+    }
+    Ok(())
+}
+
+/// Move a finished, flushed collection to `output`, which must not exist.
+pub(crate) fn publish_collection(staged: &Path, output: &Path) -> Result<()> {
+    let publication = signals::PROCESS.publication()?;
+    fs::rename(staged, output)?;
+    let settled = sync_directory(output.parent().unwrap_or(Path::new(".")))
+        .and_then(|()| Ok(publication.commit()?));
+    if let Err(error) = settled {
+        fs::rename(output, staged)?;
+        return Err(error);
     }
     Ok(())
 }
@@ -495,6 +551,12 @@ pub(crate) fn check_street_links(city: &Path, retiring: Option<&Path>) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Replace `output`, as `vigo build --replace` does, without this
+    /// process's interruption state.
+    fn publish(staged: &Path, output: &Path) -> Result<()> {
+        publish_with(&Termination::new(), staged, output, true, Publish::Build)
+    }
 
     fn copy_tree(from: &Path, to: &Path) {
         fs::create_dir_all(to).unwrap();
@@ -583,7 +645,7 @@ mod tests {
         let incomplete = stage();
         fs::create_dir(incomplete.join("routing")).unwrap();
         fs::write(incomplete.join("routing/project.sqlite"), "partial").unwrap();
-        let error = publish(&incomplete, &output, true, true).unwrap_err();
+        let error = publish(&incomplete, &output).unwrap_err();
         assert!(error.to_string().contains("incomplete"), "{error}");
         assert_eq!(marker(&output), "old");
         fs::remove_dir_all(&incomplete).unwrap();
@@ -596,7 +658,7 @@ mod tests {
             "transferSemanticsVersion",
             r#""vigo.routing.transfers.v2""#,
         );
-        let error = publish(&outdated, &output, true, true).unwrap_err();
+        let error = publish(&outdated, &output).unwrap_err();
         assert!(error.to_string().contains("Transfer semantics"), "{error}");
         assert_eq!(marker(&output), "old");
         fs::remove_dir_all(&outdated).unwrap();
@@ -616,7 +678,7 @@ mod tests {
                 set_routing_metadata(&candidate, "schemaVersion", r#""vigo.routing.store.v3""#);
             }
             let before = fs::read(output.join("network.json")).unwrap();
-            let error = publish(&candidate, &output, true, true).unwrap_err();
+            let error = publish(&candidate, &output).unwrap_err();
             assert!(error.to_string().contains("ebuild"), "{format}: {error}");
             assert_eq!(fs::read(output.join("network.json")).unwrap(), before);
             fs::remove_dir_all(&candidate).unwrap();
@@ -625,7 +687,7 @@ mod tests {
         let staged = stage();
         fs::remove_dir(&staged).unwrap();
         write_package(&template, &staged, "new");
-        publish(&staged, &output, true, true).unwrap();
+        publish(&staged, &output).unwrap();
         assert_eq!(marker(&output), "new");
         assert!(!staged.exists());
         assert_eq!(
@@ -726,13 +788,19 @@ mod tests {
                 }
             );
 
-            // Live owners, other hosts and unrelated names are left alone.
+            // Live owners, other hosts, names without a host and unrelated
+            // names are left alone.
             let untouched = [
-                format!(".city-x.vigo-building-{}-1", std::process::id()),
+                format!(
+                    ".city-x.vigo-building-{}-{}-1",
+                    *HOST_TAG,
+                    std::process::id()
+                ),
                 ".city-x.vigo-previous-00000000-1-1".to_owned(),
+                format!(".city-x.vigo-building-{gone_pid}-1"),
                 ".city-x.vigo-building-not-an-owner".to_owned(),
-                ".city-xy.vigo-building-99999999-1".to_owned(),
-                ".city-x.vigo-previous-1.vigo-previous-2-3".to_owned(),
+                format!(".city-xy.vigo-building-{}-{gone_pid}-1", *HOST_TAG),
+                format!(".city-x.vigo-previous-{}-1.vigo-previous-2-3", *HOST_TAG),
             ];
             for name in &untouched {
                 fs::create_dir(root.join(name)).unwrap();
@@ -743,21 +811,72 @@ mod tests {
                 fs::remove_dir(root.join(name)).unwrap();
             }
 
-            // A build that older code abandoned is recognised without a host tag.
-            fs::create_dir(root.join(format!(".city-x.vigo-building-{gone_pid}-1"))).unwrap();
-            assert_eq!(
-                recover(&output).unwrap(),
-                Recovery {
-                    restored: false,
-                    removed: 1,
-                    kept: 0
-                }
-            );
             assert_eq!(
                 recover(&root.join("missing/parent/city")).unwrap(),
                 Recovery::default()
             );
         }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_interrupted_publication_puts_everything_back() {
+        let root = std::env::temp_dir().join(format!(
+            "vigo-interrupted-publish-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let template = template(&root);
+        let siblings = || -> Vec<String> {
+            fs::read_dir(&root)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with(".city-x.vigo-"))
+                .collect()
+        };
+        let output = root.join("city-x");
+        let stage = |marker: &str| {
+            let staged = staging_path(&output);
+            write_package(&template, &staged, marker);
+            staged
+        };
+
+        // Before anything moves, and after both moves but before the City is
+        // published: either way the existing City stays and nothing is left
+        // beside it but the stage, which the build removes.
+        write_package(&template, &output, "old");
+        for late in [false, true] {
+            let termination = Termination::new();
+            if late {
+                termination.interrupt_before_commit();
+            } else {
+                termination.interrupt();
+            }
+            let staged = stage("new");
+            let error =
+                publish_with(&termination, &staged, &output, true, Publish::Build).unwrap_err();
+            assert!(error.is::<Interrupted>(), "{error}");
+            assert_eq!(marker(&output), "old");
+            assert_eq!(marker(&staged), "new");
+            let name = staged.file_name().unwrap().to_string_lossy().into_owned();
+            assert_eq!(siblings(), vec![name]);
+            fs::remove_dir_all(&staged).unwrap();
+        }
+
+        // A first build interrupted mid-publication publishes nothing.
+        fs::remove_dir_all(&output).unwrap();
+        let termination = Termination::new();
+        termination.interrupt_before_commit();
+        let staged = stage("new");
+        let error =
+            publish_with(&termination, &staged, &output, false, Publish::Build).unwrap_err();
+        assert!(error.is::<Interrupted>(), "{error}");
+        assert!(!output.exists());
+        assert_eq!(marker(&staged), "new");
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -839,7 +958,7 @@ mod tests {
         write_package(&template, &staged, "new");
         fs::remove_dir_all(staged.join("osm")).unwrap();
         symlink("../city/osm", staged.join("osm")).unwrap();
-        let error = publish(&staged, &output, true, true).unwrap_err();
+        let error = publish(&staged, &output).unwrap_err();
         assert!(error.to_string().contains("rolled back"), "{error}");
         assert_eq!(tree(&output), original);
         assert_eq!(
@@ -859,7 +978,7 @@ mod tests {
         write_package(&template, &staged, "new");
         fs::remove_dir_all(staged.join("osm")).unwrap();
         symlink("../donor/osm", staged.join("osm")).unwrap();
-        publish(&staged, &output, true, true).unwrap();
+        publish(&staged, &output).unwrap();
         assert_eq!(marker(&output), "new");
         check_street_links(&output, None).unwrap();
         validate_city(&output).unwrap();

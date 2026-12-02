@@ -39,7 +39,7 @@ assert.equal(presentation.gtfsServiceClock(1800), '30:00')
 assert.equal(presentation.gtfsPatternTimetable(route).tripCount, 2, 'A selected service date must not display the feed-wide trip total as daily trips.')
 assert.equal(presentation.gtfsPatternTimetable(route).spanLabel, '23:50–24:40')
 assert.deepEqual(presentation.gtfsPatternTimetable(loop), {
-  dated: true, tripCount: 0, startMinutes: undefined, endMinutes: undefined, spanLabel: 'No trips on this date',
+  dated: true, tripCount: 0, frequencyBased: false, startMinutes: undefined, endMinutes: undefined, spanLabel: 'No trips on this date',
 }, 'An inactive branch must not retain a misleading all-calendar service band.')
 assert.equal(presentation.gtfsPatternTimetable({ ...route, analysisServiceDate: undefined }).tripCount, 200)
 assert.equal(presentation.gtfsPatternTimetable({ ...route, scheduledTrips: undefined, firstDepartureMinutes: undefined, lastArrivalMinutes: undefined }).spanLabel, 'Times unavailable')

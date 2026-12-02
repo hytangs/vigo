@@ -153,6 +153,7 @@ export type ScheduledTrip = {
   directionId?: string
   firstDepartureMinutes: number
   lastArrivalMinutes: number
+  frequencyWindows?: { startSeconds: number; headwaySeconds: number; departures: number }[]
   stopTimes: ScheduledTripStop[]
 }
 

@@ -596,6 +596,8 @@ class VigoPythonTest(unittest.TestCase):
             if name == "current":
                 arguments = json.loads(calls.read_text())
                 self.assertEqual(arguments[0], "build")
+                # The engine stops the build if this process ends.
+                self.assertEqual(arguments[-1], "--parent-pipe")
                 self.assertIn("--street-modes=walk", arguments)
                 self.assertIn(f"--output={output.resolve()}", arguments)
                 self.assertIn("--prepare-date=2026-09-04", arguments)

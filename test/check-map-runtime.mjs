@@ -53,7 +53,7 @@ window.checkMap = async () => {
   const data = {type:'FeatureCollection',features:[{type:'Feature',properties:{selectedPattern:true},geometry:{type:'LineString',coordinates:[[-0.001,0],[0.001,0]]}}]};
   const map = new Map({container:'map',center:[0,0],zoom:16,attributionControl:false,
     style:{version:8,sources:{fixture:{type:'geojson',data,
-      attribution:'<details open onload="void 0" ontoggle="window.attributionExecuted = true">Fixture</details>'}},
+      attribution:'<a href="https://example.org/fixture" onclick="window.attributionExecuted = true" onfocus="window.attributionExecuted = true">Fixture</a><details open onload="void 0" ontoggle="window.attributionExecuted = true">Unsafe</details>'}},
       layers:[{id:'fixture',source:'fixture',type:'line',paint:{'line-width':8,'line-color':'#007f76'}}]}});
   map.addControl(new AttributionControl({compact:false}));
   const waitForRender = () => new Promise((resolve,reject) => {
@@ -93,8 +93,15 @@ window.checkMap = async () => {
   }
   await new Promise(resolve=>setTimeout(resolve,100));
   if((await source.getData()).features.length) throw Error('Superseded street data reappeared');
-  const details = document.querySelector('.maplibregl-ctrl-attrib details');
-  if (!details || details.hasAttribute('onload') || details.hasAttribute('ontoggle') || window.attributionExecuted) throw Error('Unsafe attribution survived sanitization');
+  // MapLibre keeps allow-listed attribution markup without event handlers and
+  // drops any other element with its content.
+  const attribution = document.querySelector('.maplibregl-ctrl-attrib');
+  const link = attribution?.querySelector('a[href="https://example.org/fixture"]');
+  if (!link || link.textContent !== 'Fixture') throw Error('Safe attribution markup did not render');
+  if (link.getAttributeNames().some(name => name.startsWith('on'))) throw Error('Attribution event handlers survived sanitization');
+  if (attribution.querySelector('details') || attribution.textContent.includes('Unsafe')) throw Error('Disallowed attribution markup survived sanitization');
+  await new Promise(resolve=>setTimeout(resolve,50));
+  if (window.attributionExecuted) throw Error('Attribution markup executed script');
   map.removeLayer('fixture'); map.removeSource('fixture');
   map.removeLayer('vigo-vehicle-headings'); map.removeLayer('vigo-vehicles'); map.removeSource('vigo-service-vehicles');
   map.addLayer({id:'vigo-offline-bg',type:'background',paint:{'background-color':baseCanvasColor('offline','light')}});

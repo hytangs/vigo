@@ -125,6 +125,8 @@ pub enum AlternativeRanking {
     /// Nondominated arrival, boarding and walking trade-offs.
     Pareto,
     /// The earliest distinct vehicle sequences, dominated ones included.
+    /// At equal arrival, less walking ranks before fewer boardings: a journey
+    /// that walks less becomes the primary journey, even with one more boarding.
     Ranked,
 }
 

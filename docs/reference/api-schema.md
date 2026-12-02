@@ -173,7 +173,7 @@ Request bodies for `POST /v1/route`, `/v1/matrix`, `/v1/reach` (and `/v1/isochro
 | Value | Meaning |
 | --- | --- |
 | `"pareto"` | Nondominated arrival, boarding and walking trade-offs. |
-| `"ranked"` | The earliest distinct vehicle sequences, dominated ones included. |
+| `"ranked"` | The earliest distinct vehicle sequences, dominated ones included. At equal arrival, less walking ranks before fewer boardings: a journey that walks less becomes the primary journey, even with one more boarding. |
 
 ### BikeOptions
 
