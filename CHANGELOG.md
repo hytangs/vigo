@@ -12,6 +12,7 @@
   - **Other commands:** `--help`, `--version`, text output, `vigo health`, and the manifest that `vigo build` and `vigo build-scenarios` print after publishing, panicked with exit 101. A build then reported failure for a City it had published.
   - JSON output of single commands already ended quietly. A broken pipe while a build is still compiling still fails it.
 - A drive whose fastest route is longer than `maxStreetKm` (50 km by default) searches for the fastest route within that distance. It computes its exact lower bounds faster: one sweep of the drive hierarchy per metric replaces two searches over the whole road network. Under live traffic, the distance bounds still use the search, because closed roads leave only the time metric. Routes are unchanged.
+- Journey choices move their candidate journeys into the answer instead of copying them, and free each request's materialization cache on the background thread that frees answers. Answers are unchanged.
 
 ## 1.0.0 — 2026-11-09
 

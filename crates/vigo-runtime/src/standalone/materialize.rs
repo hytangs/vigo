@@ -48,15 +48,28 @@ pub(crate) struct MatrixMaterializationCache {
     bytes: usize,
     parked: Option<Vec<Value>>,
 }
+/// A request's cached journeys are freed with its response trees, off the
+/// request path: a departure window caches thousands of small legs.
+impl Drop for MatrixMaterializationCache {
+    fn drop(&mut self) {
+        let values: Vec<Value> = std::mem::take(&mut self.entries)
+            .into_values()
+            .chain(std::mem::take(&mut self.trip_details).into_values())
+            .chain(self.parked.take().into_iter().flatten())
+            .collect();
+        if !values.is_empty() {
+            crate::defer_drop(Value::Array(values));
+        }
+    }
+}
 impl MatrixMaterializationCache {
     /// A cache whose journeys keep each leg's `PARKED_FIELDS` aside until
     /// `unpark`. A departure window copies, retimes and discards many
     /// candidate journeys and ranks them without reading those fields.
     pub(crate) fn parking() -> Self {
-        Self {
-            parked: Some(vec![]),
-            ..Self::default()
-        }
+        let mut cache = Self::default();
+        cache.parked = Some(vec![]);
+        cache
     }
 
     /// Move a journey's `PARKED_FIELDS` aside, when parking.

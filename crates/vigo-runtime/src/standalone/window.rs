@@ -1249,7 +1249,7 @@ impl City {
             .iter()
             .position(|plan| !plan["expandedWalkingLimitKm"].is_number())
             .unwrap_or(0);
-        result["choices"] = json!(choices);
+        result["choices"] = Value::Array(choices);
         result["selectedChoice"] = json!(selected);
         Ok(result)
     }
@@ -1289,7 +1289,7 @@ impl City {
                 selected.iter().map(|&i| plans[i].clone()).collect()
             };
             let position = choices.iter().position(|c| c == &result).unwrap_or(0);
-            result["choices"] = json!(choices);
+            result["choices"] = Value::Array(choices);
             result["selectedChoice"] = json!(position);
             result
         };
@@ -1723,7 +1723,7 @@ impl City {
         output["choices"] = if values.is_empty() {
             json!([output.clone()])
         } else {
-            json!(values)
+            Value::Array(values)
         };
         output["selectedChoice"] = json!(0);
         output["window"] = window_record;
@@ -2530,7 +2530,7 @@ impl City {
                 choices.push(walk);
             }
         }
-        plan["choices"] = json!(choices);
+        plan["choices"] = Value::Array(choices);
         Ok(plan)
     }
 
@@ -2641,7 +2641,7 @@ impl City {
             })
             .collect();
         let mut result = choices[0].clone();
-        result["choices"] = json!(choices);
+        result["choices"] = Value::Array(choices);
         result["selectedChoice"] = json!(0);
         result["serviceDate"] = q["serviceDate"].clone();
         result["diagnostics"]["orderedSearch"] = json!({"segmentQueries":searches,"peakCandidates":peak,

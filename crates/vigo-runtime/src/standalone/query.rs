@@ -1304,7 +1304,7 @@ impl City {
                     [&a, &b],
                 )?;
             }
-            output["choices"] = json!(selected);
+            output["choices"] = Value::Array(selected);
         } else if let Some(search) = alternative_search {
             // Transit alternatives only; the shared public projection selects.
             output["choices"] = Value::Array(choices);
@@ -1431,7 +1431,7 @@ impl City {
             .map(|state| state.finish(&json!(via)))
             .collect();
         let mut result = choices[0].clone();
-        result["choices"] = json!(choices);
+        result["choices"] = Value::Array(choices);
         result["diagnostics"]["orderedSearch"] = json!({"segmentQueries":searches,
             "candidateLimit":super::ordered::LIMIT,"alternatives":"bounded_waypoint_frontier"});
         Ok(result)
@@ -1472,7 +1472,7 @@ impl City {
         if let Some(deferred) = &deferred {
             self.resolve_shared_legs([&mut result], deferred)?;
         }
-        result["choices"] = json!(choices);
+        result["choices"] = Value::Array(choices);
         result["window"] = json!({"minutes":window,"stepMinutes":step,"searches":searches,"reusedSamples":reused,
             "coverage":"sampled","direction":if opt.arrive {"earlier_arrival_deadlines"} else {"later_departures"},
             "arrivalSlackMinutes":15,"maximumJourneys":5});
