@@ -508,7 +508,7 @@ Via-point routes compare complete journeys, so walking a segment can replace a s
 
 ### Several journeys
 
-- **Alternatives.** `"alternatives": 3` asks a depart-at transit Route for more journeys at the requested time. The default `pareto` ranking keeps genuine trade-offs between arrival, boardings and walking; `"alternativeRanking": "ranked"` lists the earliest distinct journeys, even when one beats another in every respect. See [alternative journeys](guides/rust-standalone.md#alternative-journeys).
+- **Alternatives.** `"alternatives": 3` asks a depart-at transit Route for more journeys at the requested time. The default `pareto` ranking keeps genuine trade-offs between arrival, boardings and walking; `"alternativeRanking": "ranked"` lists the earliest distinct journeys, even when one beats another in every respect. At equal arrival, ranked puts less walking before fewer boardings, so a journey that walks less becomes the primary journey, even with one more boarding. See [alternative journeys](guides/rust-standalone.md#alternative-journeys).
 - **Departure windows.** The engine's `windowMinutes` repeats the search every minute toward later departures (or earlier deadlines) and keeps up to five distinct choices. The compiler's `departureWindowMinutes` is a centered depart-at window of ±0–30 minutes. Windows sample whole minutes; they are not continuous timetable profiles. See [journey windows](guides/rust-standalone.md#journey-windows).
 - **Services on the same leg.** `sharedLegs: true` lists other trips that could replace one leg, with their observed frequency. See [shared-leg services](guides/rust-standalone.md#shared-leg-services).
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The Route reference says that `alternative_ranking="ranked"` can return a different primary journey from a request without alternatives: at equal arrival the engine prefers less walking to fewer boardings, with at most one more boarding.
+
 ## 1.0.0 — 2026-11-08
 
 VIGO Python 1.0.0 supports Engine 1.0 (API 1.0, City format 1, Result schema 1) and publishes its metadata as `1.0.0` (PEP 440). Existing API defaults are unchanged.

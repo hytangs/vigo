@@ -1612,7 +1612,7 @@ fn pareto_alternative(
     }
 }
 
-/// The earliest distinct completions in (arrival, boardings, walking) order.
+/// The earliest distinct completions in (arrival, walking, boardings) order.
 /// Completions riding the same sequence of vehicles are one option, whatever
 /// stops they use to change or leave; the best-ranked completion represents
 /// it. Staying aboard is the same vehicle, so a re-boarding never counts.

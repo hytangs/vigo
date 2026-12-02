@@ -1,5 +1,9 @@
 # Version history
 
+## Unreleased
+
+- The guide and the `AlternativeRanking` schema now say that `"alternativeRanking": "ranked"` puts less walking before fewer boardings at equal arrival, so a journey that walks less becomes the primary `journey`, even with one more boarding. The engine reference already said so. Routing is unchanged.
+
 ## 1.0.0 — 2026-11-09
 
 API 1.0, City format 1 and Result schema 1 keep their meanings, and compatible prepared Cities open without rebuilding. Some preparation fixes below apply only to Cities built with this release; the [release notes](docs/releases/1.0.0.md) say when to rebuild.

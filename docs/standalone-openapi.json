@@ -414,7 +414,7 @@
           },
           {
             "const": "ranked",
-            "description": "The earliest distinct vehicle sequences, dominated ones included.",
+            "description": "The earliest distinct vehicle sequences, dominated ones included.\nAt equal arrival, less walking ranks before fewer boardings: a journey\nthat walks less becomes the primary journey, even with one more boarding.",
             "type": "string"
           }
         ]
