@@ -310,6 +310,18 @@ macro_rules! query_request {
             /// Alias of `routingDataMode`.
             #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
             pub data_mode: Option<DataMode>,
+            /// The live snapshot generation this query expects, on a stream
+            /// whose host installed snapshots with `realtimeInstall`. A query
+            /// naming another generation is rejected rather than answered from
+            /// a different snapshot.
+            #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+            pub realtime_generation: Option<u64>,
+            /// Stop a query that is still searching after this many
+            /// milliseconds with `deadline_exceeded`. Long bicycle and
+            /// driving label searches observe it; other stages run to their end.
+            #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+            #[schemars(range(min = 1, max = 3600000))]
+            pub deadline_ms: Option<u32>,
         }
     };
 }
@@ -566,6 +578,12 @@ query_request! {
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
         #[schemars(extend("default" = "full"))]
         pub reach_format: Option<ReachFormat>,
+        /// `false` omits the display copy: `surface`, `areas` and `contours`,
+        /// which cover the requested extent. `fullSurface`, `fullAreas` and
+        /// `fullContours`, which cover the reached extent, remain.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        #[schemars(extend("default" = true))]
+        pub include_display_surface: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
         #[schemars(extend("default" = "street"))]
         pub surface_sampling: Option<SurfaceSampling>,

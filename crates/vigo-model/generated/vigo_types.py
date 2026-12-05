@@ -1637,6 +1637,10 @@ MatrixRequest = TypedDict(
         "bike": NotRequired[BikeOptions],
         # Alias of `routingDataMode`.
         "dataMode": NotRequired[DataMode],
+        # Stop a query that is still searching after this many
+        # milliseconds with `deadline_exceeded`. Long bicycle and
+        # driving label searches observe it; other stages run to their end.
+        "deadlineMs": NotRequired[int],
         "destinations": list[Point],
         # Added detail: `summary` counters, `profile` timings, or the
         # unstable internal `trace`. Default `none`.
@@ -1665,6 +1669,11 @@ MatrixRequest = TypedDict(
         # Seeded departure-window and frequency-schedule distribution.
         "monteCarlo": NotRequired[MonteCarloOptions],
         "origins": list[Point],
+        # The live snapshot generation this query expects, on a stream
+        # whose host installed snapshots with `realtimeInstall`. A query
+        # naming another generation is rejected rather than answered from
+        # a different snapshot.
+        "realtimeGeneration": NotRequired[int],
         # Transit Matrix searches the same realtime view as Route.
         "realtimeSnapshot": NotRequired[RealtimeSnapshot],
         "requireCompleteServiceCoverage": NotRequired[bool],
@@ -1705,6 +1714,10 @@ ReachRequest = TypedDict(
         "cutoffsMinutes": NotRequired[list[float]],
         # Alias of `routingDataMode`.
         "dataMode": NotRequired[DataMode],
+        # Stop a query that is still searching after this many
+        # milliseconds with `deadline_exceeded`. Long bicycle and
+        # driving label searches observe it; other stages run to their end.
+        "deadlineMs": NotRequired[int],
         # Where arrive-by trips end. Required for arrive-by Reach, which
         # takes no origin.
         "destination": NotRequired[Point],
@@ -1716,6 +1729,10 @@ ReachRequest = TypedDict(
         "extentRadiusKm": NotRequired[float],
         # Caller's identifier, echoed as `id` and `meta.requestId`.
         "id": NotRequired[Any],
+        # `false` omits the display copy: `surface`, `areas` and `contours`,
+        # which cover the requested extent. `fullSurface`, `fullAreas` and
+        # `fullContours`, which cover the reached extent, remain.
+        "includeDisplaySurface": NotRequired[bool],
         # Include GeoJSON on legs.
         "includeGeometry": NotRequired[bool],
         # Add the City's dataset limitations to the Result. Default `false`.
@@ -1737,6 +1754,11 @@ ReachRequest = TypedDict(
         # Cells per side. Default 96.
         "rasterSize": NotRequired[int],
         "reachFormat": NotRequired[ReachFormat],
+        # The live snapshot generation this query expects, on a stream
+        # whose host installed snapshots with `realtimeInstall`. A query
+        # naming another generation is rejected rather than answered from
+        # a different snapshot.
+        "realtimeGeneration": NotRequired[int],
         # Transit Reach searches the same realtime view as Route; a scenario
         # applies on top of it.
         "realtimeSnapshot": NotRequired[RealtimeSnapshot],
@@ -1777,6 +1799,10 @@ RouteRequest = TypedDict(
         "bike": NotRequired[BikeOptions],
         # Alias of `routingDataMode`.
         "dataMode": NotRequired[DataMode],
+        # Stop a query that is still searching after this many
+        # milliseconds with `deadline_exceeded`. Long bicycle and
+        # driving label searches observe it; other stages run to their end.
+        "deadlineMs": NotRequired[int],
         "destination": Point,
         # Added detail: `summary` counters, `profile` timings, or the
         # unstable internal `trace`. Default `none`.
@@ -1810,6 +1836,11 @@ RouteRequest = TypedDict(
         # Seeded departure-window and frequency-schedule distribution.
         "monteCarlo": NotRequired[MonteCarloOptions],
         "origin": Point,
+        # The live snapshot generation this query expects, on a stream
+        # whose host installed snapshots with `realtimeInstall`. A query
+        # naming another generation is rejected rather than answered from
+        # a different snapshot.
+        "realtimeGeneration": NotRequired[int],
         "realtimeSnapshot": NotRequired[RealtimeSnapshot],
         "requireCompleteServiceCoverage": NotRequired[bool],
         # Default `false`: a direct walk may answer the query.

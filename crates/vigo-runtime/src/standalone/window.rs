@@ -1781,7 +1781,7 @@ impl City {
             output["window"]["alternativeSearch"] = search;
         }
         output["serviceDate"] = q["serviceDate"].clone();
-        output["diagnostics"]["realtime"] = self.timetable.as_ref().unwrap().realtime.clone();
+        output["diagnostics"]["realtime"] = self.realtime_diagnostics();
         output["diagnostics"]["originAccess"] = json!({"candidateCount":ends.a.stops.len()});
         output["diagnostics"]["destinationAccess"] = json!({"candidateCount":ends.b.stops.len()});
         output["warnings"] = self.metadata["routingLimitations"].clone();

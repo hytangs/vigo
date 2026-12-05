@@ -357,7 +357,7 @@ impl City {
                 return fail("Choose services or a compiled overlay, not both");
             }
         }
-        let opt = Options::parse(q)?;
+        let mut opt = Options::parse(q)?;
         // Depart-at Reach spreads from an origin; arrive-by Reach gathers
         // toward a destination, timed to arrive by the requested time.
         let (field, other) = if opt.arrive {
@@ -449,6 +449,13 @@ impl City {
         cutoffs.sort_by(f64::total_cmp);
         cutoffs.dedup();
         let maximum = cutoffs.iter().copied().fold(0., f64::max);
+        // Walking Reach walks as far as its longest cutoff allows at its
+        // speed; the transit endpoint allowance (maxWalkKm) bounds it only
+        // when the request sets one.
+        if mode == "walk" && q.get("maxWalkKm").is_none() {
+            let speed = opt.walk_speed.unwrap_or(self.speed);
+            opt.walk_m = (maximum / 60. * speed * 1000. + 50.).min(100_000.);
+        }
         let size = number(q, "rasterSize", 96., 16., 1024.)?;
         if size.fract() != 0. {
             return fail("rasterSize must be an integer");
@@ -761,6 +768,9 @@ impl City {
         }
         // A caller that draws its own areas asks for the surface alone.
         let polygons = q["reachFormat"] != "surface";
+        // A caller that draws the reached extent asks for its surface alone,
+        // without the requested extent's copy, areas and contours.
+        let display = flag(q, "includeDisplaySurface", true)?;
         // A typed-array caller reads rasters and street evidence as
         // little-endian base64: f64 values, u32 indices.
         let base64 = match q.get("arrayEncoding").map(Value::as_str) {
@@ -827,16 +837,19 @@ impl City {
             } else {
                 Value::Null
             };
-            return Ok(without_polygons(
-                anchored(
-                    q,
-                    json!({"kind":"reach","mode":mode,"serviceDate":q["serviceDate"],"origin":q["origin"],
+            return Ok(without_display(
+                without_polygons(
+                    anchored(
+                        q,
+                        json!({"kind":"reach","mode":mode,"serviceDate":q["serviceDate"],"origin":q["origin"],
                 "cutoffsMinutes":cutoffs,"stops":stops,"surface":{"sampling":sampling,"width":size,"height":size,
-                    "bounds":bounds,"values":f64s(values),"fullBounds":bounds,"fullValues":f64s(values),"arrayEncoding":raster_encoding,"nodes":[],"edges":null},
+                    "bounds":bounds,"values":if display { f64s(values) } else { Value::Null },"fullBounds":bounds,"fullValues":f64s(values),"arrayEncoding":raster_encoding,"nodes":[],"edges":null},
                 "areas":areas,"fullAreas":areas,"contours":contours,"fullContours":contours,
                 "diagnostics":diagnostics,"warnings":self.metadata["routingLimitations"]}),
+                    ),
+                    polygons,
                 ),
-                polygons,
+                display,
             ));
         }
         let mut zone_values = None;
@@ -942,21 +955,28 @@ impl City {
             if !polygons {
                 return (Value::Null, Value::Null);
             }
-            let display = draw(&result.values, size, size, &bounds, &cutoffs);
+            if !display {
+                return (
+                    Value::Null,
+                    draw(full_values, size, size, full_bounds, &cutoffs),
+                );
+            }
+            let shown = draw(&result.values, size, size, &bounds, &cutoffs);
             let full = if result.full_surface_values.is_none() && *full_bounds == bounds {
-                display.clone()
+                shown.clone()
             } else {
                 draw(full_values, size, size, full_bounds, &cutoffs)
             };
-            (display, full)
+            (shown, full)
         };
         let (area_features, full_areas) = layers(areas);
         let (contour_features, full_contours) = layers(contours);
-        Ok(without_polygons(
-            anchored(
-                q,
-                json!({"kind":"reach","mode":mode,"serviceDate":q["serviceDate"],"origin":q["origin"],"cutoffsMinutes":cutoffs,"stops":stops,
-            "surface":{"sampling":sampling,"width":size,"height":size,"bounds":bounds,"values":f64s(&result.values),"fullBounds":full_bounds,"fullValues":f64s(full_values),"arrayEncoding":raster_encoding,"nodes":result.node_evidence,
+        Ok(without_display(
+            without_polygons(
+                anchored(
+                    q,
+                    json!({"kind":"reach","mode":mode,"serviceDate":q["serviceDate"],"origin":q["origin"],"cutoffsMinutes":cutoffs,"stops":stops,
+            "surface":{"sampling":sampling,"width":size,"height":size,"bounds":bounds,"values":if display { f64s(&result.values) } else { Value::Null },"fullBounds":full_bounds,"fullValues":f64s(full_values),"arrayEncoding":raster_encoding,"nodes":result.node_evidence,
                 "edges":if include_edges {
                     let f = |v: &Option<Vec<f64>>| v.as_deref().map_or(Value::Null, f64s);
                     let u = |v: &Option<Vec<u32>>| v.as_deref().map_or(Value::Null, u32s);
@@ -964,8 +984,10 @@ impl City {
                 } else {Value::Null}},
             "areas":area_features,"fullAreas":full_areas,"contours":contour_features,"fullContours":full_contours,
             "diagnostics":{"transit":transit,"surface":{"queryNs":result.query_ns,"seedNs":result.seed_ns,"propagationNs":result.propagation_ns,"envelopeNs":result.envelope_ns,"rasterNs":result.raster_ns,"settledLabels":result.settled_labels,"reusedLabels":result.reused_labels,"retainedLabels":result.retained_labels,"relaxedEdges":result.relaxed_edges,"reachedPixels":result.reached_pixels,"reachedEdgeCount":result.reached_edge_count,"reachedEdgeLengthM":result.reached_edge_length_m,"edgeEvidenceTruncated":result.edge_evidence_truncated,"nodeEvidenceTruncated":result.node_evidence_truncated}},"warnings":self.metadata["routingLimitations"]}),
+                ),
+                polygons,
             ),
-            polygons,
+            display,
         ))
     }
 }
@@ -1113,6 +1135,14 @@ fn anchored(q: &Value, mut output: Value) -> Value {
 
 /// The Reach Result, or with `reachFormat: "surface"` its stops and rasters
 /// alone: area and contour fields are omitted rather than drawn.
+/// Without the display surface, the requested extent's areas and contours
+/// are not returned; the reached extent's remain.
+fn without_display(mut output: Value, display: bool) -> Value {
+    if !display && let Some(object) = output.as_object_mut() {
+        object.retain(|key, _| !matches!(key.as_str(), "areas" | "contours"));
+    }
+    output
+}
 fn without_polygons(mut output: Value, polygons: bool) -> Value {
     if !polygons && let Some(object) = output.as_object_mut() {
         object.retain(|key, _| {

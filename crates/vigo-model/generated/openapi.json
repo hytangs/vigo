@@ -2389,6 +2389,13 @@
             "$ref": "#/components/schemas/DataMode",
             "description": "Alias of `routingDataMode`."
           },
+          "deadlineMs": {
+            "description": "Stop a query that is still searching after this many\nmilliseconds with `deadline_exceeded`. Long bicycle and\ndriving label searches observe it; other stages run to their end.",
+            "format": "uint32",
+            "maximum": 3600000,
+            "minimum": 1,
+            "type": "integer"
+          },
           "destinations": {
             "items": {
               "$ref": "#/components/schemas/Point"
@@ -2483,6 +2490,12 @@
             "maxItems": 65536,
             "minItems": 1,
             "type": "array"
+          },
+          "realtimeGeneration": {
+            "description": "The live snapshot generation this query expects, on a stream\nwhose host installed snapshots with `realtimeInstall`. A query\nnaming another generation is rejected rather than answered from\na different snapshot.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "realtimeSnapshot": {
             "$ref": "#/components/schemas/RealtimeSnapshot",
@@ -3377,6 +3390,13 @@
             "$ref": "#/components/schemas/DataMode",
             "description": "Alias of `routingDataMode`."
           },
+          "deadlineMs": {
+            "description": "Stop a query that is still searching after this many\nmilliseconds with `deadline_exceeded`. Long bicycle and\ndriving label searches observe it; other stages run to their end.",
+            "format": "uint32",
+            "maximum": 3600000,
+            "minimum": 1,
+            "type": "integer"
+          },
           "destination": {
             "$ref": "#/components/schemas/Point",
             "description": "Where arrive-by trips end. Required for arrive-by Reach, which\ntakes no origin."
@@ -3399,6 +3419,11 @@
           },
           "id": {
             "description": "Caller's identifier, echoed as `id` and `meta.requestId`."
+          },
+          "includeDisplaySurface": {
+            "default": true,
+            "description": "`false` omits the display copy: `surface`, `areas` and `contours`,\nwhich cover the requested extent. `fullSurface`, `fullAreas` and\n`fullContours`, which cover the reached extent, remain.",
+            "type": "boolean"
           },
           "includeGeometry": {
             "default": false,
@@ -3466,6 +3491,12 @@
           "reachFormat": {
             "$ref": "#/components/schemas/ReachFormat",
             "default": "full"
+          },
+          "realtimeGeneration": {
+            "description": "The live snapshot generation this query expects, on a stream\nwhose host installed snapshots with `realtimeInstall`. A query\nnaming another generation is rejected rather than answered from\na different snapshot.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "realtimeSnapshot": {
             "$ref": "#/components/schemas/RealtimeSnapshot",
@@ -4126,6 +4157,13 @@
             "$ref": "#/components/schemas/DataMode",
             "description": "Alias of `routingDataMode`."
           },
+          "deadlineMs": {
+            "description": "Stop a query that is still searching after this many\nmilliseconds with `deadline_exceeded`. Long bicycle and\ndriving label searches observe it; other stages run to their end.",
+            "format": "uint32",
+            "maximum": 3600000,
+            "minimum": 1,
+            "type": "integer"
+          },
           "destination": {
             "$ref": "#/components/schemas/Point"
           },
@@ -4215,6 +4253,12 @@
           },
           "origin": {
             "$ref": "#/components/schemas/Point"
+          },
+          "realtimeGeneration": {
+            "description": "The live snapshot generation this query expects, on a stream\nwhose host installed snapshots with `realtimeInstall`. A query\nnaming another generation is rejected rather than answered from\na different snapshot.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "realtimeSnapshot": {
             "$ref": "#/components/schemas/RealtimeSnapshot"

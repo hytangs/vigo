@@ -1458,6 +1458,9 @@ impl DriveKernel {
                 "Exact constrained drive search exceeded its native label budget.",
             ));
         }
+        if self.labels.len() & 4095 == 0 && crate::deadline::expired() {
+            return Err(Error::from_reason(crate::deadline::MESSAGE));
+        }
         if self.node_generation[node] != generation {
             self.node_generation[node] = generation;
             self.node_head[node] = NO_INDEX;

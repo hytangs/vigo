@@ -198,7 +198,7 @@ Native operations use seconds and meters unless a field name says otherwise. Int
 | `timeMinutes` | — | 0–4319; never with `time` |
 | `timePreference` | `depart_at` | `depart_at` or `arrive_by`; `depart` and `arrive` are accepted |
 | `mode` | `transit` | `transit`, `walk`, `drive` or `bike` |
-| `maxWalkKm` | 1.2 | 0–100. Transit: each access and egress walk. Reach: the walking budget. Drive and Bike: the walk between a point and its road |
+| `maxWalkKm` | 1.2 | 0–100. Transit: each access and egress walk. Transit Reach: the walking budget. Walk Reach: the walking budget, by default as far as the largest cutoff walks. Drive and Bike: the walk between a point and its road |
 | `maxTransfers` | No cap | Integer 0–31; 0 allows one boarding |
 | `horizonMinutes` | 480 | 1–2880; Route and Matrix only |
 | `maxStreetKm` | 50 | 0.05–1000; Walk, Drive and Bike distance limit. Smaller values are rejected, never rounded up |
@@ -214,6 +214,8 @@ Native operations use seconds and meters unless a field name says otherwise. Int
 | `departNow` | `false` | Transit only: leave at the current minute in the City's timezone, rounded up; replaces `serviceDate` and `time`. Needs a City with one agency timezone |
 | `routingDataMode` | From the input | `scheduled` or `realtime`; `dataMode` is an alias. Never send both |
 | `realtimeSnapshot` | — | GTFS-Realtime input; see [Realtime and traffic](#realtime-and-traffic-input) |
+| `realtimeGeneration` | — | On a stream: the [installed live snapshot](#live-snapshots-on-a-stream) generation the query expects; another generation is rejected |
+| `deadlineMs` | — | Integer 1–3,600,000. Long bicycle and driving searches stop after this many milliseconds with `deadline_exceeded`; the process keeps its City and caches |
 | `traffic` | — | Drive traffic observations |
 | `wheelchair` | City profile | `true` requires a wheelchair City, `false` rejects one |
 | `bike` | — | Bicycle preferences; see [Walk, drive and bike](#walk-drive-and-bike) |
@@ -527,6 +529,7 @@ Transit searches the timetable backward once, giving every stop its latest board
 | `bounds` | From the point and radius | `[west, south, east, north]`; fixes the grid explicitly |
 | `surfaceSampling` | `street` | `street` samples reached street intervals; `cell-center` routes to every cell center |
 | `reachFormat` | `full` | `full`, `map` (areas only), `surface` (no polygons or contours), or `stops` (transit stop times only) |
+| `includeDisplaySurface` | `true` | `false` omits the requested extent's copy (`surface`, `areas`, `contours`) and keeps the reached extent's (`fullSurface`, `fullAreas`, `fullContours`) |
 | `includeStreetEdges` | `false` | Add directed street evidence (`full` only) |
 | `includeNodes` | `false` | Add reached-node evidence, up to 30,000 nodes (`full` only) |
 | `scenario` | — | Exclusions, planned services or a compiled overlay |
@@ -1328,9 +1331,22 @@ vigo stream --city ./city < requests.ndjson > results.ndjson
 
 Every line needs `kind`: `route`, `matrix`, `reach` (or `isochrone`), `compare`, `native`, `info` or `capabilities`. Output is one compact JSON object per line, in input order, echoing `id` and adding a `sequence` number. Blank lines are ignored. Each line may use its own service date; a new date replaces the active timetable, and recently used timetables are retained. An invalid line returns a `vigo.error.v1` object on standard output and the stream continues; a line over 8 MiB ends the stream. Close standard input to finish.
 
-When the stream opens, it prepares modes in the background as `VIGO_PREPARE` selects; a first request waits only for the part it needs. The stream has no query deadline or restart; use `serve` or your own supervisor for those. `--stream-output=detailed` returns `vigo.stream.detail.v1` envelopes holding the internal trace; check that `capabilities.output.streamFormats` lists `detailed` first.
+When the stream opens, it prepares modes in the background as `VIGO_PREPARE` selects; a first request waits only for the part it needs. A request's `deadlineMs` stops a long bicycle or driving search; the stream has no restart, so use `serve` or your own supervisor for that. `--stream-output=detailed` returns `vigo.stream.detail.v1` envelopes holding the internal trace; check that `capabilities.output.streamFormats` lists `detailed` first.
 
 Measure a fresh process's first answer separately from later answers in a resident process.
+
+### Live snapshots on a stream
+
+A host that polls GTFS-Realtime itself can install each snapshot once instead of sending it with every query:
+
+```ndjson
+{"kind":"realtimeInstall","generation":42,"id":"feed-1733400000","snapshot":{"feedTimestamp":1733400000,"tripUpdates":[]}}
+{"kind":"route","routingDataMode":"realtime","realtimeGeneration":42,"origin":{"stopId":"A"},"destination":{"stopId":"B"},"departNow":true}
+```
+
+`realtimeInstall` takes `snapshot` (required, as `realtimeSnapshot`), `generation` (default: the previous one plus 1), `id` (default `generation-N`) and `warm` (default `true`). The answer is `{"installed":true,"generation":…,"id":…,"tripUpdates":…,"warm":…,"sequence":…}`. With `warm`, the stream derives the realtime view while it waits for the next line, for the last live query's date and options or else for now. A realtime query without `realtimeSnapshot` then uses the installed snapshot, and `meta.realtime.snapshot` names its `generation` and `id`. `realtimeGeneration` makes a query fail with `invalid_request` unless that generation is installed, so a host never reads an answer from a snapshot other than the one it meant.
+
+A realtime view stays valid while the snapshot's fresh records stay fresh. As records age, the stream keeps serving the view for up to 30 seconds (`VIGO_REALTIME_GRACE_SECONDS`) and refreshes it while idle; `meta.realtime.validityLagSeconds` and `refreshPending` say when an answer used such a view, and `observedAt` when the view was derived. An inline `realtimeSnapshot` repeated on every line is kept the same way. A snapshot with no fresh record and no alert is answered from the scheduled timetable with `meta.realtime.view: "scheduled"` and the usual counts.
 
 ## HTTP API
 

@@ -149,6 +149,7 @@ impl City {
             reuse_fingerprint: None,
             realtime_trips: std::sync::Arc::new([]),
             alerts: None,
+            realtime_validity: None,
             preparation: "prepared_snapshot",
             complete_service_coverage,
             coverage_end: None,

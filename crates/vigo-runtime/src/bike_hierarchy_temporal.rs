@@ -1512,6 +1512,9 @@ impl Query<'_> {
             if settled > pass.labels {
                 return Err("Dated movement search exceeded its label workspace".into());
             }
+            if settled & 4095 == 0 && crate::deadline::expired() {
+                return Err(crate::deadline::MESSAGE.into());
+            }
             self.steps(indexes.reverse.as_ref(), state, &mut steps);
             for &(movement, to) in &steps {
                 if self.steady[movement as usize] {

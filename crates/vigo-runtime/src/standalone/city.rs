@@ -174,8 +174,44 @@ pub(crate) struct Timetable {
     /// Trips whose calls carry realtime predictions, ascending.
     pub realtime_trips: Arc<[u32]>,
     pub alerts: Option<Arc<crate::realtime::alerts::Alerts>>,
+    /// For a realtime view: the clock its snapshot's freshness was read at
+    /// and that reading's digest. The view's key names only the snapshot.
+    pub realtime_validity: Option<RealtimeValidity>,
     /// Retained heap size. Reusing a view with new date labels or diagnostics invalidates it.
     pub heap: OnceLock<usize>,
+}
+#[derive(Clone, Copy)]
+pub(crate) struct RealtimeValidity {
+    pub digest: [u8; 32],
+    pub observed_at: f64,
+}
+/// The realtime view the last live or snapshot query used, so that the
+/// stream can derive it again while idle when its snapshot's freshness
+/// changes. An inline snapshot is retained once its query has answered.
+pub(crate) struct RealtimeTarget {
+    /// None until a requested warm-up first activates the view.
+    pub key: Option<String>,
+    /// The activation's scalar options and source scopes.
+    pub request: Value,
+    pub start_date: Option<String>,
+    /// The installed live snapshot the view derives from, by identifier.
+    pub live: Option<String>,
+    pub snapshot: Option<Value>,
+    /// After a refresh that did not produce a current view, when to retry.
+    pub retry_at: Option<f64>,
+}
+/// How long a realtime view keeps answering for an unchanged snapshot after
+/// one of its records' freshness changes: `VIGO_REALTIME_GRACE_SECONDS`,
+/// 30 by default. A stream derives the view again as soon as it is idle.
+pub(crate) fn realtime_grace_seconds() -> f64 {
+    static GRACE: OnceLock<f64> = OnceLock::new();
+    *GRACE.get_or_init(|| {
+        std::env::var("VIGO_REALTIME_GRACE_SECONDS")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.)
+            .unwrap_or(30.)
+    })
 }
 /// Stop-domain inputs of timetable index preparation. They depend only on the
 /// City's stops and access context, never on the active service, so every
@@ -260,6 +296,21 @@ impl ScheduleSource {
             // The two trip index orders, once built.
             + 8 * n.trip_ids.len()
     }
+}
+/// The scalar options and source scopes timetable activation reads, without
+/// the request's places or snapshot.
+fn activation_options(request: &Value) -> Value {
+    let mut options: serde_json::Map<String, Value> = request
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, v)| !v.is_array() && !v.is_object())
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if let Some(scopes) = request.get("sourceScopes") {
+        options.insert("sourceScopes".into(), scopes.clone());
+    }
+    Value::Object(options)
 }
 /// The query's service date and, when one is known, the City clock's zone.
 fn realtime_clock(snapshot: &Value, request: &Value, metadata: &Value) -> Result<realtime::Clock> {
@@ -422,6 +473,13 @@ pub struct City {
     pub(crate) query_live: Option<Arc<super::realtime_poll::LiveSnapshot>>,
     pub(crate) live_request: Option<(Value, Option<String>)>,
     pub(crate) query_start_date: Option<String>,
+    /// The realtime diagnostics of the last activation when they are not its
+    /// view's own: an inert snapshot answered by the scheduled view, or a view
+    /// kept within its grace while its snapshot's freshness has changed.
+    pub(crate) realtime_report: Option<Value>,
+    pub(crate) realtime_target: Option<RealtimeTarget>,
+    /// Set while the stream derives a realtime view again: no grace applies.
+    realtime_exact: bool,
     /// Trace and detailed results keep the complete endpoint access evidence;
     /// public results publish only its counts and timings.
     pub(crate) full_access_evidence: bool,
@@ -843,6 +901,9 @@ impl City {
             query_live: None,
             live_request: None,
             query_start_date: None,
+            realtime_report: None,
+            realtime_target: None,
+            realtime_exact: false,
             full_access_evidence: false,
             indexed_matrix_journeys: false,
             public_matrix_encoding: None,
@@ -1301,6 +1362,24 @@ impl City {
         let snapshot = request
             .get("realtimeSnapshot")
             .or(live.as_deref().map(|l| &l.snapshot));
+        self.realtime_report = None;
+        // A snapshot with no fresh update and no alert changes no trip: the
+        // scheduled view answers for it, with the realtime diagnostics it
+        // would have reported.
+        let inert = snapshot.and_then(|s| realtime::inert(s, now));
+        if let (Some(stale), Some(s)) = (inert, snapshot) {
+            let mut diagnostics = realtime::inert_diagnostics(stale, s);
+            if let Some(live) = live
+                .as_deref()
+                .filter(|_| request.get("realtimeSnapshot").is_none())
+            {
+                diagnostics["snapshot"] = json!({"source":"server","id":live.id,
+                    "generation":live.generation,"feeds":s["feeds"]});
+            }
+            self.realtime_report = Some(diagnostics);
+        }
+        let snapshot = snapshot.filter(|_| inert.is_none());
+        let live = live.as_ref().filter(|_| inert.is_none());
         let coverage_end = if clocked && snapshot.is_none() {
             Some(
                 ((super::query::Options::parse(request)?.end.max(108_000.) / 21_600.).ceil()
@@ -1345,16 +1424,20 @@ impl City {
                     .collect::<BTreeSet<_>>()
             });
             // A live snapshot is named by its content identifier, so a large
-            // feed is not serialized again for every query.
-            let inline = &request["realtimeSnapshot"];
+            // feed is not serialized again for every query. Freshness, which
+            // changes with the clock, is not part of the key: the view records
+            // the reading it was built with.
+            let inline = if snapshot.is_some() {
+                &request["realtimeSnapshot"]
+            } else {
+                &Value::Null
+            };
             let live_id = live.as_ref().filter(|_| inline.is_null()).map(|l| &l.id);
-            let validity = realtime::validity(snapshot.unwrap_or(&Value::Null), now);
             let realtime_key = format!(
                 "{:x}",
                 Sha256::digest(serde_json::to_vec(&(
                     realtime::routing_identity(inline),
                     live_id,
-                    validity,
                     &start_date
                 ))?)
             );
@@ -1367,10 +1450,49 @@ impl City {
                 source_key,
             )
         };
+        // A realtime view answers while its snapshot's freshness reading is
+        // unchanged, and within the grace after it changes.
+        let validity = snapshot
+            .map(|s| -> Result<[u8; 32]> {
+                Ok(Sha256::digest(serde_json::to_vec(&realtime::validity(s, now))?).into())
+            })
+            .transpose()?;
+        let grace = if self.realtime_exact {
+            0.
+        } else {
+            realtime_grace_seconds()
+        };
+        let current = |t: &Timetable| match (t.realtime_validity, validity) {
+            (Some(saved), Some(digest)) => {
+                saved.digest == digest || (now - saved.observed_at).abs() <= grace
+            }
+            _ => true,
+        };
+        if inert.is_some() {
+            self.realtime_target = None;
+        } else if snapshot.is_some() {
+            self.realtime_target = Some(RealtimeTarget {
+                key: Some(key.clone()),
+                request: activation_options(request),
+                start_date: start_date.clone(),
+                live: live
+                    .as_ref()
+                    .filter(|_| request.get("realtimeSnapshot").is_none())
+                    .map(|l| l.id.clone()),
+                snapshot: self
+                    .realtime_target
+                    .take()
+                    .filter(|t| t.key.as_deref() == Some(key.as_str()))
+                    .and_then(|t| t.snapshot),
+                retry_at: None,
+            });
+        }
         if self.timetable.as_ref().is_some_and(|t| {
             t.key == key
                 && coverage_end.is_none_or(|end| t.coverage_end.is_some_and(|saved| saved >= end))
+                && current(t)
         }) {
+            self.report_lag(validity, now);
             if complete_coverage && !self.timetable.as_ref().unwrap().complete_service_coverage {
                 return fail(
                     "Incomplete service coverage across source feeds on the requested date",
@@ -1379,7 +1501,11 @@ impl City {
             self.install_query_workspace();
             return Ok(());
         }
-        if let Some(index) = self.timetable_cache.find(&key, coverage_end) {
+        if let Some(index) = self
+            .timetable_cache
+            .find(&key, coverage_end)
+            .filter(|&index| current(self.timetable_cache.get(index)))
+        {
             if complete_coverage && !self.timetable_cache.get(index).complete_service_coverage {
                 return fail(
                     "Incomplete service coverage across source feeds on the requested date",
@@ -1389,6 +1515,7 @@ impl City {
             self.retire_timetable();
             self.timetable = Some(timetable);
             self.install_query_workspace();
+            self.report_lag(validity, now);
             return Ok(());
         }
         let instances = if coverage_end.is_some() {
@@ -1517,10 +1644,8 @@ impl City {
             let changes =
                 realtime::resolve_updates(&base.schedule(), &input, clock, now, &headways)?;
             let mut diagnostics = realtime_diagnostics(&changes.outcomes, input.snapshot);
-            if let Some(live) = live
-                .as_deref()
-                .filter(|_| request.get("realtimeSnapshot").is_none())
-            {
+            diagnostics["observedAt"] = json!(now.floor() as i64);
+            if let Some(live) = live.filter(|_| request.get("realtimeSnapshot").is_none()) {
                 diagnostics["snapshot"] = json!({"source":"server","id":live.id,"generation":live.generation,
                     "feeds":input.snapshot["feeds"]});
             }
@@ -1545,6 +1670,11 @@ impl City {
                 }
                 resident.key = key;
                 resident.realtime = diagnostics;
+                // Identical resolved changes: the view is exact at this reading.
+                resident.realtime_validity = validity.map(|digest| RealtimeValidity {
+                    digest,
+                    observed_at: now,
+                });
                 resident.heap.take();
                 self.install_query_workspace();
                 return Ok(());
@@ -1726,9 +1856,134 @@ impl City {
             coverage_end,
             realtime_trips,
             alerts,
+            realtime_validity: validity.map(|digest| RealtimeValidity {
+                digest,
+                observed_at: now,
+            }),
         });
         self.install_query_workspace();
         Ok(())
+    }
+    /// A realtime view kept within its grace reports how far its freshness
+    /// reading lags the query's clock.
+    fn report_lag(&mut self, validity: Option<[u8; 32]>, now: f64) {
+        if let (Some(t), Some(digest)) = (&self.timetable, validity)
+            && let Some(saved) = t.realtime_validity
+            && saved.digest != digest
+        {
+            let mut report = t.realtime.clone();
+            report["validityLagSeconds"] = json!((now - saved.observed_at).max(0.).round());
+            report["refreshPending"] = json!(true);
+            self.realtime_report = Some(report);
+        }
+    }
+    /// The realtime diagnostics a query reports for its view.
+    pub(crate) fn realtime_diagnostics(&self) -> Value {
+        self.realtime_report.clone().unwrap_or_else(|| {
+            self.timetable
+                .as_ref()
+                .map_or(Value::Null, |t| t.realtime.clone())
+        })
+    }
+    /// The snapshot of the last realtime view: the installed live one, or
+    /// the inline one retained after its query answered.
+    fn target_snapshot(&self) -> Option<&Value> {
+        let target = self.realtime_target.as_ref()?;
+        match &target.live {
+            Some(id) => self
+                .live
+                .as_deref()
+                .filter(|l| &l.id == id)
+                .map(|l| &l.snapshot),
+            None => target.snapshot.as_ref(),
+        }
+    }
+    /// Keeps the inline snapshot of the query that just answered when it is
+    /// the last realtime view's, so the stream can derive that view again.
+    pub(crate) fn retain_realtime_snapshot(&mut self, request: &mut Value) {
+        if let Some(target) = &mut self.realtime_target
+            && target.live.is_none()
+            && target.snapshot.is_none()
+            && request.get("realtimeSnapshot").is_some()
+        {
+            target.snapshot = Some(request["realtimeSnapshot"].take());
+        }
+    }
+    /// Seconds until the last realtime view's freshness reading changes, or
+    /// 0 when it already has; None while there is nothing to derive.
+    pub(crate) fn realtime_refresh_in(&self) -> Option<f64> {
+        let target = self.realtime_target.as_ref()?;
+        let snapshot = self.target_snapshot()?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs_f64();
+        let retry = target.retry_at.map_or(0., |at| (at - now).max(0.));
+        let Some(key) = &target.key else {
+            // A requested warm-up of a newly installed snapshot.
+            return Some(retry);
+        };
+        let view = self
+            .timetable
+            .iter()
+            .chain(self.timetable_cache.entries())
+            .find(|t| &t.key == key)?;
+        let saved = view.realtime_validity?;
+        // Refreshes are spaced a third of the grace apart, at most 10 s, so
+        // records that turn stale one after another cost one rebuild, not one
+        // each.
+        let spaced = (saved.observed_at + (realtime_grace_seconds() / 3.).min(10.) - now).max(0.);
+        let digest: [u8; 32] =
+            Sha256::digest(serde_json::to_vec(&realtime::validity(snapshot, now)).ok()?).into();
+        if digest != saved.digest {
+            return Some(retry.max(spaced));
+        }
+        realtime::next_validity_change(snapshot, now).map(|at| (at - now).max(spaced))
+    }
+    /// Derives the last realtime view again at the current clock. Best
+    /// effort: a failure reappears on the next query.
+    pub(crate) fn refresh_realtime(&mut self) {
+        let Some(target) = self.realtime_target.as_mut() else {
+            return;
+        };
+        let mut request = target.request.clone();
+        let start_date = target.start_date.clone();
+        let live = target.live.is_some();
+        if !live {
+            match target.snapshot.take() {
+                Some(snapshot) => request["realtimeSnapshot"] = snapshot,
+                None => return,
+            }
+        }
+        self.query_live = if live { self.live.clone() } else { None };
+        self.query_start_date = start_date;
+        self.realtime_exact = true;
+        let _ = self.activate(&request);
+        self.realtime_exact = false;
+        self.query_live = None;
+        self.query_start_date = None;
+        self.realtime_report = None;
+        // A warm-up that activated nothing is left to the next query.
+        if self
+            .realtime_target
+            .as_ref()
+            .is_some_and(|t| t.key.is_none())
+        {
+            self.realtime_target = None;
+            return;
+        }
+        if !live && let Some(target) = self.realtime_target.as_mut() {
+            target.snapshot = Some(request["realtimeSnapshot"].take());
+        }
+        // A view that is still not current waits before the next attempt.
+        if self.realtime_refresh_in() == Some(0.)
+            && let Some(target) = self.realtime_target.as_mut()
+        {
+            target.retry_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|now| now.as_secs_f64() + 5.);
+        }
     }
     fn transfers_for(&self, stop_ids: &[String]) -> Arc<TransferInputs> {
         if stop_ids.len() == self.stops.len() {

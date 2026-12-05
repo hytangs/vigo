@@ -362,16 +362,33 @@ fn run() -> Result<()> {
             let next = if let Some(line) = pending_line.take() {
                 Some(line)
             } else {
-                match idle.filter(|_| !idle_released) {
-                    Some(after) => match received.recv_timeout(after) {
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            city.release_idle_memory();
-                            idle_released = true;
-                            continue;
+                // While no request waits, derive the last realtime view again
+                // when its snapshot's freshness changes, or warm a newly
+                // installed one.
+                let refresh = city
+                    .realtime_refresh_in()
+                    .map(|seconds| std::time::Duration::from_secs_f64(seconds.min(3600.)));
+                let release = idle.filter(|_| !idle_released);
+                match (refresh, release) {
+                    (None, None) => received.recv().ok(),
+                    (refresh, release) => {
+                        let after = match (refresh, release) {
+                            (Some(a), Some(b)) => a.min(b),
+                            (a, b) => a.or(b).unwrap(),
+                        };
+                        match received.recv_timeout(after) {
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                if refresh.is_some_and(|r| r <= after) {
+                                    city.refresh_realtime();
+                                } else {
+                                    city.release_idle_memory();
+                                    idle_released = true;
+                                }
+                                continue;
+                            }
+                            line => line.ok(),
                         }
-                        line => line.ok(),
-                    },
-                    None => received.recv().ok(),
+                    }
                 }
             };
             let Some(bytes) = next else {
@@ -394,6 +411,19 @@ fn run() -> Result<()> {
                             .install_realtime(&mut q)
                             .map(|()| serde_json::json!({"installed":true}))
                             .unwrap_or_else(error);
+                        write_line(&mut stdout, &result)?;
+                        outstanding.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                        continue;
+                    }
+                    if command == "stream" && q["kind"] == "realtimeInstall" {
+                        let id = q.get("id").cloned();
+                        let mut result = city.install_live_snapshot(&mut q).unwrap_or_else(error);
+                        if result.get("error").is_some()
+                            && let Some(id) = id
+                        {
+                            result["id"] = id;
+                        }
+                        result["sequence"] = json!(sequence);
                         write_line(&mut stdout, &result)?;
                         outstanding.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                         continue;
@@ -421,6 +451,8 @@ fn run() -> Result<()> {
                     if let Some(id) = id {
                         result["id"] = id;
                     }
+                    city.retain_realtime_snapshot(&mut q);
+                    crate::defer_drop(q);
                     result
                 }
                 Err(e) => error(e),

@@ -496,6 +496,7 @@ impl City {
                 coverage_end,
                 realtime_trips: Arc::new([]),
                 alerts: None,
+                realtime_validity: None,
             },
             presentation,
         ))

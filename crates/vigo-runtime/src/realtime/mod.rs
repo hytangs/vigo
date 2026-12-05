@@ -373,13 +373,16 @@ pub(crate) fn resolve_updates(
         let matches_id = |supplied: &Value, actual: &str| {
             supplied.is_null() || supplied.as_str().is_some_and(|id| same_id(id, actual))
         };
+        // A timetable without direction_id cannot contradict a supplied one.
+        let direction = names.direction_ids.get(trip).map_or("", String::as_str);
         if !matches_id(&update["routeId"], &names.route_ids[trip])
-            || update.get("directionId").is_some_and(|id| {
-                id.as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| id.to_string())
-                    != names.direction_ids[trip]
-            })
+            || (!direction.is_empty()
+                && update.get("directionId").is_some_and(|id| {
+                    id.as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| id.to_string())
+                        != direction
+                }))
         {
             return Outcome::Invalid;
         }
@@ -979,6 +982,70 @@ pub(crate) fn alert_validity(snapshot: &Value, now: f64) -> Option<Vec<bool>> {
             .collect(),
     )
 }
+/// The number of trip updates in `snapshot` when none of them is fresh at
+/// `now` and it carries no Service Alerts. Such a snapshot changes nothing:
+/// every update is [`Outcome::Stale`], so the scheduled view answers for it.
+pub(crate) fn inert(snapshot: &Value, now: f64) -> Option<u64> {
+    if snapshot
+        .get("alerts")
+        .is_some_and(|alerts| alerts.as_array().is_none_or(|a| !a.is_empty()))
+    {
+        return None;
+    }
+    let updates = snapshot["tripUpdates"].as_array()?;
+    if updates.iter().any(|u| record_fresh(snapshot, u, now)) {
+        return None;
+    }
+    Some(updates.len() as u64)
+}
+
+/// The realtime diagnostics of an [`inert`] snapshot of `stale` updates.
+pub(crate) fn inert_diagnostics(stale: u64, snapshot: &Value) -> Value {
+    json!({"mode":"full-snapshot","feedTripUpdates":stale,"appliedTrips":0,
+        "canceledTrips":0,"staleTrips":stale,"unmatchedTrips":0,"invalidTrips":0,
+        "duplicateTrips":0,"dateMismatches":0,"pastPrefixTrips":0,"omittedPastPrefixStops":0,
+        "status":if stale > 0 { "stale_fallback" } else { "no_matches" },
+        "coverage":{"appliedUpdates":0,"rejectedUpdates":stale,
+            "complete":stale == 0 && snapshot["failedFeeds"].as_u64().unwrap_or(0) == 0},
+        "view":"scheduled"})
+}
+
+/// The earliest moment after `now` at which [`validity`] of `snapshot` can
+/// change, or None when it never changes again. A record turns fresh 60
+/// seconds before its clock, passes its boundary at its clock and turns
+/// stale at the first instant after 180 seconds past it.
+pub(crate) fn next_validity_change(snapshot: &Value, now: f64) -> Option<f64> {
+    let mut next = f64::INFINITY;
+    let mut clock = |value: &Value| {
+        let Some(t) = value.as_f64().filter(|t| *t > 0. && t.fract() == 0.) else {
+            return;
+        };
+        for instant in [t - 60., t, (t + 180.).next_up()] {
+            if instant > now {
+                next = next.min(instant);
+            }
+        }
+    };
+    for update in snapshot["tripUpdates"].as_array().into_iter().flatten() {
+        clock(
+            update
+                .get("sourceFeedTimestamp")
+                .unwrap_or(&snapshot["feedTimestamp"]),
+        );
+        if let Some(record) = update.get("timestamp") {
+            clock(record);
+        }
+    }
+    for alert in snapshot["alerts"].as_array().into_iter().flatten() {
+        clock(
+            alert
+                .get("sourceFeedTimestamp")
+                .unwrap_or(&snapshot["feedTimestamp"]),
+        );
+    }
+    next.is_finite().then_some(next)
+}
+
 /// The fields of `snapshot` that [`validity`] reads, so that a retained
 /// identity can be revalidated without the snapshot's predictions.
 #[cfg(any(feature = "node", test))]

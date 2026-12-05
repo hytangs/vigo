@@ -683,7 +683,7 @@ pub(crate) fn query_fingerprint(
 ) -> String {
     // Hash the caller's request (stop references canonicalized), so the same
     // request has one fingerprint in every runtime. Output switches are excluded.
-    const EXCLUDED: [&str; 7] = [
+    const EXCLUDED: [&str; 10] = [
         "arrayEncoding",
         "id",
         "kind",
@@ -691,6 +691,9 @@ pub(crate) fn query_fingerprint(
         "includeGeometry",
         "reachFormat",
         "includeLimitations",
+        "includeDisplaySurface",
+        "deadlineMs",
+        "realtimeGeneration",
     ];
     let excluded = if kind == "matrix" {
         &EXCLUDED[..]
@@ -843,7 +846,11 @@ pub fn validate(request: &Value) -> Result<(), String> {
     {
         return Err("Street edges and nodes require reachFormat full".into());
     }
-    for key in ["includeGeometry", "includeLimitations"] {
+    for key in [
+        "includeGeometry",
+        "includeLimitations",
+        "includeDisplaySurface",
+    ] {
         if request.get(key).is_some_and(|v| !v.is_boolean()) {
             return Err(format!("{key} must be boolean"));
         }
@@ -1327,7 +1334,10 @@ pub fn format_owned(kind: &str, request: &Value, mut raw: Value) -> Value {
                     let evidence =
                         ["edges", "nodes"].map(|key| raw["surface"].get_mut(key).map(Value::take));
                     let s = &raw["surface"];
-                    out["surface"] = json!({"width":s["width"],"height":s["height"],"bounds":s["bounds"],"valuesSeconds":convert_minutes(&s["values"])});
+                    // Without the display surface only the reached extent's remains.
+                    if request["includeDisplaySurface"] != false {
+                        out["surface"] = json!({"width":s["width"],"height":s["height"],"bounds":s["bounds"],"valuesSeconds":convert_minutes(&s["values"])});
+                    }
                     if s["fullValues"].is_array() {
                         out["fullSurface"] = json!({"width":s["width"],"height":s["height"],"bounds":s["fullBounds"],"valuesSeconds":convert_minutes(&s["fullValues"])});
                     }
@@ -1739,6 +1749,8 @@ pub fn error(message: &str) -> Value {
         || message.starts_with("Driving is not prepared")
     {
         ("unsupported_mode", message)
+    } else if message.contains(crate::deadline::MESSAGE) {
+        ("deadline_exceeded", message)
     } else if message.starts_with("Unknown scenarioId") {
         ("scenario_not_found", message)
     } else if message.starts_with("Unknown stop") {
@@ -2045,7 +2057,7 @@ fn select_detailed_indices(
 }
 
 /// The Node caller already owns every raw journey. Return only positions.
-#[cfg(any(feature = "node", test))]
+#[cfg(feature = "node")]
 pub(crate) fn detailed_choice_indices(input: &mut Value) -> Result<Value, String> {
     let choices = input["choices"].take();
     let Value::Array(mut choices) = choices else {
@@ -2107,7 +2119,7 @@ mod detailed_choice_tests {
 /// Routing assumptions shared by raw and public comparisons. Scenario and live
 /// observations are the compared interventions; output options do not affect costs.
 pub(crate) fn comparison_fingerprint(kind: &str, request: &Value, revision: &Value) -> String {
-    const EXCLUDED: [&str; 16] = [
+    const EXCLUDED: [&str; 19] = [
         "arrayEncoding",
         "id",
         "kind",
@@ -2124,6 +2136,9 @@ pub(crate) fn comparison_fingerprint(kind: &str, request: &Value, revision: &Val
         "includeJourneys",
         "reachFormat",
         "surfaceReuse",
+        "includeDisplaySurface",
+        "deadlineMs",
+        "realtimeGeneration",
     ];
     let excluded = if kind == "matrix" {
         &EXCLUDED[..]

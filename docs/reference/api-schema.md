@@ -32,6 +32,7 @@ Request bodies for `POST /v1/route`, `/v1/matrix`, `/v1/reach` (and `/v1/isochro
 | `arrivalBufferMinutes` | integer |  | `0` | 0–60. Arrival reserve for arrive-by transit without via points. |
 | `bike` | [BikeOptions](#bikeoptions) |  |  |  |
 | `dataMode` | [DataMode](#datamode) |  |  | Alias of `routingDataMode`. |
+| `deadlineMs` | integer |  |  | 1–3600000. Stop a query that is still searching after this many milliseconds with `deadline_exceeded`. Long bicycle and driving label searches observe it; other stages run to their end. |
 | `destination` | [Point](#point) | Yes |  |  |
 | `diagnostics` | [DiagnosticsLevel](#diagnosticslevel) |  | `"none"` | Added detail: `summary` counters, `profile` timings, or the unstable internal `trace`. Default `none`. |
 | `disableCache` | boolean |  | `false` |  |
@@ -50,6 +51,7 @@ Request bodies for `POST /v1/route`, `/v1/matrix`, `/v1/reach` (and `/v1/isochro
 | `mode` | [Mode](#mode) |  | `"transit"` | Default `transit`. |
 | `monteCarlo` | [MonteCarloOptions](#montecarlooptions) |  |  | Seeded departure-window and frequency-schedule distribution. |
 | `origin` | [Point](#point) | Yes |  |  |
+| `realtimeGeneration` | integer |  |  | ≥ 0. The live snapshot generation this query expects, on a stream whose host installed snapshots with `realtimeInstall`. A query naming another generation is rejected rather than answered from a different snapshot. |
 | `realtimeSnapshot` | [RealtimeSnapshot](#realtimesnapshot) |  |  |  |
 | `requireCompleteServiceCoverage` | boolean |  | `false` |  |
 | `requireTransitRide` | boolean |  | `false` | Default `false`: a direct walk may answer the query. |
@@ -81,6 +83,7 @@ Request bodies for `POST /v1/route`, `/v1/matrix`, `/v1/reach` (and `/v1/isochro
 | `arrivalBufferMinutes` | integer |  | `0` | 0–60 |
 | `bike` | [BikeOptions](#bikeoptions) |  |  |  |
 | `dataMode` | [DataMode](#datamode) |  |  | Alias of `routingDataMode`. |
+| `deadlineMs` | integer |  |  | 1–3600000. Stop a query that is still searching after this many milliseconds with `deadline_exceeded`. Long bicycle and driving label searches observe it; other stages run to their end. |
 | `destinations` | array of [Point](#point) | Yes |  | 1–65536 items |
 | `diagnostics` | [DiagnosticsLevel](#diagnosticslevel) |  | `"none"` | Added detail: `summary` counters, `profile` timings, or the unstable internal `trace`. Default `none`. |
 | `disableCache` | boolean |  | `false` |  |
@@ -99,6 +102,7 @@ Request bodies for `POST /v1/route`, `/v1/matrix`, `/v1/reach` (and `/v1/isochro
 | `mode` | [Mode](#mode) |  | `"transit"` |  |
 | `monteCarlo` | [MonteCarloOptions](#montecarlooptions) |  |  | Seeded departure-window and frequency-schedule distribution. |
 | `origins` | array of [Point](#point) | Yes |  | 1–65536 items |
+| `realtimeGeneration` | integer |  |  | ≥ 0. The live snapshot generation this query expects, on a stream whose host installed snapshots with `realtimeInstall`. A query naming another generation is rejected rather than answered from a different snapshot. |
 | `realtimeSnapshot` | [RealtimeSnapshot](#realtimesnapshot) |  |  | Transit Matrix searches the same realtime view as Route. |
 | `requireCompleteServiceCoverage` | boolean |  | `false` |  |
 | `requireTransitRide` | boolean |  | `false` |  |
@@ -126,11 +130,13 @@ Request bodies for `POST /v1/route`, `/v1/matrix`, `/v1/reach` (and `/v1/isochro
 | `bounds` | [Bounds](#bounds) |  |  |  |
 | `cutoffsMinutes` | array of number |  | `[15, 30, 45, 60]` | 1–16 items. Default `[15, 30, 45, 60]`. |
 | `dataMode` | [DataMode](#datamode) |  |  | Alias of `routingDataMode`. |
+| `deadlineMs` | integer |  |  | 1–3600000. Stop a query that is still searching after this many milliseconds with `deadline_exceeded`. Long bicycle and driving label searches observe it; other stages run to their end. |
 | `destination` | [Point](#point) |  |  | Where arrive-by trips end. Required for arrive-by Reach, which takes no origin. |
 | `diagnostics` | [DiagnosticsLevel](#diagnosticslevel) |  | `"none"` | Added detail: `summary` counters, `profile` timings, or the unstable internal `trace`. Default `none`. |
 | `disableCache` | boolean |  | `false` |  |
 | `extentRadiusKm` | number |  | `8` | 1–40. Default 8. |
 | `id` | any |  |  | Caller's identifier, echoed as `id` and `meta.requestId`. |
+| `includeDisplaySurface` | boolean |  | `true` | `false` omits the display copy: `surface`, `areas` and `contours`, which cover the requested extent. `fullSurface`, `fullAreas` and `fullContours`, which cover the reached extent, remain. |
 | `includeGeometry` | boolean |  | `false` | Include GeoJSON on legs. |
 | `includeLimitations` | boolean |  | `false` | Add the City's dataset limitations to the Result. Default `false`. |
 | `includeNodes` | boolean |  | `false` |  |
@@ -144,6 +150,7 @@ Request bodies for `POST /v1/route`, `/v1/matrix`, `/v1/reach` (and `/v1/isochro
 | `origin` | [Point](#point) |  |  | Where depart-at trips start. Required for depart-at Reach. |
 | `rasterSize` | integer |  | `96` | 16–1024. Cells per side. Default 96. |
 | `reachFormat` | [ReachFormat](#reachformat) |  | `"full"` |  |
+| `realtimeGeneration` | integer |  |  | ≥ 0. The live snapshot generation this query expects, on a stream whose host installed snapshots with `realtimeInstall`. A query naming another generation is rejected rather than answered from a different snapshot. |
 | `realtimeSnapshot` | [RealtimeSnapshot](#realtimesnapshot) |  |  | Transit Reach searches the same realtime view as Route; a scenario applies on top of it. |
 | `requireCompleteServiceCoverage` | boolean |  | `false` |  |
 | `routingDataMode` | [DataMode](#datamode) |  |  |  |

@@ -522,6 +522,18 @@ impl City {
         validate_request(command, request, self.polling_enabled, self.live.is_some())?;
         self.validate_wheelchair_request(request)?;
         let started = Instant::now();
+        // A request may bound its own computation; the searches that can run
+        // long poll it and abandon the request, keeping this process.
+        let deadline = request
+            .get("deadlineMs")
+            .map(|v| {
+                v.as_u64()
+                    .filter(|ms| (1..=3_600_000).contains(ms))
+                    .ok_or("deadlineMs must be an integer from 1 to 3600000")
+            })
+            .transpose()?;
+        let _deadline = crate::deadline::Guard;
+        crate::deadline::set(started, deadline.map(std::time::Duration::from_millis));
         if matches!(command, "route" | "matrix" | "reach" | "isochrone")
             && request["mode"] != "drive"
             && request["mode"] != "bike"
@@ -530,6 +542,27 @@ impl City {
         }
         self.timetable_activation_ms = 0.;
         self.timetable_preparation_profile = Value::Null;
+        self.realtime_report = None;
+        if let Some(generation) = request.get("realtimeGeneration") {
+            let generation = generation
+                .as_u64()
+                .ok_or("realtimeGeneration must be a nonnegative integer")?;
+            if !uses_live_snapshot(command, request) {
+                return fail(
+                    "realtimeGeneration applies to a transit query in realtime mode without realtimeSnapshot",
+                );
+            }
+            match &self.live {
+                Some(live) if live.generation == generation => {}
+                Some(live) => {
+                    return fail(format!(
+                        "realtimeGeneration {generation} is not installed; the installed generation is {}",
+                        live.generation
+                    ));
+                }
+                None => return fail("realtimeGeneration requires an installed live snapshot"),
+            }
+        }
         let reserved = arrival_reserve(command, request)?;
         let effective = reserved.as_ref().map_or(request, |(query, _)| query);
         // The live snapshot installed when this query was admitted applies to
@@ -553,9 +586,9 @@ impl City {
         // the same way. Route reports its own data mode.
         if matches!(command, "matrix" | "reach" | "isochrone")
             && (live || request.get("realtimeSnapshot").is_some())
-            && let Some(timetable) = &self.timetable
+            && self.timetable.is_some()
         {
-            result["diagnostics"]["realtime"] = timetable.realtime.clone();
+            result["diagnostics"]["realtime"] = self.realtime_diagnostics();
             result["dataMode"] = json!("realtime");
         }
         if let Some((_, diagnostics)) = reserved {
@@ -627,6 +660,61 @@ impl City {
             self.query_start_date = None;
         }
         Ok(())
+    }
+    /// Installs a live snapshot sent on `vigo stream` (`realtimeInstall`).
+    /// Later realtime queries without `realtimeSnapshot` route on it. With
+    /// `warm` (the default) the stream derives its view as soon as it is idle:
+    /// the view of the last live query, or of a departure now.
+    pub(crate) fn install_live_snapshot(&mut self, message: &mut Value) -> Result<Value> {
+        for key in message.as_object().into_iter().flatten().map(|(k, _)| k) {
+            if !["kind", "id", "generation", "snapshot", "warm", "sequence"].contains(&key.as_str())
+            {
+                return fail(format!("Unknown realtimeInstall field: {key}"));
+            }
+        }
+        let generation = match message.get("generation") {
+            Some(value) => value
+                .as_u64()
+                .ok_or("generation must be a nonnegative integer")?,
+            None => self.live.as_ref().map_or(1, |live| live.generation + 1),
+        };
+        let id = match message.get("id") {
+            Some(value) => value
+                .as_str()
+                .filter(|id| !id.is_empty() && id.len() <= 256)
+                .ok_or("id must be a nonempty string of at most 256 characters")?
+                .to_owned(),
+            None => format!("generation-{generation}"),
+        };
+        let warm = match message.get("warm") {
+            Some(value) => value.as_bool().ok_or("warm must be boolean")?,
+            None => true,
+        };
+        if !message["snapshot"].is_object() || !message["snapshot"]["tripUpdates"].is_array() {
+            return fail("realtimeInstall requires a snapshot object with tripUpdates");
+        }
+        let snapshot = message["snapshot"].take();
+        let updates = snapshot["tripUpdates"].as_array().map_or(0, Vec::len);
+        self.live = Some(std::sync::Arc::new(super::realtime_poll::LiveSnapshot {
+            generation,
+            id: id.clone(),
+            snapshot,
+        }));
+        if warm
+            && let Some((request, start_date)) =
+                self.live_request.clone().or_else(|| self.now_request())
+        {
+            self.realtime_target = Some(super::city::RealtimeTarget {
+                key: None,
+                request,
+                start_date,
+                live: Some(id.clone()),
+                snapshot: None,
+                retry_at: None,
+            });
+        }
+        Ok(json!({"installed":true,"generation":generation,"id":id,
+            "tripUpdates":updates,"warm":warm}))
     }
     /// Until a live query arrives, warm the view a departure now would use:
     /// the current local date and time in the City's timezone.
@@ -1404,7 +1492,7 @@ impl City {
                 "destination":self.access_status(&destination,"destination",&b,&opt,true)?});
         }
         output["serviceDate"] = q["serviceDate"].clone();
-        output["diagnostics"]["realtime"] = self.timetable.as_ref().unwrap().realtime.clone();
+        output["diagnostics"]["realtime"] = self.realtime_diagnostics();
         output["warnings"] = self.metadata["routingLimitations"].clone();
         output["dataMode"] = json!(if q.get("realtimeSnapshot").is_some()
             || self.query_live.is_some()
@@ -2641,9 +2729,11 @@ pub(super) fn validate_request(command: &str, q: &Value, polling: bool, live: bo
         "routingDataMode",
         "dataMode",
         "realtimeSnapshot",
+        "realtimeGeneration",
         "traffic",
         "requireCompleteServiceCoverage",
         "sourceScopes",
+        "deadlineMs",
     ];
     let specific: &[&str] = match command {
         "route" => &[
@@ -2686,6 +2776,7 @@ pub(super) fn validate_request(command: &str, q: &Value, polling: bool, live: bo
             "scenario",
             "surfaceReuse",
             "arrayEncoding",
+            "includeDisplaySurface",
         ],
         "native" => &["operation", "input"],
         "compare" => &["before", "after"],

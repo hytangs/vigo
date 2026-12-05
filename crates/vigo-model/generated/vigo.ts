@@ -728,6 +728,10 @@ export interface MatrixRequest {
   bike?: BikeOptions;
   /** Alias of `routingDataMode`. */
   dataMode?: DataMode;
+  /** Stop a query that is still searching after this many */
+  /** milliseconds with `deadline_exceeded`. Long bicycle and */
+  /** driving label searches observe it; other stages run to their end. */
+  deadlineMs?: number;
   destinations: Point[];
   /** Added detail: `summary` counters, `profile` timings, or the */
   /** unstable internal `trace`. Default `none`. */
@@ -756,6 +760,11 @@ export interface MatrixRequest {
   /** Seeded departure-window and frequency-schedule distribution. */
   monteCarlo?: MonteCarloOptions;
   origins: Point[];
+  /** The live snapshot generation this query expects, on a stream */
+  /** whose host installed snapshots with `realtimeInstall`. A query */
+  /** naming another generation is rejected rather than answered from */
+  /** a different snapshot. */
+  realtimeGeneration?: number;
   /** Transit Matrix searches the same realtime view as Route. */
   realtimeSnapshot?: RealtimeSnapshot;
   requireCompleteServiceCoverage?: boolean;
@@ -1043,6 +1052,10 @@ export interface ReachRequest {
   cutoffsMinutes?: number[];
   /** Alias of `routingDataMode`. */
   dataMode?: DataMode;
+  /** Stop a query that is still searching after this many */
+  /** milliseconds with `deadline_exceeded`. Long bicycle and */
+  /** driving label searches observe it; other stages run to their end. */
+  deadlineMs?: number;
   /** Where arrive-by trips end. Required for arrive-by Reach, which */
   /** takes no origin. */
   destination?: Point;
@@ -1054,6 +1067,10 @@ export interface ReachRequest {
   extentRadiusKm?: number;
   /** Caller's identifier, echoed as `id` and `meta.requestId`. */
   id?: unknown;
+  /** `false` omits the display copy: `surface`, `areas` and `contours`, */
+  /** which cover the requested extent. `fullSurface`, `fullAreas` and */
+  /** `fullContours`, which cover the reached extent, remain. */
+  includeDisplaySurface?: boolean;
   /** Include GeoJSON on legs. */
   includeGeometry?: boolean;
   /** Add the City's dataset limitations to the Result. Default `false`. */
@@ -1075,6 +1092,11 @@ export interface ReachRequest {
   /** Cells per side. Default 96. */
   rasterSize?: number;
   reachFormat?: ReachFormat;
+  /** The live snapshot generation this query expects, on a stream */
+  /** whose host installed snapshots with `realtimeInstall`. A query */
+  /** naming another generation is rejected rather than answered from */
+  /** a different snapshot. */
+  realtimeGeneration?: number;
   /** Transit Reach searches the same realtime view as Route; a scenario */
   /** applies on top of it. */
   realtimeSnapshot?: RealtimeSnapshot;
@@ -1271,6 +1293,10 @@ export interface RouteRequest {
   bike?: BikeOptions;
   /** Alias of `routingDataMode`. */
   dataMode?: DataMode;
+  /** Stop a query that is still searching after this many */
+  /** milliseconds with `deadline_exceeded`. Long bicycle and */
+  /** driving label searches observe it; other stages run to their end. */
+  deadlineMs?: number;
   destination: Point;
   /** Added detail: `summary` counters, `profile` timings, or the */
   /** unstable internal `trace`. Default `none`. */
@@ -1304,6 +1330,11 @@ export interface RouteRequest {
   /** Seeded departure-window and frequency-schedule distribution. */
   monteCarlo?: MonteCarloOptions;
   origin: Point;
+  /** The live snapshot generation this query expects, on a stream */
+  /** whose host installed snapshots with `realtimeInstall`. A query */
+  /** naming another generation is rejected rather than answered from */
+  /** a different snapshot. */
+  realtimeGeneration?: number;
   realtimeSnapshot?: RealtimeSnapshot;
   requireCompleteServiceCoverage?: boolean;
   /** Default `false`: a direct walk may answer the query. */

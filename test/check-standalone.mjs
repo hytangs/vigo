@@ -211,6 +211,13 @@ try {
   assert.equal(reach.surface.edges.durationMinutes.length, reach.surface.edges.count)
   assert(reach.areas.features.length > 0)
   assert.equal(run('reach', { ...reachQuery, mode: 'walk' }).stops.length, 0)
+  // Without the display surface, only the reached extent's surface and areas remain.
+  const reached = run('reach', { ...reachQuery, includeDisplaySurface: false })
+  assert.equal(reached.surface.values, null)
+  assert.deepEqual(reached.surface.fullValues, reach.surface.fullValues)
+  assert.equal(reached.areas, undefined)
+  assert.equal(reached.contours, undefined)
+  assert.deepEqual(reached.fullAreas, reach.fullAreas)
   const scenario = { services: [{ operation: 'add', timeModel: 'preserve-scheduled', stops: [base.origin, base.destination], startMinutes: 475, endMinutes: 600, headwayMinutes: 5, segmentRuntimeMinutes: [5] }] }
   const proposed = run('reach', { ...reachQuery, scenario })
   assert(proposed.stops.some(stop => stop.stopId === 'B' && stop.durationMinutes <= 5))
@@ -333,6 +340,44 @@ try {
   const results = stream.stdout.trim().split('\n').map(s => JSON.parse(s))
   assert(results[1].error)
   assert.deepEqual(results.filter(r => !r.error).map(r => [r.id, r.journey.arrivalTime]), [[1, "08:40:00"], [2, "08:30:00"]])
+  count++
+  // A snapshot with no fresh trip update changes no trip: the scheduled view
+  // answers it, and the realtime diagnostics say what was received.
+  for (const [snapshot, status] of [[{ feedTimestamp, tripUpdates: [] }, 'no_matches'],
+    [{ feedTimestamp: feedTimestamp - 3600, tripUpdates: [{ tripId: 'T2', delaySeconds: 600 }] }, 'stale_fallback']]) {
+    const inert = run('route', { ...base, realtimeSnapshot: snapshot })
+    assert.equal(inert.arrivalMinutes, 510, JSON.stringify(inert.diagnostics?.realtime))
+    assert.equal(inert.dataMode, 'realtime')
+    assert.equal(inert.diagnostics.realtime.status, status)
+    assert.equal(inert.diagnostics.realtime.view, 'scheduled')
+    assert.equal(inert.diagnostics.realtime.staleTrips, snapshot.tripUpdates.length)
+  }
+  // `vigo stream` installs a live snapshot ahead of its queries. A realtime
+  // query without a snapshot routes on it and may name its generation.
+  const installed = spawnSync(binary, ['stream', '--city', city], { input: [
+    { kind: 'realtimeInstall', generation: 3, id: 'live-3', snapshot: realtimeSnapshot },
+    { kind: 'route', id: 1, ...base, routingDataMode: 'realtime', realtimeGeneration: 3 },
+    { kind: 'route', id: 2, ...base, routingDataMode: 'realtime', realtimeGeneration: 2 },
+    { kind: 'route', id: 3, ...base },
+    { kind: 'realtimeInstall', snapshot: { feedTimestamp, tripUpdates: [] }, warm: false },
+    { kind: 'route', id: 4, ...base, routingDataMode: 'realtime', realtimeGeneration: 4 },
+    { kind: 'realtimeInstall', snapshot: { tripUpdates: 'none' } },
+    { kind: 'route', id: 5, ...base, deadlineMs: 0 },
+  ].map(q => JSON.stringify(q)).join('\n') + '\n', env, encoding: 'utf8' })
+  assert.equal(installed.status, 0, installed.stderr)
+  const live = installed.stdout.trim().split('\n').map(s => JSON.parse(s))
+  assert.deepEqual([live[0].installed, live[0].generation, live[0].id, live[0].sequence], [true, 3, 'live-3', 1])
+  assert.equal(live[1].journey.arrivalTime, '08:40:00')
+  assert.equal(live[1].dataMode, 'realtime')
+  assert.equal(live[1].meta.realtime.snapshot.generation, 3)
+  assert.equal(live[2].error.code, 'invalid_request')
+  assert.match(live[2].error.message, /generation 2 is not installed; the installed generation is 3/)
+  assert.equal(live[3].journey.arrivalTime, '08:30:00')
+  assert.deepEqual([live[4].installed, live[4].generation, live[4].warm], [true, 4, false])
+  assert.equal(live[5].journey.arrivalTime, '08:30:00')
+  assert.equal(live[5].meta.realtime.status, 'no_matches')
+  assert.equal(live[6].error.code, 'invalid_request')
+  assert.match(live[7].error.message, /deadlineMs must be an integer/)
   count++
   // A reader that goes away ends the stream quietly, also when the response
   // is larger than the stream's write buffer and reaches the pipe directly.
