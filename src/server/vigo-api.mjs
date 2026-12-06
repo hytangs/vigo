@@ -2482,7 +2482,7 @@ async function startNationalGtfsImport(projectId, body) {
       }
     } catch (error) {
       if (job.cancelRequested) return
-      Object.assign(job, { status: 'failed', phase: 'Import failed', error: error instanceof Error ? error.stack || error.message : String(error), finishedAt: now(), updatedAt: now() })
+      Object.assign(job, { status: 'failed', phase: 'Import failed', error: jobFailure(error), finishedAt: now(), updatedAt: now() })
       if (!committed) await removeRoutingStoreFamily(outputPath).catch(() => {})
       await persistNationalJob(projectId, job).catch(() => {})
       releaseNationalImportProject(projectId, 'gtfs')
@@ -2491,7 +2491,7 @@ async function startNationalGtfsImport(projectId, body) {
   worker.on('error', async (error) => {
     if (job.cancelRequested) return
     terminalMessageReceived = true
-    Object.assign(job, { status: 'failed', phase: 'Import failed', error: error.stack || error.message, finishedAt: now(), updatedAt: now() })
+    Object.assign(job, { status: 'failed', phase: 'Import failed', error: jobFailure(error), finishedAt: now(), updatedAt: now() })
     if (!committed) await removeRoutingStoreFamily(outputPath).catch(() => {})
     await persistNationalJob(projectId, job).catch(() => {})
     releaseNationalImportProject(projectId, 'gtfs')
@@ -2652,7 +2652,7 @@ async function startNationalGtfsMerge(projectId, body = {}, options = {}) {
       Object.assign(job, {
         status: 'failed',
         phase: 'Combined routing-store build failed',
-        error: error instanceof Error ? error.stack || error.message : String(error),
+        error: jobFailure(error),
         finishedAt: now(),
         updatedAt: now(),
       })
@@ -2780,7 +2780,7 @@ async function startNationalOsmImport(projectId, body) {
       if (job.status === 'complete') prepareWheelchairAfterImport(projectId)
     } catch (error) {
       if (job.cancelRequested) return
-      Object.assign(job, { status: 'failed', phase: 'Street indexing failed', error: error instanceof Error ? error.stack || error.message : String(error), finishedAt: now(), updatedAt: now() })
+      Object.assign(job, { status: 'failed', phase: 'Street indexing failed', error: jobFailure(error), finishedAt: now(), updatedAt: now() })
       await persistNationalJob(projectId, job).catch(() => {})
       releaseNationalImportProject(projectId, 'osm')
     }
@@ -2788,7 +2788,7 @@ async function startNationalOsmImport(projectId, body) {
   worker.on('error', async (error) => {
     if (job.cancelRequested) return
     terminalMessageReceived = true
-    Object.assign(job, { status: 'failed', phase: 'Street indexing failed', error: error.stack || error.message, finishedAt: now(), updatedAt: now() })
+    Object.assign(job, { status: 'failed', phase: 'Street indexing failed', error: jobFailure(error), finishedAt: now(), updatedAt: now() })
     await persistNationalJob(projectId, job).catch(() => {})
     releaseNationalImportProject(projectId, 'osm')
   })
@@ -3908,6 +3908,13 @@ async function setRoutingResidency(projectId, body) {
       ? { serviceCoverage: await cachedNationalRoutingServiceCoverage(storePath) }
       : {}),
   }
+}
+
+// A job reports its failure's message; the stack stays in the server log.
+function jobFailure(error) {
+  if (!(error instanceof Error)) return String(error)
+  if (error.stack) console.error(error.stack)
+  return error.message
 }
 
 function sendJson(response, statusCode, value) {

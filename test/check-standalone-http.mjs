@@ -460,8 +460,9 @@ try {
     // Descriptor exhaustion must fail individual accepts, not stop the
     // service. Hold idle connections past a low descriptor limit, then release.
     server.kill(); await once(server, 'exit')
-    server = spawn('/bin/sh', ['-c', 'ulimit -n 48 && exec "$0" "$@"', binary, 'serve', '--city', city, '--port', '0', '--request-timeout-ms', '60000', '--max-connections', '128'],
-      { env: { PATH: '', RAYON_NUM_THREADS: '2' } })
+    // The shell script is constant; the engine and City paths reach it as variables.
+    server = spawn('/bin/sh', ['-c', 'ulimit -n 48 && exec "$CHECK_VIGO_BINARY" serve --city "$CHECK_VIGO_CITY" --port 0 --request-timeout-ms 60000 --max-connections 128'],
+      { env: { PATH: '', RAYON_NUM_THREADS: '2', CHECK_VIGO_BINARY: binary, CHECK_VIGO_CITY: city } })
     const exhaustedStderr = serverStderr()
     port = await listeningPort()
     const idleSockets = []

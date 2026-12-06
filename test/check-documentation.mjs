@@ -34,6 +34,11 @@ const documents = [
   'src/styles/README.md', 'crates/vigo-runtime/README.md',
   ...walk('docs').filter(file => /\.(?:md|html)$/u.test(file)),
 ]
+// Strip tags until none remain, so removing one cannot leave another behind.
+const withoutTags = text => {
+  for (let previous; previous !== text;) { previous = text; text = text.replace(/<[^>]*>/gu, '') }
+  return text
+}
 const sources = new Map(documents.map(file => [file, read(file)]))
 const anchors = new Map()
 for (const [file, source] of sources) {
@@ -42,7 +47,7 @@ for (const [file, source] of sources) {
     const counts = new Map()
     const prose = source.replace(/^```[^\n]*\n[\s\S]*?^```\s*$/gmu, '')
     for (const match of prose.matchAll(/^#{1,6}\s+(.+?)\s*#*$/gmu)) {
-      const slug = match[1].toLowerCase().replace(/<[^>]*>/gu, '').replace(/[^\p{L}\p{N}\p{M}_\-\s]/gu, '').replace(/ /gu, '-')
+      const slug = withoutTags(match[1].toLowerCase()).replace(/[^\p{L}\p{N}\p{M}_\-\s]/gu, '').replace(/ /gu, '-')
       const count = counts.get(slug) ?? 0
       counts.set(slug, count + 1)
       ids.add(count ? `${slug}-${count}` : slug)

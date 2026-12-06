@@ -547,10 +547,12 @@ parentPort.on('message', async (message) => {
       metrics,
     })
   } catch (error) {
+    // Callers receive the message; the stack stays in the server log.
+    if (error instanceof Error && error.stack && !error.code && !Number.isInteger(error.statusCode)) console.error(error.stack)
     parentPort.postMessage({
       type: 'failed',
       id,
-      error: error instanceof Error ? error.stack || error.message : String(error),
+      error: error instanceof Error ? error.message : String(error),
       errorCode: error?.code,
       errorStatusCode: error?.statusCode,
       errorContext: error?.activeServiceKernel
