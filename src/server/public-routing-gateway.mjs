@@ -172,10 +172,10 @@ function createCityGateway({ upstream, publicOrigin, cityId, staticRoot, maxActi
   const staticRootPath = () => (rootPath ??= fs.realpath(staticRoot))
   let catalog, catalogPending
   const json = (res, status, value) => { res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)) }
-  const local = async (pathname, init = {}) => {
-    // Only a path on the configured upstream, never another host.
-    const target = new URL(pathname, origin)
-    if (!pathname.startsWith('/') || pathname.startsWith('//') || target.origin !== origin.origin) throw reject('Invalid path.')
+  const local = async (pathname, init = {}, search = '') => {
+    const target = new URL(origin.origin)
+    target.pathname = pathname
+    target.search = search
     let response
     try {
       response = await fetch(target, { ...init, redirect: 'error', headers: { 'Content-Type': 'application/json', Origin: origin.origin }, signal: init.signal ?? AbortSignal.timeout(45000) })
@@ -190,7 +190,7 @@ function createCityGateway({ upstream, publicOrigin, cityId, staticRoot, maxActi
   }
   const project = async () => {
     if (catalog) return catalog
-    catalogPending ??= local(`${prefix}?detail=catalog`).then(r => r.json()).then(r => { catalog = { ...publicProject(r.project), name, publicRouting: { bounds, coverage, coverageUrl, realtime: false } }; return catalog }).finally(() => { catalogPending = null })
+    catalogPending ??= local(prefix, {}, '?detail=catalog').then(r => r.json()).then(r => { catalog = { ...publicProject(r.project), name, publicRouting: { bounds, coverage, coverageUrl, realtime: false } }; return catalog }).finally(() => { catalogPending = null })
     return catalogPending
   }
   if (!Array.isArray(warmupRequests) || warmupRequests.length > 4) throw Error('Configure at most four startup routing requests.')
@@ -321,7 +321,7 @@ function createCityGateway({ upstream, publicOrigin, cityId, staticRoot, maxActi
       }
       if (req.method === 'GET' && (allowedRead.has(pathname) || new RegExp(`^${prefix}/(basemap|network)-tiles/\\d{1,2}/\\d{1,7}/\\d{1,7}\\.mvt$`).test(pathname))) {
         await metered(req, res, 'read', async () => {
-          const response = await local(pathname + url.search, { signal: AbortSignal.any([abort.signal, AbortSignal.timeout(10000)]) })
+          const response = await local(pathname, { signal: AbortSignal.any([abort.signal, AbortSignal.timeout(10000)]) }, url.search)
           const type = response.headers.get('content-type') ?? 'application/octet-stream'
           if (type.includes('json')) json(res, 200, publicJson(await response.json()))
           else { res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'public, max-age=60' }); res.end(Buffer.from(await response.arrayBuffer())) }
