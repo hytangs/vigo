@@ -247,6 +247,7 @@
         "feedTripUpdates": 1,
         "invalidTrips": 0,
         "mode": "full-snapshot",
+        "observedAt": 1784113200,
         "omittedPastPrefixStops": 0,
         "pastPrefixTrips": 0,
         "staleTrips": 0,
