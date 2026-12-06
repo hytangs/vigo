@@ -70,7 +70,7 @@ try {
   assert(results[0].trace.timing.timetablePreparation)
   assert.equal(results[1].trace.timing.timetablePreparation, undefined, 'display-only refresh must reuse the timetable')
   assert.deepEqual(results[1].trace.legs, results[0].trace.legs)
-  const withoutTimings = value => JSON.parse(JSON.stringify(value, (key, item) => key.endsWith('Ns') ? undefined : item))
+  const withoutTimings = value => JSON.parse(JSON.stringify(value, (key, item) => /(?:Ns|Ms)$/.test(key) ? undefined : item))
   assert.deepEqual(withoutTimings(results[1].trace.diagnostics), withoutTimings(results[0].trace.diagnostics))
   assert.equal(results[2].trace.status, 'blocked', 'changed service alerts invalidate the view')
   assert.equal(results[3].trace.arrivalMinutes, 510, 'expired alerts cannot remain cached')

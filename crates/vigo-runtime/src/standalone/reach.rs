@@ -377,6 +377,16 @@ impl City {
         if !["transit", "walk", "drive", "bike"].contains(&mode) {
             return fail("Reach supports transit, walk, drive, or bike");
         }
+        let stops_only = q["reachFormat"] == "stops";
+        let include_edges = flag(q, "includeStreetEdges", false)?;
+        if stops_only && (mode != "transit" || include_edges || flag(q, "includeNodes", false)?) {
+            return fail(
+                "reachFormat stops requires transit mode without street-edge or node evidence",
+            );
+        }
+        if stops_only && (q.get("surfaceReuse").is_some() || q.get("arrayEncoding").is_some()) {
+            return fail("surfaceReuse and arrayEncoding require a Reach surface");
+        }
         if mode == "bike"
             && (flag(q, "includeStreetEdges", false)? || flag(q, "includeNodes", false)?)
         {
@@ -741,7 +751,14 @@ impl City {
                 }
             }
         }
-        let include_edges = flag(q, "includeStreetEdges", false)?;
+        if stops_only {
+            return Ok(anchored(
+                q,
+                json!({"kind":"reach","mode":mode,
+                "origin":q["origin"],"serviceDate":q["serviceDate"],"cutoffsMinutes":cutoffs,
+                "stops":stops,"diagnostics":{"transit":transit},"warnings":self.metadata["routingLimitations"]}),
+            ));
+        }
         // A caller that draws its own areas asks for the surface alone.
         let polygons = q["reachFormat"] != "surface";
         // A typed-array caller reads rasters and street evidence as
@@ -872,7 +889,7 @@ impl City {
         })?;
         if let Some(values) = grid {
             result.reached_pixels = values.iter().filter(|v| v.is_finite()).count() as u32;
-            result.full_surface_values = Some(values.clone());
+            result.full_surface_values = None;
             result.values = values;
             result.full_surface_bounds = Some(bounds.clone());
         }
@@ -921,17 +938,20 @@ impl City {
                 "diagnostics":{"transit":transit,"surface":{"queryNs":result.query_ns,"seedNs":result.seed_ns,"propagationNs":result.propagation_ns,"envelopeNs":result.envelope_ns,"rasterNs":result.raster_ns}},
                 "warnings":self.metadata["routingLimitations"]}));
         }
-        let polygon = |draw: PolygonRenderer, values: &[f64], b: &[f64]| {
-            if polygons {
-                draw(values, size, size, b, &cutoffs)
-            } else {
-                Value::Null
+        let layers = |draw: PolygonRenderer| {
+            if !polygons {
+                return (Value::Null, Value::Null);
             }
+            let display = draw(&result.values, size, size, &bounds, &cutoffs);
+            let full = if result.full_surface_values.is_none() && *full_bounds == bounds {
+                display.clone()
+            } else {
+                draw(full_values, size, size, full_bounds, &cutoffs)
+            };
+            (display, full)
         };
-        let area_features = polygon(areas, &result.values, &bounds);
-        let full_areas = polygon(areas, full_values, full_bounds);
-        let contour_features = polygon(contours, &result.values, &bounds);
-        let full_contours = polygon(contours, full_values, full_bounds);
+        let (area_features, full_areas) = layers(areas);
+        let (contour_features, full_contours) = layers(contours);
         Ok(without_polygons(
             anchored(
                 q,

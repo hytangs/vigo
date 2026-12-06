@@ -91,6 +91,13 @@ struct Endpoints {
     b: Candidates,
 }
 
+/// Primary samples also report station cycles. Frontier tradeoffs do not.
+#[derive(Clone, Copy)]
+enum DeferredWindowJourney {
+    Sample,
+    Tradeoff,
+}
+
 /// A candidate journey and, for transit, the exact search that proved it.
 struct Plan {
     value: Value,
@@ -99,6 +106,7 @@ struct Plan {
     /// endpoint evidence (a walk-the-rest replacement); rebuilding it, for
     /// interchanges or shared services, needs that evidence too.
     wide: bool,
+    deferred: Option<DeferredWindowJourney>,
 }
 
 #[derive(Default)]
@@ -681,42 +689,36 @@ fn merge_services(plans: &[Value], limit: usize) -> Vec<usize> {
     let mut candidates: Vec<usize> = (0..plans.len())
         .filter(|&i| plans[i]["status"] == "ready")
         .collect();
+    // Compute each journey's rider-visible metrics once. Pairwise dominance
+    // compares the rounded display minutes, then exact clocks break family ties.
+    let metrics: Vec<_> = plans
+        .iter()
+        .map(|v| {
+            let exact = [arrive(v), walking(v), -choice_depart(v)];
+            (exact.map(f64::round), boardings(v), exact, family(v))
+        })
+        .collect();
     candidates.retain(|&i| {
         if i == 0 {
             return true;
         }
-        let candidate = &plans[i];
+        let (b, boards_b, exact_b, family_b) = &metrics[i];
         !plans.iter().enumerate().any(|(j, other)| {
             if j == i || other["status"] != "ready" {
                 return false;
             }
-            // Compare the minutes shown to riders, across all line families.
-            // Every removal needs a feasible witness that gives up no arrival,
-            // walking, departure, or boarding benefit. Route diversity alone
-            // does not justify a worse journey or a needless vehicle change.
-            let metrics = |v: &Value| {
-                [
-                    arrive(v).round(),
-                    walking(v).round(),
-                    -choice_depart(v).round(),
-                ]
-            };
-            let (a, b) = (metrics(other), metrics(candidate));
-            let no_worse =
-                a.iter().zip(b).all(|(a, b)| *a <= b) && boardings(other) <= boardings(candidate);
-            if !no_worse {
+            let (a, boards_a, exact_a, family_a) = &metrics[j];
+            if boards_a > boards_b || !a.iter().zip(b).all(|(a, b)| a <= b) {
                 return false;
             }
-            if a != b || boardings(other) < boardings(candidate) {
+            if a != b || boards_a < boards_b {
                 return true;
             }
-            // Keep tied different services, but collapse equivalent variants
-            // of the same family deterministically without changing clocks.
-            family(other) == family(candidate)
-                && arrive(other)
-                    .total_cmp(&arrive(candidate))
-                    .then(walking(other).total_cmp(&walking(candidate)))
-                    .then(choice_depart(candidate).total_cmp(&choice_depart(other)))
+            family_a == family_b
+                && exact_a[0]
+                    .total_cmp(&exact_b[0])
+                    .then(exact_a[1].total_cmp(&exact_b[1]))
+                    .then(exact_a[2].total_cmp(&exact_b[2]))
                     .then(j.cmp(&i))
                     .is_lt()
         })
@@ -858,6 +860,7 @@ impl City {
         &mut self,
         ends: &Endpoints,
         opt: &Options,
+        scalar: Option<crate::TimetableQueryResult>,
     ) -> Result<Option<TimetableMatrixJourney>> {
         if ends.a.stops.is_empty() || ends.b.stops.is_empty() {
             return Ok(None);
@@ -869,7 +872,7 @@ impl City {
             true,
         );
         let t = self.timetable.as_mut().ok_or("Timetable is not active")?;
-        let mut result = match point::route(&mut t.kernel, &input)? {
+        let mut result = match point::route_with_scalar(&mut t.kernel, &input, scalar)? {
             Some(result) => result,
             None => t.kernel.route_matrix_csa(input.clone())?,
         };
@@ -891,6 +894,7 @@ impl City {
         ends: &Endpoints,
         opt: &Options,
         collect: &mut bool,
+        retain_scalar: Option<&mut Option<crate::TimetableQueryResult>>,
     ) -> Result<Option<(TimetableMatrixJourney, bool, Vec<TimetableMatrixJourney>)>> {
         if ends.a.stops.is_empty() || ends.b.stops.is_empty() {
             return Ok(None);
@@ -902,7 +906,8 @@ impl City {
             true,
         );
         let t = self.timetable.as_mut().ok_or("Timetable is not active")?;
-        let Some((mut best, mut frontier)) = point::window_sample(&mut t.kernel, &input, collect)?
+        let Some((mut best, mut frontier)) =
+            point::window_sample(&mut t.kernel, &input, collect, retain_scalar)?
         else {
             return Ok(None);
         };
@@ -1361,7 +1366,16 @@ impl City {
         let mut detour_samples = HashSet::new();
         let mut collect_frontier = true;
         let (mut searches, mut walk_reuses) = (0, 0);
+        // Expanded-walk replacements inspect endpoint evidence during selection.
+        // Other windows only need native clocks, stop IDs and public line names.
+        let defer_display = q.get("expandedWalkKm").is_none();
         let mut first_blocked = None;
+        let ranked_request =
+            crate::route_alternatives::parse(q)?.map(|request| RouteAlternativeRequest {
+                limit: Some(64),
+                ..request
+            });
+        let mut ranked = None;
         let mut index = 0;
         while index < samples.len() {
             let t = samples[index];
@@ -1371,17 +1385,35 @@ impl City {
                 end: t * 60. + horizon,
                 ..opt
             };
-            let (journey, frontier) = match self.window_sample(&ends, &at, &mut collect_frontier)? {
-                Some((journey, detours, frontier)) => {
-                    if detours {
-                        detour_samples.insert(t.to_bits());
+            let mut scalar = None;
+            let retain = (index == 0
+                && ranked_request.is_some()
+                && !opt.arrive
+                && opt.max_boardings.is_none()
+                && at.start == opt.start
+                && at.end == opt.end)
+                .then_some(&mut scalar);
+            let (journey, frontier) =
+                match self.window_sample(&ends, &at, &mut collect_frontier, retain)? {
+                    Some((journey, detours, frontier)) => {
+                        if detours {
+                            detour_samples.insert(t.to_bits());
+                        }
+                        (Some(journey), frontier)
                     }
-                    (Some(journey), frontier)
-                }
-                None => (None, vec![]),
-            };
+                    None => (None, vec![]),
+                };
+            if index == 0
+                && let Some(request) = ranked_request.as_ref()
+            {
+                ranked = Some(match self.window_search(&ends, &opt, scalar)? {
+                    Some(best) => self.window_alternatives(&ends, &opt, &best, Some(request))?,
+                    None => Search::default(),
+                });
+            }
             searches += 1;
             let transit = match &journey {
+                Some(journey) if defer_display => Some(self.window_ranking_journey(journey)?),
                 Some(journey) => Some(self.window_journey(&ends, journey, &at, &mut cache, true)?),
                 None => None,
             };
@@ -1416,6 +1448,7 @@ impl City {
                     value: retime(&w, t, None),
                     source: None,
                     wide: false,
+                    deferred: None,
                 });
                 index += 1;
                 while index < samples.len() && samples[index] <= through {
@@ -1423,6 +1456,7 @@ impl City {
                         value: retime(&w, samples[index], None),
                         source: None,
                         wide: false,
+                        deferred: None,
                     });
                     index += 1;
                     walk_reuses += 1;
@@ -1435,6 +1469,7 @@ impl City {
                     value: json!({"status":"blocked","departureMinutes":t}),
                     source: None,
                     wide: false,
+                    deferred: None,
                 });
                 index += 1;
                 continue;
@@ -1442,7 +1477,11 @@ impl City {
             // Transit wins this sample: its bounded Pareto alternatives are
             // tradeoffs, shown at the latest window minute that catches them.
             for alternative in frontier {
-                let value = self.window_journey(&ends, &alternative, &at, &mut cache, false)?;
+                let value = if defer_display {
+                    self.window_ranking_journey(&alternative)?
+                } else {
+                    self.window_journey(&ends, &alternative, &at, &mut cache, false)?
+                };
                 let Some(catch) = latest_catch(&value) else {
                     continue;
                 };
@@ -1456,6 +1495,7 @@ impl City {
                     value: retime(&value, start, Some(catch)),
                     source: Some((alternative, t)),
                     wide: false,
+                    deferred: defer_display.then_some(DeferredWindowJourney::Tradeoff),
                 });
             }
             let Some(catch) = latest_catch(&value) else {
@@ -1463,6 +1503,7 @@ impl City {
                     value,
                     source: Some((journey, t)),
                     wide: false,
+                    deferred: defer_display.then_some(DeferredWindowJourney::Sample),
                 });
                 index += 1;
                 continue;
@@ -1476,6 +1517,7 @@ impl City {
                     value: retime(&value, samples[index], Some(catch)),
                     source: Some((journey.clone(), t)),
                     wide: false,
+                    deferred: defer_display.then_some(DeferredWindowJourney::Sample),
                 });
                 index += 1;
                 filled += 1;
@@ -1485,6 +1527,7 @@ impl City {
                     value,
                     source: Some((journey, t)),
                     wide: false,
+                    deferred: defer_display.then_some(DeferredWindowJourney::Sample),
                 });
                 index += 1;
             }
@@ -1522,6 +1565,7 @@ impl City {
                     value,
                     source: None,
                     wide: false,
+                    deferred: None,
                 });
             }
         }
@@ -1569,55 +1613,39 @@ impl City {
         let mut choices = select_supported(pool, center, MAXIMUM_WINDOW_CHOICES);
         // Ranked alternatives at the requested time join the window's choices.
         let mut ranked_search = None;
-        if let Some(request) = crate::route_alternatives::parse(q)? {
-            let request = RouteAlternativeRequest {
-                limit: Some(64),
-                ..request
-            };
+        if let Some(search) = ranked {
             let at = Options { ..opt };
-            let search = match self.window_search(&ends, &at)? {
-                Some(best) => self.window_alternatives(&ends, &at, &best, Some(&request))?,
-                None => Search::default(),
-            };
             ranked_search = Some(match &search.unsupported {
                 None => json!({"status":"complete"}),
                 Some(reason) => json!({"status":"unavailable","reason":reason}),
             });
-            let mut values: Vec<Value> = choices.iter().map(|p| p.value.clone()).collect();
-            let window_count = values.len();
-            let mut sources: Vec<(Option<(TimetableMatrixJourney, f64)>, bool)> = choices
-                .iter_mut()
-                .map(|p| (p.source.take(), p.wide))
-                .collect();
+            let window_count = choices.len();
+            let (mut values, mut sources): (Vec<_>, Vec<_>) = choices
+                .into_iter()
+                .map(|plan| (plan.value, (plan.source, plan.wide, plan.deferred)))
+                .unzip();
             for alternative in search.alternatives {
-                let mut value = self.window_journey(&ends, &alternative, &at, &mut cache, true)?;
-                value["recommended"] = json!(false);
-                value["choiceLabel"] = json!("Another route");
-                values.push(value);
-                sources.push((Some((alternative, center)), false));
-            }
-            if window_count > 0 {
-                // The window's first choice is the primary witness.
-                values.insert(0, values[0].clone());
-                sources.insert(0, (None, sources[0].1));
+                values.push(self.window_ranking_journey(&alternative)?);
+                sources.push((Some((alternative, center)), false, None));
             }
             let selected = merge_services(&values, MAXIMUM_MERGED_CHOICES);
-            let mut slots: Vec<Option<Plan>> = values
-                .into_iter()
-                .zip(sources)
-                .map(|(value, (source, wide))| {
-                    Some(Plan {
-                        value,
-                        source,
-                        wide,
-                    })
-                })
-                .collect();
-            if window_count > 0 {
-                // The duplicated primary and its original share one source.
-                slots[0].as_mut().unwrap().source = slots[1].as_mut().unwrap().source.take();
+            choices = Vec::with_capacity(selected.len());
+            for index in selected {
+                let (source, wide, deferred) = &mut sources[index];
+                let mut value = values[index].take();
+                if index >= window_count {
+                    let (candidate, _) = source.as_ref().unwrap();
+                    value = self.window_journey(&ends, candidate, &at, &mut cache, true)?;
+                    value["recommended"] = json!(false);
+                    value["choiceLabel"] = json!("Another route");
+                }
+                choices.push(Plan {
+                    value,
+                    source: source.take(),
+                    wide: *wide,
+                    deferred: *deferred,
+                });
             }
-            choices = selected.iter().filter_map(|&i| slots[i].take()).collect();
         }
         let shared_legs = flag(q, "sharedLegs", false)?;
         let window_record = json!({"minutes":window,"stepMinutes":step,"searches":searches,
@@ -1631,6 +1659,28 @@ impl City {
         let base = self.window_shared_legs.as_ref().map(Vec::len);
         let mut deferred = vec![];
         for mut plan in choices {
+            if let (Some(role), Some((journey, t))) = (plan.deferred, plan.source.as_ref()) {
+                let at = Options {
+                    time: *t * 60.,
+                    start: *t * 60.,
+                    end: *t * 60. + horizon,
+                    ..opt
+                };
+                let mut full = self.window_journey(
+                    &ends,
+                    journey,
+                    &at,
+                    &mut cache,
+                    matches!(role, DeferredWindowJourney::Sample),
+                )?;
+                if let Some(sample) = plan.value["windowSample"]["sampleMinutes"].as_f64() {
+                    let departure = full["departureMinutes"].as_f64().unwrap();
+                    move_start(&mut full, sample - departure);
+                }
+                if let Value::Object(fields) = full {
+                    plan.value.as_object_mut().unwrap().extend(fields);
+                }
+            }
             cache.unpark(&mut plan.value);
             // Refine only selected witnesses. Changing the best journey before
             // collecting its frontier can hide a later, shorter departure.
@@ -1909,6 +1959,7 @@ mod tests {
             value,
             source: None,
             wide: false,
+            deferred: None,
         });
         let chosen = select_supported(pool.into_iter().collect(), center, 5);
         let labels: Vec<_> = chosen
@@ -1940,11 +1991,13 @@ mod tests {
                     value: later,
                     source: None,
                     wide: false,
+                    deferred: None,
                 },
                 Plan {
                     value: exact,
                     source: None,
                     wide: false,
+                    deferred: None,
                 },
             ],
             center,
@@ -1984,6 +2037,7 @@ mod tests {
                     value,
                     source: None,
                     wide: false,
+                    deferred: None,
                 })
                 .collect(),
             480.,

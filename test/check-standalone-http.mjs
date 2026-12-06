@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import net from 'node:net'
+import http from 'node:http'
 import { spawn, execFileSync } from 'node:child_process'
 import { once } from 'node:events'
 import { writeCliFixtureInputs } from './helpers/cli-fixture-inputs.mjs'
@@ -43,7 +44,8 @@ try {
       socket.on('error', reject)
     })
     await once(socket, 'connect')
-    socket.write(request)
+    // This helper collects until EOF. Pipelined tests supply their own final close.
+    socket.write(/\r\nConnection:/i.test(request) ? request : request.replace('\r\n', '\r\nConnection: close\r\n'))
     return response
   }
   const prefix = `POST /v1/route HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ${token}\r\n`
@@ -52,6 +54,56 @@ try {
     assert.equal(Number(r.match(/^HTTP\/1\.1 (\d+)/)?.[1]), expected, r.slice(0, 400)); checks++
     return r
   }
+  // A retained reader must preserve both framing and bytes already read
+  // from the next request. Explicit close terminates this pipelined pair.
+  const pair = await raw(prefix + `Transfer-Encoding: chunked\r\n\r\n${body.length.toString(16)}\r\n${body}\r\n0\r\n\r\nGET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n`)
+  assert.equal(pair.match(/HTTP\/1\.1 200 OK/g)?.length, 2)
+  assert.match(pair, /Connection: keep-alive/i); checks++
+  // A short upload deadline applies once a request begins. A client can
+  // pause longer than that between two complete requests on one connection.
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 1 })
+  const pooledHealth = () => new Promise((resolve, reject) => {
+    http.get(`${origin}/healthz`, { agent }, response => {
+      const result = [response.statusCode, response.socket.localPort, response.headers['keep-alive']]
+      response.on('end', () => resolve(result)).on('error', reject).resume()
+    }).on('error', reject)
+  })
+  try {
+    const [status, socket, hint] = await pooledHealth()
+    assert.equal(status, 200)
+    assert.equal(hint, 'timeout=4, max=99')
+    await new Promise(resolve => setTimeout(resolve, 400))
+    assert.deepEqual(await pooledHealth(), [200, socket, 'timeout=4, max=98'])
+    checks++
+  } finally {
+    agent.destroy()
+  }
+  const packedRequest = { origins: [{ stopId: 'A' }], destinations: [{ stopId: 'B' }, { stopId: 'A' }],
+    serviceDate: '2026-07-15', time: '07:55', maxWalkKm: .2 }
+  const matrix = async options => (await fetch(`${origin}/v1/matrix`, { method: 'POST', headers,
+    body: JSON.stringify({ ...packedRequest, ...options }) })).json()
+  const rows = await matrix({})
+  const packed = await matrix({ arrayEncoding: 'base64' })
+  assert.equal(rows.schema, 'vigo.matrix.v1')
+  assert.equal(packed.arrayEncoding, 'i32le-base64')
+  const seconds = Buffer.from(packed.durationsSeconds, 'base64')
+  assert.equal(seconds.byteLength, 8)
+  assert.deepEqual([seconds.readInt32LE(0), seconds.readInt32LE(4)], rows.durationsSeconds[0].map(x => x ?? -1))
+  assert.equal(rows.meta.queryFingerprint, packed.meta.queryFingerprint)
+  assert.equal(rows.meta.assumptionsFingerprint, packed.meta.assumptionsFingerprint); checks++
+  const comparison = await fetch(`${origin}/v1/compare`, { method: 'POST', headers,
+    body: JSON.stringify({ before: rows, after: packed }) })
+  assert.equal(comparison.status, 200)
+  const delta = await comparison.json()
+  assert.equal(delta.counts.faster, 0); assert.equal(delta.counts.slower, 0)
+  assert.equal(delta.counts.newlyReachable, 0); assert.equal(delta.counts.noLongerReachable, 0)
+  assert.equal(delta.counts.unchanged, rows.durationsSeconds.flat().filter(x => x !== null).length); checks++
+  const openapi = await fetch(`${origin}/docs/openapi.json`, { headers: { 'accept-encoding': 'gzip' } })
+  assert.equal(openapi.headers.get('content-encoding'), 'gzip')
+  assert.equal((await openapi.json()).openapi.slice(0, 2), '3.'); checks++
+  const plain = await fetch(`${origin}/docs/openapi.json`, { headers: { 'accept-encoding': 'gzip;q=0, *;q=1' } })
+  assert.equal(plain.headers.get('content-encoding'), null)
+  await plain.arrayBuffer(); checks++
   assert.equal((await post()).status, 200); checks++
   const simulation = await fetch(`${origin}/v1/route`, { method: 'POST', headers,
     body: JSON.stringify({ origin: { stopId: 'A' }, destination: { stopId: 'B' }, serviceDate: '2026-07-15',
@@ -446,13 +498,14 @@ try {
   server.kill(); await once(server, 'exit')
   const killedCity = path.join(directory, 'killed-city')
   fs.cpSync(city, killedCity, { recursive: true })
-  server = spawn(binary, ['serve', '--city', killedCity, '--port', '0'], { env: { PATH: '', RAYON_NUM_THREADS: '2', VIGO_PREPARE: 'all' } })
+  server = spawn(binary, ['serve', '--city', killedCity, '--port', '0', '--workers', '2'], { env: { PATH: '', RAYON_NUM_THREADS: '2', VIGO_PREPARE: 'all' } })
   port = await listeningPort()
-  const worker = process.platform === 'win32' ? null : Number(execFileSync('pgrep', ['-P', String(server.pid)], { encoding: 'utf8' }).trim())
+  const workers = process.platform === 'win32' ? [] : execFileSync('pgrep', ['-P', String(server.pid)], { encoding: 'utf8' }).trim().split(/\s+/).map(Number)
+  if (process.platform !== 'win32') assert.equal(workers.length, 2)
   server.kill('SIGKILL'); await once(server, 'exit')
   const alive = pid => { try { process.kill(pid, 0); return true } catch (error) { return error.code === 'EPERM' } }
   const workerGoneBy = Date.now() + 3000
-  while (worker && alive(worker)) {
+  while (workers.some(alive)) {
     assert(Date.now() < workerGoneBy, 'A worker must end when its server is killed'); await new Promise(resolve => setTimeout(resolve, 10))
   }
   fs.rmSync(killedCity, { recursive: true, maxRetries: 10, retryDelay: 50 })

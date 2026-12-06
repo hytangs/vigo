@@ -1672,6 +1672,7 @@ dependencies = [
 name = "vigo-routing-kernel"
 version = "1.0.0"
 dependencies = [
+ "base64",
  "cch",
  "chrono",
  "chrono-tz",

@@ -103,6 +103,8 @@ No warnings does not certify complete source coverage. City-level limitations ar
 
 `vigo.matrix.v1` returns `durationsSeconds[origin][destination]` in request order, with the endpoints echoed in `query`. Unreachable cells are `null`, never zero, and a completed matrix can contain both.
 
+Set `arrayEncoding: "base64"` on a public Matrix request for a packed `durationsSeconds` string. The result declares `arrayEncoding: "i32le-base64"`. Decode base64 and read one signed little-endian 32-bit integer per cell in origin-major order. A value of -1 marks an unreachable cell. The number of destinations gives the row width.
+
 - Depart-at: seconds from the shared departure to arrival.
 - Arrive-by: seconds from the latest departure to the shared deadline, including any wait after an early arrival. The nested journey shows the actual arrival.
 - `journeys[origin][destination]`: with `includeJourneys: true`, a journey or `null` per cell.
@@ -126,7 +128,7 @@ No warnings does not certify complete source coverage. City-level limitations ar
 
 Cell order is row-major from the northwest; [Read the surface](../guides/rust-standalone.md#read-the-surface) gives the cell-center formula. Areas are cumulative: the 30-minute area includes the 15-minute area.
 
-With `reachFormat: "map"`, the Result contains only `areas` and `bounds` for the full reached extent; its polygons equal `fullAreas` of the default format. With `reachFormat: "surface"`, polygons and contours are not built. Use the full format for comparisons.
+With `reachFormat: "stops"`, transit Reach returns the same stop times as the full format and omits all map layers. With `reachFormat: "map"`, the Result contains only `areas` and `bounds` for the full reached extent; its polygons equal `fullAreas` of the default format. With `reachFormat: "surface"`, polygons and contours are not built. Use the full format for comparisons.
 
 ## Compare saved results
 
@@ -155,6 +157,8 @@ With `reachFormat: "map"`, the Result contains only `areas` and `bounds` for the
 | `summary` | `diagnostics`: search counters and candidate counts |
 | `profile` | Also `profile.timingsUs`: measured timings in microseconds |
 | `trace` | Also `trace`: the full internal result |
+
+For a standalone point route, the profile records the primary search, alternative search, and journey assembly separately. `alternativeCandidates` counts native completions and `materializedAlternatives` counts the candidates built as full itineraries. Trace requests retain full candidate evidence.
 
 Set the level with `--diagnostics`, a `diagnostics` field, or the `?diagnostics=` (also `?vigo_diagnostics=`) query parameter; conflicting values are rejected. Counters without instrumentation are omitted, never invented. `scannedDepartures`, `expandedTripRuns` and `relaxedStops` count algorithm work, not network size or distinct stops. Profile scopes can overlap; never add them. `summary` and `profile` describe each runtime's own instrumentation and are not comparable across runtimes.
 

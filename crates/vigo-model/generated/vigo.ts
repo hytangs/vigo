@@ -685,12 +685,23 @@ export interface MatrixAccess {
   origins: Record<string, AccessReport>;
 }
 
+/**
+ * Duration matrix wire representation.
+ */
+export type MatrixArrayEncoding = "json" | "base64";
+
 export interface MatrixCapabilities {
   journeyGeometry: boolean;
   journeys: boolean;
   realtimeTransit: boolean;
   traffic: boolean;
 }
+
+/**
+ * Nested rows by default, or base64 little-endian signed 32-bit seconds
+ * in row-major order when explicitly requested. -1 denotes no itinerary.
+ */
+export type MatrixDurations = Array<Array<number | null>> | string;
 
 export interface MatrixQuery {
   arrivalReserveSeconds?: number;
@@ -710,6 +721,9 @@ export interface MatrixRequest {
   allowLongWalk?: boolean;
   /** Default `true`. */
   allowStreetTransfers?: boolean;
+  /** Encode row-major seconds as little-endian signed 32-bit integers */
+  /** in base64. A blocked pair is -1. Default: nested JSON rows. */
+  arrayEncoding?: MatrixArrayEncoding;
   arrivalBufferMinutes?: number;
   bike?: BikeOptions;
   /** Alias of `routingDataMode`. */
@@ -768,12 +782,14 @@ export interface MatrixRequest {
 export interface MatrixResult {
   access?: MatrixAccess;
   accessibility?: Accessibility;
+  /** "i32le-base64" for packed durations. The query supplies row and column counts. */
+  arrayEncoding?: string;
   datasetLimitations?: DatasetLimitation[];
   diagnostics?: SearchSummary;
   /** Driving distances, `[origin][destination]`. */
   distancesMeters?: Array<Array<number | null>>;
   /** `[origin][destination]` seconds; `null` when unreachable, never zero. */
-  durationsSeconds: Array<Array<number | null>>;
+  durationsSeconds: MatrixDurations;
   id?: unknown;
   /** Same order as `durationsSeconds`, with `includeJourneys`. */
   journeys?: Array<Array<Journey | unknown | null>>;
@@ -950,6 +966,10 @@ export interface PreparedTraffic {
  * overlap; do not add them.
  */
 export interface Profile {
+  /** Fixed-departure alternative candidates after the timetable search. */
+  alternativeCandidates?: number;
+  /** Candidates for which the engine constructed full alternative itineraries. */
+  materializedAlternatives?: number;
   note: string;
   /** Dotted scope names to integer microseconds. */
   timingsUs: Record<string, number>;
@@ -988,7 +1008,7 @@ export interface ReachCapabilities {
   timePreferences: string[];
 }
 
-export type ReachFormat = "full" | "surface" | "map";
+export type ReachFormat = "full" | "stops" | "surface" | "map";
 
 /**
  * Reach covers transit, walking, driving, and bicycle travel times.

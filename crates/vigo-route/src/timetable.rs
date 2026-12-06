@@ -704,6 +704,7 @@ struct ProfileWorkspace {
     frontier_generation: Vec<u32>,
     frontier_head: Vec<i32>,
     run_generation: Vec<u32>,
+    first_run_departure: Vec<u32>,
     labels: Vec<ProfileLabel>,
     // Ranked alternatives: every destination completion, in creation order.
     terminals: Vec<u32>,
@@ -722,6 +723,7 @@ impl ProfileWorkspace {
             frontier_generation: vec![0; state_count],
             frontier_head: vec![NO_STATE; state_count],
             run_generation: vec![0; run_count],
+            first_run_departure: vec![0; run_count],
             labels: Vec::new(),
             terminals: Vec::new(),
             overflowed: false,
@@ -760,6 +762,7 @@ impl ProfileWorkspace {
             + self.frontier_generation.len() * std::mem::size_of::<u32>()
             + self.frontier_head.len() * std::mem::size_of::<i32>()
             + self.run_generation.len() * std::mem::size_of::<u32>()
+            + self.first_run_departure.len() * std::mem::size_of::<u32>()
             + self.labels.capacity() * std::mem::size_of::<ProfileLabel>()
             + self.terminals.capacity() * std::mem::size_of::<u32>()
             + self.identity_transfer_edges.capacity() * std::mem::size_of::<bool>()
@@ -2062,9 +2065,12 @@ fn execute_marked_run_round(
                 continue;
             }
             if workspace.run_generation[run] == epoch {
+                workspace.first_run_departure[run] =
+                    workspace.first_run_departure[run].min(event.departure);
                 continue;
             }
             workspace.run_generation[run] = epoch;
+            workspace.first_run_departure[run] = event.departure;
             touched_runs.push(run);
         }
     }
@@ -2074,7 +2080,23 @@ fn execute_marked_run_round(
         let mut predecessor = NO_STATE;
         let mut predecessor_walking = f64::INFINITY;
         let mut boarding = 0_usize;
-        for connection in run_start[run] as usize..run_end[run] as usize {
+        // No surviving label can board the preceding portion of this run.
+        // Keep all segments at the first boardable second, including ties.
+        let mut first = run_start[run] as usize;
+        let end = run_end[run] as usize;
+        let earliest = workspace.first_run_departure[run];
+        if departure_seconds[first] < earliest {
+            let mut hi = end;
+            while first < hi {
+                let mid = first + (hi - first) / 2;
+                if departure_seconds[mid] < earliest {
+                    first = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+        }
+        for connection in first..end {
             let connection_departure = departure_seconds[connection] as f64;
             let latest_objective_departure = best.pruning_bound()
                 - f64::from(round.saturating_sub(1)) * transfer_penalty_seconds
@@ -2987,6 +3009,8 @@ fn build_exact_deadline_corridor(
     forward_first_boarding: Option<&[u32]>,
     destination_stops: &[u32],
     destination_walk_seconds: &[f64],
+    expand_terminal_transfers: bool,
+    expand_origin_transfers: bool,
     departure_seconds: &columns::View<'_, u32>,
     sequence: &columns::View<'_, u32>,
     from_stop: &columns::View<'_, u32>,
@@ -3025,18 +3049,22 @@ fn build_exact_deadline_corridor(
         }
         initial_deadlines[stop] = deadline;
     }
-    let initial_transfer_seeds = initial_stops
-        .iter()
-        .map(|stop| (*stop, initial_deadlines[*stop]))
-        .collect::<Vec<_>>();
-    let mut transfer_edges_scanned = expand_reverse_transfers_once(
-        &mut initial_deadlines,
-        &mut initial_stops,
-        &initial_transfer_seeds,
-        reverse_transfer_offset,
-        reverse_transfer_edges,
-        minimum_time,
-    );
+    let mut transfer_edges_scanned = if expand_terminal_transfers {
+        let initial_transfer_seeds = initial_stops
+            .iter()
+            .map(|stop| (*stop, initial_deadlines[*stop]))
+            .collect::<Vec<_>>();
+        expand_reverse_transfers_once(
+            &mut initial_deadlines,
+            &mut initial_stops,
+            &initial_transfer_seeds,
+            reverse_transfer_offset,
+            reverse_transfer_edges,
+            minimum_time,
+        )
+    } else {
+        0
+    };
     let mut exit_events_scanned = 0_u64;
     let mut run_segments_scanned = 0_u64;
 
@@ -3116,6 +3144,7 @@ fn build_exact_deadline_corridor(
 
         let mut next_deadlines = target_deadlines.clone();
         let mut next_stops = stop_lists[remaining].clone();
+        let need_transfers = expand_origin_transfers || remaining + 1 < boarding_upper_bound;
         let mut transfer_seed_stops = Vec::new();
         transfer_seed_deadlines.fill(0);
         for run in touched_runs {
@@ -3150,10 +3179,12 @@ fn build_exact_deadline_corridor(
                     let deadline = departure_seconds[segment].saturating_add(1);
                     // Keep the run-specific episode boundary even when a carried
                     // deadline is later; only this boundary permits one ingress edge.
-                    if transfer_seed_deadlines[stop] == 0 {
-                        transfer_seed_stops.push(stop);
+                    if need_transfers {
+                        if transfer_seed_deadlines[stop] == 0 {
+                            transfer_seed_stops.push(stop);
+                        }
+                        transfer_seed_deadlines[stop] = transfer_seed_deadlines[stop].max(deadline);
                     }
-                    transfer_seed_deadlines[stop] = transfer_seed_deadlines[stop].max(deadline);
                     if deadline > next_deadlines[stop] {
                         if next_deadlines[stop] == 0 {
                             next_stops.push(stop);
@@ -3189,7 +3220,7 @@ fn build_exact_deadline_corridor(
                 transfer_penalty_seconds,
                 walk_reluctance,
             );
-            if deadline != 0 {
+            if need_transfers && expand_terminal_transfers && deadline != 0 {
                 if transfer_seed_deadlines[stop] == 0 {
                     transfer_seed_stops.push(stop);
                 }
@@ -3374,6 +3405,7 @@ impl TimetableQueryWorkspace {
         w.frontier_generation.resize(states, 0);
         w.frontier_head.resize(states, NO_STATE);
         w.run_generation.resize(runs.max(w.run_generation.len()), 0);
+        w.first_run_departure.resize(w.run_generation.len(), 0);
         w.epoch = u32::MAX;
         self.terminals.rebind();
         let w = &mut self.forward_workspace;

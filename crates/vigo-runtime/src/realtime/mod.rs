@@ -192,6 +192,7 @@ pub(crate) enum Outcome {
 
 /// One snapshot compiled against one schedule. Callers that prepare their own
 /// stop indexes receive a view without a departure index.
+#[cfg(any(feature = "node", test))]
 pub(crate) struct Overlay {
     pub view: RealtimeTimetableResult,
     /// One outcome per trip update, in feed order.
@@ -260,6 +261,7 @@ pub(crate) fn apply(schedule: &Schedule, input: &Input, clock: Clock, now: f64) 
 }
 
 /// Vehicle-instance updates cannot retime a whole frequency template.
+#[cfg(any(feature = "node", test))]
 pub(crate) fn apply_with_headways(
     schedule: &Schedule,
     input: &Input,
@@ -267,6 +269,27 @@ pub(crate) fn apply_with_headways(
     now: f64,
     headways: &[String],
 ) -> Result<Overlay> {
+    let changes = resolve_updates(schedule, input, clock, now, headways)?;
+    let view = changes.compile(schedule)?;
+    Ok(Overlay {
+        view,
+        outcomes: changes.outcomes,
+    })
+}
+
+pub(crate) struct ResolvedUpdates {
+    pub(crate) outcomes: Vec<Outcome>,
+    canceled: Vec<u8>,
+    replacements: Vec<RealtimeTripInput>,
+}
+
+pub(crate) fn resolve_updates(
+    schedule: &Schedule,
+    input: &Input,
+    clock: Clock,
+    now: f64,
+    headways: &[String],
+) -> Result<ResolvedUpdates> {
     let snapshot = input.snapshot;
     let start_date = input.start_date;
     let names = schedule.names;
@@ -412,24 +435,54 @@ pub(crate) fn apply_with_headways(
         }
     };
     let outcomes: Vec<_> = updates.iter().map(&mut outcome).collect();
-    let view = compile_realtime_timetable_view(RealtimeTimetableView {
-        stop_count: schedule.stop_count,
-        departure_seconds: schedule.departure_seconds,
-        arrival_seconds: schedule.arrival_seconds,
-        from_stop: schedule.from_stop,
-        to_stop: schedule.to_stop,
-        sequence: schedule.sequence,
-        segment_run: schedule.segment_run,
-        continuity_break: schedule.continuity_break,
-        can_board: schedule.can_board,
-        can_alight: schedule.can_alight,
-        trip_start: schedule.trip_start,
-        canceled: &canceled,
-        replacements: &replacements,
-        // Alerts may still close boardings; callers index the final view.
-        index_departures: false,
-    })?;
-    Ok(Overlay { view, outcomes })
+    Ok(ResolvedUpdates {
+        canceled,
+        replacements,
+        outcomes,
+    })
+}
+
+impl ResolvedUpdates {
+    /// Hash the routing changes using bounded storage, without copying the
+    /// scheduled timetable. A fresh rejection and its stale fallback have
+    /// the same effective operations but different diagnostics.
+    #[cfg(feature = "standalone")]
+    pub(crate) fn fingerprint(&self, hash: &mut sha2::Sha256) {
+        use sha2::Digest;
+        hash.update((self.canceled.len() as u64).to_le_bytes());
+        hash.update(&self.canceled);
+        for trip in &self.replacements {
+            hash.update(trip.trip.to_le_bytes());
+            hash.update((trip.stops.len() as u64).to_le_bytes());
+            for call in &trip.stops {
+                hash.update(call.stop.to_le_bytes());
+                hash.update(call.arrival.to_le_bytes());
+                hash.update(call.departure.to_le_bytes());
+                hash.update(call.sequence.to_le_bytes());
+                hash.update([call.can_board as u8, call.can_alight as u8]);
+            }
+        }
+    }
+
+    pub(crate) fn compile(&self, schedule: &Schedule) -> Result<RealtimeTimetableResult> {
+        Ok(compile_realtime_timetable_view(RealtimeTimetableView {
+            stop_count: schedule.stop_count,
+            departure_seconds: schedule.departure_seconds,
+            arrival_seconds: schedule.arrival_seconds,
+            from_stop: schedule.from_stop,
+            to_stop: schedule.to_stop,
+            sequence: schedule.sequence,
+            segment_run: schedule.segment_run,
+            continuity_break: schedule.continuity_break,
+            can_board: schedule.can_board,
+            can_alight: schedule.can_alight,
+            trip_start: schedule.trip_start,
+            canceled: &self.canceled,
+            replacements: &self.replacements,
+            // Alerts may still close boardings; callers index the final view.
+            index_departures: false,
+        })?)
+    }
 }
 
 /// The calls of one trip in schedule order. Connections record each boarding
@@ -905,20 +958,26 @@ pub(crate) fn validity(snapshot: &Value, now: f64) -> Value {
         })
         .collect();
     // Alert feeds age independently of trip update feeds.
-    let Some(alerts) = snapshot.get("alerts").and_then(Value::as_array) else {
-        return json!(trips);
-    };
-    let alerts: Vec<_> = alerts
-        .iter()
-        .map(|a| {
-            fresh(
-                a.get("sourceFeedTimestamp")
-                    .unwrap_or(&snapshot["feedTimestamp"]),
-                now,
-            )
-        })
-        .collect();
-    json!([trips, alerts])
+    match alert_validity(snapshot, now) {
+        Some(alerts) => json!([trips, alerts]),
+        None => json!(trips),
+    }
+}
+
+pub(crate) fn alert_validity(snapshot: &Value, now: f64) -> Option<Vec<bool>> {
+    let alerts = snapshot.get("alerts").and_then(Value::as_array)?;
+    Some(
+        alerts
+            .iter()
+            .map(|a| {
+                fresh(
+                    a.get("sourceFeedTimestamp")
+                        .unwrap_or(&snapshot["feedTimestamp"]),
+                    now,
+                )
+            })
+            .collect(),
+    )
 }
 /// The fields of `snapshot` that [`validity`] reads, so that a retained
 /// identity can be revalidated without the snapshot's predictions.

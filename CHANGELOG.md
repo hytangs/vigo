@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Public Route selects fixed-time alternatives before constructing their full itineraries. Departure windows defer itinerary details until selection. Ranked windows also reuse the first sample’s scalar search. Route profiles expose separate search and assembly timings.
+- Warm point routes can skip tie certification when one boarding and the least possible endpoint walk already attain the optimum. When a scalar search establishes the arrival time and direct egress is required, the reverse certification search starts only from stops with a legal ride exit at that arrival. Equivalent service calendars and resolved realtime updates can reuse a prepared timetable.
+- The HTTP server supports persistent HTTP/1.1 connections, negotiated gzip, and a configurable worker count. Public Matrix supports packed duration seconds. Transit Reach accepts `reachFormat: "stops"` to skip rasters and polygons.
+- City preparation can overlap independent import stages and parallelize independent stop-transfer searches within its resource limits.
+
 - The guide and the `AlternativeRanking` schema now say that `"alternativeRanking": "ranked"` puts less walking before fewer boardings at equal arrival, so a journey that walks less becomes the primary `journey`, even with one more boarding. The engine reference already said so. Routing is unchanged.
 - Studio's schedule playback shows frequency-based GTFS trips (`frequencies.txt` with `exact_times=0`): one vehicle per headway departure, labelled as a frequency estimate with estimated arrivals. Their departures count in the timetable's trips and service span. Before, these trips were missing from playback and from the route timetable.
 - Dependencies: Electron 45.3.2, MapLibre GL 6.18.0, pbf 5.2.1, PapaParse 5.7.1, Vite 8.3.8, Prettier 3.10.1, lucide-react 1.73.0, @electron/packager 20.3.1, rusqlite 0.43.0, jsonschema 0.63.2, ureq 3.5.2, syn 3.0.10 and the napi crates (napi 3.16.3). MapLibre now sanitizes attribution HTML with an allow list, so a basemap attribution keeps links and simple inline markup but loses any other element and its text.
@@ -11,8 +16,14 @@
   - **`vigo stream`:** before, a response larger than 64 KiB printed a `city_unavailable` error ("The City could not be opened") and exited with status 2, although the City was fine.
   - **Other commands:** `--help`, `--version`, text output, `vigo health`, and the manifest that `vigo build` and `vigo build-scenarios` print after publishing, panicked with exit 101. A build then reported failure for a City it had published.
   - JSON output of single commands already ended quietly. A broken pipe while a build is still compiling still fails it.
-- A drive whose fastest route is longer than `maxStreetKm` (50 km by default) searches for the fastest route within that distance. It computes its exact lower bounds faster: one sweep of the drive hierarchy per metric replaces two searches over the whole road network. Under live traffic, the distance bounds still use the search, because closed roads leave only the time metric. Routes are unchanged.
+- A drive whose fastest route is longer than `maxStreetKm` (50 km by default) searches for the fastest route within that distance. It computes its exact lower bounds faster: one sweep of the drive hierarchy per metric replaces two searches over the whole road network. Live speed changes reuse the base distance metric. A new set of closed roads prepares its own distance metric on first use. Routes are unchanged.
 - Journey choices move their candidate journeys into the answer instead of copying them, and free each request's materialization cache on the background thread that frees answers. Answers are unchanged.
+- A long dated Bicycle Route that the distance cap (`maxStreetKm`, 50 km by default) constrains no longer searches for minutes and then fails with "Dated movement search exceeded its label workspace". Such a ride is found by searching the movement graph, keeping every label that is faster, cheaper or shorter than the others. The search now settles labels in order of the least price they can end at, and stops at the cheapest ending.
+  - That least price also charges each metre still to ride at several rates, less the same charge on the distance the cap still allows. Labels that cannot end within the cap are dropped.
+  - Once a label cannot reach a timed road, turn or endpoint within the best price found, only its price and length matter.
+  - A first pass compares labels without their clocks. If no label it set aside that way could have reached a timed road, turn or endpoint within its cheapest ride, that ride is the answer. Otherwise its price bounds an exact second pass.
+  - Repeated wide-corridor requests can reuse static hierarchy sweeps with identical endpoint or timed-gate seeds. The current profile retains up to 16 MiB of these bounds.
+  - The first such request for a bicycle profile can build five lower-bound metrics over the bicycle hierarchy: remaining distance, and price with four per-metre charges. Uniform edge prices omit the four redundant charges. Each keeps 8 bytes per hierarchy arc in memory.
 
 ## 1.0.0 — 2026-11-09
 

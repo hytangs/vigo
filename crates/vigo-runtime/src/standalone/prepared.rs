@@ -146,6 +146,7 @@ impl City {
             route_ids: saved.route_ids.into(),
             key,
             realtime: Value::Null,
+            reuse_fingerprint: None,
             realtime_trips: std::sync::Arc::new([]),
             alerts: None,
             preparation: "prepared_snapshot",

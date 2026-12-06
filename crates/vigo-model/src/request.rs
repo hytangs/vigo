@@ -145,9 +145,19 @@ pub enum JourneyFormat {
     Compact,
 }
 
+/// Duration matrix wire representation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum MatrixArrayEncoding {
+    Json,
+    Base64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ReachFormat {
+    /// Reached transit stops only; skip the street display surface.
+    Stops,
     /// Raster only, without polygon construction.
     Surface,
     Full,
@@ -471,6 +481,10 @@ query_request! {
 query_request! {
     /// `POST /v1/matrix`: travel times between every origin and destination.
     MatrixRequest {
+        /// Encode row-major seconds as little-endian signed 32-bit integers
+        /// in base64. A blocked pair is -1. Default: nested JSON rows.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        pub array_encoding: Option<MatrixArrayEncoding>,
         /// Planned service for Monte Carlo analysis.
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
         pub scenario: Option<Scenario>,

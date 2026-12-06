@@ -1,6 +1,153 @@
 //! Exact constrained point query on the same movement hierarchy as Reach.
 use super::*;
 
+use std::sync::Arc;
+
+// A slot names a fixed metric of this immutable Prepared and the role of the
+// sweep. Gates, waiting, snaps and terminal options enter a static hierarchy
+// sweep only through its ordered (state, initial cost) seeds.
+#[derive(Clone, Copy)]
+enum Sweep {
+    StartTime,
+    StartPrice,
+    EndPrice,
+    GatePrice,
+    EndMeters,
+    ChargedEnd(usize),
+    ChargedGate(usize),
+}
+impl Sweep {
+    fn slot(self) -> usize {
+        match self {
+            Self::StartTime => 0,
+            Self::StartPrice => 1,
+            Self::EndPrice => 2,
+            Self::GatePrice => 3,
+            Self::EndMeters => 4,
+            Self::ChargedEnd(index) => 5 + 2 * index,
+            Self::ChargedGate(index) => 6 + 2 * index,
+        }
+    }
+}
+
+struct CachedSweep {
+    reverse: bool,
+    divisor: f64,
+    seeds: Box<[(u32, f64)]>,
+    costs: Arc<Vec<f64>>,
+}
+
+impl CachedSweep {
+    fn bytes(&self) -> usize {
+        std::mem::size_of_val(self.seeds.as_ref())
+            + self.costs.capacity() * std::mem::size_of::<f64>()
+            + std::mem::size_of::<Vec<f64>>()
+            + 2 * std::mem::size_of::<usize>()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PointBounds {
+    slots: [Option<CachedSweep>; 5 + 2 * METER_CHARGES.len()],
+    pub(super) bytes: usize,
+}
+
+impl PointBounds {
+    const LIMIT: usize = 16 * 1024 * 1024;
+    fn get(
+        &self,
+        sweep: Sweep,
+        reverse: bool,
+        seeds: &[(u32, f64)],
+        divisor: f64,
+    ) -> Option<Arc<Vec<f64>>> {
+        let entry = self.slots[sweep.slot()].as_ref()?;
+        (entry.reverse == reverse
+            && entry.divisor.to_bits() == divisor.to_bits()
+            && entry.seeds.len() == seeds.len()
+            && entry
+                .seeds
+                .iter()
+                .zip(seeds)
+                .all(|(&(a, x), &(b, y))| a == b && x.to_bits() == y.to_bits()))
+        .then(|| Arc::clone(&entry.costs))
+    }
+
+    fn put(
+        &mut self,
+        sweep: Sweep,
+        reverse: bool,
+        seeds: &[(u32, f64)],
+        divisor: f64,
+        costs: &Arc<Vec<f64>>,
+    ) {
+        let slot = &mut self.slots[sweep.slot()];
+        let others = self.bytes - slot.as_ref().map_or(0, CachedSweep::bytes);
+        let needed = std::mem::size_of_val(seeds)
+            + costs.capacity() * std::mem::size_of::<f64>()
+            + std::mem::size_of::<Vec<f64>>()
+            + 2 * std::mem::size_of::<usize>();
+        if needed <= Self::LIMIT - others {
+            *slot = Some(CachedSweep {
+                reverse,
+                divisor,
+                seeds: seeds.into(),
+                costs: Arc::clone(costs),
+            });
+            self.bytes = others + needed;
+        }
+    }
+}
+
+struct Sweeps<'a> {
+    prepared: &'a Prepared,
+    workspace: Option<Workspace>,
+}
+
+impl Sweeps<'_> {
+    fn costs<M: ArcCosts>(
+        &mut self,
+        sweep: Sweep,
+        reverse: bool,
+        seeds: &[(u32, f64)],
+        metric: (M, M),
+        divisor: f64,
+    ) -> Arc<Vec<f64>> {
+        let hierarchy = &self.prepared.hierarchy;
+        let cacheable =
+            hierarchy.graph.node_count() <= PointBounds::LIMIT / std::mem::size_of::<f64>();
+        if cacheable
+            && let Some(hit) = self
+                .prepared
+                .point_bounds
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(sweep, reverse, seeds, divisor)
+        {
+            return hit;
+        }
+        let workspace = self
+            .workspace
+            .get_or_insert_with(|| Workspace::new(hierarchy.graph.node_count()));
+        hierarchy.solve(seeds, None, workspace, metric);
+        let costs = Arc::new(
+            workspace
+                .down_cost
+                .iter()
+                .map(|cost| cost / divisor * (1. - 1e-9))
+                .collect(),
+        );
+        if cacheable {
+            self.prepared
+                .point_bounds
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .put(sweep, reverse, seeds, divisor, &costs);
+        }
+        costs
+    }
+}
+
 pub(super) struct Point<'a> {
     pub kernel: &'a BikeKernel,
     pub prepared: &'a Prepared,
@@ -383,6 +530,9 @@ impl Point<'_> {
                 lower_start: &[],
                 lower_start_price: &[],
                 lower_remaining: &[],
+                lower_remaining_meters: &[],
+                lower_through_gates: &[],
+                priced: &[],
                 steady: &free,
                 reversed: self.reversed,
                 continuation: self.continuation,
@@ -423,35 +573,31 @@ impl Point<'_> {
         };
         let physical = self.prepared.physical(k, opt);
         let preferred = self.prepared.optimistic(k, opt);
-        let mut work = Workspace::new(h.graph.node_count());
-        h.solve(time, None, &mut work, physical.directions(self.reversed));
-        let lower_start: Vec<_> = work
-            .down_cost
-            .iter()
-            .map(|cost| cost * (1. - 1e-9))
-            .collect();
-        h.solve(
+        let mut sweeps = Sweeps {
+            prepared: self.prepared,
+            workspace: None,
+        };
+        let lower_start = sweeps.costs(
+            Sweep::StartTime,
+            self.reversed,
+            time,
+            physical.directions(self.reversed),
+            1.,
+        );
+        let lower_start_price = sweeps.costs(
+            Sweep::StartPrice,
+            self.reversed,
             price,
-            None,
-            &mut work,
             preferred.directions(h, self.reversed),
+            1.,
         );
-        let lower_start_price: Vec<_> = work
-            .down_cost
-            .iter()
-            .map(|cost| cost * (1. - 1e-9))
-            .collect();
-        h.solve(
+        let lower_remaining = sweeps.costs(
+            Sweep::EndPrice,
+            !self.reversed,
             remaining,
-            None,
-            &mut work,
             preferred.directions(h, !self.reversed),
+            rate,
         );
-        let lower_remaining: Vec<_> = work
-            .down_cost
-            .iter()
-            .map(|cost| cost / rate * (1. - 1e-9))
-            .collect();
         let mut states: Vec<_> = remaining.iter().map(|&(state, _)| state).collect();
         let mut steady: Vec<_> = moves.dynamic.iter().map(|&dynamic| !dynamic).collect();
         let mut gates = Vec::new();
@@ -493,7 +639,10 @@ impl Point<'_> {
                 }
             }
         }
-        let query = temporal::Query {
+        let lower_remaining_meters: Arc<Vec<f64>>;
+        let priced: Vec<temporal::Priced>;
+        let lower_through_gates: Arc<Vec<f64>>;
+        let mut query = temporal::Query {
             kernel: k,
             movements: moves,
             hierarchy: h,
@@ -512,10 +661,109 @@ impl Point<'_> {
             lower_start: &lower_start,
             lower_start_price: &lower_start_price,
             lower_remaining: &lower_remaining,
+            lower_remaining_meters: &[],
+            lower_through_gates: &[],
+            priced: &[],
             steady: &steady,
             reversed: self.reversed,
             continuation: self.continuation,
         };
+        if query.searches_movements() {
+            // An ending's clock matters only through dated gates and dated
+            // terminal roads. Seeds cost the least ending from a gate's entry,
+            // or from a dated terminal's node, plus `per_meter` for each metre.
+            let dated_roads: HashSet<u32> = moves.timed.iter().map(|&(_, road, _)| road).collect();
+            let dated_terminals: Vec<u32> = (0..variable.candidates.len())
+                .filter(|&i| dated_roads.contains(&variable.candidate(&g, i).edge))
+                .flat_map(|i| moves.states.variants(variable.candidates[i].node))
+                .collect();
+            let dated = |per_meter: f64, remaining: &dyn Fn(usize) -> f64| {
+                let mut seeds: Vec<_> = gates
+                    .iter()
+                    .map(|gate| {
+                        let road = moves.roads[gate.input as usize];
+                        let meters = k.distances[road as usize] as f64 / 100.;
+                        let exit = if self.reversed {
+                            gate.original_from
+                        } else {
+                            moves.input.head[gate.input as usize]
+                        };
+                        let rank = h.graph.rank[exit as usize] as usize;
+                        (
+                            gate.from,
+                            (k.metric(road, opt).1 + per_meter) * meters + remaining(rank),
+                        )
+                    })
+                    .collect();
+                seeds.extend(dated_terminals.iter().map(|&state| (state, 0.)));
+                seeds
+            };
+            let seeds = dated(0., &|rank| rate * lower_remaining[rank]);
+            let reached = !seeds.is_empty();
+            lower_through_gates = if reached {
+                sweeps.costs(
+                    Sweep::GatePrice,
+                    !self.reversed,
+                    &seeds,
+                    preferred.directions(h, !self.reversed),
+                    1.,
+                )
+            } else {
+                Arc::new(vec![f64::INFINITY; h.graph.node_count()])
+            };
+            // Prefixes that cannot reach an ending inside a binding distance
+            // limit are dropped.
+            (lower_remaining_meters, priced) = if query.constrained() {
+                let meters = sweeps.costs(
+                    Sweep::EndMeters,
+                    !self.reversed,
+                    &query.terminal_seeds(0., 1.),
+                    self.prepared.meters(k, opt).directions(!self.reversed),
+                    1.,
+                );
+                let priced = self
+                    .prepared
+                    .meter_priced(k, opt)
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (per_meter, bounds))| {
+                        let directions = bounds.directions(!self.reversed);
+                        let remaining = sweeps.costs(
+                            Sweep::ChargedEnd(index),
+                            !self.reversed,
+                            &query.terminal_seeds(1., *per_meter),
+                            directions,
+                            1.,
+                        );
+                        let through_gates = if reached {
+                            let seeds = dated(*per_meter, &|rank| remaining[rank]);
+                            sweeps.costs(
+                                Sweep::ChargedGate(index),
+                                !self.reversed,
+                                &seeds,
+                                directions,
+                                1.,
+                            )
+                        } else {
+                            Arc::default()
+                        };
+                        // The bounds are rounded down; the charge they take
+                        // back for each unused metre is rounded up.
+                        temporal::Priced {
+                            per_meter: per_meter * (1. + 1e-9),
+                            remaining,
+                            through_gates,
+                        }
+                    })
+                    .collect();
+                (meters, priced)
+            } else {
+                (Arc::default(), Vec::new())
+            };
+            query.lower_remaining_meters = &lower_remaining_meters;
+            query.priced = &priced;
+            query.lower_through_gates = &lower_through_gates;
+        }
         if let Some(witness) = query.point(&gates, &lower_remaining, &mut masks)? {
             let result = materialize(&witness, self.reversed)?
                 .ok_or("Bicycle hierarchy point witness could not be verified")?;
@@ -732,4 +980,37 @@ fn endpoint_inputs(
         }
     }
     Ok((allowed, extra))
+}
+
+#[cfg(test)]
+mod bound_cache_tests {
+    use super::*;
+
+    #[test]
+    fn point_bounds_match_static_sweep_inputs_and_respect_the_memory_limit() {
+        let mut cache = PointBounds::default();
+        let seeds = [(1, 0.), (3, 2.)];
+        let costs = Arc::new(vec![0., 3.]);
+        cache.put(Sweep::EndPrice, false, &seeds, 0.8, &costs);
+        let hit = cache.get(Sweep::EndPrice, false, &seeds, 0.8).unwrap();
+        assert!(Arc::ptr_eq(&hit, &costs));
+        for (sweep, reverse, seeds, divisor) in [
+            (Sweep::StartPrice, false, seeds, 0.8),
+            (Sweep::EndPrice, true, seeds, 0.8),
+            (Sweep::EndPrice, false, [seeds[1], seeds[0]], 0.8),
+            (Sweep::EndPrice, false, [(1, -0.), seeds[1]], 0.8),
+            (Sweep::EndPrice, false, seeds, 1.),
+        ] {
+            assert!(cache.get(sweep, reverse, &seeds, divisor).is_none());
+        }
+        let original_bytes = cache.bytes;
+        let oversized = Arc::new(Vec::with_capacity(PointBounds::LIMIT / 8));
+        cache.put(Sweep::EndPrice, true, &seeds, 1., &oversized);
+        assert_eq!(cache.bytes, original_bytes);
+        assert!(cache.get(Sweep::EndPrice, true, &seeds, 1.).is_none());
+        assert!(cache.get(Sweep::EndPrice, false, &seeds, 0.8).is_some());
+        cache.put(Sweep::EndPrice, true, &seeds, 1., &costs);
+        assert_eq!(cache.bytes, original_bytes);
+        assert!(cache.get(Sweep::EndPrice, false, &seeds, 0.8).is_none());
+    }
 }

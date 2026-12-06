@@ -489,6 +489,11 @@ function horizonTestKernel(runs, transfers = [], options = {}) {
 }
 const horizonBaseRuns = [[[0, 1, 100, 150]], [[1, 2, 160, 290]]]
 const horizonCases = [
+  {
+    name: 'equal optimal exits at different stops with fractional egress',
+    runs: [[[0, 1, 100, 145]], [[0, 2, 100, 200]], [[0, 3, 100, 125]]],
+    destinations: [[1, 60.25], [2, 5.25], [3, 100.25]], primary: [205.25, 1, 5.25],
+  },
   ...[350, 390].map((arrival) => ({
     name: `ride alights after horizon at ${arrival}`,
     runs: [...horizonBaseRuns, [[0, 3, 100, arrival]]],

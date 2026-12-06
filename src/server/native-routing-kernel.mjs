@@ -873,9 +873,37 @@ export function renderPublicText(result) {
   return loadNativeBinding().renderPublicText(JSON.stringify(result))
 }
 
-// Keep detailed Python choices in the same order and bounds as public Route.
+// Timed transit legs determine the ride identities, boarding counts, walking
+// durations and vehicle chains used by the Rust selector. Display polylines,
+// intermediate stop lists and shared-leg suggestions cannot affect them. For
+// a walk-only primary, full public equality distinguishes another walk on a
+// different path; keep the original input for that case.
+function detailedRankingPlan(plan) {
+  if (!plan || !Array.isArray(plan.legs) || plan.segments
+    || !plan.legs.some(leg => ['ride', 'transit'].includes(leg.kind ?? leg.type))) return plan
+  const { status, departure, departureMinutes, departMinutes, arrival, arrivalMinutes, arriveMinutes,
+    boardings, walkingSeconds, walkMinutes } = plan
+  return { status, departure, departureMinutes, departMinutes, arrival, arrivalMinutes, arriveMinutes,
+    boardings, walkingSeconds, walkMinutes, legs: plan.legs.map(leg => {
+      const { kind, type, from, to, fromStopId, toStopId, tripId, routeId, inSeatSeconds, endpointConnector,
+        departure, departureMinutes, startMinutes, arrival, arrivalMinutes, endMinutes, durationMinutes } = leg
+      return { kind, type, from, to, fromStopId, toStopId, tripId, routeId, inSeatSeconds, endpointConnector,
+        departure, departureMinutes, startMinutes, arrival, arrivalMinutes, endMinutes, durationMinutes }
+    }) }
+}
+
 export function selectDetailedRouteChoices(request, result) {
-  return JSON.parse(loadNativeBinding().selectDetailedRouteChoices(JSON.stringify({ request, result })))
+  const binding = loadNativeBinding()
+  if (typeof binding.selectDetailedRouteChoiceIndices !== 'function') {
+    return JSON.parse(binding.selectDetailedRouteChoices(JSON.stringify({ request, result })))
+  }
+  const choices = result.choices ?? []
+  const primaryIndex = choices.indexOf(result.result)
+  const selected = JSON.parse(binding.selectDetailedRouteChoiceIndices(JSON.stringify({
+    request, alternativeSearch: result.alternativeSearch, choices: choices.map(detailedRankingPlan),
+    ...(primaryIndex < 0 ? { primary: detailedRankingPlan(result.result) } : { primaryChoiceIndex: primaryIndex }),
+  })))
+  return { choices: selected.indices.map(index => choices[index]), alternativeSearch: selected.alternativeSearch }
 }
 
 export function describeNativePlaces(streetStorePath, routingStorePath, coordinates) {

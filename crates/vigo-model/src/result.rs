@@ -369,6 +369,12 @@ pub struct SearchSummary {
 pub struct Profile {
     /// Dotted scope names to integer microseconds.
     pub timings_us: BTreeMap<String, i64>,
+    /// Fixed-departure alternative candidates after the timetable search.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternative_candidates: Option<u32>,
+    /// Candidates for which the engine constructed full alternative itineraries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub materialized_alternatives: Option<u32>,
     pub note: String,
 }
 
@@ -503,6 +509,15 @@ pub struct RouteResult {
     pub sequence: Option<u64>,
 }
 
+/// Nested rows by default, or base64 little-endian signed 32-bit seconds
+/// in row-major order when explicitly requested. -1 denotes no itinerary.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum MatrixDurations {
+    Rows(Vec<Vec<Option<u64>>>),
+    Base64(String),
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MatrixResult {
@@ -511,7 +526,10 @@ pub struct MatrixResult {
     pub query: MatrixQuery,
     pub meta: Meta,
     /// `[origin][destination]` seconds; `null` when unreachable, never zero.
-    pub durations_seconds: Vec<Vec<Option<u64>>>,
+    pub durations_seconds: MatrixDurations,
+    /// "i32le-base64" for packed durations. The query supplies row and column counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub array_encoding: Option<String>,
     /// Same order as `durationsSeconds`, with `includeJourneys`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub journeys: Option<Vec<Vec<Option<Journey>>>>,

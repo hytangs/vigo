@@ -77,6 +77,7 @@ Request bodies for `POST /v1/route`, `/v1/matrix`, `/v1/reach` (and `/v1/isochro
 | --- | --- | --- | --- | --- |
 | `allowLongWalk` | boolean |  | `true` |  |
 | `allowStreetTransfers` | boolean |  | `true` | Default `true`. |
+| `arrayEncoding` | [MatrixArrayEncoding](#matrixarrayencoding) |  |  | Encode row-major seconds as little-endian signed 32-bit integers in base64. A blocked pair is -1. Default: nested JSON rows. |
 | `arrivalBufferMinutes` | integer |  | `0` | 0–60 |
 | `bike` | [BikeOptions](#bikeoptions) |  |  |  |
 | `dataMode` | [DataMode](#datamode) |  |  | Alias of `routingDataMode`. |
@@ -279,6 +280,12 @@ Supplied traffic for driving: prepared edge times, or observations.
 
 Type: [PreparedTraffic](#preparedtraffic) or [ObservedTraffic](#observedtraffic).
 
+### MatrixArrayEncoding
+
+Duration matrix wire representation.
+
+Type: `"json"`, `"base64"`.
+
 ### JourneyFormat
 
 | Value | Meaning |
@@ -310,6 +317,7 @@ Type: `"transit"`, `"walk"`, `"drive"`, `"bike"`.
 | Value | Meaning |
 | --- | --- |
 | `"full"` |  |
+| `"stops"` | Reached transit stops only; skip the street display surface. |
 | `"surface"` | Raster only, without polygon construction. |
 | `"map"` | Areas for the full reached extent, without rasters or stop lists. |
 
@@ -347,10 +355,11 @@ Type: `"street"`, `"cell-center"`.
 | --- | --- | --- | --- | --- |
 | `access` | [MatrixAccess](#matrixaccess) |  |  |  |
 | `accessibility` | [Accessibility](#accessibility) |  |  |  |
+| `arrayEncoding` | string |  |  | "i32le-base64" for packed durations. The query supplies row and column counts. |
 | `datasetLimitations` | array of [DatasetLimitation](#datasetlimitation) |  |  |  |
 | `diagnostics` | [SearchSummary](#searchsummary) |  |  |  |
 | `distancesMeters` | array of array of number or null |  |  | Driving distances, `[origin][destination]`. |
-| `durationsSeconds` | array of array of integer or null | Yes |  | `[origin][destination]` seconds; `null` when unreachable, never zero. |
+| `durationsSeconds` | [MatrixDurations](#matrixdurations) | Yes |  | `[origin][destination]` seconds; `null` when unreachable, never zero. |
 | `id` | any |  |  |  |
 | `journeys` | array of array of [Journey](#journey) or null |  |  | Same order as `durationsSeconds`, with `includeJourneys`. |
 | `meta` | [Meta](#meta) | Yes |  |  |
@@ -651,6 +660,8 @@ Measured timings, with `diagnostics: "profile"` or `"trace"`. Scopes can overlap
 
 | Field | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
+| `alternativeCandidates` | integer |  |  | ≥ 0. Fixed-departure alternative candidates after the timetable search. |
+| `materializedAlternatives` | integer |  |  | ≥ 0. Candidates for which the engine constructed full alternative itineraries. |
 | `note` | string | Yes |  |  |
 | `timingsUs` | object | Yes |  | Dotted scope names to integer microseconds. |
 
@@ -693,6 +704,12 @@ Matrix access reports, keyed by endpoint index.
 | --- | --- | --- | --- | --- |
 | `destinations` | object | Yes |  |  |
 | `origins` | object | Yes |  |  |
+
+### MatrixDurations
+
+Nested rows by default, or base64 little-endian signed 32-bit seconds in row-major order when explicitly requested. -1 denotes no itinerary.
+
+Type: array of array of integer or null or string.
 
 ### MatrixQuery
 

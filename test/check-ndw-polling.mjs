@@ -17,7 +17,7 @@ const configTemplate = fs.readFileSync('crates/vigo-traffic/tests/fixtures/sites
   .replace('52 5 52 5.002', '38.9 -77.05 38.905 -77.04 38.91 -77.03')
 const dataTemplate = fs.readFileSync('crates/vigo-traffic/tests/fixtures/measurements.xml', 'utf8')
   .replace('<roa:duration>30</roa:duration>', '<roa:duration>900</roa:duration>')
-let sourceMode = 'failure', stamp = new Date().toISOString(), version = '4', configFetches = 0
+let sourceMode = 'failure', stamp, version = '4', configFetches = 0
 // The authored fixture site is version 4; rotate it to exercise metadata refresh.
 const fixtureVersion = configTemplate.match(/measurementSite\b[^>]*version="([^"]+)"/)[1]
 version = fixtureVersion
@@ -27,6 +27,10 @@ const source = http.createServer((req, res) => {
   const config = req.url === '/sites'
   if (config) configFetches++
   if (sourceMode === 'invalid') { res.end(Buffer.from([0x1f, 0x8b, 0])); return }
+  // Publish a new measurement when the provider first serves it. The poller
+  // can retry after a delay longer than the test TTL. Keep this timestamp
+  // on subsequent fetches so re-reading a publication never refreshes it.
+  if (!config) stamp ??= new Date().toISOString()
   let xml = config ? configTemplate : dataTemplate.replaceAll('2026-10-19T06:07:00Z', stamp).replaceAll('2026-10-19T06:06:00Z', stamp)
   xml = xml.replaceAll(`version="${fixtureVersion}"`, `version="${version}"`)
   res.end(gzipSync(xml))
@@ -46,7 +50,6 @@ try {
   const port = probe.address().port; await new Promise(resolve => probe.close(resolve))
   const sourceUrl = `http://127.0.0.1:${source.address().port}`
   fs.writeFileSync(path.join(dir, 'ndw.json'), JSON.stringify({configurationUrl:`${sourceUrl}/sites`, measurementsUrl:`${sourceUrl}/data`, intervalSeconds:1, ttlSeconds:8, timeoutSeconds:1}))
-  stamp = new Date().toISOString()
   server = spawn(binary, ['serve', '--city', city, '--port', String(port), '--ndw-poll', path.join(dir, 'ndw.json')], {cwd:root, stdio:['ignore','pipe','pipe'], env:{...process.env, RAYON_NUM_THREADS:'2'}})
   let stderr=''; server.stderr.on('data', v => {stderr+=v})
   const url=`http://127.0.0.1:${port}`
@@ -56,7 +59,7 @@ try {
   await until(async () => (await status()).enabled)
   const pending=await route({...query,dataMode:'realtime'})
   assert.equal(pending.meta.traffic.status,'unavailable_fallback')
-  stamp=new Date().toISOString(); sourceMode='good'
+  stamp=undefined; sourceMode='good'
   await until(async () => (await status()).generation>0)
   const baseline=await route(query)
   const realtime=await route({...query,dataMode:'realtime'})
@@ -75,9 +78,11 @@ try {
   assert.equal(stale.meta.traffic.status,'stale_fallback')
   assert.equal(stale.journey.durationSeconds,baseline.journey.durationSeconds)
   // Recovery joins against refreshed site versions; stale data is not stamped anew.
-  sourceMode='good'; version='99'; stamp=new Date().toISOString()
+  sourceMode='good'; version='99'; stamp=undefined
   const generation=failed.generation
-  await until(async()=> {const s=await status(); return s.generation>generation && s.status==='fresh' && !s.consecutiveFailures})
+  const nextRetry=(await status()).nextAttemptAtMs
+  await until(async()=> {const s=await status(); return s.generation>generation && s.status==='fresh' && !s.consecutiveFailures},
+    20000 + Math.max(0, nextRetry - Date.now()))
   assert(configFetches>=2)
   assert.equal((await route({...query,routingDataMode:'realtime'})).meta.traffic.status,'applied')
   const recoveredGeneration=(await status()).generation

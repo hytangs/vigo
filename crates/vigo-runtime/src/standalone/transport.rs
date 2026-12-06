@@ -55,7 +55,7 @@ const HELP: &str = "VIGO — standalone Rust City compiler, routing and isochron
 
   vigo build --gtfs feed.zip --osm region.osm.pbf --output ./city
   vigo build-scenarios --spec scenarios.source.json --output ./scenario-set
-  vigo serve --city ./city --host 0.0.0.0 --port 8080
+  vigo serve --city ./city --host 0.0.0.0 --port 8080 [--workers N]
   vigo serve --city ./city --ndw-poll ndw.json
   vigo health --port 8080
   vigo route --city ./city --request route.json
@@ -218,6 +218,7 @@ fn run() -> Result<()> {
         "query-timeout-ms",
         "max-connections",
         "max-queue",
+        "workers",
         "service-date",
         "time",
         "mode",
@@ -259,7 +260,7 @@ fn run() -> Result<()> {
             .contains(&command.as_str()),
             "host" | "port" => ["serve", "health"].contains(&command.as_str()),
             "max-body-bytes" | "request-timeout-ms" | "query-timeout-ms" | "max-connections"
-            | "max-queue" => command == "serve",
+            | "max-queue" | "workers" => command == "serve",
             "request" => ["route", "matrix", "reach", "isochrone", "compare", "native"]
                 .contains(&command.as_str()),
             "output" | "pretty" | "format" => {

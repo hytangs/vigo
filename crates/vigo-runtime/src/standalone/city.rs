@@ -166,13 +166,15 @@ pub(crate) struct Timetable {
     pub trip_service_dates: Arc<[String]>,
     pub key: String,
     pub realtime: Value,
+    /// Service calendar or resolved realtime changes for equivalent-view lookup.
+    pub reuse_fingerprint: Option<[u8; 32]>,
     pub preparation: &'static str,
     pub complete_service_coverage: bool,
     pub coverage_end: Option<u32>,
     /// Trips whose calls carry realtime predictions, ascending.
     pub realtime_trips: Arc<[u32]>,
     pub alerts: Option<Arc<crate::realtime::alerts::Alerts>>,
-    /// Heap of the fields above, which never change once built.
+    /// Retained heap size. Reusing a view with new date labels or diagnostics invalidates it.
     pub heap: OnceLock<usize>,
 }
 /// Stop-domain inputs of timetable index preparation. They depend only on the
@@ -282,9 +284,43 @@ fn realtime_clock(snapshot: &Value, request: &Value, metadata: &Value) -> Result
         zone: timezone.map(str::parse).transpose()?,
     })
 }
+/// Relative service days and their elapsed offsets both matter across DST.
+fn schedule_fingerprint(
+    date: NaiveDate,
+    services: &BTreeSet<String>,
+    instances: Option<&[ServiceInstance]>,
+    end: Option<u32>,
+    scopes: &str,
+    allow: bool,
+) -> Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    hash.update(serde_json::to_vec(&(
+        "scheduled",
+        services,
+        end,
+        scopes,
+        allow,
+        instances.is_some(),
+    ))?);
+    let mut last_day = "";
+    for item in instances.into_iter().flatten() {
+        if item.service_date != last_day {
+            let day = NaiveDate::parse_from_str(&item.service_date, "%Y-%m-%d")?;
+            hash.update([1]);
+            hash.update((day - date).num_days().to_le_bytes());
+            last_day = &item.service_date;
+        }
+        hash.update([0]);
+        hash.update(item.offset_seconds.to_le_bytes());
+        hash.update((item.service_id.len() as u64).to_le_bytes());
+        hash.update(item.service_id.as_bytes());
+    }
+    Ok(hash.finalize().into())
+}
+
 /// The Result's `meta.realtime` for one overlay.
-fn realtime_diagnostics(overlay: &realtime::Overlay, snapshot: &Value) -> Value {
-    let c = realtime::Counts::of(&overlay.outcomes);
+fn realtime_diagnostics(outcomes: &[realtime::Outcome], snapshot: &Value) -> Value {
+    let c = realtime::Counts::of(outcomes);
     let applied = c.applied + c.canceled;
     let rejected = c.feed_updates - applied;
     let status = if applied > 0 {
@@ -390,6 +426,11 @@ pub struct City {
     /// public results publish only its counts and timings.
     pub(crate) full_access_evidence: bool,
     pub(crate) indexed_matrix_journeys: bool,
+    pub(crate) public_matrix_encoding: Option<vigo_model::MatrixArrayEncoding>,
+    /// Only the outer public fixed-time Route may discard unpublished candidates.
+    pub(super) select_public_choices: bool,
+    pub(super) profile_point_search: bool,
+    pub(super) omit_ride_lines: bool,
     pub(crate) timetable_blocks: Option<TimetableBlockPool>,
     pub(crate) speed: f64,
     pub(crate) padding: f64,
@@ -804,6 +845,10 @@ impl City {
             query_start_date: None,
             full_access_evidence: false,
             indexed_matrix_journeys: false,
+            public_matrix_encoding: None,
+            select_public_choices: false,
+            profile_point_search: false,
+            omit_ride_lines: false,
             timetable_blocks: Some(Default::default()),
             speed,
             padding,
@@ -1352,13 +1397,58 @@ impl City {
         } else {
             instances
         };
-        self.retire_timetable();
-        self.timetable_preparations += 1;
         let mut services = self.services_on(date)?;
         services.retain(|id| scoped(id));
         let complete_service_coverage = self.complete_service_coverage(&services, &scopes)?;
         if complete_coverage && !complete_service_coverage {
             return fail("Incomplete service coverage across source feeds on the requested date");
+        }
+        let mut reuse_fingerprint = None;
+        if snapshot.is_none() {
+            let fingerprint = schedule_fingerprint(
+                date,
+                &services,
+                instances.as_deref(),
+                coverage_end,
+                &scope_key,
+                allow,
+            )?;
+            reuse_fingerprint = Some(fingerprint);
+            if let Some(resident) = self.equivalent_timetable(fingerprint) {
+                // The fingerprint agrees on relative days, UTC offsets and
+                // calendar exceptions. Rewrite the few distinct absolute
+                // date labels carried by physical and through-running trips.
+                let old = NaiveDate::parse_from_str(&resident.key[..10], "%Y-%m-%d")?;
+                let shift = date - old;
+                if let Some(instances) = instances.as_ref() {
+                    let mut dates = HashMap::new();
+                    for item in instances {
+                        if !dates.contains_key(item.service_date.as_str()) {
+                            let new = NaiveDate::parse_from_str(&item.service_date, "%Y-%m-%d")?;
+                            dates.insert(item.service_date.as_str(), (new - shift).to_string());
+                        }
+                    }
+                    let labels: HashMap<_, _> =
+                        dates.into_iter().map(|(new, old)| (old, new)).collect();
+                    for day in Arc::make_mut(&mut resident.trip_service_dates) {
+                        if let Some(&label) = labels.get(day.as_str()) {
+                            day.clear();
+                            day.push_str(label);
+                        }
+                    }
+                }
+                resident.key = key;
+                resident.heap.take();
+                self.install_query_workspace();
+                return Ok(());
+            }
+        }
+        // On a live miss, compare the resolved predictions before retiring
+        // the current view. A rejected update expiring can change diagnostics
+        // alone, while a real prediction or closure change must rebuild.
+        if source_key.is_none() {
+            self.retire_timetable();
+            self.timetable_preparations += 1;
         }
         if allow
             && instances.is_none()
@@ -1371,6 +1461,7 @@ impl City {
             )
         {
             timetable.coverage_end = coverage_end;
+            timetable.reuse_fingerprint = reuse_fingerprint;
             self.timetable = Some(timetable);
             self.install_query_workspace();
             return Ok(());
@@ -1423,10 +1514,9 @@ impl City {
                 .prepare("SELECT DISTINCT trip_id FROM frequencies WHERE exact_times=0")?
                 .query_map([], |r| r.get(0))?
                 .collect::<std::result::Result<_, _>>()?;
-            let overlay =
-                realtime::apply_with_headways(&base.schedule(), &input, clock, now, &headways)?;
-            realtime_overlay_ms = overlay_started.elapsed().as_secs_f64() * 1000.;
-            let mut diagnostics = realtime_diagnostics(&overlay, input.snapshot);
+            let changes =
+                realtime::resolve_updates(&base.schedule(), &input, clock, now, &headways)?;
+            let mut diagnostics = realtime_diagnostics(&changes.outcomes, input.snapshot);
             if let Some(live) = live
                 .as_deref()
                 .filter(|_| request.get("realtimeSnapshot").is_none())
@@ -1434,7 +1524,35 @@ impl City {
                 diagnostics["snapshot"] = json!({"source":"server","id":live.id,"generation":live.generation,
                     "feeds":input.snapshot["feeds"]});
             }
-            let mut compiled = overlay.view;
+            let mut hash = Sha256::new();
+            hash.update(serde_json::to_vec(&(
+                "realtime",
+                &base.key,
+                allow,
+                clock.zone.map(|zone| zone.name()),
+                (
+                    input.snapshot.get("alerts").is_some(),
+                    &input.snapshot["alerts"],
+                ),
+                realtime::alert_validity(input.snapshot, now),
+            ))?);
+            changes.fingerprint(&mut hash);
+            let fingerprint = hash.finalize().into();
+            reuse_fingerprint = Some(fingerprint);
+            if let Some(resident) = self.equivalent_timetable(fingerprint) {
+                if let Some(alerts) = resident.realtime.get("alerts") {
+                    diagnostics["alerts"] = alerts.clone();
+                }
+                resident.key = key;
+                resident.realtime = diagnostics;
+                resident.heap.take();
+                self.install_query_workspace();
+                return Ok(());
+            }
+            self.retire_timetable();
+            self.timetable_preparations += 1;
+            let mut compiled = changes.compile(&base.schedule())?;
+            realtime_overlay_ms = overlay_started.elapsed().as_secs_f64() * 1000.;
             // A replacement may introduce calls absent from the scheduled trip.
             // Reapply the prepared accessibility profile to those new calls.
             if self.metadata["accessibility"]["profile"] == "wheelchair-strict-v1" {
@@ -1602,6 +1720,7 @@ impl City {
             trip_service_dates: names.trip_service_dates,
             key,
             realtime,
+            reuse_fingerprint,
             preparation: "source",
             complete_service_coverage,
             coverage_end,
@@ -1634,6 +1753,19 @@ impl City {
             }
         }
         Ok(self.route_types.get_or_init(|| Arc::new(types)).clone())
+    }
+    fn equivalent_timetable(&mut self, fingerprint: [u8; 32]) -> Option<&mut Timetable> {
+        if !self
+            .timetable
+            .as_ref()
+            .is_some_and(|t| t.reuse_fingerprint == Some(fingerprint))
+        {
+            let index = self.timetable_cache.find_fingerprint(fingerprint)?;
+            let timetable = self.timetable_cache.take(index);
+            self.retire_timetable();
+            self.timetable = Some(timetable);
+        }
+        self.timetable.as_mut()
     }
     pub(super) fn retire_timetable(&mut self) {
         if let Some(mut timetable) = self.timetable.take() {

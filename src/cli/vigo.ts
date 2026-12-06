@@ -1170,19 +1170,26 @@ async function computeReachRequest(
     includeStreetEdges,
     // Node evidence is opt-in, as in the runtime: it multiplies the response size.
     includeNodes: request.includeNodes === true,
-    // The CLI draws its own contours and areas from the surface.
-    reachFormat: 'surface',
-    arrayEncoding: 'base64',
+    ...(request.reachFormat === 'stops'
+      ? { reachFormat: 'stops', ...(request.surfaceReuse !== undefined ? { surfaceReuse: request.surfaceReuse } : {}),
+          ...(request.arrayEncoding !== undefined ? { arrayEncoding: request.arrayEncoding } : {}) }
+      : { reachFormat: 'surface', arrayEncoding: 'base64' }),
     ...(plannedScenario ? { scenario: plannedScenario } : {}),
   })
   const range = nativeReachRange(trace, plannedScenario)
-  if (range.surface.values.length !== rasterSize ** 2) throw new Error('VIGO returned an invalid Reach surface')
-  const { values, fullValues, fullBounds, bounds } = range.surface
   const contourStarted = performance.now()
-  const contours = rasterContours(values, rasterSize, rasterSize, bounds, cutoffsMinutes, 'reach')
-  const fullContours = rasterContours(fullValues, rasterSize, rasterSize, fullBounds, cutoffsMinutes, 'reach')
-  const areas = rasterAreas(values, rasterSize, rasterSize, bounds, cutoffsMinutes, 'reach')
-  const fullAreas = rasterAreas(fullValues, rasterSize, rasterSize, fullBounds, cutoffsMinutes, 'reach')
+  const layers: Record<string, unknown> = {}
+  if ('surface' in range) {
+    const { values, fullValues, fullBounds, bounds } = range.surface
+    if (values.length !== rasterSize ** 2) throw new Error('VIGO returned an invalid Reach surface')
+    layers.surface = { ...range.surface, values: Array.from(values), fullValues: Array.from(fullValues) }
+    if (request.reachFormat !== 'surface') {
+      layers.contours = rasterContours(values, rasterSize, rasterSize, bounds, cutoffsMinutes, 'reach')
+      layers.fullContours = rasterContours(fullValues, rasterSize, rasterSize, fullBounds, cutoffsMinutes, 'reach')
+      layers.areas = rasterAreas(values, rasterSize, rasterSize, bounds, cutoffsMinutes, 'reach')
+      layers.fullAreas = rasterAreas(fullValues, rasterSize, rasterSize, fullBounds, cutoffsMinutes, 'reach')
+    }
+  }
   const contourMs = performance.now() - contourStarted
   return {
     schemaVersion: 'vigo.result.reach.v1',
@@ -1212,11 +1219,7 @@ async function computeReachRequest(
     },
     stops: range.stops,
     scenarioStops: range.scenarioStops,
-    surface: { ...range.surface, values: Array.from(values), fullValues: Array.from(fullValues) },
-    contours,
-    areas,
-    fullContours,
-    fullAreas,
+    ...layers,
     diagnostics: range.diagnostics,
     timing: {
       openMs: Number(openMs.toFixed(3)),

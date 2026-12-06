@@ -4,7 +4,7 @@ This page explains how VIGO uses CPU and memory, and how to size a deployment. T
 
 ## Processes and threads
 
-The HTTP service runs one supervised query worker with bounded admission, deadlines, cancellation and recovery. A query can use several threads (`RAYON_NUM_THREADS`), and endpoint access searches run on up to four threads, following the available CPUs, Linux quotas and affinity. One query worker and two threads suit a 2 CPU, 2 GiB deployment.
+The HTTP service defaults to one supervised query worker with bounded admission, deadlines, cancellation and recovery. Set `serve --workers N` to run a fixed pool sharing these service limits. Each additional worker loads its own City and keeps independent caches. The service divides the default endpoint and shape geometry byte budgets among workers. Explicit cache limits apply per worker. A query can use several threads (`RAYON_NUM_THREADS`), and endpoint access searches run on up to four threads, following the available CPUs, Linux quotas and affinity. One query worker and two threads suit a 2 CPU, 2 GiB deployment.
 
 More processes are not a free speedup: each one loads its own City. Python's `City.iter_run(queries, workers=2)` and the compiler's `stream --workers 2` run separate resident processes; measure before adding them. Python caps its one to four workers by CPU affinity, quota and visible memory limits, chooses one worker when memory capacity is unknown, and defaults to `workers=1`.
 
@@ -20,6 +20,8 @@ At startup, the engine reads the smallest of Linux physical memory, cgroup v2 `m
 | HTTP pending request bytes | 64 MiB | 1/32 |
 | HTTP pending response bytes | 128 MiB | 1/16 |
 
+For wide, dated bicycle routes the current profile can also retain up to 16 MiB of static hierarchy sweep results. Reuse requires matching seeds, costs and direction.
+
 Caches hold reusable work; shrinking them never changes or truncates an answer. Collections divide the caches among resident members. The loaded City and query scratch are outside these budgets, so small caches do not make a large City fit.
 
 `vigo info` and `GET /v1/info` report `resourcePolicy.memoryCapacityBytes` and `swapCountsAsRam`. Capacity is a startup sizing input, not free memory or an RSS limit. Restart after changing container limits.
@@ -28,7 +30,7 @@ Caches hold reusable work; shrinking them never changes or truncates an answer. 
 
 For a collection, read the residency counters in `/v1/info` before blaming route search for latency. Rising `cityOpens` and `evictions` on a repeated scenario sweep mean the resident members exceed `VIGO_RESIDENT_HEAP_BYTES`, even when `VIGO_MAX_RESIDENT_SCENARIOS` allows them. Raise the budget only with measured container peaks, leaving room for query scratch, mapped pages and other services. When the heap exceeds its budget, the collection first drops optional timetable caches, then evicts members.
 
-Changing service dates can rebuild a timetable when the inactive-timetable cache is too small. Large scheduled timetables are kept losslessly compressed within the same budget, so more dates fit on a small host. Their keys include the active services, dates and horizon; realtime and linked trips are applied after restoring. The first use of a date still reads SQLite, and eviction remains possible. Trace timings separate `linkedCandidatesMs` and `linkedTripsMs` within `sourceAndRealtimeMs`.
+Changing service dates can rebuild a timetable when the inactive-timetable cache is too small. Large scheduled timetables are kept losslessly compressed within the same budget, so more dates fit on a small host. Their keys include the active services, dates and horizon; realtime and linked trips are applied after restoring. On a date change, the engine checks service calendars and can reuse an equivalent resident or cached timetable. The active services, relative service days, elapsed offsets and coverage must match. A realtime update crossing its freshness limit can reuse the timetable if its resolved schedule and alert state still match. Eviction remains possible. Trace timings separate `linkedCandidatesMs` and `linkedTripsMs` within `sourceAndRealtimeMs`.
 
 ## Swap is an explicit choice
 

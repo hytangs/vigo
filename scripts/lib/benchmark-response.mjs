@@ -68,15 +68,29 @@ function validateResult(query, result) {
       || !Array.isArray(query.destinations) || destinations.length !== query.destinations.length) return 'Matrix endpoints do not match request dimensions'
     const matrix = (rows, valid) => Array.isArray(rows) && rows.length === origins.length
       && rows.every(row => Array.isArray(row) && row.length === destinations.length && row.every(valid))
-    if (!matrix(result.durationsSeconds, cell)) return 'Missing or malformed matrix durationsSeconds'
+    if (query.arrayEncoding === 'base64') {
+      const encoded = result.durationsSeconds
+      const byteLength = origins.length * destinations.length * 4
+      if (result.arrayEncoding !== 'i32le-base64' || typeof encoded !== 'string'
+        || encoded.length !== 4 * Math.ceil(byteLength / 3)) return 'Malformed packed matrix dimensions'
+      const bytes = Buffer.from(encoded, 'base64')
+      if (bytes.length !== byteLength || bytes.toString('base64') !== encoded) return 'Malformed packed matrix encoding'
+      for (let i = 0; i < byteLength; i += 4) {
+        if (bytes.readInt32LE(i) < -1) return 'Malformed packed matrix duration'
+      }
+    } else if (result.arrayEncoding !== undefined || !matrix(result.durationsSeconds, cell)) return 'Missing or malformed matrix durationsSeconds'
     if (Object.hasOwn(result, 'journeys') && !matrix(result.journeys, value => value === null || journey(value))) return 'Malformed matrix journeys'
     return null
   }
   if (query.kind === 'reach') {
     if (!Array.isArray(result.cutoffsSeconds) || !result.cutoffsSeconds.length || !result.cutoffsSeconds.every(seconds)) return 'Missing or malformed Reach cutoffsSeconds'
-    if (!features(result.areas, true)) return 'Missing or malformed Reach areas'
+    if (query.reachFormat === 'stops') {
+      const validStops = Array.isArray(result.stops) && result.stops.every(stop => point(stop) && seconds(stop.durationSeconds))
+      return validStops ? null : 'Missing or malformed Reach stops'
+    }
+    if (query.reachFormat !== 'surface' && !features(result.areas, true)) return 'Missing or malformed Reach areas'
     if (query.reachFormat === 'map') return bounds(result.bounds) ? null : 'Missing or malformed Reach map bounds'
-    if (!grid(result.surface) || !features(result.contours, false)) return 'Missing or malformed Reach surface or contours'
+    if (!grid(result.surface) || (query.reachFormat !== 'surface' && !features(result.contours, false))) return 'Missing or malformed Reach surface or contours'
     const width = query.surface?.width ?? query.rasterSize, height = query.surface?.height ?? query.rasterSize
     if ((width !== undefined && result.surface.width !== width) || (height !== undefined && result.surface.height !== height)) return 'Reach grid dimensions do not match request'
     if (Object.hasOwn(result, 'fullSurface') && !grid(result.fullSurface)) return 'Malformed Reach fullSurface'

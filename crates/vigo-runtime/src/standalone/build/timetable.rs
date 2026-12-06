@@ -174,21 +174,16 @@ pub(crate) fn prepare_date(store: &AccessStore, date: &str) -> Result<bool> {
         transfer_to.push(index.get(to).copied().unwrap_or(u32::MAX));
         transfer_seconds.push(if seconds.is_finite() { seconds } else { 0.0 });
     };
-    let shortcut_origins: HashSet<&str> = store.shortcuts.iter().map(|(f, _)| f.as_str()).collect();
-    let shortcuts_of = |from: &str| {
-        store
-            .shortcuts
-            .iter()
-            .find(|(f, _)| f == from)
-            .map(|(_, rows)| rows)
-    };
+    let shortcuts_by_origin: std::collections::HashMap<_, _> = store
+        .shortcuts
+        .iter()
+        .map(|(from, rows)| (from.as_str(), rows))
+        .collect();
     for (from, edges) in &store.transfers {
         for edge in edges {
             push(from, &edge.to, edge.seconds());
         }
-        if shortcut_origins.contains(from.as_str())
-            && let Some(rows) = shortcuts_of(from)
-        {
+        if let Some(&rows) = shortcuts_by_origin.get(from.as_str()) {
             for row in rows {
                 push(from, &row.to, row.seconds);
             }

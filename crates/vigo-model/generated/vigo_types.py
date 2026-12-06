@@ -411,6 +411,9 @@ LiveSnapshotReport = TypedDict(
     },
 )
 
+# Duration matrix wire representation.
+MatrixArrayEncoding = Literal["json", "base64"]
+
 MatrixCapabilities = TypedDict(
     "MatrixCapabilities",
     {
@@ -420,6 +423,10 @@ MatrixCapabilities = TypedDict(
         "traffic": bool,
     },
 )
+
+# Nested rows by default, or base64 little-endian signed 32-bit seconds
+# in row-major order when explicitly requested. -1 denotes no itinerary.
+MatrixDurations = list[list[int | None]] | str
 
 Mode = Literal["transit", "walk", "drive", "bike"]
 
@@ -507,6 +514,10 @@ PlannedFlexZone = TypedDict(
 Profile = TypedDict(
     "Profile",
     {
+        # Fixed-departure alternative candidates after the timetable search.
+        "alternativeCandidates": NotRequired[int],
+        # Candidates for which the engine constructed full alternative itineraries.
+        "materializedAlternatives": NotRequired[int],
         "note": str,
         # Dotted scope names to integer microseconds.
         "timingsUs": dict[str, int],
@@ -528,7 +539,7 @@ ReachCapabilities = TypedDict(
     },
 )
 
-ReachFormat = Literal["full"] | Literal["surface"] | Literal["map"]
+ReachFormat = Literal["full"] | Literal["stops"] | Literal["surface"] | Literal["map"]
 
 # Reach covers transit, walking, driving, and bicycle travel times.
 ReachMode = Literal["transit", "walk", "drive", "bike"]
@@ -1619,6 +1630,9 @@ MatrixRequest = TypedDict(
         "allowLongWalk": NotRequired[bool],
         # Default `true`.
         "allowStreetTransfers": NotRequired[bool],
+        # Encode row-major seconds as little-endian signed 32-bit integers
+        # in base64. A blocked pair is -1. Default: nested JSON rows.
+        "arrayEncoding": NotRequired[MatrixArrayEncoding],
         "arrivalBufferMinutes": NotRequired[int],
         "bike": NotRequired[BikeOptions],
         # Alias of `routingDataMode`.
@@ -1832,12 +1846,14 @@ MatrixResult = TypedDict(
     {
         "access": NotRequired[MatrixAccess],
         "accessibility": NotRequired[Accessibility],
+        # "i32le-base64" for packed durations. The query supplies row and column counts.
+        "arrayEncoding": NotRequired[str],
         "datasetLimitations": NotRequired[list[DatasetLimitation]],
         "diagnostics": NotRequired[SearchSummary],
         # Driving distances, `[origin][destination]`.
         "distancesMeters": NotRequired[list[list[float | None]]],
         # `[origin][destination]` seconds; `null` when unreachable, never zero.
-        "durationsSeconds": list[list[int | None]],
+        "durationsSeconds": MatrixDurations,
         "id": NotRequired[Any],
         # Same order as `durationsSeconds`, with `includeJourneys`.
         "journeys": NotRequired[list[list[Journey | Any | None]]],

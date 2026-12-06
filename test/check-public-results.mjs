@@ -6,7 +6,7 @@ import path from 'node:path'
 import { spawn, execFileSync } from 'node:child_process'
 import { once } from 'node:events'
 import { writeCliFixtureInputs } from './helpers/cli-fixture-inputs.mjs'
-import { renderPublicText, formatPublicResult } from '../src/server/native-routing-kernel.mjs'
+import { renderPublicText, formatPublicResult, selectDetailedRouteChoices } from '../src/server/native-routing-kernel.mjs'
 import { standaloneBinary } from './helpers/standalone-runtime.mjs'
 import { classifyResponse } from '../scripts/lib/benchmark-response.mjs'
 const root = path.resolve(import.meta.dirname, '..')
@@ -30,6 +30,22 @@ function assertPublic(result, request = result.query) {
   checks++
 }
 try {
+  // Equal-time walks can still be distinct from the primary in public
+  // geometry. Transit copies on one vehicle chain keep their original tie
+  // order, including detailed fields that do not enter selection.
+  const walk = coordinates => ({ status: 'ready', departure: 28800, arrival: 29100,
+    legs: [{ type: 'walk', departure: 28800, arrival: 29100, coordinates }] })
+  const primary = walk([[0, 0], [1, 1]])
+  const otherWalk = walk([[0, 0], [0, 1], [1, 1]])
+  const ride = { status: 'ready', departure: 28800, arrival: 29160,
+    legs: [{ type: 'ride', tripId: 'T1', routeId: 'R1', fromStopId: 'A', toStopId: 'B',
+      departure: 28800, arrival: 29160, intermediateStops: [{ stopId: 'X', arrival: 28900 }] }] }
+  const tie = { ...ride, legs: [{ ...ride.legs[0], intermediateStops: [] }] }
+  const chosen = selectDetailedRouteChoices({ alternatives: 2, alternativeRanking: 'ranked' },
+    { result: primary, choices: [primary, otherWalk, ride, tie] })
+  assert.deepEqual(chosen.choices, [otherWalk, ride])
+  assert.equal(chosen.choices[1], ride)
+  checks++
   const inputs = await writeCliFixtureInputs(directory)
   execFileSync(process.execPath, ['public/vigo.mjs', 'build', `--gtfs=${inputs.gtfsPath}`, `--osm=${inputs.osmPath}`, `--output=${city}`], { cwd: root, stdio: ['ignore', 'ignore', 'pipe'] })
   function cli(runtime, kind, query, stdio = undefined) {
@@ -114,6 +130,16 @@ try {
         assert.deepEqual(projected, alternatives.alternatives ?? [])
         checks += 3
       }
+      if (runtime !== 'node') {
+        const traced = cli(runtime, 'route', { ...base, alternatives: 2, alternativeRanking, diagnostics: 'trace' })
+        assert.deepEqual(traced.alternatives, alternatives.alternatives)
+        assert.deepEqual(traced.journey, alternatives.journey)
+        const measured = cli(runtime, 'route', { ...base, alternatives: 2, alternativeRanking, diagnostics: 'profile' }).profile
+        assert(measured.alternativeCandidates >= measured.materializedAlternatives)
+        for (const phase of ['primaryUs', 'alternativesUs', 'journeyAssemblyUs']) {
+          assert(Number.isInteger(measured.timingsUs['diagnostics.search.' + phase]))
+        }
+      }
       alternativeResults.push(alternatives)
     }
     for (const invalid of [{ alternatives: 10 }, { alternatives: 1, timePreference: 'arrive_by' }, { alternativeRanking: 'ranked' },
@@ -154,6 +180,12 @@ try {
     checks += 5
     const reach = cli(runtime, 'reach', { serviceDate: base.serviceDate, time: base.time, origin: base.origin, rasterSize: 48, cutoffsMinutes: [15, 30], maxWalkKm: .2 })
     assertPublic(reach, { rasterSize: 48 })
+    const stops = cli(runtime, 'reach', { serviceDate: base.serviceDate, time: base.time, origin: base.origin, rasterSize: 48, cutoffsMinutes: [15, 30], maxWalkKm: .2, reachFormat: 'stops' })
+    assertPublic(stops, { reachFormat: 'stops' })
+    assert.deepEqual(stops.stops, reach.stops)
+    for (const field of ['surface', 'fullSurface', 'areas', 'fullAreas', 'contours', 'fullContours']) {
+      assert.equal(stops[field], undefined)
+    }
     const map = cli(runtime, 'reach', { serviceDate: base.serviceDate, time: base.time, origin: base.origin, rasterSize: 48, cutoffsMinutes: [15, 30], maxWalkKm: .2, reachFormat: 'map' })
     assertPublic(map, { reachFormat: 'map' })
     assert.deepEqual(map.areas, reach.fullAreas || reach.areas)

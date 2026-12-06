@@ -96,28 +96,45 @@ try {
   const bypass=(await tiny({kind:'info'})).memory
   assert.equal(bypass.timetableCache.entries,0)
   assert.equal(bypass.timetablePreparations,3)
-  // A budget sized for one weekday timetable evicts by bytes before the entry limit.
+  // Equivalent midweek calendars reuse the index and shift every trip date.
   const probe=resident(standaloneBinary,['stream','--city',city],{VIGO_TIMETABLE_CACHE_BYTES:String(128*1024*1024)})
   const weekdays=[14,15,16].map(day=>({...dates[0],serviceDate:`2026-07-${day}`}))
-  await probe(weekdays[0]); await probe(weekdays[1])
-  const oneDayBytes=(await probe({kind:'info'})).memory.timetableCache.retainedBytes
+  for(const q of weekdays) {
+    const fresh=JSON.parse(execFileSync(standaloneBinary,['route','--city',city,'--request','-'],{input:JSON.stringify(q),encoding:'utf8'}))
+    assert.deepEqual((await probe(q)).journey,fresh.journey)
+  }
+  assert.equal((await probe({kind:'info'})).memory.timetablePreparations,1)
+  await probe(dates[1])
+  assert.deepEqual((await probe(weekdays[0])).journey,(await uncached(weekdays[0])).journey)
+  assert.equal((await probe({kind:'info'})).memory.timetablePreparations,2)
+
+  // Distinct calendars exercise the byte and count eviction policies.
+  const distinct=[dates[0],dates[1],dates[2]]
+  const measure=async q=>{
+    const p=resident(standaloneBinary,['stream','--city',city],{VIGO_TIMETABLE_CACHE_BYTES:String(128*1024*1024)})
+    await p(q); await p({...q,allowStreetTransfers:false})
+    return (await p({kind:'info'})).memory.timetableCache.retainedBytes
+  }
+  const oneDayBytes=Math.max(await measure(distinct[0]), await measure(distinct[1]))
   assert(oneDayBytes>0)
   const bounded=resident(standaloneBinary,['stream','--city',city],{VIGO_TIMETABLE_CACHE_BYTES:String(oneDayBytes)})
-  for(const q of weekdays) assert.deepEqual((await bounded(q)).journey,(await uncached(q)).journey)
+  for(const q of distinct) assert.deepEqual((await bounded(q)).journey,(await uncached(q)).journey)
   const byteEviction=(await bounded({kind:'info'})).memory
   assert.equal(byteEviction.timetableCache.entries,1)
   assert.equal(byteEviction.timetableCache.evictions,1)
   assert(byteEviction.timetableCache.retainedBytes<=oneDayBytes)
-  assert.deepEqual((await bounded(weekdays[0])).journey,(await uncached(weekdays[0])).journey)
+  assert.deepEqual((await bounded(distinct[0])).journey,(await uncached(distinct[0])).journey)
   assert.equal((await bounded({kind:'info'})).memory.timetablePreparations,4)
-  // More than eight inactive dates evicts the least recently used timetable.
-  for(let day=14;day<=23;day++) await cached({...dates[0],serviceDate:`2026-07-${day}`})
-  const evicted=(await cached({kind:'info'})).memory
+  const limited=resident(standaloneBinary,['stream','--city',city],{VIGO_TIMETABLE_CACHE_BYTES:String(128*1024*1024)})
+  const workloads=[...distinct,dates[3],weekdays[0]]
+  for(const allowStreetTransfers of [true,false]) {
+    for(const q of workloads) await limited({...q,allowStreetTransfers})
+  }
+  const evicted=(await limited({kind:'info'})).memory
   assert.equal(evicted.timetableCache.entries,8)
   assert(evicted.timetableCache.evictions>0)
-  const oldest={...dates[0],serviceDate:'2026-07-14'}
-  assert.deepEqual((await cached(oldest)).journey,(await uncached(oldest)).journey)
-  assert.equal((await cached({kind:'info'})).memory.timetablePreparations,evicted.timetablePreparations+1)
+  assert.deepEqual((await limited(distinct[0])).journey,(await uncached(distinct[0])).journey)
+  assert.equal((await limited({kind:'info'})).memory.timetablePreparations,evicted.timetablePreparations+1)
   // Broad and narrow windows on one day must share the same loaded prefix.
   // Compare complete journeys against fresh standalone processes at every step.
   const cacheBase={kind:'route',origin:{stopId:'A'},destination:{stopId:'B'},serviceDate:'2026-07-10',
@@ -134,6 +151,21 @@ try {
   assert.equal(reused.timetablePreparations,loaded.timetablePreparations,'Varying clocks and coverage validation must not rebuild the same service prefix');
   assert(reused.timetableCoverageEndSeconds >= 36*3600);
   const fresh=Math.floor(Date.now()/1000)
+  // A rejected record expiring updates the result's diagnostics only. A real
+  // cancellation changes the timetable and expiring it restores service.
+  const liveViews=resident(standaloneBinary,['stream','--city',city])
+  const liveTrip=async (tripId,feedTimestamp)=>liveViews({...dates[0],routingDataMode:'realtime',
+    realtimeSnapshot:{feedTimestamp,tripUpdates:[{tripId,scheduleRelationship:'CANCELED'}]}})
+  assert.equal((await liveTrip('unknown',fresh)).meta.realtime.unmatchedTrips,1)
+  assert.equal((await liveTrip('unknown',fresh-300)).meta.realtime.staleTrips,1)
+  assert.equal((await liveViews({kind:'info'})).memory.timetablePreparations,1)
+  const canceled=await liveTrip('weekday',fresh)
+  assert.equal(canceled.meta.realtime.canceledTrips,1)
+  assert.equal((await liveViews({kind:'info'})).memory.timetablePreparations,2)
+  const restored=await liveTrip('weekday',fresh-300)
+  assert.equal(restored.meta.realtime.staleTrips,1)
+  assert.deepEqual(restored.journey,(await liveTrip('unknown',fresh-300)).journey)
+  assert.equal((await liveViews({kind:'info'})).memory.timetablePreparations,2)
   const longReverse = { kind:'route', origin:{stopId:'A'}, destination:{stopId:'B'}, serviceDate:'2026-07-11',
     time:'00:10', timePreference:'arrive_by', horizonMinutes:2880, arrivalBufferMinutes:60,
     windowMinutes:240, windowStepMinutes:60, requireTransitRide:true, maxWalkKm:0 }
