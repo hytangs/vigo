@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.0.1 — 2026-12-05
+
+VIGO Python 1.0.1 bundles Engine 1.0.1 and keeps the 1.0.0 API.
 
 - A timeout or interruption during `vigo.build()` stops the build cleanly instead of killing it: Python asks the engine to stop and waits while it removes the unfinished City and keeps the City it was replacing. Previously the unfinished City stayed until the next build, and a build that was already finishing could still publish after `KeyboardInterrupt`. A second interruption, or a build still running 30 seconds later, is killed as before. A timed-out build that published its City before it could stop returns that City instead of raising `VigoTimeoutError`. The engine also stops the build when the Python process ends, for example on a notebook kernel restart, instead of continuing on its own.
 - The Route reference says that `alternative_ranking="ranked"` can return a different primary journey from a request without alternatives: at equal arrival the engine prefers less walking to fewer boardings, with at most one more boarding.

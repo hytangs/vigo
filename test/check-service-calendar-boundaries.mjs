@@ -152,11 +152,14 @@ try {
   assert(reused.timetableCoverageEndSeconds >= 36*3600);
   const fresh=Math.floor(Date.now()/1000)
   // A rejected record expiring updates the result's diagnostics only. A real
-  // cancellation changes the timetable and expiring it restores service.
+  // cancellation changes the timetable and expiring it restores service. A
+  // fresh unmatched record keeps each snapshot live; a snapshot whose every
+  // record is stale is answered by the scheduled view.
   const liveViews=resident(standaloneBinary,['stream','--city',city])
-  const liveTrip=async (tripId,feedTimestamp)=>liveViews({...dates[0],routingDataMode:'realtime',
-    realtimeSnapshot:{feedTimestamp,tripUpdates:[{tripId,scheduleRelationship:'CANCELED'}]}})
-  assert.equal((await liveTrip('unknown',fresh)).meta.realtime.unmatchedTrips,1)
+  const liveTrip=async (tripId,recordTimestamp)=>liveViews({...dates[0],routingDataMode:'realtime',
+    realtimeSnapshot:{feedTimestamp:fresh,tripUpdates:[{tripId:'anchor'},
+      {tripId,scheduleRelationship:'CANCELED',sourceFeedTimestamp:recordTimestamp}]}})
+  assert.equal((await liveTrip('unknown',fresh)).meta.realtime.unmatchedTrips,2)
   assert.equal((await liveTrip('unknown',fresh-300)).meta.realtime.staleTrips,1)
   assert.equal((await liveViews({kind:'info'})).memory.timetablePreparations,1)
   const canceled=await liveTrip('weekday',fresh)
@@ -166,6 +169,11 @@ try {
   assert.equal(restored.meta.realtime.staleTrips,1)
   assert.deepEqual(restored.journey,(await liveTrip('unknown',fresh-300)).journey)
   assert.equal((await liveViews({kind:'info'})).memory.timetablePreparations,2)
+  const expired=await liveViews({...dates[0],routingDataMode:'realtime',
+    realtimeSnapshot:{feedTimestamp:fresh-300,tripUpdates:[{tripId:'weekday',scheduleRelationship:'CANCELED'}]}})
+  assert.equal(expired.meta.realtime.view,'scheduled')
+  assert.equal(expired.meta.realtime.staleTrips,1)
+  assert.deepEqual(expired.journey,restored.journey)
   const longReverse = { kind:'route', origin:{stopId:'A'}, destination:{stopId:'B'}, serviceDate:'2026-07-11',
     time:'00:10', timePreference:'arrive_by', horizonMinutes:2880, arrivalBufferMinutes:60,
     windowMinutes:240, windowStepMinutes:60, requireTransitRide:true, maxWalkKm:0 }

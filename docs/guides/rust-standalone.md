@@ -1,6 +1,6 @@
 # VIGO engine reference
 
-VIGO 1.0.0 · the `vigo` executable · request schema `vigo.standalone.query.v1` · City format `vigo.city.v1`
+VIGO 1.0.1 · the `vigo` executable · request schema `vigo.standalone.query.v1` · City format `vigo.city.v1`
 
 The engine is one native executable. It builds a City from GTFS and OpenStreetMap, opens it read-only and answers Route, Matrix and Reach from the command line, a resident NDJSON stream, or an HTTP service. The City compiler, the routing kernels, the City loader, the HTTP server and SQLite are compiled in; nothing else is needed to build or to query: no Node, Python, browser or network connection.
 

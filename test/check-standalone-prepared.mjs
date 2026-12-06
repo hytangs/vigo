@@ -102,7 +102,13 @@ try {
   assert.equal(query(base).timing.timetableSource, 'source'); checked++
   restore()
   assert.equal(query({ ...base, allowStreetTransfers: false }).timing.timetableSource, 'source'); checked++
-  assert.equal(query({ ...base, realtimeSnapshot: { feedTimestamp: Math.floor(Date.now() / 1000), tripUpdates: [] } }).timing.timetableSource, 'source'); checked++
+  // An empty snapshot changes no trip and is answered by the prepared
+  // scheduled view. A snapshot with a fresh record builds from source.
+  const feedTimestamp = Math.floor(Date.now() / 1000)
+  const empty = query({ ...base, realtimeSnapshot: { feedTimestamp, tripUpdates: [] } })
+  assert.equal(empty.timing.timetableSource, 'prepared_snapshot')
+  assert.equal(empty.diagnostics.realtime.view, 'scheduled'); checked++
+  assert.equal(query({ ...base, realtimeSnapshot: { feedTimestamp, tripUpdates: [{ tripId: 'unknown' }] } }).timing.timetableSource, 'source'); checked++
 
   for (const timePreference of ['depart_at', 'arrive_by']) {
     const q = { kind: 'matrix', mode: 'transit', serviceDate: base.serviceDate, time: '08:30', timePreference, origins: [base.origin, base.origin, base.destination], destinations: [base.destination, base.origin], includeJourneys: true }

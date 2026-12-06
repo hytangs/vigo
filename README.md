@@ -143,11 +143,11 @@ One searchable, offline guide, [`docs/guide.html`](docs/guide.html): the page th
 - [Public route planner](docs/guides/public-routing.md): serve routing-only access to prepared Cities through a restricted gateway.
 - [Developer resources](docs/developer.md#developer-resources): architecture, performance measurement and routing accuracy.
 
-## VIGO 1.0.0
+## VIGO 1.0.1
 
-Route, Matrix and Reach run in the Rust engine for every mode, now including Bike. The engine, compiler, Studio and Python package are built and released together from one commit. API 1.0, City format 1 and Result schema 1 keep their meanings, and published Cities open without rebuilding.
+Route, Matrix and Reach run in the Rust engine for every mode, including Bike. VIGO 1.0.1 routes faster, keeps realtime timetables across record ageing, and fixes problems found after 1.0.0. The engine, compiler, Studio and Python package are built and released together from one commit. API 1.0, City format 1 and Result schema 1 keep their meanings, and published Cities open without rebuilding.
 
-[Release notes](docs/releases/1.0.0.md) · [Changelog](CHANGELOG.md) · [Prepared-data contract](docs/reference/city-format.md)
+[Release notes](docs/releases/1.0.1.md) · [Changelog](CHANGELOG.md) · [Prepared-data contract](docs/reference/city-format.md)
 
 ## Contribute
 

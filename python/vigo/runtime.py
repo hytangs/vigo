@@ -14,7 +14,7 @@ from typing import Any, cast
 
 from . import _process
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 API_VERSION = "1.0"
 CITY_FORMAT_VERSION = 1
 RESULT_SCHEMA_VERSION = 1
