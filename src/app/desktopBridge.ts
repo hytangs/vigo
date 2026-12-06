@@ -1,4 +1,5 @@
 type DesktopBridge = {
+  sendToVtfs?: (bytes: Uint8Array, name: string) => Promise<string>
   postMessage: (message: unknown) => void
   subscribe: (eventName: string, listener: (detail: unknown) => void) => number
   unsubscribe: (subscription: number) => void
@@ -35,6 +36,8 @@ type DesktopChromeState = {
 function desktopBridge(): DesktopBridge | undefined {
   return (globalThis as { vigoDesktop?: DesktopBridge }).vigoDesktop
 }
+
+export function desktopVtfsSender() { return desktopBridge()?.sendToVtfs }
 
 function subscribeDesktopEvent<T>(eventName: string, listener: (detail: T) => void) {
   const bridge = desktopBridge()

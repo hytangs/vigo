@@ -4,6 +4,7 @@ let sequence = 0
 const subscriptions = new Map()
 
 contextBridge.exposeInMainWorld('vigoDesktop', {
+  ...(process.platform === 'darwin' && { sendToVtfs: (bytes, name) => ipcRenderer.invoke('vigo-send-vtfs', bytes, name) }),
   postMessage(message) {
     ipcRenderer.send('vigo-desktop-message', message)
   },

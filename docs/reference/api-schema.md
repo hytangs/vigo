@@ -965,12 +965,16 @@ How a supplied realtime snapshot was admitted and applied.
 | `feedTripUpdates` | integer | Yes |  | ≥ 0 |
 | `invalidTrips` | integer | Yes |  | ≥ 0 |
 | `mode` | string | Yes |  |  |
+| `observedAt` | integer |  |  | Unix seconds at which the snapshot was evaluated. |
 | `omittedPastPrefixStops` | integer | Yes |  | ≥ 0 |
 | `pastPrefixTrips` | integer | Yes |  | ≥ 0 |
+| `refreshPending` | boolean |  |  |  |
 | `snapshot` | [LiveSnapshotReport](#livesnapshotreport) |  |  | Present when the server's live snapshot was used. |
 | `staleTrips` | integer | Yes |  | ≥ 0 |
 | `status` | string | Yes |  | Such as `applied` or `stale_fallback`. |
 | `unmatchedTrips` | integer | Yes |  | ≥ 0 |
+| `validityLagSeconds` | number |  |  | Age of the retained realtime view while a refresh is pending. |
+| `view` | string |  |  | Timetable used for an inert snapshot, such as `scheduled`. |
 
 ### QueryPlace
 

@@ -484,7 +484,15 @@ pub(crate) fn import_feed(
         started,
     );
     match outcome {
-        Ok(result) => Ok(result),
+        Ok(mut result) => {
+            // Studio provenance belongs to the import receipt after the store is sealed.
+            if !options.for_city
+                && let Some(origin) = archive.vtfs_origin()
+            {
+                result.set("vtfsOrigin", origin);
+            }
+            Ok(result)
+        }
         Err(error) => {
             if is_shared {
                 remove_file(&stage_path);

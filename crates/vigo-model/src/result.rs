@@ -185,6 +185,17 @@ pub struct RealtimeReport {
     pub date_mismatches: u64,
     pub past_prefix_trips: u64,
     pub omitted_past_prefix_stops: u64,
+    /// Unix seconds at which the snapshot was evaluated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<i64>,
+    /// Timetable used for an inert snapshot, such as `scheduled`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
+    /// Age of the retained realtime view while a refresh is pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validity_lag_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_pending: Option<bool>,
     /// Present when the server's live snapshot was used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<LiveSnapshotReport>,

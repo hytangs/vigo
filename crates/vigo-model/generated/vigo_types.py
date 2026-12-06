@@ -1054,14 +1054,21 @@ RealtimeReport = TypedDict(
         "feedTripUpdates": int,
         "invalidTrips": int,
         "mode": str,
+        # Unix seconds at which the snapshot was evaluated.
+        "observedAt": NotRequired[int],
         "omittedPastPrefixStops": int,
         "pastPrefixTrips": int,
+        "refreshPending": NotRequired[bool],
         # Present when the server's live snapshot was used.
         "snapshot": NotRequired[LiveSnapshotReport],
         "staleTrips": int,
         # Such as `applied` or `stale_fallback`.
         "status": str,
         "unmatchedTrips": int,
+        # Age of the retained realtime view while a refresh is pending.
+        "validityLagSeconds": NotRequired[float],
+        # Timetable used for an inert snapshot, such as `scheduled`.
+        "view": NotRequired[str],
     },
 )
 

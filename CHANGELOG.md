@@ -4,6 +4,7 @@
 
 API 1.0, City format 1 and Result schema 1 keep their meanings. Cities built with 1.0.0 open without rebuilding, and every new request field is optional. Rebuild a wheelchair City only to get its `wheelchair_unknown_trips` report. The [release notes](docs/releases/1.0.1.md) summarize the changes.
 
+- Studio can send a scenario and source timetable to VTFS for advanced edits, recognize a returning VTFS timetable, and import returned scenario edits as a separate copy.
 - Public Route selects fixed-time alternatives before constructing their full itineraries. Departure windows defer itinerary details until selection. Ranked windows also reuse the first sample’s scalar search. Route profiles expose separate search and assembly timings.
 - Warm point routes can skip tie certification when one boarding and the least possible endpoint walk already attain the optimum. When a scalar search establishes the arrival time and direct egress is required, the reverse certification search starts only from stops with a legal ride exit at that arrival. Equivalent service calendars and resolved realtime updates can reuse a prepared timetable.
 - The HTTP server supports persistent HTTP/1.1 connections, negotiated gzip, and a configurable worker count. Public Matrix supports packed duration seconds. Transit Reach accepts `reachFormat: "stops"` to skip rasters and polygons.

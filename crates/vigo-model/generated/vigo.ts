@@ -1199,14 +1199,21 @@ export interface RealtimeReport {
   feedTripUpdates: number;
   invalidTrips: number;
   mode: string;
+  /** Unix seconds at which the snapshot was evaluated. */
+  observedAt?: number;
   omittedPastPrefixStops: number;
   pastPrefixTrips: number;
+  refreshPending?: boolean;
   /** Present when the server's live snapshot was used. */
   snapshot?: LiveSnapshotReport;
   staleTrips: number;
   /** Such as `applied` or `stale_fallback`. */
   status: string;
   unmatchedTrips: number;
+  /** Age of the retained realtime view while a refresh is pending. */
+  validityLagSeconds?: number;
+  /** Timetable used for an inert snapshot, such as `scheduled`. */
+  view?: string;
 }
 
 /**

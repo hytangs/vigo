@@ -353,6 +353,7 @@ export type RealtimeSnapshot = {
 }
 
 export type FeedSummary = {
+  handoff?: { app: 'VTFS'; project: string; scenario?: string; sourceCity?: string; sourceScenario?: string }
   id: string
   name: string
   provider: string
@@ -376,6 +377,7 @@ export type FeedSummary = {
   routingStore?: {
     schemaVersion: 'vigo.routing.store.v4'
     status: 'building' | 'ready' | 'failed'
+    sourceFingerprint?: string
     routingEligibility?: 'exact' | 'qualified' | 'unsupported'
     fileName: string
     bytes: number

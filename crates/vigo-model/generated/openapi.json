@@ -3822,6 +3822,11 @@
           "mode": {
             "type": "string"
           },
+          "observedAt": {
+            "description": "Unix seconds at which the snapshot was evaluated.",
+            "format": "int64",
+            "type": "integer"
+          },
           "omittedPastPrefixStops": {
             "format": "uint64",
             "minimum": 0,
@@ -3831,6 +3836,9 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "refreshPending": {
+            "type": "boolean"
           },
           "snapshot": {
             "$ref": "#/components/schemas/LiveSnapshotReport",
@@ -3849,6 +3857,15 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "validityLagSeconds": {
+            "description": "Age of the retained realtime view while a refresh is pending.",
+            "format": "double",
+            "type": "number"
+          },
+          "view": {
+            "description": "Timetable used for an inert snapshot, such as `scheduled`.",
+            "type": "string"
           }
         },
         "required": [
