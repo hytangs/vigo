@@ -378,6 +378,7 @@ export type FeedSummary = {
     schemaVersion: 'vigo.routing.store.v4'
     status: 'building' | 'ready' | 'failed'
     sourceFingerprint?: string
+    sourceStores?: Array<{ scope: string; sourceFingerprint?: string }>
     routingEligibility?: 'exact' | 'qualified' | 'unsupported'
     fileName: string
     bytes: number

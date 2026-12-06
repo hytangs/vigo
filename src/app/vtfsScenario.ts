@@ -15,7 +15,10 @@ export type ScenarioSession = {
 
 export async function scenarioArchive(source: Blob, feed: FeedSummary, session: ScenarioSession) {
   const bytes = await source.arrayBuffer()
-  const expected = feed.routingStore?.sourceFingerprint
+  const store = feed.routingStore
+  const expected = store?.sourceStores?.length
+    ? store.sourceStores.find(source => source.scope === feed.id)?.sourceFingerprint
+    : store?.sourceFingerprint
   if (!expected) throw Error('This timetable has no recorded source fingerprint. Import its original GTFS ZIP in City data.')
   const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), byte => byte.toString(16).padStart(2, '0')).join('')
   if (digest !== expected) throw Error('That ZIP differs from the timetable imported into this City.')
