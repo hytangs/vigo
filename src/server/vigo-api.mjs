@@ -3919,7 +3919,10 @@ async function setRoutingResidency(projectId, body) {
 
 // A job reports its failure's message; the stack stays in the server log.
 function jobFailure(error) {
-  if (!(error instanceof Error)) return String(error)
+  if (!(error instanceof Error)) {
+    console.error(error)
+    return 'The job failed unexpectedly.'
+  }
   if (error.stack) console.error(error.stack)
   return error.message
 }
