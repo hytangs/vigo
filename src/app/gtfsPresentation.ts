@@ -1,4 +1,5 @@
 import type { RouteMetric, StopMetric } from '../domain'
+import { scheduledTripSpan } from '../scheduledVehicles'
 
 export function gtfsDirectionLabel(directionId?: string) {
   return directionId === undefined || directionId.trim() === '' ? 'Direction not provided' : `Direction ${directionId}`
@@ -30,17 +31,24 @@ export function gtfsServiceClock(minutes: number) {
 
 export function gtfsPatternTimetable(route: RouteMetric) {
   const dated = Boolean(route.analysisServiceDate && Array.isArray(route.scheduledTrips))
-  const starts = dated
-    ? route.scheduledTrips!.map((trip) => trip.firstDepartureMinutes).filter(Number.isFinite)
-    : [route.firstDepartureMinutes].filter((value): value is number => Number.isFinite(value))
-  const ends = dated
-    ? route.scheduledTrips!.map((trip) => trip.lastArrivalMinutes).filter(Number.isFinite)
-    : [route.lastArrivalMinutes].filter((value): value is number => Number.isFinite(value))
-  const startMinutes = starts.length ? Math.min(...starts) : undefined
-  const endMinutes = ends.length ? Math.max(...ends) : undefined
+  let first = Infinity, last = -Infinity, tripCount = 0, frequencyBased = false
+  if (dated) {
+    for (const trip of route.scheduledTrips!) {
+      const span = scheduledTripSpan(trip)
+      if (Number.isFinite(span.start)) first = Math.min(first, span.start)
+      if (Number.isFinite(span.end)) last = Math.max(last, span.end)
+      tripCount += span.departures
+      if (trip.frequencyWindows?.length) frequencyBased = true
+    }
+  }
+  const start = dated ? first : route.firstDepartureMinutes
+  const end = dated ? last : route.lastArrivalMinutes
+  const startMinutes = Number.isFinite(start) ? start : undefined
+  const endMinutes = Number.isFinite(end) ? end : undefined
   return {
     dated,
-    tripCount: dated ? route.scheduledTrips!.length : route.tripCount,
+    tripCount: dated ? tripCount : route.tripCount,
+    frequencyBased,
     startMinutes,
     endMinutes,
     spanLabel: startMinutes !== undefined && endMinutes !== undefined

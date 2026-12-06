@@ -1,7 +1,7 @@
 {
   "name": "vigo",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Build, inspect, and query city transport networks from GTFS, GTFS-RT, and OSM.",
   "license": "Apache-2.0",
   "repository": {
@@ -109,29 +109,23 @@
   },
   "dependencies": {
     "jszip": "^3.10.2",
-    "lucide-react": "^1.70.0",
-    "maplibre-gl": "6.4.1",
-    "papaparse": "^5.7.0",
-    "pbf": "5.1.2",
+    "lucide-react": "^1.73.0",
+    "maplibre-gl": "6.18.0",
+    "papaparse": "^5.7.1",
+    "pbf": "5.2.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
-  "overrides": {
-    "@electron/asar": {
-      "glob": "14.0.3",
-      "minimatch": "11.0.4"
-    }
-  },
   "devDependencies": {
-    "@electron/packager": "^20.3.0",
-    "@types/node": "^26.6.6",
+    "@electron/packager": "^20.3.1",
+    "@types/node": "^26.6.11",
     "@types/papaparse": "^5.3.15",
-    "@types/react": "^19.3.0",
+    "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "6.2.1",
-    "electron": "44.9.3",
-    "prettier": "3.9.10",
+    "electron": "45.3.2",
+    "prettier": "3.10.1",
     "typescript": "~7.0.2",
-    "vite": "8.3.6"
+    "vite": "8.3.8"
   }
 }

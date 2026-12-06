@@ -411,6 +411,9 @@ LiveSnapshotReport = TypedDict(
     },
 )
 
+# Duration matrix wire representation.
+MatrixArrayEncoding = Literal["json", "base64"]
+
 MatrixCapabilities = TypedDict(
     "MatrixCapabilities",
     {
@@ -420,6 +423,10 @@ MatrixCapabilities = TypedDict(
         "traffic": bool,
     },
 )
+
+# Nested rows by default, or base64 little-endian signed 32-bit seconds
+# in row-major order when explicitly requested. -1 denotes no itinerary.
+MatrixDurations = list[list[int | None]] | str
 
 Mode = Literal["transit", "walk", "drive", "bike"]
 
@@ -507,6 +514,10 @@ PlannedFlexZone = TypedDict(
 Profile = TypedDict(
     "Profile",
     {
+        # Fixed-departure alternative candidates after the timetable search.
+        "alternativeCandidates": NotRequired[int],
+        # Candidates for which the engine constructed full alternative itineraries.
+        "materializedAlternatives": NotRequired[int],
         "note": str,
         # Dotted scope names to integer microseconds.
         "timingsUs": dict[str, int],
@@ -528,7 +539,7 @@ ReachCapabilities = TypedDict(
     },
 )
 
-ReachFormat = Literal["full"] | Literal["surface"] | Literal["map"]
+ReachFormat = Literal["full"] | Literal["stops"] | Literal["surface"] | Literal["map"]
 
 # Reach covers transit, walking, driving, and bicycle travel times.
 ReachMode = Literal["transit", "walk", "drive", "bike"]
@@ -1043,14 +1054,21 @@ RealtimeReport = TypedDict(
         "feedTripUpdates": int,
         "invalidTrips": int,
         "mode": str,
+        # Unix seconds at which the snapshot was evaluated.
+        "observedAt": NotRequired[int],
         "omittedPastPrefixStops": int,
         "pastPrefixTrips": int,
+        "refreshPending": NotRequired[bool],
         # Present when the server's live snapshot was used.
         "snapshot": NotRequired[LiveSnapshotReport],
         "staleTrips": int,
         # Such as `applied` or `stale_fallback`.
         "status": str,
         "unmatchedTrips": int,
+        # Age of the retained realtime view while a refresh is pending.
+        "validityLagSeconds": NotRequired[float],
+        # Timetable used for an inert snapshot, such as `scheduled`.
+        "view": NotRequired[str],
     },
 )
 
@@ -1619,10 +1637,17 @@ MatrixRequest = TypedDict(
         "allowLongWalk": NotRequired[bool],
         # Default `true`.
         "allowStreetTransfers": NotRequired[bool],
+        # Encode row-major seconds as little-endian signed 32-bit integers
+        # in base64. A blocked pair is -1. Default: nested JSON rows.
+        "arrayEncoding": NotRequired[MatrixArrayEncoding],
         "arrivalBufferMinutes": NotRequired[int],
         "bike": NotRequired[BikeOptions],
         # Alias of `routingDataMode`.
         "dataMode": NotRequired[DataMode],
+        # Stop a query that is still searching after this many
+        # milliseconds with `deadline_exceeded`. Long bicycle and
+        # driving label searches observe it; other stages run to their end.
+        "deadlineMs": NotRequired[int],
         "destinations": list[Point],
         # Added detail: `summary` counters, `profile` timings, or the
         # unstable internal `trace`. Default `none`.
@@ -1651,6 +1676,11 @@ MatrixRequest = TypedDict(
         # Seeded departure-window and frequency-schedule distribution.
         "monteCarlo": NotRequired[MonteCarloOptions],
         "origins": list[Point],
+        # The live snapshot generation this query expects, on a stream
+        # whose host installed snapshots with `realtimeInstall`. A query
+        # naming another generation is rejected rather than answered from
+        # a different snapshot.
+        "realtimeGeneration": NotRequired[int],
         # Transit Matrix searches the same realtime view as Route.
         "realtimeSnapshot": NotRequired[RealtimeSnapshot],
         "requireCompleteServiceCoverage": NotRequired[bool],
@@ -1691,6 +1721,10 @@ ReachRequest = TypedDict(
         "cutoffsMinutes": NotRequired[list[float]],
         # Alias of `routingDataMode`.
         "dataMode": NotRequired[DataMode],
+        # Stop a query that is still searching after this many
+        # milliseconds with `deadline_exceeded`. Long bicycle and
+        # driving label searches observe it; other stages run to their end.
+        "deadlineMs": NotRequired[int],
         # Where arrive-by trips end. Required for arrive-by Reach, which
         # takes no origin.
         "destination": NotRequired[Point],
@@ -1702,6 +1736,10 @@ ReachRequest = TypedDict(
         "extentRadiusKm": NotRequired[float],
         # Caller's identifier, echoed as `id` and `meta.requestId`.
         "id": NotRequired[Any],
+        # `false` omits the display copy: `surface`, `areas` and `contours`,
+        # which cover the requested extent. `fullSurface`, `fullAreas` and
+        # `fullContours`, which cover the reached extent, remain.
+        "includeDisplaySurface": NotRequired[bool],
         # Include GeoJSON on legs.
         "includeGeometry": NotRequired[bool],
         # Add the City's dataset limitations to the Result. Default `false`.
@@ -1723,6 +1761,11 @@ ReachRequest = TypedDict(
         # Cells per side. Default 96.
         "rasterSize": NotRequired[int],
         "reachFormat": NotRequired[ReachFormat],
+        # The live snapshot generation this query expects, on a stream
+        # whose host installed snapshots with `realtimeInstall`. A query
+        # naming another generation is rejected rather than answered from
+        # a different snapshot.
+        "realtimeGeneration": NotRequired[int],
         # Transit Reach searches the same realtime view as Route; a scenario
         # applies on top of it.
         "realtimeSnapshot": NotRequired[RealtimeSnapshot],
@@ -1763,6 +1806,10 @@ RouteRequest = TypedDict(
         "bike": NotRequired[BikeOptions],
         # Alias of `routingDataMode`.
         "dataMode": NotRequired[DataMode],
+        # Stop a query that is still searching after this many
+        # milliseconds with `deadline_exceeded`. Long bicycle and
+        # driving label searches observe it; other stages run to their end.
+        "deadlineMs": NotRequired[int],
         "destination": Point,
         # Added detail: `summary` counters, `profile` timings, or the
         # unstable internal `trace`. Default `none`.
@@ -1796,6 +1843,11 @@ RouteRequest = TypedDict(
         # Seeded departure-window and frequency-schedule distribution.
         "monteCarlo": NotRequired[MonteCarloOptions],
         "origin": Point,
+        # The live snapshot generation this query expects, on a stream
+        # whose host installed snapshots with `realtimeInstall`. A query
+        # naming another generation is rejected rather than answered from
+        # a different snapshot.
+        "realtimeGeneration": NotRequired[int],
         "realtimeSnapshot": NotRequired[RealtimeSnapshot],
         "requireCompleteServiceCoverage": NotRequired[bool],
         # Default `false`: a direct walk may answer the query.
@@ -1832,12 +1884,14 @@ MatrixResult = TypedDict(
     {
         "access": NotRequired[MatrixAccess],
         "accessibility": NotRequired[Accessibility],
+        # "i32le-base64" for packed durations. The query supplies row and column counts.
+        "arrayEncoding": NotRequired[str],
         "datasetLimitations": NotRequired[list[DatasetLimitation]],
         "diagnostics": NotRequired[SearchSummary],
         # Driving distances, `[origin][destination]`.
         "distancesMeters": NotRequired[list[list[float | None]]],
         # `[origin][destination]` seconds; `null` when unreachable, never zero.
-        "durationsSeconds": list[list[int | None]],
+        "durationsSeconds": MatrixDurations,
         "id": NotRequired[Any],
         # Same order as `durationsSeconds`, with `includeJourneys`.
         "journeys": NotRequired[list[list[Journey | Any | None]]],

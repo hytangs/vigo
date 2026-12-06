@@ -7,6 +7,11 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { createSsrTestServer as createServer } from './helpers/ssr-test-server.mjs'
 import react from '@vitejs/plugin-react'
 
+// Markup without its tags, stripped until none remain.
+const visibleText = html => {
+  for (let previous; previous !== html;) { previous = html; html = html.replace(/<[^>]*>/g, '') }
+  return html
+}
 const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'vigo-vehicle-details-'))
 const server = await createServer({ configFile: false, plugins: [react()], cacheDir: path.join(directory, 'cache'), server: { middlewareMode: true }, appType: 'custom' })
 try {
@@ -39,7 +44,7 @@ try {
   assert.doesNotMatch(navigation({ serviceDate: null }), /Open trip/)
   assert.doesNotMatch(navigation({ routeId: null }), /Open line|Open trip/)
   const render = patch => renderToStaticMarkup(createElement(VehicleDetailsView, { vehicle: { ...vehicle, ...patch } }))
-  assert.doesNotMatch(render({ occupancy: 'FULL' }).replace(/<[^>]*>/g, ''), /Reported occupancy|Full/, 'Occupancy is a compact glyph; its description stays accessible and in the tooltip')
+  assert.doesNotMatch(visibleText(render({ occupancy: 'FULL' })), /Reported occupancy|Full/, 'Occupancy is a compact glyph; its description stays accessible and in the tooltip')
   assert.match(render({ occupancy: 'FULL' }), /Reported occupancy · Full/)
   assert.match(render({ occupancy: null }), /Occupancy unknown/)
   assert.match(render({ occupancy: 'FULL', fresh: false }), /Not current/)

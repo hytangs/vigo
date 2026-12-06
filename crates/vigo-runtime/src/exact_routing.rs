@@ -23,11 +23,13 @@ const FALLBACK_PROBE_LABELS: usize = 8_192;
 const DRIVE_TIME_UNITS_PER_SECOND: f64 = 100.0;
 const DRIVE_DISTANCE_UNITS_PER_METER: f64 = 100.0;
 
+#[cfg(all(test, not(feature = "node")))]
 struct ReverseEdges {
     offsets: Vec<u32>,
     sources: Vec<u32>,
     edges: Vec<u32>,
 }
+#[cfg(all(test, not(feature = "node")))]
 impl ReverseEdges {
     fn new(node_count: usize, edge_offsets: &[u32], edge_targets: &[u32]) -> Self {
         let mut offsets = vec![0_u32; node_count + 1];
@@ -53,11 +55,6 @@ impl ReverseEdges {
             sources,
             edges,
         }
-    }
-    #[cfg(all(feature = "standalone", not(feature = "node")))]
-    fn heap_bytes(&self) -> usize {
-        (self.offsets.capacity() + self.sources.capacity() + self.edges.capacity())
-            * std::mem::size_of::<u32>()
     }
 }
 
@@ -191,6 +188,17 @@ impl PersistedDriveCch {
         })
     }
 
+    fn costs_to_targets(&self, minimize_distance: bool, targets: &[(u32, u32)]) -> Vec<u32> {
+        let metric = chosen_metric(
+            minimize_distance,
+            self.traffic_active,
+            self.time_metric.view(),
+            self.distance_metric.view(),
+            self.traffic_metric.as_ref(),
+        );
+        cch::distances_to_targets(&self.structure.view(), &metric, targets)
+    }
+
     fn query_and_metric(
         &mut self,
         minimize_distance: bool,
@@ -204,20 +212,36 @@ impl PersistedDriveCch {
             traffic_active,
             ..
         } = self;
-        let metric = if minimize_distance {
-            distance_metric.view()
-        } else if *traffic_active {
-            traffic_metric
-                .as_ref()
-                .expect("active drive traffic metric was customized")
-                .view()
-        } else {
-            time_metric.view()
-        };
+        let metric = chosen_metric(
+            minimize_distance,
+            *traffic_active,
+            time_metric.view(),
+            distance_metric.view(),
+            traffic_metric.as_ref(),
+        );
         let query = path_query
             .as_mut()
             .expect("drive CCH path query was prepared");
         (query, metric)
+    }
+}
+
+/// The metric a query minimizes: distance, or time under active traffic.
+fn chosen_metric<'a>(
+    minimize_distance: bool,
+    traffic_active: bool,
+    time: cch::MetricView<'a>,
+    distance: cch::MetricView<'a>,
+    traffic: Option<&'a cch::Metric>,
+) -> cch::MetricView<'a> {
+    if minimize_distance {
+        distance
+    } else if traffic_active {
+        traffic
+            .expect("active drive traffic metric was customized")
+            .view()
+    } else {
+        time
     }
 }
 
@@ -262,16 +286,13 @@ impl InMemoryDriveCch {
         &mut self,
         minimize_distance: bool,
     ) -> (&mut cch::OwnedPathQuery, cch::MetricView<'_>) {
-        let metric = if minimize_distance {
-            self.distance_metric.view()
-        } else if self.traffic_active {
-            self.traffic_metric
-                .as_ref()
-                .expect("active drive traffic metric was customized")
-                .view()
-        } else {
-            self.time_metric.view()
-        };
+        let metric = chosen_metric(
+            minimize_distance,
+            self.traffic_active,
+            self.time_metric.view(),
+            self.distance_metric.view(),
+            self.traffic_metric.as_ref(),
+        );
         (&mut self.path_query, metric)
     }
 }
@@ -294,6 +315,17 @@ impl DriveCch {
 
     /// Candidate costs on the prepared path query, so no node-sized scratch
     /// is allocated or validated per call.
+    /// Least cost from every node to the nearest `(node, start)` target.
+    fn costs_to_targets(&mut self, minimize_distance: bool, targets: &[(u32, u32)]) -> Vec<u32> {
+        match self {
+            Self::InMemory(index) => {
+                let (query, metric) = index.query_and_metric(minimize_distance);
+                cch::distances_to_targets(&query.structure().view(), &metric, targets)
+            }
+            Self::Persisted(index) => index.costs_to_targets(minimize_distance, targets),
+        }
+    }
+
     fn distances(&mut self, minimize_distance: bool, sources: &[u32], targets: &[u32]) -> Vec<u32> {
         match self {
             Self::InMemory(index) => {
@@ -304,6 +336,26 @@ impl DriveCch {
             }
             Self::Persisted(index) => index.distances(minimize_distance, sources, targets),
         }
+    }
+
+    /// The time customization has already loaded the graph for this snapshot.
+    fn customize_open_distance(&self, weights: &[u32]) -> cch::Metric {
+        let structure = match self {
+            Self::InMemory(index) => index.path_query.structure(),
+            Self::Persisted(index) => index
+                .customization_structure
+                .as_ref()
+                .expect("active traffic requires the customization graph"),
+        };
+        structure.customize(weights)
+    }
+
+    fn open_distance_to_targets(&self, metric: &cch::Metric, targets: &[(u32, u32)]) -> Vec<u32> {
+        let structure = match self {
+            Self::InMemory(index) => index.path_query.structure().view(),
+            Self::Persisted(index) => index.structure.view(),
+        };
+        cch::distances_to_targets(&structure, &metric.view(), targets)
     }
 
     fn traffic_active(&self) -> bool {
@@ -845,8 +897,9 @@ pub struct DriveKernel {
     generation: u32,
     labels: Vec<DriveLabel>,
     queue: BinaryHeap<MinEntry>,
-    // Incoming edges, built by the first constrained search that needs bounds.
-    reverse_edges: Option<ReverseEdges>,
+    // Built lazily when a constrained drive needs bounds with closed roads.
+    closed_edges: Vec<u32>,
+    open_distance_metric: Option<cch::Metric>,
 }
 
 impl DriveKernel {
@@ -924,12 +977,10 @@ impl DriveKernel {
             + (self.target_snap_distance_units.capacity() + self.target_snap_time_units.capacity())
                 * 8
             + self.labels.capacity() * std::mem::size_of::<DriveLabel>()
-            + self.queue.capacity() * std::mem::size_of::<MinEntry>()
-            + self
-                .reverse_edges
-                .as_ref()
-                .map_or(0, ReverseEdges::heap_bytes);
-        let mut traffic = self.traffic_edge_time_units.capacity() * 4;
+            + self.queue.capacity() * std::mem::size_of::<MinEntry>();
+        let mut traffic = (self.traffic_edge_time_units.capacity() + self.closed_edges.capacity())
+            * 4
+            + self.open_distance_metric.as_ref().map_or(0, metric);
         let mapped = match &self.cch {
             DriveCch::Persisted(c) => {
                 workspace += c.path_query.as_ref().map_or(0, cch::PathQuery::byte_length);
@@ -1051,6 +1102,18 @@ impl DriveKernel {
         let customization_started = Instant::now();
         self.cch
             .customize_traffic_time(&self.traffic_edge_time_units)?;
+        let mut closed_edges: Vec<u32> = traffic
+            .edge_indices
+            .iter()
+            .copied()
+            .filter(|&edge| self.traffic_edge_time_units[edge as usize] == cch::INF_WEIGHT)
+            .collect();
+        closed_edges.sort_unstable();
+        closed_edges.dedup();
+        if self.closed_edges != closed_edges {
+            self.closed_edges = closed_edges;
+            self.open_distance_metric = None;
+        }
         let customization_ns = customization_started.elapsed().as_nanos() as f64;
         self.traffic_snapshot_key = Some(snapshot_key.to_owned());
         self.traffic_updated_edges = updated_edges;
@@ -1238,60 +1301,17 @@ impl DriveKernel {
     /// Exact remaining time and distance from every node to the nearest
     /// target, within the bounds a useful label can still spend. Together they
     /// are admissible and consistent bounds for the constrained search.
+    ///
+    /// The hierarchy's sweep gives the same least costs as a reverse search
+    /// over the resident edges. Speeds affect the time metric only. A live
+    /// closure also removes that edge from the distance metric used for
+    /// bounds, which can be shared by snapshots with the same closed roads.
     fn remaining_bounds(
         &mut self,
         input: &DriveQueryInput,
         maximum_time_units: f64,
         maximum_distance_units: f64,
     ) -> napi::Result<(Vec<f64>, Vec<f64>)> {
-        if self.reverse_edges.is_none() {
-            self.reverse_edges = Some(ReverseEdges::new(
-                self.node_count,
-                &self.edge_offsets,
-                &self.edge_targets,
-            ));
-        }
-        let times = self.active_edge_time_units();
-        let ReverseEdges {
-            offsets,
-            sources,
-            edges,
-        } = self.reverse_edges.as_ref().unwrap();
-        let search = |seeds: Vec<(u32, f64)>, limit: f64, weight: &dyn Fn(usize) -> f64| {
-            let mut best = vec![f64::INFINITY; self.node_count];
-            let mut queue = BinaryHeap::new();
-            for (node, value) in seeds {
-                if value <= limit + EPSILON && value < best[node as usize] {
-                    best[node as usize] = value;
-                    queue.push(MinEntry {
-                        key: value,
-                        item: node,
-                    });
-                }
-            }
-            while let Some(MinEntry { key, item }) = queue.pop() {
-                let node = item as usize;
-                if key > best[node] {
-                    continue;
-                }
-                for slot in offsets[node] as usize..offsets[node + 1] as usize {
-                    let edge = edges[slot] as usize;
-                    if times[edge] == cch::INF_WEIGHT {
-                        continue;
-                    }
-                    let value = key + weight(edge);
-                    let source = sources[slot] as usize;
-                    if value <= limit + EPSILON && value < best[source] {
-                        best[source] = value;
-                        queue.push(MinEntry {
-                            key: value,
-                            item: source as u32,
-                        });
-                    }
-                }
-            }
-            best
-        };
         let mut time_seeds = Vec::with_capacity(input.target_nodes.len());
         let mut distance_seeds = Vec::with_capacity(input.target_nodes.len());
         for (index, (&node, &snap)) in input
@@ -1305,17 +1325,92 @@ impl DriveKernel {
                 input.target_snap_seconds.as_ref().map(|s| s[index]),
                 "Drive target snap",
             )?;
-            time_seeds.push((node, time));
-            distance_seeds.push((node, distance));
+            // Snap units are whole fixed-point values below INF_WEIGHT.
+            time_seeds.push((node, time as u32));
+            distance_seeds.push((node, distance as u32));
         }
-        Ok((
-            search(time_seeds, maximum_time_units, &|edge| {
-                f64::from(times[edge])
-            }),
-            search(distance_seeds, maximum_distance_units, &|edge| {
-                f64::from(self.edge_distance_units[edge])
-            }),
-        ))
+        let bounded = |costs: Vec<u32>, limit: f64| -> Vec<f64> {
+            costs
+                .into_iter()
+                .map(|cost| {
+                    let cost = f64::from(cost);
+                    if cost < f64::from(cch::INF_WEIGHT) && cost <= limit + EPSILON {
+                        cost
+                    } else {
+                        f64::INFINITY
+                    }
+                })
+                .collect()
+        };
+        let time = bounded(
+            self.cch.costs_to_targets(false, &time_seeds),
+            maximum_time_units,
+        );
+        let costs = if self.cch.traffic_active() && !self.closed_edges.is_empty() {
+            let metric = self.open_distance_metric.get_or_insert_with(|| {
+                let mut weights = self.edge_distance_units.to_vec();
+                for &edge in &self.closed_edges {
+                    weights[edge as usize] = cch::INF_WEIGHT;
+                }
+                self.cch.customize_open_distance(&weights)
+            });
+            self.cch.open_distance_to_targets(metric, &distance_seeds)
+        } else {
+            self.cch.costs_to_targets(true, &distance_seeds)
+        };
+        let distance = bounded(costs, maximum_distance_units);
+        Ok((time, distance))
+    }
+
+    /// Least time or distance to the targets over edges open under the
+    /// active time metric, up to `limit`.
+    #[cfg(all(test, not(feature = "node")))]
+    fn reverse_bounds(&self, seeds: &[(u32, u32)], limit: f64, distance: bool) -> Vec<f64> {
+        let times = self.active_edge_time_units();
+        let ReverseEdges {
+            offsets,
+            sources,
+            edges,
+        } = ReverseEdges::new(self.node_count, &self.edge_offsets, &self.edge_targets);
+        let mut best = vec![f64::INFINITY; self.node_count];
+        let mut queue = BinaryHeap::new();
+        for &(node, value) in seeds {
+            let value = f64::from(value);
+            if value <= limit + EPSILON && value < best[node as usize] {
+                best[node as usize] = value;
+                queue.push(MinEntry {
+                    key: value,
+                    item: node,
+                });
+            }
+        }
+        while let Some(MinEntry { key, item }) = queue.pop() {
+            let node = item as usize;
+            if key > best[node] {
+                continue;
+            }
+            for slot in offsets[node] as usize..offsets[node + 1] as usize {
+                let edge = edges[slot] as usize;
+                if times[edge] == cch::INF_WEIGHT {
+                    continue;
+                }
+                let weight = if distance {
+                    self.edge_distance_units[edge]
+                } else {
+                    times[edge]
+                };
+                let value = key + f64::from(weight);
+                let source = sources[slot] as usize;
+                if value <= limit + EPSILON && value < best[source] {
+                    best[source] = value;
+                    queue.push(MinEntry {
+                        key: value,
+                        item: source as u32,
+                    });
+                }
+            }
+        }
+        best
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1362,6 +1457,9 @@ impl DriveKernel {
             return Err(Error::from_reason(
                 "Exact constrained drive search exceeded its native label budget.",
             ));
+        }
+        if self.labels.len() & 4095 == 0 && crate::deadline::expired() {
+            return Err(Error::from_reason(crate::deadline::MESSAGE));
         }
         if self.node_generation[node] != generation {
             self.node_generation[node] = generation;
@@ -1512,7 +1610,8 @@ impl DriveKernel {
             generation: 0,
             labels: Vec::new(),
             queue: BinaryHeap::new(),
-            reverse_edges: None,
+            closed_edges: Vec::new(),
+            open_distance_metric: None,
         })
     }
 
@@ -2727,5 +2826,135 @@ mod ownership_tests {
         assert_eq!(*kernel.node_lats, [38., 38.]);
         drop(kernel);
         fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(all(test, not(feature = "node")))]
+mod bound_tests {
+    use super::*;
+
+    /// A 30 × 30 two-way street grid with uneven block lengths and speeds.
+    fn grid() -> DriveKernel {
+        const SIDE: u32 = 30;
+        let mut seed = 17_u64;
+        let mut next = |bound: u32| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            u32::try_from((seed >> 33) % u64::from(bound)).unwrap()
+        };
+        let (mut lats, mut lons, mut offsets) = (vec![], vec![], vec![0_u32]);
+        let (mut targets, mut distances, mut times) = (vec![], vec![], vec![]);
+        for row in 0..SIDE {
+            for col in 0..SIDE {
+                lats.push(42. + f64::from(row) * 0.001);
+                lons.push(-71. + f64::from(col) * 0.001);
+                let neighbours = [
+                    (row, col + 1),
+                    (row + 1, col),
+                    (row, col.wrapping_sub(1)),
+                    (row.wrapping_sub(1), col),
+                ];
+                for (r, c) in neighbours
+                    .into_iter()
+                    .filter(|&(r, c)| r < SIDE && c < SIDE)
+                {
+                    targets.push(r * SIDE + c);
+                    distances.push(8_000 + next(4_000));
+                    times.push(500 + next(3_000));
+                }
+                offsets.push(u32::try_from(targets.len()).unwrap());
+            }
+        }
+        DriveKernel::new(DriveKernelInput {
+            node_count: SIDE * SIDE,
+            node_lats: lats.into(),
+            node_lons: lons.into(),
+            edge_offsets: offsets.into(),
+            edge_targets: targets.into(),
+            edge_distance_units: Some(distances.into()),
+            edge_time_units: Some(times.into()),
+            edge_distances: None,
+            edge_travel_times: None,
+            cch_structure_path: None,
+            cch_time_metric_path: None,
+            cch_distance_metric_path: None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn hierarchy_bounds_equal_reverse_searches() {
+        let mut kernel = grid();
+        let input = DriveQueryInput {
+            origin_nodes: vec![0],
+            origin_snap_meters: vec![0.],
+            target_nodes: vec![899, 870, 450],
+            target_snap_meters: vec![0., 12.5, 40.],
+            maximum_distance_meters: 1e6,
+            traffic: None,
+            origin_snap_seconds: None,
+            target_snap_seconds: Some(vec![0., 30., 7.]),
+        };
+        let seeds = |distance: bool| -> Vec<(u32, u32)> {
+            (0..input.target_nodes.len())
+                .map(|i| {
+                    let seconds = input.target_snap_seconds.as_ref().map(|s| s[i]);
+                    let (d, t) = snap_units(input.target_snap_meters[i], seconds, "test").unwrap();
+                    (input.target_nodes[i], if distance { d } else { t } as u32)
+                })
+                .collect()
+        };
+        let edges = u32::try_from(kernel.edge_targets.len()).unwrap();
+        // Separate the changing speed metric from the open-road distance metric.
+        let traffic = DriveTrafficInput {
+            snapshot_key: "closures".into(),
+            edge_indices: (0..edges).step_by(5).collect(),
+            edge_time_units: (0..edges)
+                .step_by(5)
+                .map(|edge| {
+                    if edge % 3 == 0 {
+                        cch::INF_WEIGHT
+                    } else {
+                        9_000
+                    }
+                })
+                .collect(),
+        };
+        let speed_only = DriveTrafficInput {
+            snapshot_key: "slow".into(),
+            edge_indices: vec![0, 0],
+            edge_time_units: vec![cch::INF_WEIGHT, 12_000], // Last edit reopens the road.
+        };
+        let different_closure = DriveTrafficInput {
+            snapshot_key: "changed".into(),
+            edge_indices: vec![1],
+            edge_time_units: vec![cch::INF_WEIGHT],
+        };
+        let bits = |values: &[f64]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        for (snapshot, has_closures) in [
+            (None, false),
+            (Some(&traffic), true),
+            (Some(&different_closure), true),
+            (Some(&speed_only), false),
+            (None, false),
+        ] {
+            kernel.configure_traffic(snapshot).unwrap();
+            assert!(kernel.open_distance_metric.is_none());
+            for (time_limit, distance_limit) in [(1e9, 1e9), (25_000., 150_000.)] {
+                let (time, distance) = kernel
+                    .remaining_bounds(&input, time_limit, distance_limit)
+                    .unwrap();
+                assert_eq!(kernel.open_distance_metric.is_some(), has_closures);
+                // Every node reaches a target; the limited searches stop inside the grid.
+                let unreached = |values: &[f64]| values.iter().any(|v| v.is_infinite());
+                assert_eq!(unreached(&time), time_limit < 1e9);
+                assert_eq!(unreached(&distance), distance_limit < 1e9);
+                let reverse_time = kernel.reverse_bounds(&seeds(false), time_limit, false);
+                let reverse_distance = kernel.reverse_bounds(&seeds(true), distance_limit, true);
+                assert_eq!(bits(&time), bits(&reverse_time));
+                assert_eq!(bits(&distance), bits(&reverse_distance));
+            }
+        }
     }
 }

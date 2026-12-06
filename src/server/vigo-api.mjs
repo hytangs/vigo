@@ -1,3 +1,4 @@
+import { sendTimetableSource, vtfsOrigin } from './vtfs-handoff.mjs'
 import { searchStudioAddresses } from './studio-address-search.mjs'
 import { studioWheelchairAccessibility, studioWheelchairAvailability, studioWheelchairSelection } from './studio-wheelchair.mjs'
 import { buildStudioWheelchair, wheelchairBuildSources } from './studio-wheelchair-build.mjs'
@@ -38,7 +39,7 @@ import { networkSignatureVersion } from './network-signature.mjs'
 import { renderNativeLocalBasemapTile } from './native-routing-kernel.mjs'
 import { routingMinute } from './number-utils.mjs'
 import { compactReachResult, compileReachScenario, computeReachResult, reachPlace } from './reach.mjs'
-import { readScenarioLibrary, scenarioLibraryFileName, writeScenarioLibrary } from './scenario-library.mjs'
+import { normalizeScenarioLibrary, readScenarioLibrary, scenarioLibraryFileName, writeScenarioLibrary } from './scenario-library.mjs'
 import { inspectRealtimeFeed } from './realtime-inspector.mjs'
 import { normalizeRoutingDataRequest } from './routing-data-mode.mjs'
 import { resolveDepartNowRequest } from './routing-depart-now.mjs'
@@ -846,6 +847,7 @@ function compactFeedMetadata(feed) {
     fileName: feed.fileName,
     fileSize: feed.fileSize,
     hash: feed.hash,
+    ...(feed.handoff && { handoff: feed.handoff }),
     qualityScore: feed.qualityScore,
     routeCount: feed.routeCount,
     stopCount: feed.stopCount,
@@ -2311,6 +2313,7 @@ async function stageUploadedProjectFile(projectId, request, { kind, extensions }
       sourcePath: stagedPath,
       cleanupSource: true,
       sourceBytes: byteLength,
+      ...(kind === 'gtfs' && { handoff: vtfsOrigin(request.headers['x-vtfs-handoff']) }),
       fileName,
       ...(kind === 'gtfs' && url.searchParams.get('replaceProjectSchedule') === 'true'
         ? { replaceProjectSchedule: true }
@@ -2367,6 +2370,7 @@ async function startNationalGtfsImport(projectId, body) {
     sourceFile: sourceName,
     stagedUpload: cleanupSource,
     feedId,
+    ...(vtfsOrigin(body?.handoff) && { handoff: vtfsOrigin(body.handoff) }),
     preloadServiceDate: body?.preloadServiceDate,
     preloadServiceDay: body?.preloadServiceDay,
     retryable: true,
@@ -2437,6 +2441,8 @@ async function startNationalGtfsImport(projectId, body) {
         })
         if (job.cancelRequested) return
         const feed = nationalFeedSummary(outputPath, importResult, feedId)
+        const handoff = vtfsOrigin(job.handoff ?? importResult.vtfsOrigin)
+        if (handoff) feed.handoff = handoff
         await enqueueProjectWrite(projectId, () => commitIndexedFeed(projectId, feed, {
           replaceFeedIds,
           promoteToProjectStore: replaceProjectSchedule,
@@ -2482,7 +2488,7 @@ async function startNationalGtfsImport(projectId, body) {
       }
     } catch (error) {
       if (job.cancelRequested) return
-      Object.assign(job, { status: 'failed', phase: 'Import failed', error: error instanceof Error ? error.stack || error.message : String(error), finishedAt: now(), updatedAt: now() })
+      Object.assign(job, { status: 'failed', phase: 'Import failed', error: jobFailure(error), finishedAt: now(), updatedAt: now() })
       if (!committed) await removeRoutingStoreFamily(outputPath).catch(() => {})
       await persistNationalJob(projectId, job).catch(() => {})
       releaseNationalImportProject(projectId, 'gtfs')
@@ -2491,7 +2497,7 @@ async function startNationalGtfsImport(projectId, body) {
   worker.on('error', async (error) => {
     if (job.cancelRequested) return
     terminalMessageReceived = true
-    Object.assign(job, { status: 'failed', phase: 'Import failed', error: error.stack || error.message, finishedAt: now(), updatedAt: now() })
+    Object.assign(job, { status: 'failed', phase: 'Import failed', error: jobFailure(error), finishedAt: now(), updatedAt: now() })
     if (!committed) await removeRoutingStoreFamily(outputPath).catch(() => {})
     await persistNationalJob(projectId, job).catch(() => {})
     releaseNationalImportProject(projectId, 'gtfs')
@@ -2652,7 +2658,7 @@ async function startNationalGtfsMerge(projectId, body = {}, options = {}) {
       Object.assign(job, {
         status: 'failed',
         phase: 'Combined routing-store build failed',
-        error: error instanceof Error ? error.stack || error.message : String(error),
+        error: jobFailure(error),
         finishedAt: now(),
         updatedAt: now(),
       })
@@ -2780,7 +2786,7 @@ async function startNationalOsmImport(projectId, body) {
       if (job.status === 'complete') prepareWheelchairAfterImport(projectId)
     } catch (error) {
       if (job.cancelRequested) return
-      Object.assign(job, { status: 'failed', phase: 'Street indexing failed', error: error instanceof Error ? error.stack || error.message : String(error), finishedAt: now(), updatedAt: now() })
+      Object.assign(job, { status: 'failed', phase: 'Street indexing failed', error: jobFailure(error), finishedAt: now(), updatedAt: now() })
       await persistNationalJob(projectId, job).catch(() => {})
       releaseNationalImportProject(projectId, 'osm')
     }
@@ -2788,7 +2794,7 @@ async function startNationalOsmImport(projectId, body) {
   worker.on('error', async (error) => {
     if (job.cancelRequested) return
     terminalMessageReceived = true
-    Object.assign(job, { status: 'failed', phase: 'Street indexing failed', error: error.stack || error.message, finishedAt: now(), updatedAt: now() })
+    Object.assign(job, { status: 'failed', phase: 'Street indexing failed', error: jobFailure(error), finishedAt: now(), updatedAt: now() })
     await persistNationalJob(projectId, job).catch(() => {})
     releaseNationalImportProject(projectId, 'osm')
   })
@@ -2954,6 +2960,7 @@ async function retryNationalImportJob(projectId, jobId) {
   const common = {
     sourcePath: retrySourcePath,
     fileName: previous.sourceFile || previous.label,
+    handoff: previous.handoff,
     cleanupSource: previous.stagedUpload === true,
     preloadServiceDate: previous.preloadServiceDate,
     preloadServiceDay: previous.preloadServiceDay,
@@ -3910,6 +3917,13 @@ async function setRoutingResidency(projectId, body) {
   }
 }
 
+// A job reports its failure's message; the stack stays in the server log.
+function jobFailure(error) {
+  if (!(error instanceof Error)) return String(error)
+  if (error.stack) console.error(error.stack)
+  return error.message
+}
+
 function sendJson(response, statusCode, value) {
   if (response.destroyed || response.writableEnded) return false
   const serialized = JSON.stringify(value)
@@ -4338,6 +4352,34 @@ async function route(request, response) {
 
     if (request.method === 'GET' && action === 'city-data') {
       sendJson(response, 200, { data: await inspectCityData(projectId) })
+      return true
+    }
+
+    if (request.method === 'POST' && action === 'vtfs-return') {
+      const project = await readProjectMetadata(projectId)
+      const input = await readBody(request)
+      if (input?.schema !== 'vtfs.vigo.return.v1' || input.city?.id !== project.id || !input.group?.id
+        || !Array.isArray(input.scenario?.interventions) || input.scenario.interventions.length > 16) {
+        sendJson(response, 400, { error: 'Choose a VTFS scenario returned to this City.' })
+        return true
+      }
+      const validated = normalizeScenarioLibrary({ groups: [input.group], scenarios: [{
+        ...input.scenario, groupId: input.group.id, changes: input.scenario.interventions }] })
+      const group = validated.groups[0]
+      if (group.feedIds.some(id => !project.feeds.some(feed => feed.id === id))) {
+        sendJson(response, 409, { error: 'A timetable from the original scenario is missing in this City.' })
+        return true
+      }
+      const scenario = validated.scenarios[0]
+      sendJson(response, 200, { group, scenario: { id: makeId('scenario'), name: (scenario.name.slice(0, 73) + ' · VTFS'),
+        interventions: scenario.changes.map(change => ({ ...change, id: makeId('change') })) } })
+      return true
+    }
+
+    if (request.method === 'GET' && action === 'vtfs-timetable') {
+      const project = await readProjectMetadata(projectId)
+      const feed = project.feeds.find(entry => entry.id === url.searchParams.get('feedId'))
+      await sendTimetableSource(response, feed, await readJsonRecords(path.join(projectMetaDir(projectId), 'jobs')))
       return true
     }
 

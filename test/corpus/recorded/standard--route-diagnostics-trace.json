@@ -238,9 +238,14 @@
     },
     "mode": "transit",
     "profile": {
+      "alternativeCandidates": 0,
+      "materializedAlternatives": 0,
       "note": "Measured scopes may overlap. Compute excludes public formatting, JSON serialization, queueing and network time.",
       "timingsUs": {
         "diagnostics.native.queryUs": 0,
+        "diagnostics.search.alternativesUs": 0,
+        "diagnostics.search.journeyAssemblyUs": 0,
+        "diagnostics.search.primaryUs": 0,
         "timing.timetableActivationUs": 0,
         "timing.timetablePreparation.indexUs": 0,
         "timing.timetablePreparation.kernelUs": 0,

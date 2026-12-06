@@ -15,5 +15,7 @@ try {
   })
   publishPreparation({ type: 'complete', result })
 } catch (error) {
-  publishPreparation({ type: 'failed', error: error instanceof Error ? error.stack || error.message : String(error) })
+  // The job reports the message; the stack stays in the server log.
+  if (error instanceof Error && error.stack) console.error(error.stack)
+  publishPreparation({ type: 'failed', error: error instanceof Error ? error.message : String(error) })
 }

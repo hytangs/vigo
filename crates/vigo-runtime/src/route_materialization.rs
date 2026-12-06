@@ -254,6 +254,7 @@ impl ShapeGeometry {
 impl ShapeGeometry {
     /// Boarding stop, every distinct source vertex between the aligned indices,
     /// then alighting stop. The distance is this exact line's length.
+    #[cfg(any(feature = "node", test))]
     pub(crate) fn leg_polyline(
         &self,
         start: usize,
@@ -261,17 +262,36 @@ impl ShapeGeometry {
         from: Option<[f64; 2]>,
         to: Option<[f64; 2]>,
     ) -> Result<(Vec<[f64; 2]>, f64)> {
+        self.clip_leg(start, end, from, to, true)
+    }
+
+    pub(crate) fn clip_leg(
+        &self,
+        start: usize,
+        end: usize,
+        from: Option<[f64; 2]>,
+        to: Option<[f64; 2]>,
+        include_line: bool,
+    ) -> Result<(Vec<[f64; 2]>, f64)> {
         if start > end || end >= self.points.len() {
             return Err(Error::from_reason("Invalid shape clipping bounds."));
         }
         let first = self.points[start];
         let last = self.points[end];
-        let mut line = Vec::with_capacity(end - start + 3);
+        let from = from.filter(|point| *point != first);
+        let to = to.filter(|point| *point != last);
         let mut distance_km = self.prefix[end] - self.prefix[start];
-        if let Some(point) = from.filter(|point| *point != first) {
+        if let Some(point) = from {
             distance_km += haversine_km(point, first);
-            line.push(point);
         }
+        if let Some(point) = to {
+            distance_km += haversine_km(last, point);
+        }
+        if !include_line {
+            return Ok((Vec::new(), distance_km * 1000.));
+        }
+        let mut line = Vec::with_capacity(end - start + 3);
+        line.extend(from);
         line.push(first);
         // Signed zero and the first coordinate of each repeated run survive.
         for &point in &self.points[start + 1..=end] {
@@ -279,10 +299,7 @@ impl ShapeGeometry {
                 line.push(point);
             }
         }
-        if let Some(point) = to.filter(|point| *point != last) {
-            distance_km += haversine_km(last, point);
-            line.push(point);
-        }
+        line.extend(to);
         if line.len() == 1 {
             line.push(first);
         }

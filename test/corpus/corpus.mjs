@@ -43,6 +43,7 @@ const VARYING = Object.freeze({
   'meta.queryFingerprint': 'Hashes the City revision',
   'meta.assumptionsFingerprint': 'Hashes the City revision and engine version',
   'meta.traffic.observedAt/expiresAt': 'Traffic admission uses a snapshot stamped at run time',
+  'meta.realtime.observedAt': 'Clock used to resolve the live timetable',
   'profile.timingsUs.*': 'Measured times',
   'revision': 'Build timestamp of the City (info)',
   'trace.**': 'Unstable internal ABI; compared only for presence',
@@ -74,6 +75,10 @@ export function normalize(result, request = {}) {
       out.meta.assumptionsFingerprint = '0'.repeat(64)
     }
     if (typeof out.meta.realtimeSnapshotFingerprint === 'string') out.meta.realtimeSnapshotFingerprint = '0'.repeat(64)
+    if (Object.hasOwn(out.meta.realtime ?? {}, 'observedAt')) {
+      assert(Number.isSafeInteger(out.meta.realtime.observedAt) && out.meta.realtime.observedAt > 0)
+      out.meta.realtime.observedAt = STAMPED / 1000
+    }
     if (out.meta.traffic?.observedAt && out.meta.traffic?.expiresAt) {
       const duration = Date.parse(out.meta.traffic.expiresAt) - Date.parse(out.meta.traffic.observedAt)
       assert(Number.isFinite(duration) && duration >= 0)

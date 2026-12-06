@@ -1,15 +1,15 @@
 """Optional build progress; imported only when the caller requests it."""
 from __future__ import annotations
 
-import os
 import queue
-import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from collections.abc import Mapping, Sequence
+
+from . import _process
 
 
 class _Lines:
@@ -50,8 +50,9 @@ class _Lines:
 
 
 def run_with_progress(
-    command: Sequence[str], *, timeout: float, environment: Mapping[str, str]
+    command: Sequence[str], *, timeout: float, environment: Mapping[str, str], parent_pipe: bool,
 ) -> subprocess.CompletedProcess[str]:
+    """Run a build like ``_process.run``, showing its stages."""
     try:
         from tqdm.auto import tqdm  # type: ignore[import-untyped]
     except ImportError:
@@ -63,12 +64,8 @@ def run_with_progress(
               dynamic_ncols=True) as display, tempfile.TemporaryFile(
         mode="w+t", encoding="utf-8"
     ) as output:
-        process = subprocess.Popen(
-            list(command), stdout=output, stderr=subprocess.PIPE, text=True,
-            encoding="utf-8", env=environment,
-            start_new_session=os.name != "nt",
-            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
-        )
+        process = _process.start(command, environment=environment, parent_pipe=parent_pipe,
+                                 stdout=output, stderr=subprocess.PIPE)
         assert process.stderr is not None
         error_stream = process.stderr
 
@@ -78,6 +75,10 @@ def run_with_progress(
                     events.put(line)
             finally:
                 events.put(None)
+
+        def stop() -> None:
+            display.set_description_str("Stopping City build")
+            _process.stop(process)
 
         reader = threading.Thread(target=read_events, name="vigo-build-progress", daemon=True)
         reader.start()
@@ -97,26 +98,24 @@ def run_with_progress(
                 stderr.append(event)
                 if event.startswith(("[gtfs]", "[osm]", "[transfers]", "[city]")):
                     display.set_description_str(event.strip()[:180])
-            process.wait(timeout=max(0, deadline - time.monotonic()))
-            display.set_description_str("City built" if process.returncode == 0 else "City build failed")
-            output.seek(0)
-            return subprocess.CompletedProcess(list(command), process.returncode, output.read(), "".join(stderr))
+            _process.wait(process, max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            stop()
+            if process.returncode != 0:
+                display.set_description_str("City build stopped")
+                raise
         except BaseException:
+            stop()
             display.set_description_str("City build stopped")
-            # The CLI owns compiler children. Stop the build group before closing
-            # its pipes so cancellation cannot leave an importer running.
-            if sys.platform == "win32":
-                subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-            else:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            if process.poll() is None:
-                process.kill()
-            process.wait()
             raise
         finally:
+            _process.close_input(process)
             reader.join()
             error_stream.close()
+        # What the build reported while it was being stopped.
+        while not events.empty():
+            if (event := events.get()) is not None:
+                stderr.append(event)
+        display.set_description_str("City built" if process.returncode == 0 else "City build failed")
+        output.seek(0)
+        return subprocess.CompletedProcess(list(command), process.returncode, output.read(), "".join(stderr))

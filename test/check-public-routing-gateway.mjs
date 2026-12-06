@@ -46,6 +46,11 @@ try {
   assert.equal((await fetch(base + '/api/projects', { headers: { Origin: 'https://evil.test' } })).status, 403)
   assert.equal(await hostStatus('evil.test'), 403)
   assert.equal((await fetch(base + '/api/projects', { headers: { 'Sec-Fetch-Site': 'cross-site' } })).status, 403)
+  for (const suffix of ['/place?lon=-71&lat=42', '/local-basemap', '/basemap-tiles/8/77/94.mvt', '/network-tiles/8/77/94.mvt?v=1']) {
+    const pathname = '/api/projects/bos2' + suffix
+    assert.equal((await fetch(base + pathname)).status, 200)
+    assert.equal(requests.at(-1).url, pathname)
+  }
   const catalog = await (await fetch(base + '/api/projects')).json()
   assert.equal(catalog.projects.length, 1)
   assert(!JSON.stringify(catalog).includes('/private/'))

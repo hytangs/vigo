@@ -12,6 +12,8 @@ import {
 } from 'electron'
 import { engineEnvironment } from './engine-environment.mjs'
 import fs from 'node:fs/promises'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -340,6 +342,18 @@ async function chooseFile(kind) {
 }
 
 function installDesktopBridge() {
+  ipcMain.handle('vigo-send-vtfs', async (event, bytes, name) => {
+    if (!trustedRenderer(event) || process.platform !== 'darwin' || !(bytes instanceof Uint8Array) || bytes.length > 1024 ** 3) throw Error('Invalid VTFS handoff.')
+    const filename = path.basename(String(name)).replace(/[^\p{L}\p{N} ._-]/gu, '-').slice(0, 140)
+    const saved = await dialog.showSaveDialog(mainWindow, { title: 'Send timetable to VTFS', defaultPath: filename + '.vigo-gtfs.zip',
+      filters: [{ name: 'VTFS scenario timetable', extensions: ['zip'] }] })
+    if (saved.canceled) return 'Cancelled.'
+    const target = saved.filePath
+    await fs.writeFile(target, bytes)
+    try { await promisify(execFile)('/usr/bin/open', ['-b', 'app.vtfs.studio', target], { timeout: 10000 }) }
+    catch { return 'ZIP saved. Use Import GTFS in VTFS to open it.' }
+    return 'ZIP saved and sent to VTFS. Older versions can open it with Import GTFS.'
+  })
   ipcMain.on('vigo-desktop-message', async (event, message) => {
     if (!trustedRenderer(event) || !message || typeof message !== 'object') return
     const action = String(message.action ?? '')

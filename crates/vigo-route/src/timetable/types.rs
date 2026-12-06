@@ -44,6 +44,7 @@ pub struct TimetableQueryInput {
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(Clone)]
 pub struct TimetableQueryResult {
     pub supported: bool,
     pub status: String,

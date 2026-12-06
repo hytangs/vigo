@@ -13,6 +13,7 @@ mod publish;
 mod raw;
 mod scenarios;
 mod signals;
+mod supervise;
 mod timetable;
 
 use super::fail;
@@ -591,38 +592,32 @@ fn options(command: &str, arguments: &Arguments) -> Result<Options> {
 /// `vigo build`, `vigo build-scenarios` and the internal compiler commands.
 /// Returns the process exit status.
 pub fn main(command: &str, mut argv: Vec<String>) -> i32 {
-    // A build started by another VIGO process ends with it: the parent keeps
-    // our standard input open and never writes to it. Whatever a stopped
-    // build leaves beside its output is removed by the next build.
-    if let Some(index) = argv.iter().position(|a| a == "--parent-pipe") {
-        argv.remove(index);
-        std::thread::spawn(|| {
-            let mut sink = [0u8; 64];
-            let mut input = std::io::stdin().lock();
-            loop {
-                match input.read(&mut sink) {
-                    Ok(n) if n > 0 => {}
-                    // A termination signal interrupts this read; the signal
-                    // watcher ends the process with that signal instead.
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                    _ => break,
-                }
-            }
-            std::process::exit(1);
-        });
+    let parent_pipe = take_flag(&mut argv, "--parent-pipe");
+    let worker = take_flag(&mut argv, supervise::WORKER);
+    // Help and invalid options are answered here; a build runs in a worker.
+    if !worker
+        && (command == "build" || command == "build-scenarios")
+        && let Ok(arguments) = Arguments::parse(command, argv.clone())
+        && !arguments.enabled("help")
+        && let Some(output) = arguments.value("output").and_then(|o| absolute(o).ok())
+    {
+        return supervise::run(command, &argv, &output, parent_pipe);
+    }
+    // A process started by another VIGO process ends with it, as if interrupted.
+    if parent_pipe || worker {
+        signals::watch_parent();
+    }
+    if worker {
+        signals::install();
     }
     let result = (|| -> Result<()> {
         let arguments = Arguments::parse(command, argv)?;
         if arguments.enabled("help") {
-            print!(
-                "{}",
-                if command == "build-scenarios" {
-                    scenarios::HELP
-                } else {
-                    HELP
-                }
-            );
-            return Ok(());
+            return print_result(if command == "build-scenarios" {
+                scenarios::HELP
+            } else {
+                HELP
+            });
         }
         if let Some(mode) = arguments.value("progress") {
             if mode != "json" && mode != "text" {
@@ -631,16 +626,14 @@ pub fn main(command: &str, mut argv: Vec<String>) -> i32 {
             JSON_PROGRESS.store(mode == "json", std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(result) = internal::run(command, &arguments)? {
-            println!("{}", result.stringify());
-            return Ok(());
+            return print_result(&format!("{}\n", result.stringify()));
         }
         if command == "build-scenarios" {
             return scenarios::run(&arguments);
         }
         let options = options(command, &arguments)?;
         let manifest = build(&options, arguments.enabled("replace"))?;
-        println!("{}", manifest.stringify_pretty(2));
-        Ok(())
+        print_result(&format!("{}\n", manifest.stringify_pretty(2)))
     })();
     match result {
         Ok(()) => 0,
@@ -663,6 +656,24 @@ pub fn main(command: &str, mut argv: Vec<String>) -> i32 {
     }
 }
 
+/// Prints a command's result once its work is done. A reader that went away
+/// then ends the command quietly: a published City stays published. Broken
+/// pipes during the work itself still fail it.
+pub(crate) fn print_result(text: &str) -> Result<()> {
+    match super::print_out(text) {
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        result => Ok(result?),
+    }
+}
+
+fn take_flag(argv: &mut Vec<String>, flag: &str) -> bool {
+    let found = argv.iter().position(|a| a == flag);
+    if let Some(index) = found {
+        argv.remove(index);
+    }
+    found.is_some()
+}
+
 /// Compile into a private sibling and publish atomically.
 fn build(options: &Options, replace: bool) -> Result<Js> {
     // Before anything changes on disk: the new City must not depend on the
@@ -678,13 +689,11 @@ fn build(options: &Options, replace: bool) -> Result<Js> {
         ));
     }
     let staging = publish::staging_path(&options.output);
-    // Register before the directory exists: a signal may arrive at any time.
-    let _guard = signals::remove_on_termination(&staging);
     publish::create_staging_directory(&options.output, &staging)?;
     let result = (|| {
         let manifest = compile(options, &staging)?;
         Progress::new("city").phase("Saving City");
-        publish::publish(&staging, &options.output, replace, true)?;
+        publish::publish(&staging, &options.output, replace, publish::Publish::Build)?;
         Ok(manifest)
     })();
     if staging.exists() {
@@ -846,14 +855,152 @@ fn milliseconds(started: Instant) -> f64 {
     (started.elapsed().as_secs_f64() * 1e6).round() / 1e3
 }
 
+struct PreparedStreets {
+    kernel: crate::CoordinateKernel,
+    flex_driving: bool,
+    street_result: Js,
+    drive: Option<Js>,
+    compaction: Js,
+    street_cch_summary: Js,
+    osm_build_ms: f64,
+    compaction_ms: f64,
+    street_cch_ms: f64,
+}
+
+fn prepare_streets(
+    options: &Options,
+    street: &Path,
+    routing: &Path,
+    shared: Option<&serde_json::Value>,
+    city: &Progress,
+) -> Result<PreparedStreets> {
+    let wheelchair = options.wheelchair;
+    let modes: Vec<_> = options.street_modes.split(',').collect();
+    let street_options = |flex_driving: bool| raw::StreetOptions {
+        include_driving: modes.contains(&"drive") || flex_driving,
+        include_biking: modes.contains(&"bike"),
+        flex_driving,
+        wheelchair,
+        wheelchair_streets: options.wheelchair_streets.clone(),
+    };
+
+    // On-demand vehicle durations need roads even when walking is restricted to
+    // the strict wheelchair graph. This does not enable Drive queries.
+    let mut flex_driving = options.flex_driving;
+    if wheelchair && !flex_driving {
+        let db = rusqlite::Connection::open_with_flags(
+            routing,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let catalog: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='flex_catalog')",
+            [],
+            |r| r.get(0),
+        )?;
+        if catalog {
+            flex_driving = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM flex_catalog,json_each(data,'$.trips') WHERE json_extract(value,'$.onDemand')=1)",
+                [],
+                |r| r.get(0),
+            )?;
+        }
+    }
+
+    let started = Instant::now();
+    let (street_result, osm_build_ms) = if shared.is_some() {
+        (Js::Object(metadata_record(street)?), 0.)
+    } else {
+        let result = raw::build_streets(
+            &options.osm,
+            street,
+            &street_options(flex_driving),
+            &Progress::new("osm"),
+        )?;
+        (result, milliseconds(started))
+    };
+    let drive_edges = street_result
+        .get("driveEdgeCount")
+        .and_then(Js::as_f64)
+        .unwrap_or(0.0);
+    let drive = if shared.is_none() && drive_edges > 0.0 {
+        city.phase("Preparing driving routes");
+        Some(raw::build_drive(street)?)
+    } else {
+        None
+    };
+
+    // Publish one sealed runtime layout before any native preparation.
+    let compaction_started = Instant::now();
+    city.phase("Saving street data");
+    let compaction = match shared {
+        Some(manifest) => Js::object()
+            .with("afterBytes", Js::from(&manifest["streetStore"]["bytes"]))
+            .with(
+                "storageLayout",
+                Js::from(&manifest["streetStore"]["storageLayout"]),
+            )
+            .with("bytesSaved", 0)
+            .with("drive", Js::Null),
+        None => raw::compact_streets(street)?,
+    };
+    let walk_snapshot = cch::with_suffix(street, ".street-accelerator-v7.bin");
+    let compaction_ms = milliseconds(compaction_started);
+
+    let cch_started = Instant::now();
+    city.phase("Preparing street routing");
+    let street_cch = cch::prefix(&walk_snapshot, cch::STREET_FORMAT)?;
+    let load = crate::StreetCchLoadInput {
+        structure_path: cch::with_suffix(&street_cch, ".structure")
+            .to_string_lossy()
+            .into_owned(),
+        metric_path: cch::with_suffix(&street_cch, ".metric")
+            .to_string_lossy()
+            .into_owned(),
+    };
+    let snapshot_text = walk_snapshot.to_string_lossy().into_owned();
+    let (kernel, street_cch_summary) = match shared {
+        Some(manifest) => {
+            let kernel = crate::CoordinateKernel::open_prepared(snapshot_text, load)?;
+            let summary = &manifest["streetStore"]["streetCch"];
+            (kernel, Js::from(summary))
+        }
+        None => {
+            let built = build_street_cch(&walk_snapshot)?;
+            let summary = Js::object()
+                .with("ready", built.loaded.cch_arc_count > 0)
+                .with("format", cch::STREET_FORMAT)
+                .with("orderStrategy", "balanced")
+                .with("nodeCount", built.built.node_count)
+                .with("edgeCount", built.built.edge_count)
+                .with("cchArcCount", built.built.cch_arc_count)
+                .with("structureFile", file_name(&built.structure))
+                .with("metricFile", file_name(&built.metric));
+            (built.kernel, summary)
+        }
+    };
+    let street_cch_ms = milliseconds(cch_started);
+
+    Ok(PreparedStreets {
+        kernel,
+        flex_driving,
+        street_result,
+        drive,
+        compaction,
+        street_cch_summary,
+        osm_build_ms,
+        compaction_ms,
+        street_cch_ms,
+    })
+}
+
 /// Every step of a City, into an empty directory. Returns its manifest.
 fn compile(options: &Options, staging: &Path) -> Result<Js> {
     let wheelchair = options.wheelchair;
     let accessibility = wheelchair.then(|| wheelchair_description(&options.wheelchair_streets));
     let modes: Vec<&str> = options.street_modes.split(',').collect();
-    let osm_sha256 = file_digest(&options.osm)?;
     let shared = match &options.streets_from {
         Some(path) => {
+            let osm_sha256 = file_digest(&options.osm)?;
             let manifest = publish::validate_city(path)?;
             let modes_of = |mode: &str| {
                 manifest["modes"]
@@ -913,146 +1060,52 @@ fn compile(options: &Options, staging: &Path) -> Result<Js> {
     let street = osm_dir.join("street-index.sqlite");
     let started = Instant::now();
     let city = Progress::new("city");
-    let street_options = |flex_driving: bool| raw::StreetOptions {
-        include_driving: modes.contains(&"drive") || flex_driving,
-        include_biking: modes.contains(&"bike"),
-        flex_driving,
-        wheelchair,
-        wheelchair_streets: options.wheelchair_streets.clone(),
-    };
-
-    // GTFS and OSM compile independently; run them together when memory allows.
-    let (gtfs, parallel_streets) = std::thread::scope(|scope| {
-        let streets = parallel.then(|| {
-            let street_options = street_options(false);
-            let (pbf, street) = (&options.osm, &street);
-            scope.spawn(move || {
-                let started = Instant::now();
-                raw::build_streets(pbf, street, &street_options, &Progress::new("osm"))
-                    .map(|r| (r, milliseconds(started)))
-            })
-        });
-        let gtfs_started = Instant::now();
-        let gtfs = raw::build_gtfs(
+    let build_gtfs = || -> Result<f64> {
+        let started = Instant::now();
+        raw::build_gtfs(
             &options.feeds,
             &routing,
             wheelchair,
             &options.wheelchair_streets,
             &Progress::new("gtfs"),
-        )
-        .map(|()| milliseconds(gtfs_started));
-        let streets = streets.map(|handle| {
-            handle
-                .join()
-                .unwrap_or_else(|_| fail("The OSM compiler stopped unexpectedly."))
-        });
-        (gtfs, streets)
-    });
-    let gtfs_build_ms = gtfs?;
-
-    // On-demand vehicle durations need roads even when walking is restricted to
-    // the strict wheelchair graph. This does not enable Drive queries.
-    let mut flex_driving = options.flex_driving;
-    if wheelchair && !flex_driving {
-        let db = rusqlite::Connection::open_with_flags(
+        )?;
+        Ok(milliseconds(started))
+    };
+    let build_streets = || {
+        prepare_streets(
+            options,
+            &street,
             &routing,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
-        let catalog: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='flex_catalog')",
-            [],
-            |r| r.get(0),
-        )?;
-        if catalog {
-            flex_driving = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM flex_catalog,json_each(data,'$.trips') WHERE json_extract(value,'$.onDemand')=1)",
-                [],
-                |r| r.get(0),
-            )?;
-        }
-    }
-
-    let mut osm_build_ms = 0.0;
-    let street_result: Js = match (&shared, parallel_streets) {
-        (Some(_), _) => Js::Object(metadata_record(&street)?),
-        (None, Some(result)) => {
-            let (result, ms) = result?;
-            osm_build_ms = ms;
-            result
-        }
-        (None, None) => {
-            let started = Instant::now();
-            let result = raw::build_streets(
-                &options.osm,
-                &street,
-                &street_options(flex_driving),
-                &Progress::new("osm"),
-            )?;
-            osm_build_ms = milliseconds(started);
-            result
-        }
+            shared.as_ref().map(|(_, manifest)| manifest),
+            &city,
+        )
     };
-    let drive_edges = street_result
-        .get("driveEdgeCount")
-        .and_then(Js::as_f64)
-        .unwrap_or(0.0);
-    let drive = if shared.is_none() && drive_edges > 0.0 {
-        city.phase("Preparing driving routes");
-        Some(raw::build_drive(&street)?)
+
+    // Finish the independent street hierarchy while the feed is still importing.
+    // Wheelchair preparation reads the feed's Flex catalog and runs serially.
+    let (gtfs_build_ms, streets) = if parallel {
+        std::thread::scope(|scope| -> Result<_> {
+            let gtfs = scope.spawn(build_gtfs);
+            let streets = build_streets();
+            let gtfs = gtfs
+                .join()
+                .unwrap_or_else(|_| fail("The GTFS compiler stopped unexpectedly."));
+            Ok((gtfs?, streets?))
+        })?
     } else {
-        None
+        (build_gtfs()?, build_streets()?)
     };
-
-    // Publish one sealed runtime layout before any native preparation.
-    let compaction_started = Instant::now();
-    city.phase("Saving street data");
-    let compaction = match &shared {
-        Some((_, manifest)) => Js::object()
-            .with("afterBytes", Js::from(&manifest["streetStore"]["bytes"]))
-            .with(
-                "storageLayout",
-                Js::from(&manifest["streetStore"]["storageLayout"]),
-            )
-            .with("bytesSaved", 0)
-            .with("drive", Js::Null),
-        None => raw::compact_streets(&street)?,
-    };
-    let walk_snapshot = cch::with_suffix(&street, ".street-accelerator-v7.bin");
-    let compaction_ms = milliseconds(compaction_started);
-
-    let cch_started = Instant::now();
-    city.phase("Preparing street routing");
-    let street_cch = cch::prefix(&walk_snapshot, cch::STREET_FORMAT)?;
-    let load = crate::StreetCchLoadInput {
-        structure_path: cch::with_suffix(&street_cch, ".structure")
-            .to_string_lossy()
-            .into_owned(),
-        metric_path: cch::with_suffix(&street_cch, ".metric")
-            .to_string_lossy()
-            .into_owned(),
-    };
-    let snapshot_text = walk_snapshot.to_string_lossy().into_owned();
-    let (mut kernel, street_cch_summary) = match &shared {
-        Some((_, manifest)) => {
-            let kernel = crate::CoordinateKernel::open_prepared(snapshot_text, load)?;
-            let summary = &manifest["streetStore"]["streetCch"];
-            (kernel, Js::from(summary))
-        }
-        None => {
-            let built = build_street_cch(&walk_snapshot)?;
-            let summary = Js::object()
-                .with("ready", built.loaded.cch_arc_count > 0)
-                .with("format", cch::STREET_FORMAT)
-                .with("orderStrategy", "balanced")
-                .with("nodeCount", built.built.node_count)
-                .with("edgeCount", built.built.edge_count)
-                .with("cchArcCount", built.built.cch_arc_count)
-                .with("structureFile", file_name(&built.structure))
-                .with("metricFile", file_name(&built.metric));
-            (built.kernel, summary)
-        }
-    };
-    let street_cch_ms = milliseconds(cch_started);
+    let PreparedStreets {
+        mut kernel,
+        flex_driving,
+        street_result,
+        drive,
+        compaction,
+        street_cch_summary,
+        osm_build_ms,
+        compaction_ms,
+        street_cch_ms,
+    } = streets;
 
     // Seal SQLite before binding transfers and access snapshots to its generation.
     let gtfs_compaction_started = Instant::now();
@@ -1102,8 +1155,28 @@ fn compile(options: &Options, staging: &Path) -> Result<Js> {
     let routing_metadata = metadata_record(&routing)?;
     let built_at = iso_now();
     let revision = built_at.replace(['-', ':'], "").replacen('.', "-", 1);
+    // Both importers have hashed the exact bytes used for the compiled data.
+    // A shared street donor was also checked against the supplied PBF above.
+    let osm_sha256 = match &shared {
+        Some((_, manifest)) => manifest["sources"]["osm"]["sha256"].as_str(),
+        None => street_result.get("sourceFingerprint").and_then(Js::as_str),
+    }
+    .ok_or("Missing compiled OSM source fingerprint")?;
     let mut gtfs_sources = vec![];
     for feed in &options.feeds {
+        let gtfs_sha256 = if options.feeds.len() == 1 {
+            store.metadata["sourceFingerprint"].as_str()
+        } else {
+            store.metadata["sourceStores"]
+                .as_array()
+                .and_then(|stores| {
+                    stores
+                        .iter()
+                        .find(|s| s["scope"] == vigo_gtfs::jsval::trim(&feed.scope))
+                })
+                .and_then(|s| s["sourceFingerprint"].as_str())
+        }
+        .ok_or("Missing compiled GTFS source fingerprint")?;
         gtfs_sources.push(
             Js::object()
                 .with(
@@ -1114,7 +1187,7 @@ fn compile(options: &Options, staging: &Path) -> Result<Js> {
                         .unwrap_or_default(),
                 )
                 .with("scope", feed.scope.as_str())
-                .with("sha256", file_digest(&feed.path)?)
+                .with("sha256", gtfs_sha256)
                 .with("bytes", fs::metadata(&feed.path)?.len()),
         );
     }
@@ -1127,7 +1200,7 @@ fn compile(options: &Options, staging: &Path) -> Result<Js> {
         "osm",
         Js::object()
             .with("name", osm_name.as_str())
-            .with("sha256", osm_sha256.as_str())
+            .with("sha256", osm_sha256)
             .with("bytes", osm_bytes),
     );
     let get = |key: &str| field(&routing_metadata, key);

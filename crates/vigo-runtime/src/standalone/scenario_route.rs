@@ -490,11 +490,13 @@ impl City {
                 trip_service_dates: trip_dates.into(),
                 key,
                 realtime: Value::Null,
+                reuse_fingerprint: None,
                 preparation: "scenario",
                 complete_service_coverage: complete,
                 coverage_end,
                 realtime_trips: Arc::new([]),
                 alerts: None,
+                realtime_validity: None,
             },
             presentation,
         ))

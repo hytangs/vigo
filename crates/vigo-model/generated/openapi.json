@@ -414,7 +414,7 @@
           },
           {
             "const": "ranked",
-            "description": "The earliest distinct vehicle sequences, dominated ones included.",
+            "description": "The earliest distinct vehicle sequences, dominated ones included.\nAt equal arrival, less walking ranks before fewer boardings: a journey\nthat walks less becomes the primary journey, even with one more boarding.",
             "type": "string"
           }
         ]
@@ -2255,6 +2255,14 @@
         ],
         "type": "object"
       },
+      "MatrixArrayEncoding": {
+        "description": "Duration matrix wire representation.",
+        "enum": [
+          "json",
+          "base64"
+        ],
+        "type": "string"
+      },
       "MatrixCapabilities": {
         "properties": {
           "journeyGeometry": {
@@ -2277,6 +2285,28 @@
           "realtimeTransit"
         ],
         "type": "object"
+      },
+      "MatrixDurations": {
+        "anyOf": [
+          {
+            "items": {
+              "items": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "type": "array"
+            },
+            "type": "array"
+          },
+          {
+            "type": "string"
+          }
+        ],
+        "description": "Nested rows by default, or base64 little-endian signed 32-bit seconds\nin row-major order when explicitly requested. -1 denotes no itinerary."
       },
       "MatrixQuery": {
         "properties": {
@@ -2341,6 +2371,10 @@
             "description": "Default `true`.",
             "type": "boolean"
           },
+          "arrayEncoding": {
+            "$ref": "#/components/schemas/MatrixArrayEncoding",
+            "description": "Encode row-major seconds as little-endian signed 32-bit integers\nin base64. A blocked pair is -1. Default: nested JSON rows."
+          },
           "arrivalBufferMinutes": {
             "default": 0,
             "format": "uint32",
@@ -2354,6 +2388,13 @@
           "dataMode": {
             "$ref": "#/components/schemas/DataMode",
             "description": "Alias of `routingDataMode`."
+          },
+          "deadlineMs": {
+            "description": "Stop a query that is still searching after this many\nmilliseconds with `deadline_exceeded`. Long bicycle and\ndriving label searches observe it; other stages run to their end.",
+            "format": "uint32",
+            "maximum": 3600000,
+            "minimum": 1,
+            "type": "integer"
           },
           "destinations": {
             "items": {
@@ -2450,6 +2491,12 @@
             "minItems": 1,
             "type": "array"
           },
+          "realtimeGeneration": {
+            "description": "The live snapshot generation this query expects, on a stream\nwhose host installed snapshots with `realtimeInstall`. A query\nnaming another generation is rejected rather than answered from\na different snapshot.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "realtimeSnapshot": {
             "$ref": "#/components/schemas/RealtimeSnapshot",
             "description": "Transit Matrix searches the same realtime view as Route."
@@ -2521,6 +2568,10 @@
           "accessibility": {
             "$ref": "#/components/schemas/Accessibility"
           },
+          "arrayEncoding": {
+            "description": "\"i32le-base64\" for packed durations. The query supplies row and column counts.",
+            "type": "string"
+          },
           "datasetLimitations": {
             "items": {
               "$ref": "#/components/schemas/DatasetLimitation"
@@ -2544,19 +2595,8 @@
             "type": "array"
           },
           "durationsSeconds": {
-            "description": "`[origin][destination]` seconds; `null` when unreachable, never zero.",
-            "items": {
-              "items": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": [
-                  "integer",
-                  "null"
-                ]
-              },
-              "type": "array"
-            },
-            "type": "array"
+            "$ref": "#/components/schemas/MatrixDurations",
+            "description": "`[origin][destination]` seconds; `null` when unreachable, never zero."
           },
           "id": {},
           "journeys": {
@@ -3098,6 +3138,18 @@
       "Profile": {
         "description": "Measured timings, with `diagnostics: \"profile\"` or `\"trace\"`. Scopes can\noverlap; do not add them.",
         "properties": {
+          "alternativeCandidates": {
+            "description": "Fixed-departure alternative candidates after the timetable search.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "materializedAlternatives": {
+            "description": "Candidates for which the engine constructed full alternative itineraries.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
           "note": {
             "type": "string"
           },
@@ -3233,6 +3285,11 @@
             "type": "string"
           },
           {
+            "const": "stops",
+            "description": "Reached transit stops only; skip the street display surface.",
+            "type": "string"
+          },
+          {
             "const": "surface",
             "description": "Raster only, without polygon construction.",
             "type": "string"
@@ -3333,6 +3390,13 @@
             "$ref": "#/components/schemas/DataMode",
             "description": "Alias of `routingDataMode`."
           },
+          "deadlineMs": {
+            "description": "Stop a query that is still searching after this many\nmilliseconds with `deadline_exceeded`. Long bicycle and\ndriving label searches observe it; other stages run to their end.",
+            "format": "uint32",
+            "maximum": 3600000,
+            "minimum": 1,
+            "type": "integer"
+          },
           "destination": {
             "$ref": "#/components/schemas/Point",
             "description": "Where arrive-by trips end. Required for arrive-by Reach, which\ntakes no origin."
@@ -3355,6 +3419,11 @@
           },
           "id": {
             "description": "Caller's identifier, echoed as `id` and `meta.requestId`."
+          },
+          "includeDisplaySurface": {
+            "default": true,
+            "description": "`false` omits the display copy: `surface`, `areas` and `contours`,\nwhich cover the requested extent. `fullSurface`, `fullAreas` and\n`fullContours`, which cover the reached extent, remain.",
+            "type": "boolean"
           },
           "includeGeometry": {
             "default": false,
@@ -3422,6 +3491,12 @@
           "reachFormat": {
             "$ref": "#/components/schemas/ReachFormat",
             "default": "full"
+          },
+          "realtimeGeneration": {
+            "description": "The live snapshot generation this query expects, on a stream\nwhose host installed snapshots with `realtimeInstall`. A query\nnaming another generation is rejected rather than answered from\na different snapshot.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "realtimeSnapshot": {
             "$ref": "#/components/schemas/RealtimeSnapshot",
@@ -3747,6 +3822,11 @@
           "mode": {
             "type": "string"
           },
+          "observedAt": {
+            "description": "Unix seconds at which the snapshot was evaluated.",
+            "format": "int64",
+            "type": "integer"
+          },
           "omittedPastPrefixStops": {
             "format": "uint64",
             "minimum": 0,
@@ -3756,6 +3836,9 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "refreshPending": {
+            "type": "boolean"
           },
           "snapshot": {
             "$ref": "#/components/schemas/LiveSnapshotReport",
@@ -3774,6 +3857,15 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "validityLagSeconds": {
+            "description": "Age of the retained realtime view while a refresh is pending.",
+            "format": "double",
+            "type": "number"
+          },
+          "view": {
+            "description": "Timetable used for an inert snapshot, such as `scheduled`.",
+            "type": "string"
           }
         },
         "required": [
@@ -4082,6 +4174,13 @@
             "$ref": "#/components/schemas/DataMode",
             "description": "Alias of `routingDataMode`."
           },
+          "deadlineMs": {
+            "description": "Stop a query that is still searching after this many\nmilliseconds with `deadline_exceeded`. Long bicycle and\ndriving label searches observe it; other stages run to their end.",
+            "format": "uint32",
+            "maximum": 3600000,
+            "minimum": 1,
+            "type": "integer"
+          },
           "destination": {
             "$ref": "#/components/schemas/Point"
           },
@@ -4171,6 +4270,12 @@
           },
           "origin": {
             "$ref": "#/components/schemas/Point"
+          },
+          "realtimeGeneration": {
+            "description": "The live snapshot generation this query expects, on a stream\nwhose host installed snapshots with `realtimeInstall`. A query\nnaming another generation is rejected rather than answered from\na different snapshot.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "realtimeSnapshot": {
             "$ref": "#/components/schemas/RealtimeSnapshot"
@@ -5617,7 +5722,7 @@
   "info": {
     "description": "Route, Matrix, Reach and Compare over a prepared City. Generated from the vigo-model types. Bearer authentication is optional only on a loopback listener without a configured token.",
     "title": "VIGO API",
-    "version": "1.0.0"
+    "version": "1.0.1"
   },
   "openapi": "3.1.0",
   "paths": {

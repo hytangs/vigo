@@ -9,6 +9,7 @@ export type ScheduledVehicle = {
   routeShortName: string
   routeColor: string
   tripId: string
+  frequencyBased?: boolean
   directionId?: string
   serviceDate: string
   state: 'moving' | 'dwelling' | 'arrived'
@@ -42,7 +43,9 @@ type IndexedPath = {
 const indexedPathCache = new WeakMap<LngLat[], IndexedPath>()
 const trustedPathCache = new WeakMap<LngLat[], boolean>()
 const validTripCache = new WeakMap<ScheduledTrip, boolean>()
-const scheduledTripIndexCache = new WeakMap<RouteMetric, { trips: ScheduledTrip[]; maximumRuntimeMinutes: number }>()
+type FrequencyWindow = NonNullable<ScheduledTrip['frequencyWindows']>[number]
+type IndexedFrequency = FrequencyWindow & { trip: ScheduledTrip; runtimeSeconds: number }
+const scheduledTripIndexCache = new WeakMap<RouteMetric, { trips: ScheduledTrip[]; maximumRuntimeMinutes: number; windows: IndexedFrequency[] }>()
 const scheduledProjectionCache = new WeakMap<MapPreview, { key: string; vehicles: ScheduledVehicle[] }>()
 const maxTrustedShapeVehicleJumpKm = 55
 
@@ -163,14 +166,17 @@ function hasProjectableStopTimes(trip: ScheduledTrip) {
   return valid
 }
 
-function exactScheduledVehicleForTrip(
+function projectScheduledVehicle(
   route: RouteMetric,
   trip: NonNullable<RouteMetric['scheduledTrips']>[number],
-  serviceTime: number,
+  clockMinutes: number,
   serviceDate: string,
+  departureSeconds?: number,
 ): ScheduledVehicle | null {
   const coordinates = route.coordinates
   if (!coordinates || coordinates.length < 2 || !hasTrustworthyVehiclePath(route)) return null
+  const offsetSeconds = departureSeconds === undefined ? 0 : departureSeconds - Math.round(trip.firstDepartureMinutes * 60)
+  const serviceTime = (clockMinutes * 60 - offsetSeconds) / 60
   if (serviceTime < trip.firstDepartureMinutes || serviceTime > trip.lastArrivalMinutes) return null
   if (!hasProjectableStopTimes(trip)) return null
   if (trip.patternId && trip.patternId !== (route.patternId ?? route.id)) return null
@@ -224,20 +230,21 @@ function exactScheduledVehicleForTrip(
   if (!position) return null
 
   return {
-    id: `${route.id}:${trip.tripId}`,
-    label: `${route.shortName}-${formatServiceTime(trip.firstDepartureMinutes)}`,
+    id: departureSeconds === undefined ? `${route.id}:${trip.tripId}` : JSON.stringify([route.id, trip.tripId, departureSeconds]),
+    label: `${route.shortName}-${formatServiceTime(trip.firstDepartureMinutes + offsetSeconds / 60)}`,
     routeFeatureId: route.id,
     routeId: route.routeId ?? route.id,
     routeShortName: route.shortName,
     routeColor: route.color,
     tripId: trip.tripId,
+    ...(departureSeconds === undefined ? {} : { frequencyBased: true }),
     directionId: trip.directionId ?? route.directionId,
     serviceDate,
     state,
     currentStopId,
-    currentStopDepartureMinutes,
+    currentStopDepartureMinutes: currentStopDepartureMinutes === undefined ? undefined : currentStopDepartureMinutes + offsetSeconds / 60,
     nextStopId,
-    nextStopArrivalMinutes,
+    nextStopArrivalMinutes: nextStopArrivalMinutes === undefined ? undefined : nextStopArrivalMinutes + offsetSeconds / 60,
     destinationStopId,
     coordinate: position.coordinate,
     bearing: position.bearing,
@@ -246,7 +253,7 @@ function exactScheduledVehicleForTrip(
     progress: destinationStop && destinationStop.progress > stopTimes[0].progress
       ? Math.max(0, Math.min(1, (progress - stopTimes[0].progress) / (destinationStop.progress - stopTimes[0].progress)))
       : 0,
-    scheduleTimeMinutes: serviceTime,
+    scheduleTimeMinutes: clockMinutes,
   }
 }
 
@@ -275,12 +282,32 @@ function projectionCacheKey(clockMinutes: number, serviceDate: string) {
   ].join(':')
 }
 
+function validWindow(window: FrequencyWindow) {
+  return Number.isSafeInteger(window.startSeconds) && window.startSeconds >= 0
+    && Number.isSafeInteger(window.headwaySeconds) && window.headwaySeconds > 0
+    && Number.isSafeInteger(window.departures) && window.departures > 0 && window.departures <= 100_000
+}
+
+export function scheduledTripSpan(trip: ScheduledTrip) {
+  if (!trip.frequencyWindows) return { start: trip.firstDepartureMinutes, end: trip.lastArrivalMinutes, departures: 1 }
+  const runtime = trip.lastArrivalMinutes - trip.firstDepartureMinutes
+  let start = Infinity, end = -Infinity, departures = 0
+  for (const window of trip.frequencyWindows) {
+    if (!validWindow(window)) continue
+    start = Math.min(start, window.startSeconds / 60)
+    end = Math.max(end, (window.startSeconds + (window.departures - 1) * window.headwaySeconds) / 60 + runtime)
+    departures += window.departures
+  }
+  return { start, end, departures }
+}
+
 export function scheduledServiceEndMinutes(preview: MapPreview, serviceDate: string) {
   let end = 1439
   for (const route of preview.routes) {
     if (!hasScheduleForDate(route, serviceDate)) continue
     for (const trip of route.scheduledTrips ?? []) {
-      if (Number.isFinite(trip.lastArrivalMinutes)) end = Math.max(end, Math.ceil(trip.lastArrivalMinutes))
+      const last = scheduledTripSpan(trip).end
+      if (Number.isFinite(last)) end = Math.max(end, Math.ceil(last))
     }
   }
   return end
@@ -289,12 +316,19 @@ export function scheduledServiceEndMinutes(preview: MapPreview, serviceDate: str
 function scheduledTripIndex(route: RouteMetric) {
   const cached = scheduledTripIndexCache.get(route)
   if (cached) return cached
-  const sourceTrips = (route.scheduledTrips ?? []).filter((trip) => (
+  const validTrips = (route.scheduledTrips ?? []).filter((trip) => (
     Number.isFinite(trip.firstDepartureMinutes)
     && Number.isFinite(trip.lastArrivalMinutes)
     && trip.firstDepartureMinutes >= 0
     && trip.lastArrivalMinutes >= trip.firstDepartureMinutes
   ))
+  const sourceTrips = validTrips.filter(trip => !trip.frequencyWindows)
+  const windows: IndexedFrequency[] = []
+  for (const trip of validTrips) {
+    for (const window of trip.frequencyWindows ?? []) {
+      if (validWindow(window)) windows.push({ ...window, trip, runtimeSeconds: Math.round((trip.lastArrivalMinutes - trip.firstDepartureMinutes) * 60) })
+    }
+  }
   const alreadyOrdered = sourceTrips.every((trip, index) => (
     index === 0 || sourceTrips[index - 1].firstDepartureMinutes <= trip.firstDepartureMinutes
   ))
@@ -306,7 +340,7 @@ function scheduledTripIndex(route: RouteMetric) {
   const maximumRuntimeMinutes = trips.reduce((maximum, trip) => (
     Math.max(maximum, Math.max(0, trip.lastArrivalMinutes - trip.firstDepartureMinutes))
   ), 0)
-  const index = { trips, maximumRuntimeMinutes }
+  const index = { trips, maximumRuntimeMinutes, windows }
   scheduledTripIndexCache.set(route, index)
   return index
 }
@@ -333,12 +367,20 @@ function firstTripAfter(trips: ScheduledTrip[], departureMinutes: number) {
   return low
 }
 
-function* activeTripsAtTime(route: RouteMetric, serviceTime: number) {
-  const { trips, maximumRuntimeMinutes } = scheduledTripIndex(route)
+function* activeTripsAtTime(route: RouteMetric, serviceTime: number): Generator<{ trip: ScheduledTrip; departureSeconds?: number }> {
+  const { trips, maximumRuntimeMinutes, windows } = scheduledTripIndex(route)
   const start = firstTripAtOrAfter(trips, serviceTime - maximumRuntimeMinutes)
   const end = firstTripAfter(trips, serviceTime)
   for (let index = start; index < end; index += 1) {
-    if (trips[index].lastArrivalMinutes >= serviceTime) yield trips[index]
+    if (trips[index].lastArrivalMinutes >= serviceTime) yield { trip: trips[index] }
+  }
+  // Project only instances currently in service. Adjacent windows share a
+  // boundary, and a vehicle may still be travelling after its window ends.
+  const now = serviceTime * 60
+  for (const { trip, startSeconds, headwaySeconds, departures, runtimeSeconds } of windows) {
+    const first = Math.max(0, Math.ceil((now - runtimeSeconds - startSeconds) / headwaySeconds))
+    const last = Math.min(departures - 1, Math.floor((now - startSeconds) / headwaySeconds))
+    for (let i = first; i <= last; i++) yield { trip, departureSeconds: startSeconds + i * headwaySeconds }
   }
 }
 
@@ -359,8 +401,8 @@ export function scheduledVehiclesAtTime(
     // this exact date. A second weekday filter can only contradict it. A
     // stale or compact route must wait for its dated analysis to load.
     if (!hasScheduleForDate(route, serviceDate) || !hasTrustworthyVehiclePath(route)) continue
-    for (const trip of activeTripsAtTime(route, clockMinutes)) {
-      const vehicle = exactScheduledVehicleForTrip(route, trip, clockMinutes, serviceDate)
+    for (const { trip, departureSeconds } of activeTripsAtTime(route, clockMinutes)) {
+      const vehicle = projectScheduledVehicle(route, trip, clockMinutes, serviceDate, departureSeconds)
       if (vehicle) vehicles.push(vehicle)
     }
   }

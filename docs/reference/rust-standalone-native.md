@@ -1,6 +1,6 @@
 # Native Rust field reference
 
-Generated for VIGO 1.0.0 from public Rust structs. Regenerate with `npm run docs:standalone`.
+Generated for VIGO 1.0.1 from public Rust structs. Regenerate with `npm run docs:standalone`.
 
 Native operations are diagnostic tools outside the public stability policy. See [native operations](../guides/rust-standalone.md#native-operations) for units, index domains and examples. In requests, an optional field accepts omission or null. Result objects include every listed field; an unavailable optional value is null. Native arrays become JSON arrays, and non-finite result numbers become null. The runtime also checks compatible array lengths, indices, and values.
 

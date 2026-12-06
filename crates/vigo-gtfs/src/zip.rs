@@ -559,6 +559,26 @@ impl Archive {
         })
     }
 
+    /// Optional Studio provenance beside agency.txt. It never affects GTFS admission.
+    pub(crate) fn vtfs_origin(&self) -> Option<Js> {
+        let agency = &self.table("agency.txt")?.name;
+        let directory = agency.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let mut candidates = self.entries.iter().filter(|entry| {
+            let (dir, name) = entry.name.rsplit_once('/').unwrap_or(("", &entry.name));
+            dir == directory && name == "vtfs-origin.json"
+        });
+        let entry = candidates.next()?;
+        if candidates.next().is_some()
+            || entry.encrypted
+            || !matches!(entry.entry_type, EntryType::Regular | EntryType::Unknown)
+            || entry.compressed_bytes > 8192
+            || entry.uncompressed_bytes > 4096
+        {
+            return None;
+        }
+        self.read_json_bytes(entry, 4096).ok()
+    }
+
     /// `readGtfsZipJson`: a bounded, CRC-checked JSON entry.
     pub fn read_json(&self, entry: &Entry, maximum_bytes: u64) -> Result<Js> {
         let admitted = entry
@@ -571,6 +591,10 @@ impl Archive {
         {
             return Err(Error::new("GTFS JSON entry exceeds admission limits"));
         }
+        self.read_json_bytes(entry, maximum_bytes)
+    }
+
+    fn read_json_bytes(&self, entry: &Entry, maximum_bytes: u64) -> Result<Js> {
         let mut source = self.open_entry(entry)?;
         let started = Instant::now();
         let mut bytes = Vec::new();

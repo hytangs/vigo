@@ -80,6 +80,8 @@ The runtime must advertise endpoint access before Build.
 
 `timeout` here bounds the build command. The returned City uses the default 120-second Query timeout; reopen it with `vigo.open(..., timeout=...)` when longer Query limits are needed. Runtime discovery and capability checks have their own limits. See [Runtime and loading](guide.md#runtime-and-loading).
 
+A timeout or `KeyboardInterrupt` stops the build and waits up to 30 seconds while the engine removes the unfinished City and keeps any City it was replacing; a second interruption kills it at once. A timeout raises `VigoTimeoutError` unless the City was published before the build could stop, in which case `vigo.build()` returns it. If the Python process ends, the engine stops the build itself. See [Timeouts and failures](guide.md#timeouts-and-failures).
+
 ## Points and time
 
 | Input | Example | Meaning |
@@ -101,7 +103,7 @@ String clocks support service-day hours through `29:59`. For example, `depart_at
 
 ## Route
 
-Opt-in alternatives use `alternatives=3` (0–9), `alternative_ranking="pareto"` or `"ranked"`, and `alternative_slack_minutes=15` (0–120). Ranking and slack require a nonzero alternatives count; omitted values use engine defaults. Alternatives require a runtime advertising canonical detailed alternatives and depart-at transit without waypoints or a departure window. `result.value` stays the primary journey; `result.choices` returns independent copies of the engine-selected choices, and `result.alternative_search` retains search coverage and completion metadata. `iter_journeys()` and `iter_legs()` still describe the primary Route; use `choices` or full JSON to inspect alternatives.
+Opt-in alternatives use `alternatives=3` (0–9), `alternative_ranking="pareto"` or `"ranked"`, and `alternative_slack_minutes=15` (0–120). Ranking and slack require a nonzero alternatives count; omitted values use engine defaults. Alternatives require a runtime advertising canonical detailed alternatives and depart-at transit without waypoints or a departure window. `result.value` stays the primary journey; `result.choices` returns independent copies of the engine-selected choices, and `result.alternative_search` retains search coverage and completion metadata. With `"ranked"`, the primary journey can differ from the one a request without alternatives returns: at equal arrival, the engine prefers less walking to fewer boardings, and allows one more boarding. `iter_journeys()` and `iter_legs()` still describe the primary Route; use `choices` or full JSON to inspect alternatives.
 
 Route and Matrix accept `flex={}` to include conditional GTFS Flex
 journeys on a runtime advertising that capability. The mapping uses the Engine
@@ -132,7 +134,7 @@ Route includes point-to-point, depart-at, arrive-by, departure-window, walking, 
 | `horizon_minutes` | `480` | Timetable search horizon, 1–2880 minutes |
 | `disable_cache` | `False` | Disable transit street-access and walking-path caches |
 | `alternatives` | `0` | Additional Route journeys requested, 0–9; opt-in |
-| `alternative_ranking` | `None` | Engine default `pareto`, or `ranked` |
+| `alternative_ranking` | `None` | Engine default `pareto`, or `ranked`, which prefers less walking at equal arrival |
 | `alternative_slack_minutes` | `None` | Engine default 15; arrival slack from 0 to 120 minutes |
 
 Choose departure or arrival time, never both. A nonzero departure window applies to depart-at only.

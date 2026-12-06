@@ -331,6 +331,47 @@ impl TimetableKernel {
         } else {
             None
         };
+        // With a proven earliest arrival and direct egress, every optimal
+        // journey must end on a legal ride exit at exactly arrival - egress.
+        // All tied exits and walking candidates remain eligible. A later
+        // deadline, a post-ride transfer or an alternative can finish elsewhere.
+        let exact_exits = scalar_envelope_reused
+            && restriction_mode.uses_reverse()
+            && !input.allow_post_ride_transfers.unwrap_or(true)
+            && !collect_alternatives
+            && !deadline_objective
+            && input.arrival_slack_seconds == 0.
+            && forward_workspace
+                .scalar_identity
+                .as_ref()
+                .is_some_and(|identity| identity.best_arrival == input.earliest_arrival.to_bits());
+        let exact_destinations = exact_exits.then(|| {
+            input
+                .destination_stops
+                .iter()
+                .copied()
+                .zip(input.destination_walk_seconds.iter().copied())
+                .filter(|&(stop, walk)| {
+                    let stop = stop as usize;
+                    let exits = &exit_events
+                        [exit_event_offset[stop] as usize..exit_event_offset[stop + 1] as usize];
+                    // Compare sums in the same arithmetic as terminal scoring,
+                    // including fractional access and egress times.
+                    let index = exits
+                        .partition_point(|e| f64::from(e.time()) + walk < input.earliest_arrival);
+                    exits
+                        .get(index)
+                        .is_some_and(|e| f64::from(e.time()) + walk == input.earliest_arrival)
+                })
+                .unzip::<_, _, Vec<_>, Vec<_>>()
+        });
+        let (destinations, egress) = exact_destinations.as_ref().map_or(
+            (
+                input.destination_stops.as_slice(),
+                input.destination_walk_seconds.as_slice(),
+            ),
+            |(stops, times)| (stops.as_slice(), times.as_slice()),
+        );
         let corridor = if restriction_mode.uses_reverse() {
             build_exact_deadline_corridor(
                 *stop_count,
@@ -340,8 +381,10 @@ impl TimetableKernel {
                 forward_run_layers,
                 &forward_workspace.scalar_runs,
                 scalar_envelope_reused.then_some(&forward_workspace.scalar_first_boarding),
-                &input.destination_stops,
-                &input.destination_walk_seconds,
+                destinations,
+                egress,
+                !exact_exits,
+                !exact_exits || input.allow_pre_ride_transfers,
                 departure_seconds,
                 sequence,
                 from_stop,

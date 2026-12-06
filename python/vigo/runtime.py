@@ -12,7 +12,9 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, cast
 
-VERSION = "1.0.0"
+from . import _process
+
+VERSION = "1.0.1"
 API_VERSION = "1.0"
 CITY_FORMAT_VERSION = 1
 RESULT_SCHEMA_VERSION = 1
@@ -181,18 +183,11 @@ def _run(
     command: Sequence[str],
     *arguments: str,
     timeout: float = 30.0,
-    progress: bool = False,
     environment: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     if environment is None:
         environment = _command_environment(command)
     try:
-        if progress:
-            from .progress import run_with_progress
-
-            return run_with_progress(
-                [*command, *arguments], timeout=timeout, environment=environment,
-            )
         return subprocess.run(
             [*command, *arguments],
             capture_output=True,
@@ -359,22 +354,47 @@ def build_command(runtime: RuntimeInfo) -> tuple[str, ...]:
     return runtime.command
 
 
-def run_json(
+def _parent_pipe(runtime: RuntimeInfo, command: tuple[str, ...]) -> bool:
+    # Every engine that builds Cities accepts --parent-pipe.
+    if command != runtime.command:
+        return True
+    return "build" in (runtime.capabilities.get("commands") or [])
+
+
+def run_build(
     runtime: RuntimeInfo,
     arguments: Sequence[str],
     *,
     timeout: float,
     progress: bool = False,
-    command: Sequence[str] | None = None,
-) -> str:
-    """Run ``arguments`` with the runtime, or with ``command`` in the runtime's environment."""
-    completed = _run(
-        command or runtime.command, *arguments, timeout=timeout, progress=progress,
-        environment=_command_environment(runtime.command),
-    )
+) -> None:
+    """Build with ``runtime``'s engine, or with the runtime itself.
+
+    A timeout or interruption stops the build and waits while it cleans up;
+    see ``_process``. The engine also stops the build if this process ends.
+    """
+
+    command = build_command(runtime)
+    invocation = [*command, *arguments]
+    environment = _command_environment(runtime.command)
+    parent_pipe = _parent_pipe(runtime, command)
+    try:
+        if progress:
+            from .progress import run_with_progress
+
+            completed = run_with_progress(
+                invocation, timeout=timeout, environment=environment, parent_pipe=parent_pipe,
+            )
+        else:
+            completed = _process.run(
+                invocation, timeout=timeout, environment=environment, parent_pipe=parent_pipe,
+            )
+    except subprocess.TimeoutExpired as error:
+        raise VigoTimeoutError(
+            f"The City build did not finish within {timeout:g} seconds and was stopped"
+        ) from error
     if completed.returncode != 0:
         message = (
             completed.stderr.strip() or completed.stdout.strip() or "unknown error"
         )
         raise VigoError(message)
-    return completed.stdout

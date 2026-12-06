@@ -118,6 +118,12 @@ impl TimetableCache {
         })
     }
 
+    pub(crate) fn find_fingerprint(&self, fingerprint: [u8; 32]) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|e| e.value.reuse_fingerprint == Some(fingerprint))
+    }
+
     pub(crate) fn get(&self, index: usize) -> &Timetable {
         &self.entries[index].value
     }

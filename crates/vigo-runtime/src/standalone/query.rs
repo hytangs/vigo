@@ -175,16 +175,28 @@ impl City {
         let now = super::clock::depart_now(self, request)?;
         let request = now.as_ref().unwrap_or(request);
         crate::presentation::validate(request)?;
-        if !detailed && request["arrayEncoding"] == "base64" {
+        if !detailed && command != "matrix" && request["arrayEncoding"] == "base64" {
             return fail("arrayEncoding base64 is available with detailed output");
         }
-        let mut query = request.clone();
-        crate::presentation::normalize_points(&mut query)?;
-        if let Some(o) = query.as_object_mut() {
-            o.remove("diagnostics");
-            o.remove("includeLimitations");
-            if command != "matrix" {
-                o.remove("includeGeometry");
+        if command == "matrix"
+            && let Some(encoding) = request.get("arrayEncoding")
+        {
+            if encoding != "json" && encoding != "base64" {
+                return fail("Matrix arrayEncoding must be json or base64");
+            }
+            if encoding == "base64" && detailed {
+                return fail("Matrix arrayEncoding base64 requires public output");
+            }
+        }
+        let mut query = std::borrow::Cow::Borrowed(request);
+        if crate::presentation::names_stops(request) {
+            crate::presentation::normalize_points(query.to_mut())?;
+        }
+        // Coordinates and stopId requests already use the engine's form. In
+        // particular, a large public Matrix need not clone its endpoint arrays.
+        for key in ["diagnostics", "includeLimitations", "includeGeometry"] {
+            if (key != "includeGeometry" || command != "matrix") && request.get(key).is_some() {
+                query.to_mut().as_object_mut().unwrap().remove(key);
             }
         }
         if command == "compare" && request["before"]["schema"].is_string() {
@@ -195,15 +207,16 @@ impl City {
         }
         // A reverse search can start on the preceding civil date. Use a
         // nonnegative internal clock, and expose its date alongside the times.
-        if matches!(command, "route" | "matrix" | "reach" | "isochrone") {
-            Options::parse_limited(&query, 4319.)?;
-        }
-        let clock_date = if matches!(command, "route" | "matrix" | "reach" | "isochrone")
-            || (command == "native" && query["operation"] == "timetable.prepare")
-        {
-            self.shift_early_arrival(command, &mut query)?
+        let clock_options = if matches!(command, "route" | "matrix" | "reach" | "isochrone") {
+            Some(Options::parse_limited(&query, 4319.)?)
+        } else if command == "native" && query["operation"] == "timetable.prepare" {
+            Some(Options::parse(&query)?)
         } else {
             None
+        };
+        let clock_date = match clock_options.filter(|opt| opt.arrive) {
+            Some(opt) => self.shift_early_arrival(command, query.to_mut(), &opt)?,
+            None => None,
         };
         let previous_preparations = self.timetable_preparations;
         let previous_evictions = self.timetable_cache.evictions;
@@ -216,10 +229,53 @@ impl City {
             .map(str::to_owned);
         self.full_access_evidence = detailed || request["diagnostics"] == "trace";
         self.indexed_matrix_journeys = detailed;
+        // Flex and arrival reserves adjust the matrix after the search.
+        // Traces and detailed callers retain native clock and minute arrays.
+        self.public_matrix_encoding = (command == "matrix"
+            && !self.full_access_evidence
+            && request.get("arrivalBufferMinutes").is_none()
+            && request.get("flex").is_none())
+        .then_some(if request["arrayEncoding"] == "base64" {
+            vigo_model::MatrixArrayEncoding::Base64
+        } else {
+            vigo_model::MatrixArrayEncoding::Json
+        });
+        self.profile_point_search =
+            matches!(request["diagnostics"].as_str(), Some("profile" | "trace"));
+        self.select_public_choices = command == "route"
+            && !self.full_access_evidence
+            && query["alternatives"].as_u64().is_some_and(|n| n > 0)
+            && [
+                "scenario",
+                "flex",
+                "journeyPolicy",
+                "via",
+                "waypoints",
+                "windowMinutes",
+                "departureWindowMinutes",
+                "windowChoices",
+                "expandedWalkKm",
+                "includeEarliestTransit",
+            ]
+            .iter()
+            .all(|key| query.get(*key).is_none());
+        // Shared-service substitutions compare the actual ride paths. Policy,
+        // scenario and Flex requests can issue their own nested queries.
+        self.omit_ride_lines = command == "route"
+            && !self.full_access_evidence
+            && request["includeGeometry"] == false
+            && request["sharedLegs"] != true
+            && ["journeyPolicy", "scenario", "flex", "waypoints", "via"]
+                .iter()
+                .all(|key| request.get(*key).is_none());
         let execution = self.execute(command, &query);
+        self.omit_ride_lines = false;
+        self.select_public_choices = false;
+        self.profile_point_search = false;
         self.query_start_date = None;
         self.full_access_evidence = false;
         self.indexed_matrix_journeys = false;
+        self.public_matrix_encoding = None;
         let release_memory = previous_preparations != self.timetable_preparations
             || previous_evictions != self.timetable_cache.evictions
             || previous_networks != (self.bike.is_some(), self.drive.is_some())
@@ -265,11 +321,13 @@ impl City {
                 &self.manifest["revisionId"],
                 &raw
             ));
-            raw["assumptionsFingerprint"] = json!(crate::presentation::comparison_fingerprint(
-                command,
-                request,
-                &self.manifest["revisionId"]
-            ));
+            if detailed || request["diagnostics"] == "trace" {
+                raw["assumptionsFingerprint"] = json!(crate::presentation::comparison_fingerprint(
+                    command,
+                    request,
+                    &self.manifest["revisionId"]
+                ));
+            }
         }
         if detailed {
             let mut result = json!({"schema":"vigo.stream.detail.v1","status":"ok"});
@@ -320,12 +378,13 @@ impl City {
         }
         Ok(result)
     }
-    fn shift_early_arrival(&self, command: &str, query: &mut Value) -> Result<Option<String>> {
+    fn shift_early_arrival(
+        &self,
+        command: &str,
+        query: &mut Value,
+        opt: &Options,
+    ) -> Result<Option<String>> {
         use chrono::NaiveDate;
-        let opt = Options::parse(query)?;
-        if !opt.arrive {
-            return Ok(None);
-        }
         // Transit Reach looks back by its cutoff. Bicycle Reach uses the same
         // default clock horizon as point Route/Matrix: a cutoff filters the
         // preferred route, and must not select a different, faster route by
@@ -463,6 +522,18 @@ impl City {
         validate_request(command, request, self.polling_enabled, self.live.is_some())?;
         self.validate_wheelchair_request(request)?;
         let started = Instant::now();
+        // A request may bound its own computation; the searches that can run
+        // long poll it and abandon the request, keeping this process.
+        let deadline = request
+            .get("deadlineMs")
+            .map(|v| {
+                v.as_u64()
+                    .filter(|ms| (1..=3_600_000).contains(ms))
+                    .ok_or("deadlineMs must be an integer from 1 to 3600000")
+            })
+            .transpose()?;
+        let _deadline = crate::deadline::Guard;
+        crate::deadline::set(started, deadline.map(std::time::Duration::from_millis));
         if matches!(command, "route" | "matrix" | "reach" | "isochrone")
             && request["mode"] != "drive"
             && request["mode"] != "bike"
@@ -471,6 +542,27 @@ impl City {
         }
         self.timetable_activation_ms = 0.;
         self.timetable_preparation_profile = Value::Null;
+        self.realtime_report = None;
+        if let Some(generation) = request.get("realtimeGeneration") {
+            let generation = generation
+                .as_u64()
+                .ok_or("realtimeGeneration must be a nonnegative integer")?;
+            if !uses_live_snapshot(command, request) {
+                return fail(
+                    "realtimeGeneration applies to a transit query in realtime mode without realtimeSnapshot",
+                );
+            }
+            match &self.live {
+                Some(live) if live.generation == generation => {}
+                Some(live) => {
+                    return fail(format!(
+                        "realtimeGeneration {generation} is not installed; the installed generation is {}",
+                        live.generation
+                    ));
+                }
+                None => return fail("realtimeGeneration requires an installed live snapshot"),
+            }
+        }
         let reserved = arrival_reserve(command, request)?;
         let effective = reserved.as_ref().map_or(request, |(query, _)| query);
         // The live snapshot installed when this query was admitted applies to
@@ -494,9 +586,9 @@ impl City {
         // the same way. Route reports its own data mode.
         if matches!(command, "matrix" | "reach" | "isochrone")
             && (live || request.get("realtimeSnapshot").is_some())
-            && let Some(timetable) = &self.timetable
+            && self.timetable.is_some()
         {
-            result["diagnostics"]["realtime"] = timetable.realtime.clone();
+            result["diagnostics"]["realtime"] = self.realtime_diagnostics();
             result["dataMode"] = json!("realtime");
         }
         if let Some((_, diagnostics)) = reserved {
@@ -568,6 +660,61 @@ impl City {
             self.query_start_date = None;
         }
         Ok(())
+    }
+    /// Installs a live snapshot sent on `vigo stream` (`realtimeInstall`).
+    /// Later realtime queries without `realtimeSnapshot` route on it. With
+    /// `warm` (the default) the stream derives its view as soon as it is idle:
+    /// the view of the last live query, or of a departure now.
+    pub(crate) fn install_live_snapshot(&mut self, message: &mut Value) -> Result<Value> {
+        for key in message.as_object().into_iter().flatten().map(|(k, _)| k) {
+            if !["kind", "id", "generation", "snapshot", "warm", "sequence"].contains(&key.as_str())
+            {
+                return fail(format!("Unknown realtimeInstall field: {key}"));
+            }
+        }
+        let generation = match message.get("generation") {
+            Some(value) => value
+                .as_u64()
+                .ok_or("generation must be a nonnegative integer")?,
+            None => self.live.as_ref().map_or(1, |live| live.generation + 1),
+        };
+        let id = match message.get("id") {
+            Some(value) => value
+                .as_str()
+                .filter(|id| !id.is_empty() && id.len() <= 256)
+                .ok_or("id must be a nonempty string of at most 256 characters")?
+                .to_owned(),
+            None => format!("generation-{generation}"),
+        };
+        let warm = match message.get("warm") {
+            Some(value) => value.as_bool().ok_or("warm must be boolean")?,
+            None => true,
+        };
+        if !message["snapshot"].is_object() || !message["snapshot"]["tripUpdates"].is_array() {
+            return fail("realtimeInstall requires a snapshot object with tripUpdates");
+        }
+        let snapshot = message["snapshot"].take();
+        let updates = snapshot["tripUpdates"].as_array().map_or(0, Vec::len);
+        self.live = Some(std::sync::Arc::new(super::realtime_poll::LiveSnapshot {
+            generation,
+            id: id.clone(),
+            snapshot,
+        }));
+        if warm
+            && let Some((request, start_date)) =
+                self.live_request.clone().or_else(|| self.now_request())
+        {
+            self.realtime_target = Some(super::city::RealtimeTarget {
+                key: None,
+                request,
+                start_date,
+                live: Some(id.clone()),
+                snapshot: None,
+                retry_at: None,
+            });
+        }
+        Ok(json!({"installed":true,"generation":generation,"id":id,
+            "tripUpdates":updates,"warm":warm}))
     }
     /// Until a live query arrives, warm the view a departure now would use:
     /// the current local date and time in the City's timezone.
@@ -1142,6 +1289,7 @@ impl City {
         let window_deferral = self.window_shared_legs.is_some();
         let base = self.window_shared_legs.as_ref().map_or(0, Vec::len);
         let mut deferred_shared: Vec<TimetableMatrixJourney> = vec![];
+        let mut candidates = vec![];
         if (collect || requested.is_some())
             && let Some(j) = journey.as_ref()
         {
@@ -1152,7 +1300,8 @@ impl City {
                 &opt,
                 true,
             );
-            let (mut candidates, unsupported) = super::point::alternatives(
+            let unsupported;
+            (candidates, unsupported) = super::point::alternatives(
                 &mut self.timetable.as_mut().unwrap().kernel,
                 &input,
                 j,
@@ -1164,37 +1313,16 @@ impl City {
                 None => json!({"status":"complete"}),
                 Some(reason) => json!({"status":"unavailable","reason":reason}),
             });
-            for mut candidate in candidates {
+            for candidate in &mut candidates {
                 self.timetable
                     .as_ref()
                     .unwrap()
                     .kernel
-                    .improve_interchanges(&mut candidate);
-                let mut choice = self.materialize(
-                    &candidate,
-                    [&origin, &destination],
-                    true,
-                    &opt,
-                    [&a, &b],
-                    materialization.as_mut(),
-                )?;
-                choice["status"] = json!("ready");
-                choice["mode"] = json!("transit");
-                if shared_legs && (collect || window_deferral) {
-                    choice[DEFERRED_SHARED_LEGS] = json!(base + deferred_shared.len());
-                    deferred_shared.push(candidate);
-                } else if shared_legs {
-                    choice["sharedLegAlternatives"] = self.shared_leg_alternatives(
-                        &choice,
-                        &candidate,
-                        [&origin, &destination],
-                        &opt,
-                        [&a, &b],
-                    )?;
-                }
-                choices.push(choice);
+                    .improve_interchanges(candidate);
             }
         }
+        let materialization_started = self.profile_point_search.then(Instant::now);
+        let candidate_count = candidates.len();
         if let Some(journey) = journey.as_mut() {
             self.timetable
                 .as_ref()
@@ -1237,6 +1365,7 @@ impl City {
                 // Keep a margin for edge lengths measured another way.
                 bound * 0.99 > transit
             };
+        let mut direct_choice = None;
         if !flag(q, "requireTransitRide", false)?
             && !walk_cannot_win
             && (output["status"] == "ready"
@@ -1251,12 +1380,47 @@ impl City {
                         walk["arrivalMinutes"].as_f64() <= output["arrivalMinutes"].as_f64()
                     });
             if collect && walk["status"] == "ready" {
-                choices.push(walk.clone());
+                direct_choice = Some(walk.clone());
             }
             if wins {
                 output = walk;
             }
         }
+        if self.select_public_choices
+            && !collect
+            && candidates.len() > 1
+            && output["mode"] == "transit"
+            && let (Some(primary), Some(request)) = (journey.as_ref(), requested.as_ref())
+        {
+            self.retain_public_candidates(primary, &mut candidates, request)?;
+        }
+        let materialized_count = candidates.len();
+        for candidate in candidates {
+            let mut choice = self.materialize(
+                &candidate,
+                [&origin, &destination],
+                true,
+                &opt,
+                [&a, &b],
+                materialization.as_mut(),
+            )?;
+            choice["status"] = json!("ready");
+            choice["mode"] = json!("transit");
+            if shared_legs && (collect || window_deferral) {
+                choice[DEFERRED_SHARED_LEGS] = json!(base + deferred_shared.len());
+                deferred_shared.push(candidate);
+            } else if shared_legs {
+                choice["sharedLegAlternatives"] = self.shared_leg_alternatives(
+                    &choice,
+                    &candidate,
+                    [&origin, &destination],
+                    &opt,
+                    [&a, &b],
+                )?;
+            }
+            choices.push(choice);
+        }
+        choices.extend(direct_choice);
         if shared_legs
             && output["mode"] == "transit"
             && output["status"] == "ready"
@@ -1304,14 +1468,18 @@ impl City {
                     [&a, &b],
                 )?;
             }
-            output["choices"] = json!(selected);
+            output["choices"] = Value::Array(selected);
         } else if let Some(search) = alternative_search {
             // Transit alternatives only; the shared public projection selects.
             output["choices"] = Value::Array(choices);
             output["alternativeSearch"] = search;
         }
         output["diagnostics"] = json!({"search":{"startSeconds":opt.start,"endSeconds":opt.end,"horizonScope":"timetable_scan","maxTransfers":q["maxTransfers"],"allowStreetTransfers":q.get("allowStreetTransfers").unwrap_or(&Value::Bool(true)),"minimumTransferBufferMinutes":q.get("minimumTransferBufferMinutes").unwrap_or(&json!(0))},"native":result});
-        if matches!(q["diagnostics"].as_str(), Some("profile" | "trace")) {
+        if let Some(started) = materialization_started {
+            output["diagnostics"]["search"]["journeyAssemblyMs"] =
+                json!(started.elapsed().as_secs_f64() * 1000.);
+            output["diagnostics"]["search"]["alternativeCandidates"] = json!(candidate_count);
+            output["diagnostics"]["search"]["materializedAlternatives"] = json!(materialized_count);
             output["diagnostics"]["search"]["primaryMs"] = json!(primary_search_ms);
             output["diagnostics"]["search"]["alternativesMs"] = json!(alternative_search_ms);
         }
@@ -1324,7 +1492,7 @@ impl City {
                 "destination":self.access_status(&destination,"destination",&b,&opt,true)?});
         }
         output["serviceDate"] = q["serviceDate"].clone();
-        output["diagnostics"]["realtime"] = self.timetable.as_ref().unwrap().realtime.clone();
+        output["diagnostics"]["realtime"] = self.realtime_diagnostics();
         output["warnings"] = self.metadata["routingLimitations"].clone();
         output["dataMode"] = json!(if q.get("realtimeSnapshot").is_some()
             || self.query_live.is_some()
@@ -1431,7 +1599,7 @@ impl City {
             .map(|state| state.finish(&json!(via)))
             .collect();
         let mut result = choices[0].clone();
-        result["choices"] = json!(choices);
+        result["choices"] = Value::Array(choices);
         result["diagnostics"]["orderedSearch"] = json!({"segmentQueries":searches,
             "candidateLimit":super::ordered::LIMIT,"alternatives":"bounded_waypoint_frontier"});
         Ok(result)
@@ -1472,7 +1640,7 @@ impl City {
         if let Some(deferred) = &deferred {
             self.resolve_shared_legs([&mut result], deferred)?;
         }
-        result["choices"] = json!(choices);
+        result["choices"] = Value::Array(choices);
         result["window"] = json!({"minutes":window,"stepMinutes":step,"searches":searches,"reusedSamples":reused,
             "coverage":"sampled","direction":if opt.arrive {"earlier_arrival_deadlines"} else {"later_departures"},
             "arrivalSlackMinutes":15,"maximumJourneys":5});
@@ -1817,7 +1985,9 @@ impl City {
         // Resolve both transit and direct walking once per distinct pair.
         // Expand only finished answers, retaining the caller's original order.
         if let Some(cells) = &cells {
-            result.times = cells.iter().map(|&i| result.times[i]).collect();
+            if self.public_matrix_encoding.is_none() {
+                result.times = cells.iter().map(|&i| result.times[i]).collect();
+            }
             durations = cells.iter().map(|&i| durations[i]).collect();
         }
         if let (Some(cells), Some(rows)) = (&cells, &mut journeys)
@@ -1859,7 +2029,36 @@ impl City {
                 );
             }
         }
-        let mut output = json!({"kind":"matrix","mode":mode,"originCount":origins.len(),"destinationCount":destinations.len(),"durationsMinutes":durations.chunks(destinations.len()).collect::<Vec<_>>(),"diagnostics":result,"warnings":self.metadata["routingLimitations"]});
+        let mut output = json!({"kind":"matrix","mode":mode,"originCount":origins.len(),"destinationCount":destinations.len(),"warnings":self.metadata["routingLimitations"]});
+        if let Some(encoding) = self.public_matrix_encoding {
+            result.times.clear();
+            output["publicDurationsSeconds"] = match encoding {
+                vigo_model::MatrixArrayEncoding::Base64 => crate::presentation::pack_durations(
+                    durations
+                        .iter()
+                        .copied()
+                        .map(crate::presentation::duration_seconds),
+                )?,
+                vigo_model::MatrixArrayEncoding::Json => Value::Array(
+                    durations
+                        .chunks(destinations.len())
+                        .map(|row| {
+                            Value::Array(
+                                row.iter()
+                                    .map(|&minutes| {
+                                        Value::from(crate::presentation::duration_seconds(minutes))
+                                    })
+                                    .collect(),
+                            )
+                        })
+                        .collect(),
+                ),
+            };
+        } else {
+            output["durationsMinutes"] =
+                json!(durations.chunks(destinations.len()).collect::<Vec<_>>());
+        }
+        output["diagnostics"] = json!(result);
         output["diagnostics"]["matrixReuse"] = json!({
             "requestedPairs":origins.len() * destinations.len(),
             "searchPairs":search_origins.len() * search_destinations.len(),
@@ -2530,9 +2729,11 @@ pub(super) fn validate_request(command: &str, q: &Value, polling: bool, live: bo
         "routingDataMode",
         "dataMode",
         "realtimeSnapshot",
+        "realtimeGeneration",
         "traffic",
         "requireCompleteServiceCoverage",
         "sourceScopes",
+        "deadlineMs",
     ];
     let specific: &[&str] = match command {
         "route" => &[
@@ -2553,6 +2754,7 @@ pub(super) fn validate_request(command: &str, q: &Value, polling: bool, live: bo
             "scenario",
         ],
         "matrix" => &[
+            "arrayEncoding",
             "origins",
             "destinations",
             "includeJourneys",
@@ -2574,6 +2776,7 @@ pub(super) fn validate_request(command: &str, q: &Value, polling: bool, live: bo
             "scenario",
             "surfaceReuse",
             "arrayEncoding",
+            "includeDisplaySurface",
         ],
         "native" => &["operation", "input"],
         "compare" => &["before", "after"],

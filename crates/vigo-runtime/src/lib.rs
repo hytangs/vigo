@@ -8,6 +8,7 @@ compile_error!(
 mod basemap_tiles;
 mod bike;
 mod bike_time;
+pub(crate) mod deadline;
 #[cfg(any(feature = "node", test))]
 mod decimal_rounding;
 mod drive_attachment;
@@ -5810,73 +5811,119 @@ impl CoordinateKernel {
             .as_ref()
             .ok_or_else(|| Error::from_reason("Rust routing access profile is not configured."))?;
         let started = Instant::now();
-        let mut edges = Vec::<(u32, u32, f64)>::new();
-        let mut source_searches = 0_u32;
-        let mut candidate_pairs = 0_u32;
-        let mut settled_nodes = 0_u32;
-        let mut relaxed_edges = 0_u32;
+        struct TransferBatch {
+            edges: Vec<(u32, u32, f64)>,
+            source_searches: u32,
+            candidate_pairs: u32,
+            settled_nodes: u32,
+            relaxed_edges: u32,
+        }
+        let snapshot = &self.snapshot;
+        let batch = |sources: std::ops::Range<usize>,
+                     workspace: &mut TileWorkspace|
+         -> napi::Result<TransferBatch> {
+            let mut edges = Vec::<(u32, u32, f64)>::new();
+            let mut source_searches = 0_u32;
+            let mut candidate_pairs = 0_u32;
+            let mut settled_nodes = 0_u32;
+            let mut relaxed_edges = 0_u32;
 
-        for source in 0..profile.member_lons.len() {
-            // A transfer begins where a passenger may alight and ends where a
-            // passenger may board. These are the inverse endpoint roles used
-            // by a point-to-transit query.
-            if profile.member_destination_eligible[source] == 0 || !profile.member_has_snaps(source)
-            {
-                continue;
-            }
-            let longitude = profile.member_lons[source];
-            let latitude = profile.member_lats[source];
-            let targets =
-                profile.members_in_radius(longitude, latitude, input.maximum_walk_m, true);
-            if targets.is_empty() {
-                continue;
-            }
-            let source_snaps = profile.member_snap_frontier(source);
-            let mut routed = run_frontier_search(
-                &self.snapshot,
-                &mut self.origin_workspace,
-                profile,
-                &source_snaps,
-                &targets,
-                longitude,
-                latitude,
-                input.maximum_walk_m,
-                false,
-            )?;
-            edge_attachment::improve_frontier(&self.snapshot, profile, &mut routed)?;
-            source_searches = source_searches.saturating_add(1);
-            settled_nodes = settled_nodes.saturating_add(routed.settled_nodes);
-            relaxed_edges = relaxed_edges.saturating_add(routed.relaxed_edges);
-            let mut retained = 0_usize;
-            for (&target, &distance_m) in
-                routed.member_indices.iter().zip(routed.distances_m.iter())
-            {
-                if target as usize == source {
+            for source in sources {
+                // A transfer begins where a passenger may alight and ends where a
+                // passenger may board. These are the inverse endpoint roles used
+                // by a point-to-transit query.
+                if profile.member_destination_eligible[source] == 0
+                    || !profile.member_has_snaps(source)
+                {
                     continue;
                 }
-                candidate_pairs = candidate_pairs.saturating_add(1);
-                edges.push((source as u32, target, distance_m));
-                retained += 1;
-                if retained >= maximum_neighbors {
-                    break;
+                let longitude = profile.member_lons[source];
+                let latitude = profile.member_lats[source];
+                let targets =
+                    profile.members_in_radius(longitude, latitude, input.maximum_walk_m, true);
+                if targets.is_empty() {
+                    continue;
+                }
+                let source_snaps = profile.member_snap_frontier(source);
+                let mut routed = run_frontier_search(
+                    snapshot,
+                    workspace,
+                    profile,
+                    &source_snaps,
+                    &targets,
+                    longitude,
+                    latitude,
+                    input.maximum_walk_m,
+                    false,
+                )?;
+                edge_attachment::improve_frontier(snapshot, profile, &mut routed)?;
+                source_searches = source_searches.saturating_add(1);
+                settled_nodes = settled_nodes.saturating_add(routed.settled_nodes);
+                relaxed_edges = relaxed_edges.saturating_add(routed.relaxed_edges);
+                let mut retained = 0_usize;
+                for (&target, &distance_m) in
+                    routed.member_indices.iter().zip(routed.distances_m.iter())
+                {
+                    if target as usize == source {
+                        continue;
+                    }
+                    candidate_pairs = candidate_pairs.saturating_add(1);
+                    edges.push((source as u32, target, distance_m));
+                    retained += 1;
+                    if retained >= maximum_neighbors {
+                        break;
+                    }
                 }
             }
-        }
 
-        edges.sort_by(|left, right| {
-            left.0
-                .cmp(&right.0)
-                .then_with(|| left.1.cmp(&right.1))
-                .then_with(|| left.2.total_cmp(&right.2))
-        });
-        edges.dedup_by(|left, right| left.0 == right.0 && left.1 == right.1);
-        let mut from_member_indices = Vec::with_capacity(edges.len());
-        let mut to_member_indices = Vec::with_capacity(edges.len());
-        let mut distances_m = Vec::with_capacity(edges.len());
-        for (from, to, distance_m) in edges {
-            from_member_indices.push(from);
-            to_member_indices.push(to);
-            distances_m.push(distance_m);
+            edges.sort_by(|left, right| {
+                left.0
+                    .cmp(&right.0)
+                    .then_with(|| left.1.cmp(&right.1))
+                    .then_with(|| left.2.total_cmp(&right.2))
+            });
+            edges.dedup_by(|left, right| left.0 == right.0 && left.1 == right.1);
+            Ok(TransferBatch {
+                edges,
+                source_searches,
+                candidate_pairs,
+                settled_nodes,
+                relaxed_edges,
+            })
+        };
+        // Each source is independent. Keep one local street-search workspace per
+        // batch and concatenate disjoint source ranges in their original order.
+        const BATCH_SIZE: usize = 128;
+        let members = profile.member_lons.len();
+        let batches = if members <= BATCH_SIZE {
+            vec![batch(0..members, &mut self.origin_workspace)?]
+        } else {
+            (0..members.div_ceil(BATCH_SIZE))
+                .into_par_iter()
+                .map_init(TileWorkspace::new, |workspace, index| {
+                    let start = index * BATCH_SIZE;
+                    batch(start..members.min(start + BATCH_SIZE), workspace)
+                })
+                .collect::<napi::Result<Vec<_>>>()?
+        };
+        let edge_count = batches.iter().map(|batch| batch.edges.len()).sum();
+        let mut from_member_indices = Vec::with_capacity(edge_count);
+        let mut to_member_indices = Vec::with_capacity(edge_count);
+        let mut distances_m = Vec::with_capacity(edge_count);
+        let mut source_searches = 0u32;
+        let mut candidate_pairs = 0u32;
+        let mut settled_nodes = 0u32;
+        let mut relaxed_edges = 0u32;
+        for batch in batches {
+            source_searches = source_searches.saturating_add(batch.source_searches);
+            candidate_pairs = candidate_pairs.saturating_add(batch.candidate_pairs);
+            settled_nodes = settled_nodes.saturating_add(batch.settled_nodes);
+            relaxed_edges = relaxed_edges.saturating_add(batch.relaxed_edges);
+            for (from, to, distance_m) in batch.edges {
+                from_member_indices.push(from);
+                to_member_indices.push(to);
+                distances_m.push(distance_m);
+            }
         }
         Ok(StopTransferGraphResult {
             from_member_indices,
@@ -8744,6 +8791,16 @@ pub fn select_detailed_route_choices(input: String) -> Result<String> {
         serde_json::from_str(&input).map_err(|e| napi::Error::from_reason(e.to_string()))?;
     let selected = presentation::detailed_route_choices(&v["request"], &v["result"])
         .map_err(napi::Error::from_reason)?;
+    serde_json::to_string(&selected).map_err(|e| napi::Error::from_reason(e.to_string()))
+}
+
+#[cfg(feature = "node")]
+#[napi]
+pub fn select_detailed_route_choice_indices(input: String) -> Result<String> {
+    let mut v: serde_json::Value =
+        serde_json::from_str(&input).map_err(|e| napi::Error::from_reason(e.to_string()))?;
+    let selected =
+        presentation::detailed_choice_indices(&mut v).map_err(napi::Error::from_reason)?;
     serde_json::to_string(&selected).map_err(|e| napi::Error::from_reason(e.to_string()))
 }
 

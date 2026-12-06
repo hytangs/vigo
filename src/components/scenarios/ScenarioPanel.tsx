@@ -25,6 +25,7 @@ import { scenarioRequestFor } from '../../state/scenarioRequest'
 import { activeCaseFeeds, activeScenario, activeScenarioChange, scenarioLibrary } from '../../state/scenarios'
 import { selectedProject } from '../../state/scope'
 import { ScenarioNetworkSettings } from '../ScenarioNetworkSettings'
+import { ScenarioHandoff } from './ScenarioHandoff'
 import { ScenarioChangeEditor } from './ScenarioChangeEditor'
 import { plural, scenarioChangeKind, scenarioChangeKinds, scenarioFlexZoneCount, scenarioSummary } from './presentation'
 
@@ -185,9 +186,11 @@ function ScenarioReadiness({ scenario }: { scenario: ScenarioDraft }) {
 
 function ScenarioDetail({ scenario }: { scenario: ScenarioDraft }) {
   const change = useStudio(activeScenarioChange)
+  const cityId = useStudio(selectedProject).id
   const zones = scenarioFlexZoneCount(scenario)
   return <div className="scenario-detail">
     <ScenarioSwitcher scenario={scenario} />
+    <ScenarioHandoff key={cityId + scenario.id} scenario={scenario} />
 
     <section className="scenario-section" aria-label="Timetables">
       <div className="kit-section-title"><span>Timetables</span><button type="button" onClick={openDataView}>City data</button></div>

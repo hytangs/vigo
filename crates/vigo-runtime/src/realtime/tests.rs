@@ -1028,3 +1028,82 @@ fn routing_identity_keeps_absent_and_invalid_null_fields_distinct() {
         );
     }
 }
+
+#[test]
+fn a_supplied_direction_is_ignored_when_the_timetable_has_none() {
+    let mut names = names(&["A", "B", "C"], 1);
+    names.direction_ids = vec![String::new()].into();
+    let columns = Columns::new([
+        vec![100, 160],
+        vec![150, 200],
+        vec![0, 1],
+        vec![1, 2],
+        vec![1, 2],
+        vec![0, 0],
+        vec![0, 2],
+    ]);
+    let schedule = columns.schedule(&names);
+    let feed = 1_789_444_800_i64;
+    let clock = Clock {
+        date: NaiveDate::from_ymd_opt(2026, 9, 15).unwrap(),
+        zone: None,
+    };
+    let snapshot = json!({"feedTimestamp":feed,"tripUpdates":[
+        {"tripId":"T0","directionId":1,"delaySeconds":60}]});
+    let input = Input {
+        snapshot: &snapshot,
+        start_date: None,
+    };
+    assert_eq!(
+        apply(&schedule, &input, clock, feed as f64)
+            .unwrap()
+            .outcomes,
+        [Outcome::Applied {
+            trip: 0,
+            omitted: 0
+        }]
+    );
+}
+
+#[test]
+fn inert_snapshots_have_no_fresh_update_and_no_alerts() {
+    let feed = 1_000_000_i64;
+    let now = feed as f64;
+    assert_eq!(inert(&json!({"tripUpdates":[]}), now), Some(0));
+    let stale = json!({"feedTimestamp":feed - 600,"tripUpdates":[{"tripId":"a"},{"tripId":"b"}]});
+    assert_eq!(inert(&stale, now), Some(2));
+    let one_fresh = json!({"feedTimestamp":feed - 600,"tripUpdates":[
+        {"tripId":"a"},{"tripId":"b","sourceFeedTimestamp":feed}]});
+    assert_eq!(inert(&one_fresh, now), None);
+    let alerts = json!({"feedTimestamp":feed,"tripUpdates":[],"alerts":[{"id":"x"}]});
+    assert_eq!(inert(&alerts, now), None);
+    let no_alerts = json!({"feedTimestamp":feed,"tripUpdates":[],"alerts":[]});
+    assert_eq!(inert(&no_alerts, now), Some(0));
+    assert_eq!(inert_diagnostics(2, &stale)["status"], "stale_fallback");
+    assert_eq!(inert_diagnostics(0, &no_alerts)["status"], "no_matches");
+}
+
+#[test]
+fn validity_holds_until_its_next_change() {
+    let snapshot = json!({"feedTimestamp":1000,"tripUpdates":[
+        {"tripId":"a","timestamp":990},
+        {"tripId":"b","sourceFeedTimestamp":1100},
+        {"tripId":"c","timestamp":1300},
+    ],"alerts":[{"id":"x","sourceFeedTimestamp":900}]});
+    let mut now = 800.;
+    let mut changes = 0;
+    while let Some(next) = next_validity_change(&snapshot, now) {
+        assert!(next > now);
+        let held = validity(&snapshot, now);
+        let mut t = now;
+        while t < next {
+            assert_eq!(validity(&snapshot, t), held, "{t} before {next}");
+            t += 0.25;
+        }
+        now = next;
+        changes += 1;
+    }
+    // Every record is stale for good after its last change.
+    assert_eq!(validity(&snapshot, now), validity(&snapshot, now + 10_000.));
+    assert!(changes > 3);
+}

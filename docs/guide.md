@@ -1,10 +1,10 @@
-# VIGO 1.0.0 guide
+# VIGO 1.0.1 guide
 
 The source of the [VIGO guide](guide.html), one offline page that also contains the [engine reference](guides/rust-standalone.md), the [public results reference](reference/results.md), [how VIGO computes answers](reference/methodology.md), [VIGO Python](../python/docs/guide.md) and the [developer guide](developer.md). `docs/navigation.json` arranges the chapters into pages. Edit a chapter, then run `npm run docs:build`.
 
 ## Build a network. Answer a transport question.
 
-VIGO 1.0.0 turns GTFS timetables and OpenStreetMap streets into a reusable City, then answers three questions about it: how to make a journey, how long every trip takes, and how far people can get. It runs on your own machine, explains each answer, and never needs an internet connection to route.
+VIGO 1.0.1 turns GTFS timetables and OpenStreetMap streets into a reusable City, then answers three questions about it: how to make a journey, how long every trip takes, and how far people can get. It runs on your own machine, explains each answer, and never needs an internet connection to route.
 
 ### Start here
 
@@ -57,7 +57,7 @@ Every answer carries its evidence. A Route Result says whether each walk follows
 
 ### Get help
 
-Search this guide with `/`. Check [Troubleshooting](#troubleshooting) and [Known limits](#known-limits) first. Report reproducible problems on [GitHub issues](https://github.com/hytangs/vigo/issues), following [Report a reproducible issue](#report-a-reproducible-issue), and report vulnerabilities through the [security policy](../SECURITY.md). Release history is in the [release notes](releases/1.0.0.md) and the [changelog](../CHANGELOG.md).
+Search this guide with `/`. Check [Troubleshooting](#troubleshooting) and [Known limits](#known-limits) first. Report reproducible problems on [GitHub issues](https://github.com/hytangs/vigo/issues), following [Report a reproducible issue](#report-a-reproducible-issue), and report vulnerabilities through the [security policy](../SECURITY.md). Release history is in the [release notes](releases/1.0.1.md) and the [changelog](../CHANGELOG.md).
 
 ## Install VIGO
 
@@ -398,7 +398,7 @@ vigo info --city ./city
 | `--streets-from ./other-city` | Reuse identical prepared streets from another City |
 | `--replace` | Replace an existing output |
 
-A build is staged: a failed build leaves the previous City in place. `--replace` writes and flushes the new City first, then swaps it in; if a crash interrupts the swap, the next build or compiler query of that path finishes or reverts it. Ctrl-C or a termination signal removes the unfinished build. A successful replacement removes its backup, so use a separate output directory when you need a rollback copy.
+A build is staged: a failed build leaves the previous City in place. `--replace` writes and flushes the new City first, then swaps it in; if a crash interrupts the swap, the next build or compiler query of that path finishes or reverts it. Ctrl-C, a termination signal, the end of the process that started the build or a killed compiler worker removes the unfinished build and keeps the previous City, unless the new City is already in place: that build finishes with exit 0. A successful replacement removes its backup, so use a separate output directory when you need a rollback copy.
 
 Import and street preparation happen at build time and are separate from query time.
 
@@ -508,7 +508,7 @@ Via-point routes compare complete journeys, so walking a segment can replace a s
 
 ### Several journeys
 
-- **Alternatives.** `"alternatives": 3` asks a depart-at transit Route for more journeys at the requested time. The default `pareto` ranking keeps genuine trade-offs between arrival, boardings and walking; `"alternativeRanking": "ranked"` lists the earliest distinct journeys, even when one beats another in every respect. See [alternative journeys](guides/rust-standalone.md#alternative-journeys).
+- **Alternatives.** `"alternatives": 3` asks a depart-at transit Route for more journeys at the requested time. The default `pareto` ranking keeps genuine trade-offs between arrival, boardings and walking; `"alternativeRanking": "ranked"` lists the earliest distinct journeys, even when one beats another in every respect. At equal arrival, ranked puts less walking before fewer boardings, so a journey that walks less becomes the primary journey, even with one more boarding. See [alternative journeys](guides/rust-standalone.md#alternative-journeys).
 - **Departure windows.** The engine's `windowMinutes` repeats the search every minute toward later departures (or earlier deadlines) and keeps up to five distinct choices. The compiler's `departureWindowMinutes` is a centered depart-at window of ±0–30 minutes. Windows sample whole minutes; they are not continuous timetable profiles. See [journey windows](guides/rust-standalone.md#journey-windows).
 - **Services on the same leg.** `sharedLegs: true` lists other trips that could replace one leg, with their observed frequency. See [shared-leg services](guides/rust-standalone.md#shared-leg-services).
 
@@ -655,7 +655,7 @@ The engine's `allDay` option repeats depart-at transit Reach every five minutes 
 
 A Scenario is an immutable set of planned changes tied to exactly one City revision. Scenarios never edit the imported GTFS or OSM. Several compatible changes can coexist; conflicts need an explicit resolution. Drawing a line in an editor changes nothing until it is attached to a valid service.
 
-In VIGO 1.0.0, planned service changes apply to transit Reach in every runtime, and to transit Route in the engine and in Studio. The [Scenario reference](guides/rust-standalone.md#scenario-requests) lists every field.
+Since VIGO 1.0.0, planned service changes apply to transit Reach in every runtime, and to transit Route in the engine and in Studio. The [Scenario reference](guides/rust-standalone.md#scenario-requests) lists every field.
 
 ### Planned service
 
@@ -1231,7 +1231,7 @@ Run the engine as the HTTP service. It opens a prepared City or scenario collect
 From the repository root with Docker installed:
 
 ```sh
-docker build -f deploy/Dockerfile -t vigo:1.0.0 .
+docker build -f deploy/Dockerfile -t vigo:1.0.1 .
 ```
 
 The image contains the engine with this guide embedded, license notices and a Debian glibc runtime, and runs as UID/GID 65532. Its compiler matches `rust-toolchain.toml`; City data, JavaScript dependencies, desktop bundles and build caches are excluded. Check the image before using it:
@@ -1239,7 +1239,7 @@ The image contains the engine with this guide embedded, license notices and a De
 ```sh
 npm ci
 npm run build:cli-runtime
-npm run check:deployment -- --image vigo:1.0.0
+npm run check:deployment -- --image vigo:1.0.1
 ```
 
 The check builds public synthetic inputs and exercises the real Compose service: a read-only City, authentication, Route, Matrix, Reach, scenario switching, readiness, restart and resource limits, and it confirms that queries never change City files. CI runs it on Linux x64 and ARM64. The small fixture is not a metropolitan memory or latency result: measure your own City and requests before choosing production limits.
@@ -1249,7 +1249,7 @@ The check builds public synthetic inputs and exercises the real Compose service:
 Make the City directory readable by UID 65532, and keep every referenced directory inside the mounted City or collection.
 
 ```sh
-export VIGO_IMAGE=vigo:1.0.0
+export VIGO_IMAGE=vigo:1.0.1
 export VIGO_CITY=/absolute/path/to/prepared-city
 # Set VIGO_API_TOKEN through your shell or deployment secret store (16+ characters).
 docker compose -f deploy/compose.yml up -d --wait
@@ -1350,7 +1350,7 @@ vigo info --city ./city-next
 vigo route --city ./city-next --request route.json
 ```
 
-The runtime checks timetable, transfer, street, access and index formats separately, so the outer `vigo.city.v1` manifest is not enough, and editing a format marker cannot migrate contents. Some fixes, such as improved station or wheelchair preparation, apply only to Cities built after them; the [release notes](releases/1.0.0.md) say when to rebuild.
+The runtime checks timetable, transfer, street, access and index formats separately, so the outer `vigo.city.v1` manifest is not enough, and editing a format marker cannot migrate contents. Some fixes, such as improved station or wheelchair preparation, apply only to Cities built after them; the [release notes](releases/1.0.1.md) say when to rebuild.
 
 ### Validate, switch and recover
 

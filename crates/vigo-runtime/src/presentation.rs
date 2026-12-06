@@ -1,5 +1,6 @@
 //! Versioned public results. Routing structs and research witnesses are private
 //! implementation details; only an explicit trace request exports them.
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,7 +21,7 @@ fn seconds(v: &Value, sec: &[&str], min: &[&str]) -> Value {
         .or_else(|| pick(v, min).as_f64().map(|n| n * 60.));
     n.map_or(Value::Null, |n| json!(n.round() as i64))
 }
-fn clock(seconds: &Value) -> Value {
+pub(crate) fn clock(seconds: &Value) -> Value {
     seconds.as_i64().map_or(Value::Null, |s| {
         // Service days stay below 100 hours; write their digits directly.
         if (0..100 * 3600).contains(&s) {
@@ -155,9 +156,11 @@ fn leg(v: &mut Value, geometry: bool) -> Value {
     let arrival = seconds(v, &["arrival"], &["arrivalMinutes", "endMinutes"]);
     let from = endpoint(v, "from");
     let to = endpoint(v, "to");
-    let mut out = json!({"type":kind,"from":from,"to":to,
+    let mut out = json!({"type":kind,
         "departureTime":clock(&departure),"arrivalTime":clock(&arrival),
         "durationSeconds":seconds(v,&[],&["durationMinutes"])});
+    out["from"] = from;
+    out["to"] = to;
     if let (Some(a), Some(b)) = (departure.as_i64(), arrival.as_i64()) {
         out["durationSeconds"] = json!(b - a);
     }
@@ -308,7 +311,9 @@ fn leg(v: &mut Value, geometry: bool) -> Value {
             .as_array()
             .is_some_and(|a| a.len() >= 2 && a.iter().all(coordinate))
     {
-        out["geometry"] = json!({"type":"LineString","coordinates":v["coordinates"].take()});
+        let mut line = json!({"type":"LineString"});
+        line["coordinates"] = v["coordinates"].take();
+        out["geometry"] = line;
     }
     out
 }
@@ -678,18 +683,32 @@ pub(crate) fn query_fingerprint(
 ) -> String {
     // Hash the caller's request (stop references canonicalized), so the same
     // request has one fingerprint in every runtime. Output switches are excluded.
-    const EXCLUDED: [&str; 6] = [
+    const EXCLUDED: [&str; 10] = [
+        "arrayEncoding",
         "id",
         "kind",
         "diagnostics",
         "includeGeometry",
         "reachFormat",
         "includeLimitations",
+        "includeDisplaySurface",
+        "deadlineMs",
+        "realtimeGeneration",
     ];
+    let excluded = if kind == "matrix" {
+        &EXCLUDED[..]
+    } else {
+        &EXCLUDED[1..]
+    };
     let kind = if kind == "isochrone" { "reach" } else { kind };
     let live = raw["diagnostics"]["realtime"]["snapshot"]["id"].as_str();
+    if let Some(bytes) = borrowed_identity(kind, request, revision, excluded, live, false) {
+        return format!("{:x}", Sha256::digest(bytes));
+    }
     let identity = |query: Value| {
-        let mut identity = json!({"kind":kind,"query":query,"cityRevision":revision,"engineVersion":env!("CARGO_PKG_VERSION")});
+        let mut identity =
+            json!({"kind":kind,"cityRevision":revision,"engineVersion":env!("CARGO_PKG_VERSION")});
+        identity["query"] = query;
         if let Some(id) = live {
             identity["liveSnapshotId"] = json!(id);
         }
@@ -699,7 +718,7 @@ pub(crate) fn query_fingerprint(
     // place instead of being copied into the identity first.
     const HOLE: &str = "\u{0}vigo.fingerprint.snapshot\u{0}";
     if let Some(snapshot) = request.get("realtimeSnapshot").filter(|v| !names_stops(v))
-        && let Some(mut query) = without(request, &EXCLUDED)
+        && let Some(mut query) = without(request, excluded)
     {
         query["realtimeSnapshot"] = json!(HOLE);
         let _ = normalize_points(&mut query);
@@ -720,20 +739,61 @@ pub(crate) fn query_fingerprint(
     let mut fingerprint_query = request.clone();
     let _ = normalize_points(&mut fingerprint_query);
     if let Some(o) = fingerprint_query.as_object_mut() {
-        for k in EXCLUDED {
-            o.remove(k);
+        for k in excluded {
+            o.remove(*k);
         }
     }
     digest(&identity(fingerprint_query))
 }
 
 /// Whether [`normalize_points`] could change or reject this value.
-fn names_stops(v: &Value) -> bool {
+pub(crate) fn names_stops(v: &Value) -> bool {
     match v {
         Value::Object(o) => o.contains_key("stop") || o.values().any(names_stops),
         Value::Array(a) => a.iter().any(names_stops),
         _ => false,
     }
+}
+
+// Most public requests already use coordinates or stopId. Serialize their
+// identity with borrowed values and canonical JSON key order. The fallback
+// preserves historical partial-normalization behavior for malformed stops.
+fn borrowed_identity(
+    kind: &str,
+    request: &Value,
+    revision: &Value,
+    excluded: &[&str],
+    live: Option<&str>,
+    assumptions: bool,
+) -> Option<Vec<u8>> {
+    let fields = request.as_object()?;
+    if names_stops(request) {
+        return None;
+    }
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Identity<'a> {
+        city_revision: &'a Value,
+        engine_version: &'a str,
+        kind: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        live_snapshot_id: Option<&'a str>,
+        query: std::collections::BTreeMap<&'a String, &'a Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        version: Option<&'a str>,
+    }
+    let identity = Identity {
+        city_revision: revision,
+        engine_version: env!("CARGO_PKG_VERSION"),
+        kind,
+        live_snapshot_id: live,
+        query: fields
+            .iter()
+            .filter(|(k, _)| !excluded.contains(&k.as_str()))
+            .collect(),
+        version: assumptions.then_some("vigo.assumptions.v1"),
+    };
+    Some(serde_json::to_vec(&identity).expect("JSON identity"))
 }
 
 /// `request` without the `excluded` keys, copying only what remains. Absent
@@ -777,16 +837,20 @@ pub fn validate(request: &Value) -> Result<(), String> {
     }
     if request
         .get("reachFormat")
-        .is_some_and(|v| v != "full" && v != "map" && v != "surface")
+        .is_some_and(|v| !matches!(v.as_str(), Some("full" | "map" | "surface" | "stops")))
     {
-        return Err("reachFormat must be full, map, or surface".into());
+        return Err("reachFormat must be full, map, surface, or stops".into());
     }
     if request["reachFormat"] == "map"
         && (request["includeStreetEdges"] == true || request["includeNodes"] == true)
     {
         return Err("Street edges and nodes require reachFormat full".into());
     }
-    for key in ["includeGeometry", "includeLimitations"] {
+    for key in [
+        "includeGeometry",
+        "includeLimitations",
+        "includeDisplaySurface",
+    ] {
         if request.get(key).is_some_and(|v| !v.is_boolean()) {
             return Err(format!("{key} must be boolean"));
         }
@@ -904,6 +968,22 @@ fn profile(v: &Value, prefix: &str, out: &mut Value) {
         }
     }
 }
+pub(crate) fn duration_seconds(minutes: f64) -> Option<i64> {
+    (minutes.is_finite() && minutes >= 0.).then(|| (minutes * 60.).round() as i64)
+}
+
+pub(crate) fn pack_durations(
+    cells: impl Iterator<Item = Option<i64>>,
+) -> Result<Value, &'static str> {
+    let mut bytes = Vec::with_capacity(cells.size_hint().0.saturating_mul(4));
+    for cell in cells {
+        let seconds = i32::try_from(cell.unwrap_or(-1))
+            .map_err(|_| "Matrix duration exceeds the i32le-base64 range")?;
+        bytes.extend_from_slice(&seconds.to_le_bytes());
+    }
+    Ok(Value::String(STANDARD.encode(bytes)))
+}
+
 fn convert_minutes(v: &Value) -> Value {
     if let Some(a) = v.as_array() {
         json!(a.iter().map(convert_minutes).collect::<Vec<_>>())
@@ -1014,7 +1094,10 @@ pub fn format_owned(kind: &str, request: &Value, mut raw: Value) -> Value {
             query[key] = point(&endpoints[key]);
         }
     }
-    let mut out = json!({"schema":format!("vigo.{kind}.v1"),"status":"ok","mode":pick(q,&["mode"]),"query":query,"meta":meta});
+    let mut out =
+        json!({"schema":format!("vigo.{kind}.v1"),"status":"ok","mode":pick(q,&["mode"])});
+    out["query"] = query;
+    out["meta"] = meta;
     let plan_mode = pick(plan_of(&mut raw), &["mode", "travelMode"]).clone();
     if !plan_mode.is_null() {
         out["mode"] = plan_mode;
@@ -1103,7 +1186,7 @@ pub fn format_owned(kind: &str, request: &Value, mut raw: Value) -> Value {
 
             for key in ["origins", "destinations"] {
                 if let Some(a) = q[key].as_array() {
-                    out["query"][key] = json!(
+                    out["query"][key] = Value::Array(
                         a.iter()
                             .map(|v| {
                                 let p = if v["point"].is_null() { v } else { &v["point"] };
@@ -1113,20 +1196,39 @@ pub fn format_owned(kind: &str, request: &Value, mut raw: Value) -> Value {
                                 }
                                 result
                             })
-                            .collect::<Vec<_>>()
+                            .collect::<Vec<_>>(),
                     );
                 }
             }
             if raw["access"].is_object() {
                 out["access"] = raw["access"].take();
             }
-            if raw["durationsMinutes"].is_array() {
-                out["durationsSeconds"] = convert_minutes(&raw["durationsMinutes"]);
-                if let Some(rows) = raw["journeys"].as_array_mut() {
-                    // Each projected journey already owns its JSON tree. Move
-                    // rows into the result instead of serializing those trees
-                    // through json! again (including all intermediate stops).
-                    out["journeys"] = Value::Array(project_values(rows, geometry, journey_row));
+            if !raw["publicDurationsSeconds"].is_null() {
+                out["durationsSeconds"] = raw["publicDurationsSeconds"].take();
+                if out["durationsSeconds"].is_string() {
+                    out["arrayEncoding"] = json!("i32le-base64");
+                }
+            } else if raw["durationsMinutes"].is_array() {
+                let mut durations = raw["durationsMinutes"].take();
+                let cells = durations
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .filter_map(Value::as_array_mut)
+                    .flatten();
+                if request["arrayEncoding"] == "base64" {
+                    out["durationsSeconds"] = match pack_durations(
+                        cells.map(|v| v.as_f64().and_then(duration_seconds)),
+                    ) {
+                        Ok(packed) => packed,
+                        Err(message) => return error(message),
+                    };
+                    out["arrayEncoding"] = json!("i32le-base64");
+                } else {
+                    for cell in cells {
+                        *cell = convert_minutes(cell);
+                    }
+                    out["durationsSeconds"] = durations;
                 }
             } else if let Some(rows) = raw["rows"].as_array_mut() {
                 let origin_count = q["origins"].as_array().map_or(0, Vec::len);
@@ -1156,8 +1258,12 @@ pub fn format_owned(kind: &str, request: &Value, mut raw: Value) -> Value {
                         Value::Array(journeys.into_iter().map(Value::Array).collect());
                 }
             }
-            let endpoints = out["query"].clone();
-            if let Some(rows) = out.get_mut("journeys").and_then(Value::as_array_mut) {
+            if let Some(rows) = raw["journeys"].as_array_mut() {
+                out["journeys"] = Value::Array(project_values(rows, geometry, journey_row));
+            }
+            let mut journeys = out.as_object_mut().unwrap().remove("journeys");
+            let endpoints = &out["query"];
+            if let Some(rows) = journeys.as_mut().and_then(Value::as_array_mut) {
                 for (i, row) in rows.iter_mut().enumerate() {
                     if let Some(cells) = row.as_array_mut() {
                         for (j, cell) in cells.iter_mut().enumerate() {
@@ -1175,6 +1281,22 @@ pub fn format_owned(kind: &str, request: &Value, mut raw: Value) -> Value {
                         }
                     }
                 }
+            }
+            if let Some(journeys) = journeys {
+                out["journeys"] = journeys;
+            }
+            if request["arrayEncoding"] == "base64" && out["durationsSeconds"].is_array() {
+                let rows = out["durationsSeconds"].as_array().unwrap();
+                let cells = rows
+                    .iter()
+                    .filter_map(Value::as_array)
+                    .flatten()
+                    .map(Value::as_i64);
+                out["durationsSeconds"] = match pack_durations(cells) {
+                    Ok(packed) => packed,
+                    Err(message) => return error(message),
+                };
+                out["arrayEncoding"] = json!("i32le-base64");
             }
         }
         "reach" => {
@@ -1208,16 +1330,21 @@ pub fn format_owned(kind: &str, request: &Value, mut raw: Value) -> Value {
                         out[key] = v.take();
                     }
                 }
-                let evidence =
-                    ["edges", "nodes"].map(|key| raw["surface"].get_mut(key).map(Value::take));
-                let s = &raw["surface"];
-                out["surface"] = json!({"width":s["width"],"height":s["height"],"bounds":s["bounds"],"valuesSeconds":convert_minutes(&s["values"])});
-                if s["fullValues"].is_array() {
-                    out["fullSurface"] = json!({"width":s["width"],"height":s["height"],"bounds":s["fullBounds"],"valuesSeconds":convert_minutes(&s["fullValues"])});
-                }
-                for (key, value) in ["edges", "nodes"].into_iter().zip(evidence) {
-                    if let Some(value) = value.filter(|v| !v.is_null()) {
-                        out["surface"][key] = value;
+                if request["reachFormat"] != "stops" {
+                    let evidence =
+                        ["edges", "nodes"].map(|key| raw["surface"].get_mut(key).map(Value::take));
+                    let s = &raw["surface"];
+                    // Without the display surface only the reached extent's remains.
+                    if request["includeDisplaySurface"] != false {
+                        out["surface"] = json!({"width":s["width"],"height":s["height"],"bounds":s["bounds"],"valuesSeconds":convert_minutes(&s["values"])});
+                    }
+                    if s["fullValues"].is_array() {
+                        out["fullSurface"] = json!({"width":s["width"],"height":s["height"],"bounds":s["fullBounds"],"valuesSeconds":convert_minutes(&s["fullValues"])});
+                    }
+                    for (key, value) in ["edges", "nodes"].into_iter().zip(evidence) {
+                        if let Some(value) = value.filter(|v| !v.is_null()) {
+                            out["surface"][key] = value;
+                        }
                     }
                 }
             }
@@ -1269,6 +1396,11 @@ pub fn format_owned(kind: &str, request: &Value, mut raw: Value) -> Value {
         profile(&raw["timing"], "timing", &mut timings);
         profile(&plan["diagnostics"], "diagnostics", &mut timings);
         out["profile"] = json!({"timingsUs":timings,"note":"Measured scopes may overlap. Compute excludes public formatting, JSON serialization, queueing and network time."});
+        if let Some(count) = plan["diagnostics"]["search"].get("alternativeCandidates") {
+            out["profile"]["alternativeCandidates"] = count.clone();
+            out["profile"]["materializedAlternatives"] =
+                plan["diagnostics"]["search"]["materializedAlternatives"].clone();
+        }
         if raw["timing"]["routingDispatch"].is_object() {
             out["profile"]["routingDispatch"] = raw["timing"]["routingDispatch"].clone();
         }
@@ -1617,6 +1749,8 @@ pub fn error(message: &str) -> Value {
         || message.starts_with("Driving is not prepared")
     {
         ("unsupported_mode", message)
+    } else if message.contains(crate::deadline::MESSAGE) {
+        ("deadline_exceeded", message)
     } else if message.starts_with("Unknown scenarioId") {
         ("scenario_not_found", message)
     } else if message.starts_with("Unknown stop") {
@@ -1714,12 +1848,44 @@ pub fn compare(before: &Value, after: &Value) -> Result<Value, String> {
         }
         Ok(())
     }
-    if !a.is_array() || !b.is_array() {
-        return Err("Comparison requires result arrays".into());
-    }
-    let (mut av, mut bv) = (vec![], vec![]);
-    flatten(a, &mut av)?;
-    flatten(b, &mut bv)?;
+    let read = |result: &Value, cells: &Value| -> Result<Vec<Option<i64>>, String> {
+        if schema == "vigo.matrix.v1" && result["arrayEncoding"] == "i32le-base64" {
+            let count = ["origins", "destinations"]
+                .iter()
+                .try_fold(1usize, |n, key| {
+                    n.checked_mul(result["query"][key].as_array()?.len())
+                })
+                .ok_or("Invalid packed matrix dimensions")?;
+            let text = cells.as_str().ok_or("Missing packed matrix")?;
+            let len = count
+                .checked_mul(4)
+                .ok_or("Invalid packed matrix dimensions")?;
+            if base64::encoded_len(len, true) != Some(text.len()) {
+                return Err("Packed matrix dimensions differ".into());
+            }
+            let bytes = STANDARD
+                .decode(text)
+                .map_err(|_| "Invalid packed matrix base64")?;
+            if bytes.len() != len {
+                return Err("Packed matrix dimensions differ".into());
+            }
+            return bytes
+                .chunks_exact(4)
+                .map(|part| match i32::from_le_bytes(part.try_into().unwrap()) {
+                    -1 => Ok(None),
+                    n if n >= 0 => Ok(Some(i64::from(n))),
+                    _ => Err("Invalid packed duration".into()),
+                })
+                .collect();
+        }
+        if !cells.is_array() {
+            return Err("Comparison requires result arrays".into());
+        }
+        let mut values = Vec::new();
+        flatten(cells, &mut values)?;
+        Ok(values)
+    };
+    let (av, bv) = (read(before, a)?, read(after, b)?);
     if av.len() != bv.len() || av.is_empty() {
         return Err("Comparison dimensions differ or are empty".into());
     }
@@ -1842,38 +2008,77 @@ pub fn text(result: &Value) -> Option<String> {
 /// Select detailed Python/Node choices using the public journey selection rule.
 /// Only opt-in alternatives take this path; raw itinerary fields remain intact.
 pub(crate) fn detailed_route_choices(request: &Value, raw: &Value) -> Result<Value, String> {
+    let mut choices = raw["choices"].as_array().cloned().unwrap_or_default();
+    let (indices, search) = select_detailed_indices(
+        request,
+        raw["result"].clone(),
+        &mut choices,
+        &raw["alternativeSearch"],
+    )?;
+    let choices = indices
+        .into_iter()
+        .map(|i| raw["choices"][i].clone())
+        .collect();
+    let mut selected = json!({"alternativeSearch":search});
+    selected["choices"] = Value::Array(choices);
+    Ok(selected)
+}
+
+fn select_detailed_indices(
+    request: &Value,
+    mut primary: Value,
+    choices: &mut [Value],
+    status: &Value,
+) -> Result<(Vec<usize>, Value), String> {
     let options = crate::route_alternatives::parse(request)?.ok_or("alternatives are required")?;
-    let search = options.descriptor(&raw["alternativeSearch"]);
-    let primary_raw = &raw["result"];
-    let primary = route_journey(&mut primary_raw.clone(), request, true);
-    let mut detailed = Vec::new();
-    let mut projected = Vec::new();
-    for choice in raw["choices"].as_array().into_iter().flatten() {
-        if choice == primary_raw {
+    let search = options.descriptor(status);
+    let primary = route_journey(&mut primary, request, true);
+    let mut projected = Vec::with_capacity(choices.len());
+    for (index, choice) in choices.iter_mut().enumerate() {
+        let mut public = route_journey(choice, request, true);
+        if public.is_null() || public == primary {
             continue;
         }
-        let public = route_journey(&mut choice.clone(), request, true);
-        if public.is_null() || public == primary || projected.contains(&public) {
-            continue;
-        }
-        detailed.push(choice.clone());
+        // The selector deduplicates ride identities in stable rank order,
+        // so an identical public candidate can never displace its first copy.
+        public["__detailIndex"] = json!(index);
         projected.push(public);
     }
-    // Carry a temporary index through the shared selector; it never escapes.
-    for (index, public) in projected.iter_mut().enumerate() {
-        public["__detailIndex"] = json!(index);
-    }
     let selected = crate::route_alternatives::select(&primary, projected, &search);
-    let choices: Vec<_> = selected
+    let indices = selected
         .iter()
         .map(|public| {
-            detailed[public["__detailIndex"]
+            public["__detailIndex"]
                 .as_u64()
-                .expect("selection preserves index") as usize]
-                .take()
+                .expect("selector preserves index") as usize
         })
         .collect();
-    Ok(json!({"choices":choices,"alternativeSearch":search}))
+    Ok((indices, search))
+}
+
+/// The Node caller already owns every raw journey. Return only positions.
+#[cfg(feature = "node")]
+pub(crate) fn detailed_choice_indices(input: &mut Value) -> Result<Value, String> {
+    let choices = input["choices"].take();
+    let Value::Array(mut choices) = choices else {
+        return Err("choices must be an array".into());
+    };
+    let primary = if let Some(i) = input["primaryChoiceIndex"].as_u64() {
+        let i = usize::try_from(i).map_err(|_| "Invalid primary choice index")?;
+        choices
+            .get_mut(i)
+            .ok_or("Invalid primary choice index")?
+            .take()
+    } else {
+        input["primary"].take()
+    };
+    let (indices, search) = select_detailed_indices(
+        &input["request"],
+        primary,
+        &mut choices,
+        &input["alternativeSearch"],
+    )?;
+    Ok(json!({"indices":indices,"alternativeSearch":search}))
 }
 
 #[cfg(test)]
@@ -1914,7 +2119,8 @@ mod detailed_choice_tests {
 /// Routing assumptions shared by raw and public comparisons. Scenario and live
 /// observations are the compared interventions; output options do not affect costs.
 pub(crate) fn comparison_fingerprint(kind: &str, request: &Value, revision: &Value) -> String {
-    const EXCLUDED: [&str; 15] = [
+    const EXCLUDED: [&str; 19] = [
+        "arrayEncoding",
         "id",
         "kind",
         "diagnostics",
@@ -1930,15 +2136,26 @@ pub(crate) fn comparison_fingerprint(kind: &str, request: &Value, revision: &Val
         "includeJourneys",
         "reachFormat",
         "surfaceReuse",
+        "includeDisplaySurface",
+        "deadlineMs",
+        "realtimeGeneration",
     ];
+    let excluded = if kind == "matrix" {
+        &EXCLUDED[..]
+    } else {
+        &EXCLUDED[1..]
+    };
+    if let Some(bytes) = borrowed_identity(kind, request, revision, excluded, None, true) {
+        return format!("{:x}", Sha256::digest(bytes));
+    }
     // Snapshots and scenarios are excluded, so they are never copied.
-    let assumptions = without(request, &EXCLUDED).map_or_else(
+    let assumptions = without(request, excluded).map_or_else(
         || {
             let mut assumptions = request.clone();
             let _ = normalize_points(&mut assumptions);
             if let Some(values) = assumptions.as_object_mut() {
-                for key in EXCLUDED {
-                    values.remove(key);
+                for key in excluded {
+                    values.remove(*key);
                 }
             }
             assumptions
@@ -1948,9 +2165,9 @@ pub(crate) fn comparison_fingerprint(kind: &str, request: &Value, revision: &Val
             assumptions
         },
     );
-    digest(
-        &json!({"version":"vigo.assumptions.v1","kind":kind,"query":assumptions,"cityRevision":revision,"engineVersion":env!("CARGO_PKG_VERSION")}),
-    )
+    let mut identity = json!({"version":"vigo.assumptions.v1","kind":kind,"cityRevision":revision,"engineVersion":env!("CARGO_PKG_VERSION")});
+    identity["query"] = assumptions;
+    digest(&identity)
 }
 
 #[cfg(test)]

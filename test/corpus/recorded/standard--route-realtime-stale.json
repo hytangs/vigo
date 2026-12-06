@@ -250,7 +250,8 @@
         "pastPrefixTrips": 0,
         "staleTrips": 1,
         "status": "stale_fallback",
-        "unmatchedTrips": 0
+        "unmatchedTrips": 0,
+        "view": "scheduled"
       },
       "realtimeSnapshotFingerprint": "0000000000000000000000000000000000000000000000000000000000000000",
       "requestId": "vigo-request"

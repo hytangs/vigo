@@ -192,6 +192,7 @@ pub(crate) enum Outcome {
 
 /// One snapshot compiled against one schedule. Callers that prepare their own
 /// stop indexes receive a view without a departure index.
+#[cfg(any(feature = "node", test))]
 pub(crate) struct Overlay {
     pub view: RealtimeTimetableResult,
     /// One outcome per trip update, in feed order.
@@ -260,6 +261,7 @@ pub(crate) fn apply(schedule: &Schedule, input: &Input, clock: Clock, now: f64) 
 }
 
 /// Vehicle-instance updates cannot retime a whole frequency template.
+#[cfg(any(feature = "node", test))]
 pub(crate) fn apply_with_headways(
     schedule: &Schedule,
     input: &Input,
@@ -267,6 +269,27 @@ pub(crate) fn apply_with_headways(
     now: f64,
     headways: &[String],
 ) -> Result<Overlay> {
+    let changes = resolve_updates(schedule, input, clock, now, headways)?;
+    let view = changes.compile(schedule)?;
+    Ok(Overlay {
+        view,
+        outcomes: changes.outcomes,
+    })
+}
+
+pub(crate) struct ResolvedUpdates {
+    pub(crate) outcomes: Vec<Outcome>,
+    canceled: Vec<u8>,
+    replacements: Vec<RealtimeTripInput>,
+}
+
+pub(crate) fn resolve_updates(
+    schedule: &Schedule,
+    input: &Input,
+    clock: Clock,
+    now: f64,
+    headways: &[String],
+) -> Result<ResolvedUpdates> {
     let snapshot = input.snapshot;
     let start_date = input.start_date;
     let names = schedule.names;
@@ -350,13 +373,16 @@ pub(crate) fn apply_with_headways(
         let matches_id = |supplied: &Value, actual: &str| {
             supplied.is_null() || supplied.as_str().is_some_and(|id| same_id(id, actual))
         };
+        // A timetable without direction_id cannot contradict a supplied one.
+        let direction = names.direction_ids.get(trip).map_or("", String::as_str);
         if !matches_id(&update["routeId"], &names.route_ids[trip])
-            || update.get("directionId").is_some_and(|id| {
-                id.as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| id.to_string())
-                    != names.direction_ids[trip]
-            })
+            || (!direction.is_empty()
+                && update.get("directionId").is_some_and(|id| {
+                    id.as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| id.to_string())
+                        != direction
+                }))
         {
             return Outcome::Invalid;
         }
@@ -412,24 +438,54 @@ pub(crate) fn apply_with_headways(
         }
     };
     let outcomes: Vec<_> = updates.iter().map(&mut outcome).collect();
-    let view = compile_realtime_timetable_view(RealtimeTimetableView {
-        stop_count: schedule.stop_count,
-        departure_seconds: schedule.departure_seconds,
-        arrival_seconds: schedule.arrival_seconds,
-        from_stop: schedule.from_stop,
-        to_stop: schedule.to_stop,
-        sequence: schedule.sequence,
-        segment_run: schedule.segment_run,
-        continuity_break: schedule.continuity_break,
-        can_board: schedule.can_board,
-        can_alight: schedule.can_alight,
-        trip_start: schedule.trip_start,
-        canceled: &canceled,
-        replacements: &replacements,
-        // Alerts may still close boardings; callers index the final view.
-        index_departures: false,
-    })?;
-    Ok(Overlay { view, outcomes })
+    Ok(ResolvedUpdates {
+        canceled,
+        replacements,
+        outcomes,
+    })
+}
+
+impl ResolvedUpdates {
+    /// Hash the routing changes using bounded storage, without copying the
+    /// scheduled timetable. A fresh rejection and its stale fallback have
+    /// the same effective operations but different diagnostics.
+    #[cfg(feature = "standalone")]
+    pub(crate) fn fingerprint(&self, hash: &mut sha2::Sha256) {
+        use sha2::Digest;
+        hash.update((self.canceled.len() as u64).to_le_bytes());
+        hash.update(&self.canceled);
+        for trip in &self.replacements {
+            hash.update(trip.trip.to_le_bytes());
+            hash.update((trip.stops.len() as u64).to_le_bytes());
+            for call in &trip.stops {
+                hash.update(call.stop.to_le_bytes());
+                hash.update(call.arrival.to_le_bytes());
+                hash.update(call.departure.to_le_bytes());
+                hash.update(call.sequence.to_le_bytes());
+                hash.update([call.can_board as u8, call.can_alight as u8]);
+            }
+        }
+    }
+
+    pub(crate) fn compile(&self, schedule: &Schedule) -> Result<RealtimeTimetableResult> {
+        Ok(compile_realtime_timetable_view(RealtimeTimetableView {
+            stop_count: schedule.stop_count,
+            departure_seconds: schedule.departure_seconds,
+            arrival_seconds: schedule.arrival_seconds,
+            from_stop: schedule.from_stop,
+            to_stop: schedule.to_stop,
+            sequence: schedule.sequence,
+            segment_run: schedule.segment_run,
+            continuity_break: schedule.continuity_break,
+            can_board: schedule.can_board,
+            can_alight: schedule.can_alight,
+            trip_start: schedule.trip_start,
+            canceled: &self.canceled,
+            replacements: &self.replacements,
+            // Alerts may still close boardings; callers index the final view.
+            index_departures: false,
+        })?)
+    }
 }
 
 /// The calls of one trip in schedule order. Connections record each boarding
@@ -905,21 +961,91 @@ pub(crate) fn validity(snapshot: &Value, now: f64) -> Value {
         })
         .collect();
     // Alert feeds age independently of trip update feeds.
-    let Some(alerts) = snapshot.get("alerts").and_then(Value::as_array) else {
-        return json!(trips);
-    };
-    let alerts: Vec<_> = alerts
-        .iter()
-        .map(|a| {
-            fresh(
-                a.get("sourceFeedTimestamp")
-                    .unwrap_or(&snapshot["feedTimestamp"]),
-                now,
-            )
-        })
-        .collect();
-    json!([trips, alerts])
+    match alert_validity(snapshot, now) {
+        Some(alerts) => json!([trips, alerts]),
+        None => json!(trips),
+    }
 }
+
+pub(crate) fn alert_validity(snapshot: &Value, now: f64) -> Option<Vec<bool>> {
+    let alerts = snapshot.get("alerts").and_then(Value::as_array)?;
+    Some(
+        alerts
+            .iter()
+            .map(|a| {
+                fresh(
+                    a.get("sourceFeedTimestamp")
+                        .unwrap_or(&snapshot["feedTimestamp"]),
+                    now,
+                )
+            })
+            .collect(),
+    )
+}
+/// The number of trip updates in `snapshot` when none of them is fresh at
+/// `now` and it carries no Service Alerts. Such a snapshot changes nothing:
+/// every update is [`Outcome::Stale`], so the scheduled view answers for it.
+pub(crate) fn inert(snapshot: &Value, now: f64) -> Option<u64> {
+    if snapshot
+        .get("alerts")
+        .is_some_and(|alerts| alerts.as_array().is_none_or(|a| !a.is_empty()))
+    {
+        return None;
+    }
+    let updates = snapshot["tripUpdates"].as_array()?;
+    if updates.iter().any(|u| record_fresh(snapshot, u, now)) {
+        return None;
+    }
+    Some(updates.len() as u64)
+}
+
+/// The realtime diagnostics of an [`inert`] snapshot of `stale` updates.
+pub(crate) fn inert_diagnostics(stale: u64, snapshot: &Value) -> Value {
+    json!({"mode":"full-snapshot","feedTripUpdates":stale,"appliedTrips":0,
+        "canceledTrips":0,"staleTrips":stale,"unmatchedTrips":0,"invalidTrips":0,
+        "duplicateTrips":0,"dateMismatches":0,"pastPrefixTrips":0,"omittedPastPrefixStops":0,
+        "status":if stale > 0 { "stale_fallback" } else { "no_matches" },
+        "coverage":{"appliedUpdates":0,"rejectedUpdates":stale,
+            "complete":stale == 0 && snapshot["failedFeeds"].as_u64().unwrap_or(0) == 0},
+        "view":"scheduled"})
+}
+
+/// The earliest moment after `now` at which [`validity`] of `snapshot` can
+/// change, or None when it never changes again. A record turns fresh 60
+/// seconds before its clock, passes its boundary at its clock and turns
+/// stale at the first instant after 180 seconds past it.
+pub(crate) fn next_validity_change(snapshot: &Value, now: f64) -> Option<f64> {
+    let mut next = f64::INFINITY;
+    let mut clock = |value: &Value| {
+        let Some(t) = value.as_f64().filter(|t| *t > 0. && t.fract() == 0.) else {
+            return;
+        };
+        for instant in [t - 60., t, (t + 180.).next_up()] {
+            if instant > now {
+                next = next.min(instant);
+            }
+        }
+    };
+    for update in snapshot["tripUpdates"].as_array().into_iter().flatten() {
+        clock(
+            update
+                .get("sourceFeedTimestamp")
+                .unwrap_or(&snapshot["feedTimestamp"]),
+        );
+        if let Some(record) = update.get("timestamp") {
+            clock(record);
+        }
+    }
+    for alert in snapshot["alerts"].as_array().into_iter().flatten() {
+        clock(
+            alert
+                .get("sourceFeedTimestamp")
+                .unwrap_or(&snapshot["feedTimestamp"]),
+        );
+    }
+    next.is_finite().then_some(next)
+}
+
 /// The fields of `snapshot` that [`validity`] reads, so that a retained
 /// identity can be revalidated without the snapshot's predictions.
 #[cfg(any(feature = "node", test))]

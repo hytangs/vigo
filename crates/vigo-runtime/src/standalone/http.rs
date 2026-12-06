@@ -9,9 +9,9 @@ use std::{
     net::{IpAddr, TcpListener, TcpStream},
     process::{Child, Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc::{self, Receiver, SyncSender, TrySendError},
+        mpsc::{self, Receiver, SyncSender},
     },
     thread,
     time::{Duration, Instant},
@@ -28,6 +28,10 @@ pub(crate) const WORKER_INSTALL_BYTES: usize = 64 * 1024 * 1024;
 // Connections beyond --max-connections reserved for health, readiness,
 // status and cancellation, so they answer while data requests saturate.
 const CONTROL_CONNECTIONS: usize = 4;
+// Allow a second for in-flight reuse beyond the four seconds advertised to clients.
+const KEEP_ALIVE_HINT: Duration = Duration::from_secs(4);
+const KEEP_ALIVE_GRACE: Duration = Duration::from_secs(1);
+const KEEP_ALIVE_REQUESTS: usize = 100;
 // How often a request waiting for its query checks that its client is still
 // connected; a client that went away cancels its query.
 const DISCONNECT_POLL: Duration = Duration::from_millis(25);
@@ -485,8 +489,9 @@ impl Worker {
         city: &str,
         timeout: Duration,
         budget: Option<ResponseBudget>,
+        workers: usize,
     ) -> Result<(Self, Value)> {
-        Self::open_with(city, timeout, budget, |task| {
+        Self::open_with(city, timeout, budget, workers, |task| {
             thread::Builder::new().spawn(task).map(|_| ())
         })
     }
@@ -494,9 +499,25 @@ impl Worker {
         city: &str,
         timeout: Duration,
         budget: Option<ResponseBudget>,
+        workers: usize,
         mut spawn: impl FnMut(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
     ) -> Result<(Self, Value)> {
-        let child = Command::new(env::current_exe()?)
+        let mut command = Command::new(env::current_exe()?);
+        if workers > 1 {
+            // The loaded City is private to each worker. Keep the service's
+            // default geometry and per-role endpoint caches within the same
+            // aggregate byte budget as a single City. Explicit limits win.
+            let share = crate::resources::cache_budget(64 * 1024 * 1024, 64) / workers;
+            for key in [
+                "VIGO_SHAPE_GEOMETRY_CACHE_MAX_BYTES",
+                "VIGO_ENDPOINT_CACHE_MAX_BYTES",
+            ] {
+                if env::var_os(key).is_none() {
+                    command.env(key, share.to_string());
+                }
+            }
+        }
+        let child = command
             .args(["_worker", "--city", city])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -715,9 +736,10 @@ fn restart(
     timeout: Duration,
     ready: &AtomicBool,
     budget: &ResponseBudget,
+    workers: usize,
 ) {
     if worker.is_none() && backoff.ready(Instant::now()) {
-        match Worker::open(city, timeout, Some(budget.clone())) {
+        match Worker::open(city, timeout, Some(budget.clone()), workers) {
             Ok((replacement, _)) => {
                 let failures = backoff.succeed();
                 if failures > 0 {
@@ -739,6 +761,11 @@ fn restart(
     }
     ready.store(worker.is_some(), Ordering::Release);
 }
+#[derive(Default)]
+struct JobQueue {
+    pending: VecDeque<Job>,
+    idle: usize,
+}
 struct State {
     traffic: Option<super::traffic_poll::Poller>,
     realtime: Option<super::realtime_poll::Poller>,
@@ -746,10 +773,10 @@ struct State {
     maximum: usize,
     io_timeout: Duration,
     query_timeout: Duration,
-    sender: SyncSender<Job>,
+    jobs: Mutex<JobQueue>,
+    work_available: Condvar,
     queue_limit: usize,
-    queued: AtomicUsize,
-    ready: AtomicBool,
+    ready: Vec<AtomicBool>,
     requests: Mutex<HashMap<String, Arc<AtomicBool>>>,
     request_bytes: Arc<ByteBudget>,
     response_bytes: Arc<ByteBudget>,
@@ -760,6 +787,7 @@ struct State {
     /// cancellation requests while data requests saturate the server.
     data_active: Arc<AtomicUsize>,
     data_limit: usize,
+    persistent: AtomicUsize,
 }
 fn setting(
     o: &HashMap<String, String>,
@@ -812,8 +840,19 @@ pub(crate) fn serve(city: &str, o: &HashMap<String, String>) -> Result<()> {
         budget: response_bytes.clone(),
         limit: response_capacity,
     };
-    let (worker, info) = Worker::open(city, startup_timeout, Some(response_budget.clone()))?;
-    let (sender, receiver) = mpsc::sync_channel::<Job>(queue);
+    // Default to one resident City. Operators can trade private City memory
+    // for parallel requests explicitly, without running independent servers.
+    let workers = setting(o, "workers", 1, 1, 32)?;
+    let mut residents = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        residents.push(Worker::open(
+            city,
+            startup_timeout,
+            Some(response_budget.clone()),
+            workers,
+        )?);
+    }
+    let name = residents[0].1["name"].clone();
     let state = Arc::new(State {
         traffic,
         realtime,
@@ -821,10 +860,10 @@ pub(crate) fn serve(city: &str, o: &HashMap<String, String>) -> Result<()> {
         maximum,
         io_timeout,
         query_timeout,
-        sender,
+        jobs: Mutex::default(),
+        work_available: Condvar::new(),
         queue_limit: queue,
-        queued: AtomicUsize::new(0),
-        ready: AtomicBool::new(true),
+        ready: (0..workers).map(|_| AtomicBool::new(true)).collect(),
         requests: Mutex::new(HashMap::new()),
         request_bytes: Arc::default(),
         response_bytes,
@@ -832,175 +871,30 @@ pub(crate) fn serve(city: &str, o: &HashMap<String, String>) -> Result<()> {
         response_capacity,
         data_active: Arc::default(),
         data_limit: connections,
+        persistent: AtomicUsize::new(0),
     });
-    let supervisor = state.clone();
-    let city = city.to_owned();
-    thread::Builder::new().spawn(move || {
-        let mut worker = Some(worker);
-        let mut backoff = Backoff::new(WORKER_RETRY_BASE, WORKER_RETRY_CAP);
-        let mut pending = VecDeque::new();
-        let mut short_streak = 0;
-        let mut short_time = Duration::ZERO;
-        loop {
-            if pending.is_empty() {
-                let job = match receiver.recv_timeout(Duration::from_millis(250)) {
-                    Ok(job) => job,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if worker
-                            .as_mut()
-                            .is_some_and(|w| !matches!(w.child.try_wait(), Ok(None)))
-                        {
-                            supervisor.ready.store(false, Ordering::Release);
-                            drop(worker.take());
-                        }
-                        if worker.is_none() {
-                            restart(
-                                &mut worker,
-                                &mut backoff,
-                                &city,
-                                startup_timeout,
-                                &supervisor.ready,
-                                &response_budget,
-                            );
-                        }
-                        // Idle: install a new live snapshot now and derive
-                        // its view before any query asks for it.
-                        if let (Some(poller), Some(w)) = (&supervisor.realtime, worker.as_mut())
-                            && w.install_realtime(
-                                poller.publication(),
-                                supervisor.query_timeout,
-                                &AtomicBool::new(false),
-                                true,
-                            )
-                            .is_err()
-                        {
-                            drop(worker.take());
-                            supervisor.ready.store(false, Ordering::Release);
-                        }
-                        continue;
-                    }
-                };
-                pending.push_back(job);
-            }
-            while let Ok(job) = receiver.try_recv() {
-                pending.push_back(job);
-            }
-            let job = next_job(&mut pending, &mut short_streak, short_time);
-            if queue > 0 {
-                supervisor.queued.fetch_sub(1, Ordering::AcqRel);
-            }
-            if job.canceled.load(Ordering::Acquire) {
-                let _ = job.response.send((499, error("Query canceled")));
-                continue;
-            }
-            if Instant::now() >= job.deadline {
-                let _ = job.response.send((504, error("Query expired in queue")));
-                continue;
-            }
-            if worker.is_none() {
-                restart(
-                    &mut worker,
-                    &mut backoff,
+    for (index, (worker, _)) in residents.into_iter().enumerate() {
+        let supervisor = state.clone();
+        let city = city.to_owned();
+        let response_budget = response_budget.clone();
+        thread::Builder::new()
+            .name(format!("vigo-supervisor-{index}"))
+            .spawn(move || {
+                supervise(
+                    &supervisor,
+                    index,
+                    worker,
                     &city,
                     startup_timeout,
-                    &supervisor.ready,
                     &response_budget,
-                );
-            }
-            if let (Some(poller), Some(w)) = (&supervisor.traffic, worker.as_mut())
-                && let Err(e) = w.install_traffic(
-                    poller.publication(),
-                    job.deadline.saturating_duration_since(Instant::now()),
-                    &job.canceled,
                 )
-            {
-                drop(worker.take());
-                supervisor.ready.store(false, Ordering::Release);
-                let _ = job.response.send((503, error(e.to_string())));
-                continue;
-            }
-            // Every admitted query sees the newest complete live snapshot.
-            if let (Some(poller), Some(w)) = (&supervisor.realtime, worker.as_mut())
-                && let Err(e) = w.install_realtime(
-                    poller.publication(),
-                    job.deadline.saturating_duration_since(Instant::now()),
-                    &job.canceled,
-                    false,
-                )
-            {
-                drop(worker.take());
-                supervisor.ready.store(false, Ordering::Release);
-                let _ = job.response.send((503, error(e.to_string())));
-                continue;
-            }
-            let queue_us = job.queued_at.elapsed().as_micros() as u64;
-            let compute_started = Instant::now();
-            let mut response = match worker.as_mut() {
-                None => (503, error("City worker is unavailable")),
-                Some(w) => match w.query(
-                    job.query.bytes,
-                    job.deadline.saturating_duration_since(Instant::now()),
-                    &job.canceled,
-                ) {
-                    Ok(v) if v.over_budget => (503, error("Response memory capacity reached")),
-                    Ok(mut v) => match v.lease.take().or_else(|| {
-                        supervisor
-                            .response_bytes
-                            .reserve(v.bytes.capacity(), supervisor.response_capacity)
-                    }) {
-                        Some(lease) => (
-                            if v.failed { 400 } else { 200 },
-                            Body {
-                                data: BodyData::Encoded(v),
-                                queue_us: None,
-                                _lease: Some(lease),
-                            },
-                        ),
-                        None => (503, error("Response memory capacity reached")),
-                    },
-                    Err(_) => {
-                        supervisor.ready.store(false, Ordering::Release);
-                        drop(worker.take());
-                        (
-                            if job.canceled.load(Ordering::Acquire) {
-                                499
-                            } else {
-                                504
-                            },
-                            error(if job.canceled.load(Ordering::Acquire) {
-                                "Query canceled; worker discarded"
-                            } else {
-                                "Query deadline exceeded or City worker exited; worker discarded"
-                            }),
-                        )
-                    }
-                },
-            };
-            short_time = if job.query.short {
-                short_time.saturating_add(compute_started.elapsed())
-            } else {
-                Duration::ZERO
-            };
-            response.1.queue_us = Some(queue_us);
-            let _ = job.response.send(response);
-            if worker.is_none() {
-                restart(
-                    &mut worker,
-                    &mut backoff,
-                    &city,
-                    startup_timeout,
-                    &supervisor.ready,
-                    &response_budget,
-                );
-            }
-        }
-    })?;
+            })?;
+    }
     let server = TcpListener::bind((host, port))?;
     eprintln!(
         "VIGO Rust listening on {} (City: {})",
         server.local_addr()?,
-        info["name"]
+        name
     );
     let active = Arc::new(AtomicUsize::new(0));
     // Accept and per-socket failures (EMFILE, ECONNABORTED, a reset before
@@ -1035,12 +929,18 @@ pub(crate) fn serve(city: &str, o: &HashMap<String, String>) -> Result<()> {
         }
         if active
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < connections + CONTROL_CONNECTIONS).then_some(n + 1)
+                (n < connections + CONTROL_CONNECTIONS + state.persistent.load(Ordering::Acquire))
+                    .then_some(n + 1)
             })
             .is_err()
         {
             let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
-            let _ = respond(&mut stream, 503, error("Connection capacity reached"));
+            let _ = respond(
+                &mut stream,
+                503,
+                error("Connection capacity reached"),
+                &WireOptions::default(),
+            );
             close_after_response(stream);
             continue;
         }
@@ -1056,29 +956,68 @@ pub(crate) fn serve(city: &str, o: &HashMap<String, String>) -> Result<()> {
         let state = state.clone();
         let spawned = thread::Builder::new().spawn(move || {
             let _lease = lease;
-            let mut data_slot = None;
-            let result = handle(&mut stream, &state, &mut data_slot);
-            let response = result.unwrap_or_else(|e| {
-                Response::Json((
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                    ) {
-                        408
-                    } else {
-                        400
-                    },
-                    error("Invalid or incomplete HTTP request"),
-                ))
+            let _ = stream.set_nodelay(true);
+            let mut reader = BufReader::new(DeadlineReader {
+                stream: &mut stream,
+                deadline: Instant::now() + state.io_timeout,
             });
-            let _ = match response {
-                Response::Json((status, value)) => respond(&mut stream, status, value),
-                Response::Static(content_type, bytes) => {
-                    respond_bytes(&mut stream, 200, content_type, bytes)
+            let mut persistent = false;
+            // An idle persistent socket occupies one handler. Limit both
+            // resident sockets and requests per socket; preserve control slots.
+            for sequence in 0..KEEP_ALIVE_REQUESTS {
+                if sequence > 0 {
+                    reader.get_mut().deadline = Instant::now() + KEEP_ALIVE_HINT + KEEP_ALIVE_GRACE;
+                    if !matches!(reader.fill_buf(), Ok(b) if !b.is_empty()) {
+                        break;
+                    }
                 }
-            };
-            // The slots are free once the response is written.
-            drop(data_slot);
+                reader.get_mut().deadline = Instant::now() + state.io_timeout;
+                let mut wire = WireOptions::default();
+                let mut data_slot = None;
+                let result = handle(&mut reader, &state, &mut data_slot, &mut wire);
+                let response = result.unwrap_or_else(|e| {
+                    Response::Json((
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                        ) {
+                            408
+                        } else {
+                            400
+                        },
+                        error("Invalid or incomplete HTTP request"),
+                    ))
+                });
+                let ok = matches!(
+                    &response,
+                    Response::Static(..) | Response::Json((200..=299, _))
+                );
+                wire.requests_remaining = KEEP_ALIVE_REQUESTS - sequence - 1;
+                wire.keep_alive &= ok && wire.requests_remaining > 0;
+                if wire.keep_alive && !persistent {
+                    persistent = state
+                        .persistent
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                            (n < state.data_limit / 2).then_some(n + 1)
+                        })
+                        .is_ok();
+                    wire.keep_alive = persistent;
+                }
+                let socket = &mut *reader.get_mut().stream;
+                let wrote = match response {
+                    Response::Json((status, value)) => respond(socket, status, value, &wire),
+                    Response::Static(content_type, bytes) => {
+                        respond_with_headers(socket, 200, content_type, bytes, "", &wire)
+                    }
+                };
+                drop(data_slot);
+                if wrote.is_err() || !wire.keep_alive {
+                    break;
+                }
+            }
+            if persistent {
+                state.persistent.fetch_sub(1, Ordering::AcqRel);
+            }
             drop(_lease);
             linger_close(stream);
         });
@@ -1097,6 +1036,158 @@ pub(crate) fn serve(city: &str, o: &HashMap<String, String>) -> Result<()> {
         }
     }
     Ok(())
+}
+fn supervise(
+    supervisor: &State,
+    index: usize,
+    worker: Worker,
+    city: &str,
+    startup_timeout: Duration,
+    response_budget: &ResponseBudget,
+) {
+    let ready = &supervisor.ready[index];
+    let mut worker = Some(worker);
+    let mut backoff = Backoff::new(WORKER_RETRY_BASE, WORKER_RETRY_CAP);
+    let mut short_streak = 0;
+    let mut short_time = Duration::ZERO;
+    loop {
+        if worker.is_none() {
+            restart(
+                &mut worker,
+                &mut backoff,
+                city,
+                startup_timeout,
+                ready,
+                response_budget,
+                supervisor.ready.len(),
+            );
+            if worker.is_none() {
+                thread::sleep(WORKER_RETRY_BASE);
+                continue;
+            }
+        }
+        let mut jobs = supervisor.jobs.lock().expect("worker queue");
+        if jobs.pending.is_empty() {
+            jobs.idle += 1;
+            let (guard, _) = supervisor
+                .work_available
+                .wait_timeout_while(jobs, Duration::from_millis(250), |q| q.pending.is_empty())
+                .expect("worker queue");
+            jobs = guard;
+            jobs.idle -= 1;
+        }
+        if jobs.pending.is_empty() {
+            drop(jobs);
+            if worker
+                .as_mut()
+                .is_some_and(|w| !matches!(w.child.try_wait(), Ok(None)))
+            {
+                ready.store(false, Ordering::Release);
+                drop(worker.take());
+            }
+            // Idle: install a new live snapshot now and derive
+            // its view before any query asks for it.
+            if let (Some(poller), Some(w)) = (&supervisor.realtime, worker.as_mut())
+                && w.install_realtime(
+                    poller.publication(),
+                    supervisor.query_timeout,
+                    &AtomicBool::new(false),
+                    true,
+                )
+                .is_err()
+            {
+                drop(worker.take());
+                ready.store(false, Ordering::Release);
+            }
+            continue;
+        }
+        let job = next_job(&mut jobs.pending, &mut short_streak, short_time);
+        drop(jobs);
+        if job.canceled.load(Ordering::Acquire) {
+            let _ = job.response.send((499, error("Query canceled")));
+            continue;
+        }
+        if Instant::now() >= job.deadline {
+            let _ = job.response.send((504, error("Query expired in queue")));
+            continue;
+        }
+        if let (Some(poller), Some(w)) = (&supervisor.traffic, worker.as_mut())
+            && let Err(e) = w.install_traffic(
+                poller.publication(),
+                job.deadline.saturating_duration_since(Instant::now()),
+                &job.canceled,
+            )
+        {
+            drop(worker.take());
+            ready.store(false, Ordering::Release);
+            let _ = job.response.send((503, error(e.to_string())));
+            continue;
+        }
+        // Every admitted query sees the newest complete live snapshot.
+        if let (Some(poller), Some(w)) = (&supervisor.realtime, worker.as_mut())
+            && let Err(e) = w.install_realtime(
+                poller.publication(),
+                job.deadline.saturating_duration_since(Instant::now()),
+                &job.canceled,
+                false,
+            )
+        {
+            drop(worker.take());
+            ready.store(false, Ordering::Release);
+            let _ = job.response.send((503, error(e.to_string())));
+            continue;
+        }
+        let queue_us = job.queued_at.elapsed().as_micros() as u64;
+        let compute_started = Instant::now();
+        let mut response = match worker.as_mut() {
+            None => (503, error("City worker is unavailable")),
+            Some(w) => match w.query(
+                job.query.bytes,
+                job.deadline.saturating_duration_since(Instant::now()),
+                &job.canceled,
+            ) {
+                Ok(v) if v.over_budget => (503, error("Response memory capacity reached")),
+                Ok(mut v) => match v.lease.take().or_else(|| {
+                    supervisor
+                        .response_bytes
+                        .reserve(v.bytes.capacity(), supervisor.response_capacity)
+                }) {
+                    Some(lease) => (
+                        if v.failed { 400 } else { 200 },
+                        Body {
+                            data: BodyData::Encoded(v),
+                            queue_us: None,
+                            _lease: Some(lease),
+                        },
+                    ),
+                    None => (503, error("Response memory capacity reached")),
+                },
+                Err(_) => {
+                    ready.store(false, Ordering::Release);
+                    drop(worker.take());
+                    (
+                        if job.canceled.load(Ordering::Acquire) {
+                            499
+                        } else {
+                            504
+                        },
+                        error(if job.canceled.load(Ordering::Acquire) {
+                            "Query canceled; worker discarded"
+                        } else {
+                            "Query deadline exceeded or City worker exited; worker discarded"
+                        }),
+                    )
+                }
+            },
+        };
+        short_time = if job.query.short {
+            short_time.saturating_add(compute_started.elapsed())
+        } else {
+            Duration::ZERO
+        };
+        response.1.queue_us = Some(queue_us);
+        let _ = job.response.send(response);
+    }
 }
 fn invalid() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid HTTP framing")
@@ -1199,34 +1290,39 @@ fn control_request(method: &str, path: &str) -> bool {
         .contains(&path))
         || (method == "DELETE" && path.starts_with("/v1/requests/"))
 }
+#[derive(Default)]
+struct WireOptions {
+    keep_alive: bool,
+    requests_remaining: usize,
+    gzip: Option<ResponseBudget>,
+}
+
 fn handle(
-    stream: &mut TcpStream,
+    reader: &mut BufReader<DeadlineReader<'_>>,
     state: &State,
     data_slot: &mut Option<DataSlot>,
+    wire: &mut WireOptions,
 ) -> std::io::Result<Response> {
-    let deadline = Instant::now() + state.io_timeout;
     let mut bytes = Vec::new();
-    let header_end = loop {
-        remaining(stream, deadline)?;
-        let mut chunk = [0u8; 4096];
-        let n = stream.read(&mut chunk)?;
+    loop {
+        let previous = bytes.len();
+        let n = reader
+            .by_ref()
+            .take((16 * 1024 + 1 - previous) as u64)
+            .read_until(b'\n', &mut bytes)?;
         if n == 0 {
             return Err(invalid());
-        }
-        bytes.extend_from_slice(&chunk[..n]);
-        if let Some(i) = bytes.windows(4).position(|v| v == b"\r\n\r\n") {
-            break i + 4;
         }
         if bytes.len() > 16 * 1024 {
             return Ok(Response::Json((431, error("HTTP headers exceed 16 KiB"))));
         }
-    };
-    if header_end > 16 * 1024 {
-        return Ok(Response::Json((431, error("HTTP headers exceed 16 KiB"))));
+        if &bytes[previous..] == b"\r\n" {
+            break;
+        }
     }
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut request = httparse::Request::new(&mut headers);
-    request.parse(&bytes[..header_end]).map_err(|_| invalid())?;
+    request.parse(&bytes).map_err(|_| invalid())?;
     let target = request.path.ok_or_else(invalid)?;
     let (path, _parameters) = target.split_once('?').unwrap_or((target, ""));
     let method = request.method.ok_or_else(invalid)?;
@@ -1243,6 +1339,24 @@ fn handle(
     };
     if request.version == Some(1) && get("Host")?.is_none() {
         return Err(invalid());
+    }
+    let tokens = |value: &[u8], name: &[u8]| {
+        value
+            .split(|b| *b == b',')
+            .any(|part| part.trim_ascii().eq_ignore_ascii_case(name))
+    };
+    let connection = get("Connection")?.unwrap_or_default();
+    // HTTP/1.1 persists unless the client asks to close.
+    wire.keep_alive = request.version == Some(1)
+        && !tokens(connection, b"close")
+        && (method == "POST"
+            || (get("Content-Length")?.is_none_or(|n| n == b"0")
+                && get("Transfer-Encoding")?.is_none()));
+    if accepts_gzip(get("Accept-Encoding")?.unwrap_or_default()) {
+        wire.gzip = Some(ResponseBudget {
+            budget: state.response_bytes.clone(),
+            limit: state.response_capacity,
+        });
     }
     if !control_request(method, path) {
         if state
@@ -1279,14 +1393,12 @@ fn handle(
             ));
         }
     }
-    handle_api(stream, state, &request, &bytes[header_end..], deadline).map(Response::Json)
+    handle_api(reader, state, &request).map(Response::Json)
 }
 fn handle_api(
-    stream: &mut TcpStream,
+    reader: &mut BufReader<DeadlineReader<'_>>,
     state: &State,
     request: &httparse::Request<'_, '_>,
-    buffered: &[u8],
-    deadline: Instant,
 ) -> std::io::Result<(u16, Body)> {
     let target = request.path.ok_or_else(invalid)?;
     let (path, parameters) = target.split_once('?').unwrap_or((target, ""));
@@ -1306,7 +1418,7 @@ fn handle_api(
         return Err(invalid());
     }
     if method == "GET" && ["/healthz", "/readyz"].contains(&path) {
-        let ready = state.ready.load(Ordering::Acquire);
+        let ready = state.ready.iter().any(|w| w.load(Ordering::Acquire));
         return Ok((
             if path == "/readyz" && !ready {
                 503
@@ -1359,7 +1471,7 @@ fn handle_api(
             state,
             Request::read(b"{}", "info", "").map_err(|_| invalid())?,
             None,
-            Some(&*stream),
+            Some(reader.get_ref().stream),
         );
     }
     if method == "DELETE" && path.starts_with("/v1/requests/") {
@@ -1417,13 +1529,13 @@ fn handle_api(
         if !expect.eq_ignore_ascii_case(b"100-continue") {
             return Ok((417, error("Unsupported expectation")));
         }
-        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+        reader
+            .get_mut()
+            .stream
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
     }
-    let buffered = buffered.to_vec();
     let mut body = Vec::new();
-    let mut input = std::io::Cursor::new(buffered).chain(DeadlineReader { stream, deadline });
     if chunked.is_some() {
-        let mut reader = BufReader::new(&mut input);
         loop {
             // Update the socket deadline even when reading a chunked body.
 
@@ -1472,22 +1584,15 @@ fn handle_api(
         }
     } else {
         let size = length.unwrap_or(0);
-        while body.len() < size {
-            let mut chunk = [0u8; 8192];
-            let limit = chunk.len().min(size - body.len());
-            let n = input.read(&mut chunk[..limit])?;
-            if n == 0 {
-                return Err(invalid());
-            }
-            body.extend_from_slice(&chunk[..n]);
-        }
+        body.resize(size, 0);
+        reader.read_exact(&mut body)?;
     }
     let query = match Request::read(&body, &kind, parameters) {
         Ok(query) => query,
         Err(e) => return Ok((400, error(e))),
     };
     drop(body);
-    dispatch(state, query, Some(lease), Some(&*stream))
+    dispatch(state, query, Some(lease), Some(reader.get_ref().stream))
 }
 
 /// Whether the client has closed or reset its connection. Bytes it already
@@ -1513,7 +1618,7 @@ fn dispatch(
     lease: Option<ByteLease>,
     client: Option<&TcpStream>,
 ) -> std::io::Result<(u16, Body)> {
-    if !state.ready.load(Ordering::Acquire) {
+    if !state.ready.iter().any(|w| w.load(Ordering::Acquire)) {
         return Ok((503, error("City worker is recovering")));
     }
     let canceled = Arc::new(AtomicBool::new(false));
@@ -1535,26 +1640,19 @@ fn dispatch(
             response: sender,
             canceled: canceled.clone(),
         };
-        // Count both the channel and the supervisor's pending jobs under one
-        // admission limit. A zero-capacity channel remains a direct handoff.
-        if state.queue_limit > 0
-            && state
-                .queued
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                    (n < state.queue_limit).then_some(n + 1)
-                })
-                .is_err()
         {
-            return (503, error("Query queue is full"));
-        }
-        if let Err(e) = state.sender.try_send(job) {
-            if state.queue_limit > 0 {
-                state.queued.fetch_sub(1, Ordering::AcqRel);
-            }
-            return match e {
-                TrySendError::Full(_) => (503, error("Query queue is full")),
-                TrySendError::Disconnected(_) => (503, error("Query worker is unavailable")),
+            let mut jobs = state.jobs.lock().expect("worker queue");
+            // With no queue, hand off only to an idle supervisor.
+            let capacity = if state.queue_limit == 0 {
+                jobs.idle
+            } else {
+                state.queue_limit
             };
+            if jobs.pending.len() >= capacity {
+                return (503, error("Query queue is full"));
+            }
+            jobs.pending.push_back(job);
+            state.work_available.notify_one();
         }
         // A client that disconnects cancels its query as the request-ID
         // endpoint does: removed while queued, the worker stopped and
@@ -1638,7 +1736,12 @@ fn close_after_response(stream: TcpStream) {
     }
 }
 
-fn respond(stream: &mut TcpStream, status: u16, body: Body) -> std::io::Result<()> {
+fn respond(
+    stream: &mut TcpStream,
+    status: u16,
+    body: Body,
+    wire: &WireOptions,
+) -> std::io::Result<()> {
     let queue_us = body.queue_us;
     let mut value = match body.data {
         BodyData::Json(value) => value,
@@ -1657,6 +1760,7 @@ fn respond(stream: &mut TcpStream, status: u16, body: Body) -> std::io::Result<(
                 "application/json; charset=utf-8",
                 &output.bytes,
                 &timing,
+                wire,
             );
         }
     };
@@ -1693,16 +1797,31 @@ fn respond(stream: &mut TcpStream, status: u16, body: Body) -> std::io::Result<(
         "application/json; charset=utf-8",
         &body,
         &timing,
+        wire,
     )
 }
 
-fn respond_bytes(
-    stream: &mut TcpStream,
-    status: u16,
-    content_type: &str,
-    body: &[u8],
-) -> std::io::Result<()> {
-    respond_with_headers(stream, status, content_type, body, "")
+fn accepts_gzip(value: &[u8]) -> bool {
+    let mut wildcard = false;
+    for coding in value.split(|&b| b == b',') {
+        let mut fields = coding.split(|&b| b == b';');
+        let name = fields.next().unwrap_or_default().trim_ascii();
+        let enabled = fields.all(|param| {
+            std::str::from_utf8(param.trim_ascii())
+                .ok()
+                .and_then(|p| p.split_once('='))
+                .filter(|(key, _)| key.trim().eq_ignore_ascii_case("q"))
+                .and_then(|(_, q)| q.trim().parse::<f32>().ok())
+                .is_some_and(|q| q > 0. && q <= 1.)
+        });
+        if name.eq_ignore_ascii_case(b"gzip") {
+            return enabled;
+        }
+        if name == b"*" {
+            wildcard = enabled;
+        }
+    }
+    wildcard
 }
 fn respond_with_headers(
     stream: &mut TcpStream,
@@ -1710,7 +1829,46 @@ fn respond_with_headers(
     content_type: &str,
     body: &[u8],
     headers: &str,
+    wire: &WireOptions,
 ) -> std::io::Result<()> {
+    // Bound retained compressed bytes with the same budget as worker output.
+    // Incompressible responses simply use their original representation.
+    let lease = wire
+        .gzip
+        .as_ref()
+        .filter(|_| body.len() >= 8192)
+        .and_then(|budget| budget.budget.reserve(body.len(), budget.limit));
+    let mut compressed = Vec::new();
+    let (body, encoding) = if lease.is_some() {
+        compressed.resize(body.len(), 0);
+        let mut encoder = flate2::write::GzEncoder::new(
+            std::io::Cursor::new(&mut compressed[..]),
+            flate2::Compression::fast(),
+        );
+        let size = encoder
+            .write_all(body)
+            .and_then(|()| encoder.finish())
+            .ok()
+            .map(|c| c.position() as usize);
+        match size.filter(|n| *n < body.len()) {
+            Some(n) => (&compressed[..n], "Content-Encoding: gzip\r\n"),
+            None => (body, ""),
+        }
+    } else {
+        (body, "")
+    };
+    let (connection, keep_alive) = if wire.keep_alive {
+        (
+            "keep-alive",
+            format!(
+                "Keep-Alive: timeout={}, max={}\r\n",
+                KEEP_ALIVE_HINT.as_secs(),
+                wire.requests_remaining
+            ),
+        )
+    } else {
+        ("close", String::new())
+    };
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
@@ -1725,19 +1883,25 @@ fn respond_with_headers(
         504 => "Gateway Timeout",
         _ => "Error",
     };
-    write!(
-        stream,
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; connect-src 'self'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\r\n{headers}\r\n",
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {connection}\r\n{keep_alive}Vary: Accept-Encoding\r\n{encoding}Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; connect-src 'self'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\r\n{headers}\r\n",
         body.len()
-    )?;
+    );
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut written = 0;
-    while written < body.len() {
+    while written < head.len() + body.len() {
         let timeout = deadline
             .checked_duration_since(Instant::now())
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::TimedOut))?;
         stream.set_write_timeout(Some(timeout))?;
-        let n = stream.write(&body[written..])?;
+        let n = if written < head.len() {
+            stream.write_vectored(&[
+                std::io::IoSlice::new(&head.as_bytes()[written..]),
+                std::io::IoSlice::new(body),
+            ])?
+        } else {
+            stream.write(&body[written - head.len()..])?
+        };
         if n == 0 {
             return Err(std::io::ErrorKind::WriteZero.into());
         }
@@ -1767,6 +1931,7 @@ mod scheduling_tests {
                 "missing-test-city",
                 Duration::from_millis(100),
                 None,
+                1,
                 |task| {
                     attempts += 1;
                     if attempts == failed_stage {
@@ -2095,6 +2260,7 @@ mod scheduling_tests {
                 budget: Arc::default(),
                 limit: usize::MAX,
             },
+            1,
         );
         assert!(worker.is_none());
         assert!(!ready.load(Ordering::Acquire));
@@ -2111,6 +2277,7 @@ mod scheduling_tests {
                 budget: Arc::default(),
                 limit: usize::MAX,
             },
+            1,
         );
         assert_eq!(backoff.failures, 1);
         assert!(!ready.load(Ordering::Acquire));

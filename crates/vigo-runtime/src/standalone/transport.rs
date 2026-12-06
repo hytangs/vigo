@@ -1,4 +1,4 @@
-use super::{Result, capabilities, collection::Runtime, fail};
+use super::{Result, capabilities, collection::Runtime, fail, print_out};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -55,7 +55,7 @@ const HELP: &str = "VIGO — standalone Rust City compiler, routing and isochron
 
   vigo build --gtfs feed.zip --osm region.osm.pbf --output ./city
   vigo build-scenarios --spec scenarios.source.json --output ./scenario-set
-  vigo serve --city ./city --host 0.0.0.0 --port 8080
+  vigo serve --city ./city --host 0.0.0.0 --port 8080 [--workers N]
   vigo serve --city ./city --ndw-poll ndw.json
   vigo health --port 8080
   vigo route --city ./city --request route.json
@@ -129,11 +129,14 @@ fn run() -> Result<()> {
     let mut args = env::args().skip(1);
     let command = args.next().unwrap_or("help".into());
     if ["help", "--help", "-h"].contains(&command.as_str()) {
-        print!("{HELP}");
+        print_out(HELP)?;
         return Ok(());
     }
     if ["version", "--version", "-V"].contains(&command.as_str()) {
-        println!("vigo {} (standalone Rust)", env!("CARGO_PKG_VERSION"));
+        print_out(&format!(
+            "vigo {} (standalone Rust)\n",
+            env!("CARGO_PKG_VERSION")
+        ))?;
         return Ok(());
     }
     let mut options = HashMap::new();
@@ -168,7 +171,7 @@ fn run() -> Result<()> {
         }
     }
     if options.contains_key("help") {
-        print!("{HELP}");
+        print_out(HELP)?;
         return Ok(());
     }
     if ![
@@ -215,6 +218,7 @@ fn run() -> Result<()> {
         "query-timeout-ms",
         "max-connections",
         "max-queue",
+        "workers",
         "service-date",
         "time",
         "mode",
@@ -256,7 +260,7 @@ fn run() -> Result<()> {
             .contains(&command.as_str()),
             "host" | "port" => ["serve", "health"].contains(&command.as_str()),
             "max-body-bytes" | "request-timeout-ms" | "query-timeout-ms" | "max-connections"
-            | "max-queue" => command == "serve",
+            | "max-queue" | "workers" => command == "serve",
             "request" => ["route", "matrix", "reach", "isochrone", "compare", "native"]
                 .contains(&command.as_str()),
             "output" | "pretty" | "format" => {
@@ -299,8 +303,7 @@ fn run() -> Result<()> {
     let mut city =
         Runtime::open_store(&city_path, options.get("routing-store").map(String::as_str))?;
     if command == "_worker" {
-        println!("{}", serde_json::json!({"ready":true,"info":city.info()}));
-        io::stdout().flush()?;
+        print_out(&format!("{}\n", json!({"ready":true,"info":city.info()})))?;
     }
     if command == "stream" || command == "_worker" {
         let modes = prepare_on_open()?;
@@ -359,16 +362,33 @@ fn run() -> Result<()> {
             let next = if let Some(line) = pending_line.take() {
                 Some(line)
             } else {
-                match idle.filter(|_| !idle_released) {
-                    Some(after) => match received.recv_timeout(after) {
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            city.release_idle_memory();
-                            idle_released = true;
-                            continue;
+                // While no request waits, derive the last realtime view again
+                // when its snapshot's freshness changes, or warm a newly
+                // installed one.
+                let refresh = city
+                    .realtime_refresh_in()
+                    .map(|seconds| std::time::Duration::from_secs_f64(seconds.min(3600.)));
+                let release = idle.filter(|_| !idle_released);
+                match (refresh, release) {
+                    (None, None) => received.recv().ok(),
+                    (refresh, release) => {
+                        let after = match (refresh, release) {
+                            (Some(a), Some(b)) => a.min(b),
+                            (a, b) => a.or(b).unwrap(),
+                        };
+                        match received.recv_timeout(after) {
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                if refresh.is_some_and(|r| r <= after) {
+                                    city.refresh_realtime();
+                                } else {
+                                    city.release_idle_memory();
+                                    idle_released = true;
+                                }
+                                continue;
+                            }
+                            line => line.ok(),
                         }
-                        line => line.ok(),
-                    },
-                    None => received.recv().ok(),
+                    }
                 }
             };
             let Some(bytes) = next else {
@@ -391,9 +411,20 @@ fn run() -> Result<()> {
                             .install_realtime(&mut q)
                             .map(|()| serde_json::json!({"installed":true}))
                             .unwrap_or_else(error);
-                        serde_json::to_writer(&mut stdout, &result)?;
-                        writeln!(stdout)?;
-                        stdout.flush()?;
+                        write_line(&mut stdout, &result)?;
+                        outstanding.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                        continue;
+                    }
+                    if command == "stream" && q["kind"] == "realtimeInstall" {
+                        let id = q.get("id").cloned();
+                        let mut result = city.install_live_snapshot(&mut q).unwrap_or_else(error);
+                        if result.get("error").is_some()
+                            && let Some(id) = id
+                        {
+                            result["id"] = id;
+                        }
+                        result["sequence"] = json!(sequence);
+                        write_line(&mut stdout, &result)?;
                         outstanding.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                         continue;
                     }
@@ -402,9 +433,7 @@ fn run() -> Result<()> {
                             .install_traffic(&q["snapshot"])
                             .map(|()| serde_json::json!({"installed":true}))
                             .unwrap_or_else(error);
-                        serde_json::to_writer(&mut stdout, &result)?;
-                        writeln!(stdout)?;
-                        stdout.flush()?;
+                        write_line(&mut stdout, &result)?;
                         outstanding.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                         continue;
                     }
@@ -422,6 +451,8 @@ fn run() -> Result<()> {
                     if let Some(id) = id {
                         result["id"] = id;
                     }
+                    city.retain_realtime_snapshot(&mut q);
+                    crate::defer_drop(q);
                     result
                 }
                 Err(e) => error(e),
@@ -430,9 +461,7 @@ fn run() -> Result<()> {
             if command == "stream" {
                 result["sequence"] = json!(sequence);
             }
-            serde_json::to_writer(&mut stdout, &result)?;
-            writeln!(stdout)?;
-            stdout.flush()?;
+            write_line(&mut stdout, &result)?;
             outstanding.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             crate::defer_drop(result);
         }
@@ -457,6 +486,15 @@ fn run() -> Result<()> {
     std::mem::forget(city);
     Ok(())
 }
+/// Writes one NDJSON response line. A response larger than the stream buffer
+/// reaches the pipe through the serializer, so its write error is returned as
+/// the underlying `io::Error`: a reader that went away is a broken pipe, which
+/// ends the stream quietly, not an unavailable City.
+fn write_line(out: &mut impl Write, value: &Value) -> io::Result<()> {
+    serde_json::to_writer(&mut *out, value).map_err(io::Error::from)?;
+    out.write_all(b"\n")?;
+    out.flush()
+}
 fn output(value: &Value, options: &HashMap<String, String>) -> Result<()> {
     let format = options.get("format").map(String::as_str).unwrap_or("auto");
     if !["auto", "text", "json"].contains(&format) {
@@ -466,7 +504,7 @@ fn output(value: &Value, options: &HashMap<String, String>) -> Result<()> {
         && (format == "text" || (format == "auto" && io::stdout().is_terminal()))
         && let Some(text) = crate::presentation::text(value)
     {
-        print!("{text}");
+        print_out(&text)?;
         return Ok(());
     }
     let mut bytes = if enabled(options, "pretty")? {
@@ -707,5 +745,24 @@ mod tests {
         assert_eq!(received.recv().unwrap().unwrap(), b"{\"kind\":\"route\"}\n");
         // The main loop then answers, and ends when input is closed.
         assert!(received.recv().is_err());
+    }
+
+    #[test]
+    fn a_closed_reader_is_a_broken_pipe_for_any_response_size() {
+        struct Closed;
+        impl std::io::Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let large = serde_json::json!({"durationsSeconds": vec![600; 100_000]});
+        for buffer in [0, 64 * 1024] {
+            let mut out = std::io::BufWriter::with_capacity(buffer, Closed);
+            let error = super::write_line(&mut out, &large).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        }
     }
 }

@@ -1,6 +1,6 @@
 # VIGO engine reference
 
-VIGO 1.0.0 · the `vigo` executable · request schema `vigo.standalone.query.v1` · City format `vigo.city.v1`
+VIGO 1.0.1 · the `vigo` executable · request schema `vigo.standalone.query.v1` · City format `vigo.city.v1`
 
 The engine is one native executable. It builds a City from GTFS and OpenStreetMap, opens it read-only and answers Route, Matrix and Reach from the command line, a resident NDJSON stream, or an HTTP service. The City compiler, the routing kernels, the City loader, the HTTP server and SQLite are compiled in; nothing else is needed to build or to query: no Node, Python, browser or network connection.
 
@@ -68,7 +68,7 @@ vigo build --gtfs rail.zip --gtfs-scope rail --gtfs bus.zip --gtfs-scope bus \
 | `--streets-from PATH` | Reuse identical prepared streets from another City |
 | `--replace` | Replace an existing City |
 
-`--gtfs`, `--gtfs-scope` and `--prepare-date` may repeat; other options may appear once. Progress goes to standard error as `[gtfs]`, `[osm]`, `[transfers]` and `[city]` lines, and the City manifest (`network.json`) is printed to standard output. Exit 0 means the City was published; exit 2 reports invalid options or a failed build on standard error. The build is staged beside the output and renamed into place when complete: a failure, Ctrl-C or a termination signal leaves an existing City untouched and removes the unfinished one, and the next build cleans up after a crash. GTFS and OSM compile at the same time when installed memory, free memory and load allow it. [Build a City](../guide.md#build-a-city) explains inputs, combined feeds and large regions. Feeds with frequency-based trips are always compiled from source at query time, so `--prepare-date` notes and skips them.
+`--gtfs`, `--gtfs-scope` and `--prepare-date` may repeat; other options may appear once. Progress goes to standard error as `[gtfs]`, `[osm]`, `[transfers]` and `[city]` lines, and the City manifest (`network.json`) is printed to standard output. Exit 0 means the City was published; exit 2 reports invalid options or a failed build on standard error. The build is staged beside the output and renamed into place when complete. It compiles in a worker process, so a failure, Ctrl-C, a termination signal, the end of the VIGO process that started the build, or a killed worker leaves an existing City untouched and removes the unfinished one. A signal that arrives once the new City is in place lets the build finish with exit 0. The next build cleans up after a crash or a SIGKILL of `vigo build` itself. GTFS and OSM compile at the same time when installed memory, free memory and load allow it. [Build a City](../guide.md#build-a-city) explains inputs, combined feeds and large regions. Feeds with frequency-based trips are always compiled from source at query time, so `--prepare-date` notes and skips them.
 
 ### Query flags
 
@@ -116,6 +116,7 @@ Other controls, such as transfer buffers, realtime snapshots, scenarios, via poi
 | `--host ADDRESS` | `127.0.0.1` | Literal IPv4 or IPv6 address to bind, not a hostname. A non-loopback address requires `VIGO_API_TOKEN` |
 | `--port N` | `PORT`, otherwise 8080 | 0–65535; 0 selects a free port |
 | `--max-body-bytes N` | 8388608 | 1024–8388608 |
+| `--workers N` | 1 | 1–32 resident City workers sharing the admission queue |
 | `--request-timeout-ms N` | 10000 | 50–60000; deadline for reading a request and writing its response |
 | `--query-timeout-ms N` | 30000 | 1–600000; queueing plus computation |
 | `--max-connections N` | 32 | 2–256 data requests in progress; four further connections stay open to health, readiness, status and cancellation |
@@ -197,7 +198,7 @@ Native operations use seconds and meters unless a field name says otherwise. Int
 | `timeMinutes` | — | 0–4319; never with `time` |
 | `timePreference` | `depart_at` | `depart_at` or `arrive_by`; `depart` and `arrive` are accepted |
 | `mode` | `transit` | `transit`, `walk`, `drive` or `bike` |
-| `maxWalkKm` | 1.2 | 0–100. Transit: each access and egress walk. Reach: the walking budget. Drive and Bike: the walk between a point and its road |
+| `maxWalkKm` | 1.2 | 0–100. Transit: each access and egress walk. Transit Reach: the walking budget. Walk Reach: the walking budget, by default as far as the largest cutoff walks. Drive and Bike: the walk between a point and its road |
 | `maxTransfers` | No cap | Integer 0–31; 0 allows one boarding |
 | `horizonMinutes` | 480 | 1–2880; Route and Matrix only |
 | `maxStreetKm` | 50 | 0.05–1000; Walk, Drive and Bike distance limit. Smaller values are rejected, never rounded up |
@@ -213,6 +214,8 @@ Native operations use seconds and meters unless a field name says otherwise. Int
 | `departNow` | `false` | Transit only: leave at the current minute in the City's timezone, rounded up; replaces `serviceDate` and `time`. Needs a City with one agency timezone |
 | `routingDataMode` | From the input | `scheduled` or `realtime`; `dataMode` is an alias. Never send both |
 | `realtimeSnapshot` | — | GTFS-Realtime input; see [Realtime and traffic](#realtime-and-traffic-input) |
+| `realtimeGeneration` | — | On a stream: the [installed live snapshot](#live-snapshots-on-a-stream) generation the query expects; another generation is rejected |
+| `deadlineMs` | — | Integer 1–3,600,000. Long bicycle and driving searches stop after this many milliseconds with `deadline_exceeded`; the process keeps its City and caches |
 | `traffic` | — | Drive traffic observations |
 | `wheelchair` | City profile | `true` requires a wheelchair City, `false` rejects one |
 | `bike` | — | Bicycle preferences; see [Walk, drive and bike](#walk-drive-and-bike) |
@@ -442,7 +445,7 @@ Matrix returns travel times between every origin and destination in one request,
 
 ### Build a matrix
 
-Supply `origins` and `destinations`, each at least one point. Rows follow origins and columns follow destinations. A request holds up to 65,536 pairs.
+Supply `origins` and `destinations`, each at least one point. Rows follow origins and columns follow destinations. A request holds up to 65,536 pairs. For public output, `arrayEncoding: "base64"` packs durations into a row-major array of signed little-endian 32-bit seconds. Each unreachable cell occupies one integer with value -1.
 
 ```json query=matrix
 {
@@ -525,7 +528,8 @@ Transit searches the timetable backward once, giving every stop its latest board
 | `extentRadiusKm` | 8 | 1–40; the grid's extent around the point, not a trip-distance limit |
 | `bounds` | From the point and radius | `[west, south, east, north]`; fixes the grid explicitly |
 | `surfaceSampling` | `street` | `street` samples reached street intervals; `cell-center` routes to every cell center |
-| `reachFormat` | `full` | `full`, `map` (areas only) or `surface` (no polygons or contours) |
+| `reachFormat` | `full` | `full`, `map` (areas only), `surface` (no polygons or contours), or `stops` (transit stop times only) |
+| `includeDisplaySurface` | `true` | `false` omits the requested extent's copy (`surface`, `areas`, `contours`) and keeps the reached extent's (`fullSurface`, `fullAreas`, `fullContours`) |
 | `includeStreetEdges` | `false` | Add directed street evidence (`full` only) |
 | `includeNodes` | `false` | Add reached-node evidence, up to 30,000 nodes (`full` only) |
 | `scenario` | — | Exclusions, planned services or a compiled overlay |
@@ -555,6 +559,8 @@ latitude  = north - (y + 0.5) / height * (north - south)
 `fullSurface` uses the same dimensions over bounds recomputed from the reached streets, which can be smaller or larger than the requested view; never read its values with the requested bounds. `areas` and `fullAreas` are GeoJSON FeatureCollections of MultiPolygons, and `contours` and `fullContours` of MultiLineStrings; each feature carries its cutoff. Areas keep holes and separate islands; contours interpolate the raster and never draw a hull across unreachable space.
 
 ### Map output
+
+`reachFormat: "stops"` returns reached transit stops and their travel times. It skips street rasterization and polygon construction for both depart-at and arrive-by queries.
 
 `reachFormat: "map"` returns only the full reached-area polygons as `areas`, their `bounds`, and the usual metadata: no raster, stops or contours. The polygons equal `fullAreas` from the default `full` format. Map output cannot be compared; use `full` for analysis.
 
@@ -1325,9 +1331,22 @@ vigo stream --city ./city < requests.ndjson > results.ndjson
 
 Every line needs `kind`: `route`, `matrix`, `reach` (or `isochrone`), `compare`, `native`, `info` or `capabilities`. Output is one compact JSON object per line, in input order, echoing `id` and adding a `sequence` number. Blank lines are ignored. Each line may use its own service date; a new date replaces the active timetable, and recently used timetables are retained. An invalid line returns a `vigo.error.v1` object on standard output and the stream continues; a line over 8 MiB ends the stream. Close standard input to finish.
 
-When the stream opens, it prepares modes in the background as `VIGO_PREPARE` selects; a first request waits only for the part it needs. The stream has no query deadline or restart; use `serve` or your own supervisor for those. `--stream-output=detailed` returns `vigo.stream.detail.v1` envelopes holding the internal trace; check that `capabilities.output.streamFormats` lists `detailed` first.
+When the stream opens, it prepares modes in the background as `VIGO_PREPARE` selects; a first request waits only for the part it needs. A request's `deadlineMs` stops a long bicycle or driving search; the stream has no restart, so use `serve` or your own supervisor for that. `--stream-output=detailed` returns `vigo.stream.detail.v1` envelopes holding the internal trace; check that `capabilities.output.streamFormats` lists `detailed` first.
 
 Measure a fresh process's first answer separately from later answers in a resident process.
+
+### Live snapshots on a stream
+
+A host that polls GTFS-Realtime itself can install each snapshot once instead of sending it with every query:
+
+```ndjson
+{"kind":"realtimeInstall","generation":42,"id":"feed-1733400000","snapshot":{"feedTimestamp":1733400000,"tripUpdates":[]}}
+{"kind":"route","routingDataMode":"realtime","realtimeGeneration":42,"origin":{"stopId":"A"},"destination":{"stopId":"B"},"departNow":true}
+```
+
+`realtimeInstall` takes `snapshot` (required, as `realtimeSnapshot`), `generation` (default: the previous one plus 1), `id` (default `generation-N`) and `warm` (default `true`). The answer is `{"installed":true,"generation":…,"id":…,"tripUpdates":…,"warm":…,"sequence":…}`. With `warm`, the stream derives the realtime view while it waits for the next line, for the last live query's date and options or else for now. A realtime query without `realtimeSnapshot` then uses the installed snapshot, and `meta.realtime.snapshot` names its `generation` and `id`. `realtimeGeneration` makes a query fail with `invalid_request` unless that generation is installed, so a host never reads an answer from a snapshot other than the one it meant.
+
+A realtime view stays valid while the snapshot's fresh records stay fresh. As records age, the stream keeps serving the view for up to 30 seconds (`VIGO_REALTIME_GRACE_SECONDS`) and refreshes it while idle; `meta.realtime.validityLagSeconds` and `refreshPending` say when an answer used such a view, and `observedAt` when the view was derived. An inline `realtimeSnapshot` repeated on every line is kept the same way. A snapshot with no fresh record and no alert is answered from the scheduled timetable with `meta.realtime.view: "scheduled"` and the usual counts.
 
 ## HTTP API
 
@@ -1354,22 +1373,36 @@ Measure a fresh process's first answer separately from later answers in a reside
 
 "Protected" means a bearer token when `VIGO_API_TOKEN` is set, and otherwise a loopback `Host` and same-origin browser requests; see [Authentication](#authentication).
 
-The path selects the query; a body `kind` is overwritten. Send `Content-Type: application/json` with a Content-Length or a bounded chunked HTTP/1.1 body. Conflicting length headers are rejected. Each connection closes after its response: there is no keep-alive, HTTP/2, WebSocket, gzip, streamed response or CORS. Every response carries a restrictive `Content-Security-Policy` that lets the embedded API console call only this service. Query parameters `diagnostics` (or `vigo_diagnostics`), `includeGeometry` and `includeLimitations` set the matching body fields; conflicting values are rejected.
+The path selects the query; a body `kind` is overwritten. Send `Content-Type: application/json` with a Content-Length or a bounded chunked HTTP/1.1 body. Conflicting length headers are rejected. HTTP/1.1 clients can reuse a socket for up to 100 successful requests. Idle persistent sockets close after five seconds. The request read timeout starts when the next request arrives. The server advertises its reuse window and remaining request count in the Keep-Alive header. Send `Connection: close` to close after a response. Up to half of the data connection limit can be retained. Clients that send `Accept-Encoding: gzip` can receive compressed responses of 8 KiB or larger when compression reduces the body and the response budget allows it. Every response carries a restrictive `Content-Security-Policy` that lets the embedded API console call only this service. Query parameters `diagnostics` (or `vigo_diagnostics`), `includeGeometry` and `includeLimitations` set the matching body fields; conflicting values are rejected.
+
+### HTTP/2 through a proxy
+
+For a local HTTP/2 client, start VIGO on loopback port 8080 and run nghttpx in another terminal. This example uses cleartext HTTP/2 on loopback and HTTP/1.1 between nghttpx and VIGO.
+
+```bash
+nghttpx --conf=/dev/null --frontend='127.0.0.1,8081;no-tls' --backend=127.0.0.1,8080 --workers=1
+```
+
+Use a curl build with HTTP/2 support. The final line prints the negotiated HTTP version.
+
+```bash
+curl --http2-prior-knowledge --write-out '\n%{http_version}\n' http://127.0.0.1:8081/readyz
+```
 
 ### Server limits
 
-The service runs an HTTP front end and one supervised worker process that keeps the City loaded and answers one query at a time; a query can use several threads. Request bodies are read outside the worker. A worker that times out or fails is stopped and replaced. The service keeps no client sessions.
+By default the HTTP front end runs one supervised worker process. Each worker keeps a City loaded, handles one query at a time, and can use several threads for a query. Request bodies are read outside the worker. A worker that times out or fails is stopped and replaced. The service keeps no client sessions.
 
 Server flags set the main limits; see [Server flags](#server-flags). Beyond them:
 
 - Uploads and queued requests share a 64 MiB admission budget, and pending responses a 128 MiB budget. A worker result counts against the response budget while it is read, not after it is buffered, so a large result never exceeds it. Exhaustion returns 503, before `100 Continue` for uploads.
 - Headers are limited to 16 KiB and 64 entries. A worker result is limited to 64 MiB; split large matrices or rasters.
 - Writing a response has a 10-second deadline. A worker may take up to 60 seconds to open the City.
-- Waiting routes and matrices of up to 1,024 cells get up to 32 turns or 250 ms of worker time before the oldest waiting analytical request, so a batch of Reach jobs cannot starve point queries. The running query always finishes first.
+- Waiting routes and matrices of up to 1,024 cells get up to 32 turns or 250 ms per worker before the oldest waiting analytical request, so a batch of Reach jobs cannot starve point queries. The running query always finishes first.
 - `GET /healthz`, `/readyz`, `/v1/capabilities`, `/v1/realtime`, `/v1/traffic` and `DELETE /v1/requests/{id}` may use four connections beyond `--max-connections`, so a service saturated by data requests still reports its health and accepts cancellations.
 - A client that closes its connection while its query waits or runs cancels the query, as `DELETE /v1/requests/{id}` does. A client that half-closes its sending side counts as gone.
 
-One worker answers one query at a time: `--max-connections` and `--max-queue` bound waiting work, they do not add parallel computation, and a long Reach or Matrix delays the queries behind it. To serve more queries at once, run several services, each with its own worker and City, behind a load balancer that bounds its own queue, and keep expensive analysis on separate instances when interactive latency matters. Each instance holds its own City in memory. Request IDs are per instance, so send `DELETE /v1/requests/{id}` to the instance that received the request. Measure throughput with an open-loop load such as `scripts/stress-http.py` (see [Reproduce a service workload](../developer.md#reproduce-a-service-workload)).
+Set `--workers N` to execute up to N queries concurrently. Each worker holds a resident City in memory. The service shares its queue, request IDs and transport memory budgets across workers. `--max-connections` and `--max-queue` bound connections and waiting work. Size the pool against available memory and measured throughput on the intended workload. Measure throughput with an open-loop load such as `scripts/stress-http.py` (see [Reproduce a service workload](../developer.md#reproduce-a-service-workload)).
 
 These limits bound transport buffers, not process memory. See [Resource limits](../guides/resource-limits.md).
 
@@ -1398,7 +1431,7 @@ Give a request an `id` of up to 128 letters, digits, hyphens, underscores or per
 
 Errors use `schema: "vigo.error.v1"` with `error.code` and `error.message`; handle the code and status, not the message. Retry 503 with backoff. For 504, reduce the work or read the worker log before raising deadlines. A transport error never means a trip is unreachable.
 
-The service logs its address to standard error. If a replacement worker cannot start, the first failure of each streak is logged, `/readyz` and queries return 503, and restarts back off from 250 ms to 10 seconds.
+The service logs its address to standard error. If a replacement worker cannot start, the first failure of each streak is logged, `/readyz` returns 503 while all workers are unavailable, and restarts back off from 250 ms to 10 seconds.
 
 ### Authentication
 

@@ -22,8 +22,12 @@ try {
   for (let n = 0; n < 8; n++) {
     const zip = await JSZip.loadAsync(fs.readFileSync(gtfsPath))
     const calls = await zip.file('stop_times.txt').async('string')
-    zip.file('stop_times.txt', calls.replaceAll('08:30:00', `08:${30+n}:00`))
-    zip.file('trips.txt', 'route_id,service_id,trip_id,direction_id,trip_headsign,trip_short_name\nR1,WKD,T1,0,Transfer,One\nR2,WKD,T2,0,Bravo,Two\n')
+    // July 16 has a late extra service, so switching to it really does need
+    // a second timetable. The morning route stays comparable across dates.
+    zip.file('calendar_dates.txt', 'service_id,date,exception_type\nEXTRA,20260716,1\n')
+    zip.file('stop_times.txt', calls.replaceAll('08:30:00', `08:${30+n}:00`).trimEnd()
+      + '\nT3,18:00:00,18:00:00,X,1\nT3,18:15:00,18:15:00,B,2\n')
+    zip.file('trips.txt', 'route_id,service_id,trip_id,direction_id,trip_headsign,trip_short_name\nR1,WKD,T1,0,Transfer,One\nR2,WKD,T2,0,Bravo,Two\nR2,EXTRA,T3,0,Bravo,Three\n')
     // Distinct stop dimensions exercise workspace rebinding, not only
     // different clocks in identically sized schedules.
     const stops = await zip.file('stops.txt').async('string')

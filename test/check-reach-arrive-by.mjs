@@ -6,6 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { writeCliFixtureInputs } from './helpers/cli-fixture-inputs.mjs'
+import { classifyResponse } from '../scripts/lib/benchmark-response.mjs'
 import { standaloneBinary as binary } from './helpers/standalone-runtime.mjs'
 
 const root = path.resolve(import.meta.dirname, '..')
@@ -49,6 +50,21 @@ try {
   assert.equal(reach.timePreference, 'arrive_by')
   assert.deepEqual(reach.destination, { stopId: 'B' })
   assert.equal(reach.origin, undefined)
+
+  for (const request of [query, { ...query, origin: { stopId: 'A' }, destination: undefined, timePreference: 'depart_at' }]) {
+    const base = { ...request, includeStreetEdges: false }
+    const full = JSON.parse(invoke(city, 'reach', base).stdout)
+    const compact = JSON.parse(invoke(city, 'reach', { ...base, reachFormat: 'stops' }).stdout)
+    assert.deepEqual(classifyResponse({ ...base, kind: 'reach', reachFormat: 'stops' }, 200, compact), { outcome: 'ok' })
+    assert.deepEqual(compact.stops, full.stops)
+    assert.deepEqual(compact.cutoffsSeconds, full.cutoffsSeconds)
+    for (const field of ['surface', 'fullSurface', 'areas', 'fullAreas', 'contours', 'fullContours']) {
+      assert.equal(Object.hasOwn(compact, field), false)
+      assert.equal(Object.hasOwn(compact.trace, field), false)
+    }
+  }
+  rejects(city, 'reach', { ...query, reachFormat: 'stops' }, /street-edge or node/)
+  rejects(city, 'reach', { ...query, reachFormat: 'stops', includeStreetEdges: false, surfaceReuse: 'baseline' }, /require a Reach surface/)
 
   // A stop's duration is its latest boarding that still arrives by 08:30.
   const fromA = run(city, 'route', { serviceDate, time: '08:30', timePreference: 'arrive_by', origin: { stopId: 'A' },

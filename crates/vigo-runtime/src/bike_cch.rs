@@ -467,15 +467,21 @@ impl TriangleArcs {
         for incoming in graph.down_first_out[x]..graph.down_first_out[x + 1] {
             let lower = graph.down_head[incoming as usize] as usize;
             let bottom = graph.down_to_up[incoming as usize] as usize;
+            let mut end = row.len();
             for mid in (graph.up_first_out[lower]..graph.up_first_out[lower + 1]).rev() {
                 let z = graph.up_head[mid as usize] as usize;
                 if z <= x {
                     break;
                 }
-                let top = first
-                    + row
-                        .binary_search(&(z as u32))
-                        .expect("chordal hierarchy has every triangle arc");
+                // Both rows visit heads in descending order. Consecutive
+                // shared heads need no search, and every match shrinks the
+                // remaining sorted prefix for the next triangle.
+                if row[end - 1] != z as u32 {
+                    end = row[..end].partition_point(|&head| head <= z as u32);
+                }
+                end -= 1;
+                debug_assert_eq!(row[end], z as u32);
+                let top = first + end;
                 let mid = mid as usize;
                 unsafe {
                     let forward = *self.down_costs.add(bottom) + *self.up_costs.add(mid);
@@ -1292,10 +1298,16 @@ fn together<A: Send, B: Send>(
         (first(), second())
     }
 }
+/// Per-metre charges of the distance-limit bounds, as multiples of the
+/// least price per metre.
+const METER_CHARGES: [f64; 4] = [1., 2., 4., 8.];
 struct Prepared {
     movements: std::sync::Arc<MovementGraph>,
     hierarchy: Hierarchy,
     physical: std::sync::OnceLock<LowerBounds>,
+    point_bounds: std::sync::Mutex<point_guard::PointBounds>,
+    meters: std::sync::OnceLock<LowerBounds>,
+    meter_priced: std::sync::OnceLock<Vec<(f64, LowerBounds)>>,
     optimistic: std::sync::OnceLock<PreferencePatches>,
     #[cfg(any(feature = "standalone", test))]
     dual: std::sync::OnceLock<LowerBounds>,
@@ -1373,6 +1385,9 @@ impl Prepared {
             movements,
             hierarchy,
             physical: std::sync::OnceLock::new(),
+            point_bounds: Default::default(),
+            meters: std::sync::OnceLock::new(),
+            meter_priced: std::sync::OnceLock::new(),
             optimistic: std::sync::OnceLock::new(),
             #[cfg(any(feature = "standalone", test))]
             dual: std::sync::OnceLock::new(),
@@ -1412,6 +1427,9 @@ impl Prepared {
             // Lower-bound metrics are recomputed on first use; they are
             // cheaper to customize than to store per City and profile.
             physical: std::sync::OnceLock::new(),
+            point_bounds: Default::default(),
+            meters: std::sync::OnceLock::new(),
+            meter_priced: std::sync::OnceLock::new(),
             optimistic: std::sync::OnceLock::from(optimistic),
             #[cfg(any(feature = "standalone", test))]
             dual: std::sync::OnceLock::new(),
@@ -1467,6 +1485,72 @@ impl Prepared {
                 false,
                 false,
             ))
+        })
+    }
+
+    /// Ride lengths over every movement the profile allows, rounded down.
+    fn meters(&self, kernel: &BikeKernel, options: BikeOptions) -> &LowerBounds {
+        self.meters.get_or_init(|| {
+            LowerBounds::new(Weights::weighted(
+                kernel,
+                &self.movements,
+                &self.hierarchy.graph,
+                options,
+                false,
+                false,
+                |road| kernel.distances[road as usize] as f64 / 100.,
+            ))
+        })
+    }
+
+    /// Ride prices over every allowed movement with a charge added per
+    /// metre, rounded down, for charges at multiples of the least price per
+    /// metre of any road the profile allows. Which charge bounds a binding
+    /// distance limit best varies from route to route.
+    fn meter_priced(&self, kernel: &BikeKernel, options: BikeOptions) -> &[(f64, LowerBounds)] {
+        self.meter_priced.get_or_init(|| {
+            // Each road can appear in several movements and in every
+            // customization. Evaluate its bicycle preference once.
+            let prices: Vec<_> = (0..kernel.targets.len() as u32)
+                .map(|edge| {
+                    if kernel.allowed_edge(edge, options) {
+                        kernel.metric(edge, options).1
+                    } else {
+                        f64::INFINITY
+                    }
+                })
+                .collect();
+            let least = prices.iter().copied().fold(f64::INFINITY, f64::min);
+            // At a single road price per metre, adding a charge leaves every
+            // pair of road paths in the same order. Distance and the original
+            // price already provide lower bounds, including at timed gates.
+            if !(least.is_finite() && least > 0.)
+                || prices
+                    .iter()
+                    .all(|&price| price == least || !price.is_finite())
+            {
+                return Vec::new();
+            }
+            METER_CHARGES
+                .iter()
+                .map(|&multiple| {
+                    let per_meter = least * multiple;
+                    let bounds = LowerBounds::new(Weights::weighted(
+                        kernel,
+                        &self.movements,
+                        &self.hierarchy.graph,
+                        options,
+                        false,
+                        false,
+                        |road| {
+                            (prices[road as usize] + per_meter)
+                                * kernel.distances[road as usize] as f64
+                                / 100.
+                        },
+                    ));
+                    (per_meter, bounds)
+                })
+                .collect()
         })
     }
 
@@ -1580,9 +1664,21 @@ impl BikeKernel {
                 .into_iter()
                 .map(|arcs| 8 * arcs.costs.capacity() + 4 * arcs.witness.capacity())
                 .sum::<usize>();
-            heap += [p.physical.get(), p.dual.get()]
+            heap += p
+                .point_bounds
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .bytes;
+            heap += [p.physical.get(), p.dual.get(), p.meters.get()]
                 .into_iter()
                 .flatten()
+                .chain(
+                    p.meter_priced
+                        .get()
+                        .into_iter()
+                        .flatten()
+                        .map(|(_, bounds)| bounds),
+                )
                 .map(|bounds| 4 * (bounds.up.capacity() + bounds.down.capacity()))
                 .sum::<usize>();
             if let Some(patches) = p.optimistic.get() {
@@ -1991,6 +2087,9 @@ pub(super) fn measure(
             lower_start: &lower_start,
             lower_start_price: &lower_start,
             lower_remaining: &lower_start,
+            lower_remaining_meters: &[],
+            lower_through_gates: &[],
+            priced: &[],
         };
         let mut groups: Vec<_> = (0..bounds.len())
             .filter(|&cell| possible[cell] && bounds[cell] >= cutoff_cap)
@@ -2386,6 +2485,9 @@ pub(super) fn measure(
                 lower_start: &lower_start,
                 lower_start_price: &lower_start_price,
                 lower_remaining: &before_gates,
+                lower_remaining_meters: &[],
+                lower_through_gates: &[],
+                priced: &[],
             };
             let (roots, terminals) = query.run(&gates, &lower_remaining, &mut masks)?;
             post_gate_roots = roots;

@@ -62,7 +62,6 @@ function nativeService(service) {
  * Planned stops keep their service stop IDs, or arrive-by's scenario feed.
  */
 export function nativeReachRange(trace, scenario) {
-  const surface = nativeSurface(trace)
   // Planned stop IDs, with the GTFS stop each one joins.
   const plannedStops = new Map((scenario?.services ?? []).flatMap(service => service.stops.map(stop => [String(stop.id), stop.stopId])))
   const stops = []
@@ -79,9 +78,11 @@ export function nativeReachRange(trace, scenario) {
         stopId, durationMinutes })
     }
   }
+  const result = { stops, scenarioStops, diagnostics: { owner: 'rust_standalone_runtime', ...trace.diagnostics } }
+  if (!trace.surface) return result
+  const surface = nativeSurface(trace)
   return {
-    stops,
-    scenarioStops,
+    ...result,
     surface: {
       schemaVersion: surface.schemaVersion,
       values: surface.values,
@@ -100,6 +101,5 @@ export function nativeReachRange(trace, scenario) {
       edges: surface.sampling === 'cell-center' ? null : surface.edges ?? [],
       diagnostics: surface.diagnostics,
     },
-    diagnostics: { owner: 'rust_standalone_runtime', ...trace.diagnostics },
   }
 }

@@ -1,8 +1,8 @@
 //! Reuse the destination-directed exact point certifier used by Node Route.
-//! An uncapped departure scans for the earliest arrival, then certifies
-//! boarding and walking ties inside that witness's corridor. The shared Matrix
-//! rounds remain the fallback for other point queries; no scalar witness
-//! bypasses boarding and walking tie certification.
+//! An uncapped departure scans for the earliest arrival. A one-ride witness
+//! attaining the minimum possible walking certifies its own secondary costs.
+//! Other witnesses use exact boarding and walking rounds inside their corridor.
+//! The shared Matrix rounds remain the fallback for unsupported queries.
 use super::Result;
 use crate::*;
 use std::time::Instant;
@@ -136,6 +136,7 @@ pub(super) fn window_sample(
     kernel: &mut TimetableKernel,
     input: &TimetableMatrixQueryInput,
     collect: &mut bool,
+    retain_scalar: Option<&mut Option<TimetableQueryResult>>,
 ) -> Result<Option<(TimetableMatrixJourney, Vec<TimetableMatrixJourney>)>> {
     let scalar = kernel.route_scalar_csa(TimetableQueryInput {
         origin_stops: input.origin_stops.clone(),
@@ -150,6 +151,9 @@ pub(super) fn window_sample(
         allow_post_ride_transfers: input.allow_post_ride_transfers.as_ref().map(|a| a[0]),
         maximum_boardings: input.maximum_boardings,
     })?;
+    if let Some(slot) = retain_scalar {
+        *slot = Some(scalar.clone());
+    }
     if !scalar.supported {
         return Err(format!(
             "Window sample search failed: {}",
@@ -254,6 +258,17 @@ pub(super) fn route(
     kernel: &mut TimetableKernel,
     input: &TimetableMatrixQueryInput,
 ) -> Result<Option<TimetableMatrixQueryResult>> {
+    route_with_scalar(kernel, input, None)
+}
+
+/// A supported window already scanned the requested departure with these
+/// endpoints and horizon. Reuse its scalar witness, retaining the ordinary
+/// point certifier and Matrix fallback for the ranked search's bounds.
+pub(super) fn route_with_scalar(
+    kernel: &mut TimetableKernel,
+    input: &TimetableMatrixQueryInput,
+    scalar: Option<TimetableQueryResult>,
+) -> Result<Option<TimetableMatrixQueryResult>> {
     let pre_ride_transfers = input.allow_pre_ride_transfers[0];
     let post_ride_transfers = input
         .allow_post_ride_transfers
@@ -263,7 +278,13 @@ pub(super) fn route(
         return if input.arrive_by {
             certified_arrival(kernel, input, pre_ride_transfers, post_ride_transfers)
         } else {
-            certified_departure(kernel, input, pre_ride_transfers, post_ride_transfers)
+            certified_departure(
+                kernel,
+                input,
+                pre_ride_transfers,
+                post_ride_transfers,
+                scalar,
+            )
         };
     };
     if pre_ride_transfers || post_ride_transfers {
@@ -400,25 +421,29 @@ fn certified_departure(
     input: &TimetableMatrixQueryInput,
     pre_ride_transfers: bool,
     post_ride_transfers: bool,
+    saved: Option<TimetableQueryResult>,
 ) -> Result<Option<TimetableMatrixQueryResult>> {
     let started = Instant::now();
     let mut output = unreached(input);
     let origin_candidate_indices: Vec<u32> = (0..input.origin_stops.len() as u32).collect();
     let destination_candidate_indices: Vec<u32> =
         (0..input.destination_stops.len() as u32).collect();
-    let scalar = kernel.route_scalar_csa(TimetableQueryInput {
-        origin_stops: input.origin_stops.clone(),
-        origin_walk_seconds: input.origin_walk_seconds.clone(),
-        origin_candidate_indices: origin_candidate_indices.clone(),
-        destination_stops: input.destination_stops.clone(),
-        destination_walk_seconds: input.destination_walk_seconds.clone(),
-        destination_candidate_indices: destination_candidate_indices.clone(),
-        departure: input.departure,
-        horizon: input.horizon,
-        allow_pre_ride_transfers: pre_ride_transfers,
-        allow_post_ride_transfers: Some(post_ride_transfers),
-        maximum_boardings: None,
-    })?;
+    let scalar = match saved {
+        Some(scalar) => scalar,
+        None => kernel.route_scalar_csa(TimetableQueryInput {
+            origin_stops: input.origin_stops.clone(),
+            origin_walk_seconds: input.origin_walk_seconds.clone(),
+            origin_candidate_indices: origin_candidate_indices.clone(),
+            destination_stops: input.destination_stops.clone(),
+            destination_walk_seconds: input.destination_walk_seconds.clone(),
+            destination_candidate_indices: destination_candidate_indices.clone(),
+            departure: input.departure,
+            horizon: input.horizon,
+            allow_pre_ride_transfers: pre_ride_transfers,
+            allow_post_ride_transfers: Some(post_ride_transfers),
+            maximum_boardings: None,
+        })?,
+    };
     if !scalar.supported {
         return Ok(None);
     }
@@ -450,6 +475,20 @@ fn certified_departure(
             1 => walking += f64::from(scalar.chain_durations[i]),
             _ => (),
         }
+    }
+    // Every transit result needs at least one boarding and pays an origin
+    // and a destination walk. When both bounds are attained, no equal-arrival
+    // journey can improve the certifier's secondary objectives.
+    let least_walk = |walks: &[f64]| walks.iter().copied().fold(f64::INFINITY, f64::min);
+    if boardings == 1
+        && walking
+            <= least_walk(&input.origin_walk_seconds) + least_walk(&input.destination_walk_seconds)
+    {
+        let journey = reconstruct(kernel, input, input.departure, scalar.into())?;
+        output.times[0] = journey.arrival;
+        output.journeys = Some(vec![Some(journey)]);
+        output.query_ns = started.elapsed().as_nanos() as f64;
+        return Ok(Some(output));
     }
     let query = TimetableParetoQueryInput {
         origin_stops: input.origin_stops.clone(),
@@ -750,9 +789,20 @@ mod tests {
         assert_eq!((journey.arrival, journey.boardings), (40.0, 1));
         assert_eq!(journey.boardings, expected.boardings);
         assert_eq!(
-            certified.forward_searches, 2,
-            "scalar scan, then certification"
+            certified.forward_searches, 1,
+            "one boarding with zero walking attains both bounds"
         );
+
+        // A cheaper access candidate cannot board here. The scalar witness
+        // no longer proves the walking optimum, so the exact rounds still run.
+        let mut other = input(None);
+        other.origin_offsets = vec![0, 2];
+        other.origin_stops = vec![0, 2];
+        other.origin_walk_seconds = vec![1., 0.];
+        let certified = route(&mut kernel, &other).unwrap().unwrap();
+        let matrix = kernel.route_matrix_csa(other).unwrap();
+        assert_eq!(certified.times, matrix.times);
+        assert_eq!(certified.forward_searches, 2);
     }
 
     #[test]

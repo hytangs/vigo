@@ -125,6 +125,8 @@ pub enum AlternativeRanking {
     /// Nondominated arrival, boarding and walking trade-offs.
     Pareto,
     /// The earliest distinct vehicle sequences, dominated ones included.
+    /// At equal arrival, less walking ranks before fewer boardings: a journey
+    /// that walks less becomes the primary journey, even with one more boarding.
     Ranked,
 }
 
@@ -143,9 +145,19 @@ pub enum JourneyFormat {
     Compact,
 }
 
+/// Duration matrix wire representation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum MatrixArrayEncoding {
+    Json,
+    Base64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ReachFormat {
+    /// Reached transit stops only; skip the street display surface.
+    Stops,
     /// Raster only, without polygon construction.
     Surface,
     Full,
@@ -298,6 +310,18 @@ macro_rules! query_request {
             /// Alias of `routingDataMode`.
             #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
             pub data_mode: Option<DataMode>,
+            /// The live snapshot generation this query expects, on a stream
+            /// whose host installed snapshots with `realtimeInstall`. A query
+            /// naming another generation is rejected rather than answered from
+            /// a different snapshot.
+            #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+            pub realtime_generation: Option<u64>,
+            /// Stop a query that is still searching after this many
+            /// milliseconds with `deadline_exceeded`. Long bicycle and
+            /// driving label searches observe it; other stages run to their end.
+            #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+            #[schemars(range(min = 1, max = 3600000))]
+            pub deadline_ms: Option<u32>,
         }
     };
 }
@@ -469,6 +493,10 @@ query_request! {
 query_request! {
     /// `POST /v1/matrix`: travel times between every origin and destination.
     MatrixRequest {
+        /// Encode row-major seconds as little-endian signed 32-bit integers
+        /// in base64. A blocked pair is -1. Default: nested JSON rows.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        pub array_encoding: Option<MatrixArrayEncoding>,
         /// Planned service for Monte Carlo analysis.
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
         pub scenario: Option<Scenario>,
@@ -550,6 +578,12 @@ query_request! {
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
         #[schemars(extend("default" = "full"))]
         pub reach_format: Option<ReachFormat>,
+        /// `false` omits the display copy: `surface`, `areas` and `contours`,
+        /// which cover the requested extent. `fullSurface`, `fullAreas` and
+        /// `fullContours`, which cover the reached extent, remain.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        #[schemars(extend("default" = true))]
+        pub include_display_surface: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
         #[schemars(extend("default" = "street"))]
         pub surface_sampling: Option<SurfaceSampling>,

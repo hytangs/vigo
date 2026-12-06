@@ -118,6 +118,8 @@ function publicProject(project) {
   return result
 }
 
+const publicActions = Object.freeze(['national-route', 'national-ready', 'routing-residency', 'street-residency', 'wheelchair-availability', 'address-search'])
+
 /** Standalone, deny-by-default bridge. The local API's security remains unchanged. */
 export function createPublicRoutingGateway(config) {
   if (!config.cities) return createCityGateway(config)
@@ -170,10 +172,13 @@ function createCityGateway({ upstream, publicOrigin, cityId, staticRoot, maxActi
   const staticRootPath = () => (rootPath ??= fs.realpath(staticRoot))
   let catalog, catalogPending
   const json = (res, status, value) => { res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)) }
-  const local = async (pathname, init = {}) => {
+  const local = async (pathname, init = {}, search = '') => {
+    const target = new URL(origin.origin)
+    target.pathname = pathname
+    target.search = search
     let response
     try {
-      response = await fetch(new URL(pathname, origin), { ...init, redirect: 'error', headers: { 'Content-Type': 'application/json', Origin: origin.origin }, signal: init.signal ?? AbortSignal.timeout(45000) })
+      response = await fetch(target, { ...init, redirect: 'error', headers: { 'Content-Type': 'application/json', Origin: origin.origin }, signal: init.signal ?? AbortSignal.timeout(45000) })
     } catch (error) {
       if (['ECONNREFUSED', 'ECONNRESET', 'ENOTFOUND', 'EHOSTUNREACH', 'UND_ERR_SOCKET'].includes(error.cause?.code)) {
         throw Object.assign(reject('Routing is temporarily unavailable.', 503), { serviceOffline: true })
@@ -185,7 +190,7 @@ function createCityGateway({ upstream, publicOrigin, cityId, staticRoot, maxActi
   }
   const project = async () => {
     if (catalog) return catalog
-    catalogPending ??= local(`${prefix}?detail=catalog`).then(r => r.json()).then(r => { catalog = { ...publicProject(r.project), name, publicRouting: { bounds, coverage, coverageUrl, realtime: false } }; return catalog }).finally(() => { catalogPending = null })
+    catalogPending ??= local(prefix, {}, '?detail=catalog').then(r => r.json()).then(r => { catalog = { ...publicProject(r.project), name, publicRouting: { bounds, coverage, coverageUrl, realtime: false } }; return catalog }).finally(() => { catalogPending = null })
     return catalogPending
   }
   if (!Array.isArray(warmupRequests) || warmupRequests.length > 4) throw Error('Configure at most four startup routing requests.')
@@ -316,16 +321,16 @@ function createCityGateway({ upstream, publicOrigin, cityId, staticRoot, maxActi
       }
       if (req.method === 'GET' && (allowedRead.has(pathname) || new RegExp(`^${prefix}/(basemap|network)-tiles/\\d{1,2}/\\d{1,7}/\\d{1,7}\\.mvt$`).test(pathname))) {
         await metered(req, res, 'read', async () => {
-          const response = await local(pathname + url.search, { signal: AbortSignal.any([abort.signal, AbortSignal.timeout(10000)]) })
+          const response = await local(pathname, { signal: AbortSignal.any([abort.signal, AbortSignal.timeout(10000)]) }, url.search)
           const type = response.headers.get('content-type') ?? 'application/octet-stream'
           if (type.includes('json')) json(res, 200, publicJson(await response.json()))
           else { res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'public, max-age=60' }); res.end(Buffer.from(await response.arrayBuffer())) }
         })
         return
       }
-      const actions = new Set(['national-route', 'national-ready', 'routing-residency', 'street-residency', 'wheelchair-availability', 'address-search'])
-      const action = pathname.startsWith(prefix + '/') ? pathname.slice(prefix.length + 1) : ''
-      if (req.method !== 'POST' || !actions.has(action) || url.search) throw reject('This public endpoint is unavailable.', 403)
+      // The upstream path is one of these fixed names, never the visitor's text.
+      const action = publicActions.find(name => pathname === `${prefix}/${name}`)
+      if (req.method !== 'POST' || !action || url.search) throw reject('This public endpoint is unavailable.', 403)
       if (!String(req.headers['content-type'] ?? '').startsWith('application/json')) throw reject('Expected JSON.', 415)
       const chunks = []; let size = 0
       for await (const chunk of req) { size += chunk.length; if (size > 16384) throw reject('Request too large.', 413); chunks.push(chunk) }
@@ -349,7 +354,7 @@ function createCityGateway({ upstream, publicOrigin, cityId, staticRoot, maxActi
           json(res, 200, result); return
         }
         if (clean.mode === 'transit') useScheduledService(clean, serviceClock, action === 'national-ready')
-        const response = await local(pathname, { method: 'POST', body: JSON.stringify(clean), signal: AbortSignal.any([abort.signal, AbortSignal.timeout(45000)]) })
+        const response = await local(`${prefix}/${action}`, { method: 'POST', body: JSON.stringify(clean), signal: AbortSignal.any([abort.signal, AbortSignal.timeout(45000)]) })
         const data = await response.json()
         res.setHeader('Server-Timing', `routing;dur=${(performance.now() - started).toFixed(1)}`)
         json(res, 200, publicJson(data))

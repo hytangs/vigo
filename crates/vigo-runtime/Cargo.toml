@@ -1,6 +1,6 @@
 [package]
 name = "vigo-routing-kernel"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 publish = false
 description = "Native timetable, street-routing, and accessibility kernel for VIGO."
@@ -21,6 +21,7 @@ path = "src/bin/vigo.rs"
 required-features = ["standalone"]
 
 [dependencies]
+base64 = "0.23"
 vigo-model = { path = "../vigo-model" }
 vigo-traffic = { path = "../vigo-traffic" }
 vigo-route = { path = "../vigo-route" }
@@ -35,7 +36,7 @@ napi = { version = "3.16.1", features = ["napi10"], optional = true }
 napi-derive = { version = "3.7.0", optional = true }
 rayon = "1"
 smallvec = { version = "1", features = ["union"] }
-rusqlite = { version = "0.41.1", features = ["bundled"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 ureq = { version = "3.4", default-features = false, features = ["rustls"], optional = true }

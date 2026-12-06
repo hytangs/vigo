@@ -114,7 +114,7 @@
     {"id": "troubleshooting", "title": "Troubleshooting", "group": "help", "source": "docs/guide.md", "section": "troubleshooting"},
     {"id": "glossary", "title": "Glossary", "group": "help", "source": "docs/guide.md", "section": "glossary"},
 
-    {"id": "release", "title": "What’s new in 1.0.0", "group": "project", "source": "docs/releases/1.0.0.md"},
+    {"id": "release", "title": "What’s new in 1.0.1", "group": "project", "source": "docs/releases/1.0.1.md"},
     {"id": "audit-record", "title": "Verification record", "group": "project", "source": "docs/reference/rust-standalone-audit.md"},
     {"id": "developers", "title": "Developer resources", "group": "project", "source": "docs/developer.md", "section": "developer-resources"},
     {"id": "architecture", "title": "Architecture", "group": "project", "parent": "developers", "source": "docs/developer.md", "section": "architecture"},

@@ -48,15 +48,28 @@ pub(crate) struct MatrixMaterializationCache {
     bytes: usize,
     parked: Option<Vec<Value>>,
 }
+/// A request's cached journeys are freed with its response trees, off the
+/// request path: a departure window caches thousands of small legs.
+impl Drop for MatrixMaterializationCache {
+    fn drop(&mut self) {
+        let values: Vec<Value> = std::mem::take(&mut self.entries)
+            .into_values()
+            .chain(std::mem::take(&mut self.trip_details).into_values())
+            .chain(self.parked.take().into_iter().flatten())
+            .collect();
+        if !values.is_empty() {
+            crate::defer_drop(Value::Array(values));
+        }
+    }
+}
 impl MatrixMaterializationCache {
     /// A cache whose journeys keep each leg's `PARKED_FIELDS` aside until
     /// `unpark`. A departure window copies, retimes and discards many
     /// candidate journeys and ranks them without reading those fields.
     pub(crate) fn parking() -> Self {
-        Self {
-            parked: Some(vec![]),
-            ..Self::default()
-        }
+        let mut cache = Self::default();
+        cache.parked = Some(vec![]);
+        cache
     }
 
     /// Move a journey's `PARKED_FIELDS` aside, when parking.
@@ -199,22 +212,28 @@ impl CompiledShape {
             alignments: VecDeque::new(),
         }
     }
-    fn align(&mut self, stops: &[[f64; 2]]) -> Result<Vec<u32>> {
-        let key: Vec<_> = stops.iter().map(|s| s.map(f64::to_bits)).collect();
-        if let Some(index) = self.alignments.iter().position(|(k, _)| *k == key) {
+    fn align(&mut self, stops: &[[f64; 2]]) -> Result<&[u32]> {
+        // Compare coordinates in place. Warm legs only borrow the cached indices.
+        if let Some(index) = self.alignments.iter().position(|(key, _)| {
+            key.len() == stops.len()
+                && key
+                    .iter()
+                    .zip(stops)
+                    .all(|(k, s)| *k == s.map(f64::to_bits))
+        }) {
             let entry = self.alignments.remove(index).unwrap();
-            let indices = entry.1.clone();
             self.alignments.push_back(entry);
-            return Ok(indices);
+        } else {
+            let indices = self
+                .geometry
+                .align_stops(stops.iter().flatten().copied().collect())?;
+            let key = stops.iter().map(|s| s.map(f64::to_bits)).collect();
+            if self.alignments.len() == 8 {
+                self.alignments.pop_front();
+            }
+            self.alignments.push_back((key, indices));
         }
-        let indices = self
-            .geometry
-            .align_stops(stops.iter().flatten().copied().collect())?;
-        if self.alignments.len() == 8 {
-            self.alignments.pop_front();
-        }
-        self.alignments.push_back((key, indices.clone()));
-        Ok(indices)
+        Ok(&self.alignments.back().unwrap().1)
     }
     fn estimated_bytes(&self) -> usize {
         self.geometry.estimated_bytes() as usize
@@ -283,6 +302,21 @@ impl ShapeCache {
             }
         }
     }
+}
+
+fn route_details(
+    db: &rusqlite::Connection,
+    cache: &mut HashMap<String, Value>,
+    id: &str,
+) -> Result<Value> {
+    if let Some(route) = cache.get(id) {
+        return Ok(route.clone());
+    }
+    let route = db.prepare_cached("SELECT short_name,long_name,route_type,color FROM routes WHERE route_id=?")?
+        .query_row([id], |r| Ok(json!({"shortName":r.get::<_,Option<String>>(0)?,"longName":r.get::<_,Option<String>>(1)?,"type":r.get::<_,Option<i32>>(2)?,"color":r.get::<_,Option<String>>(3)?})))
+        .optional()?.unwrap_or(Value::Null);
+    cache.insert(id.to_owned(), route.clone());
+    Ok(route)
 }
 
 impl City {
@@ -379,6 +413,31 @@ impl City {
     /// The exact native witness for analytical matrices. Full display and
     /// walking-evidence materialization remains the default response format.
     pub(crate) fn compact_journey(&self, journey: &TimetableMatrixJourney) -> Result<Value> {
+        self.compact_journey_fields(journey, false)
+    }
+
+    /// A window merge compares public line names in addition to the native
+    /// clocks and stop IDs. Fetch calls, street evidence and shapes for winners.
+    pub(super) fn window_ranking_journey(
+        &mut self,
+        journey: &TimetableMatrixJourney,
+    ) -> Result<Value> {
+        let mut plan = self.compact_journey_fields(journey, true)?;
+        for leg in plan["legs"].as_array_mut().unwrap() {
+            if let Some(id) = leg["routeId"].as_str() {
+                leg["route"] = route_details(&self.db, &mut self.route_metadata, id)?;
+            }
+        }
+        plan["mode"] = json!("transit");
+        plan["status"] = json!("ready");
+        Ok(plan)
+    }
+
+    fn compact_journey_fields(
+        &self,
+        journey: &TimetableMatrixJourney,
+        include_route_ids: bool,
+    ) -> Result<Value> {
         let journey = self.expand_transfer_journey(journey)?;
         let t = self.timetable.as_ref().ok_or("Timetable not active")?;
         let mut value = json!({
@@ -408,6 +467,9 @@ impl City {
                         if let Some(seconds) = leg.in_seat_seconds {
                             v["inSeatSeconds"] = json!(seconds);
                         }
+                        if include_route_ids {
+                            v["routeId"] = json!(t.route_ids[trip as usize]);
+                        }
                         v["tripId"] = json!(t.trip_ids[trip as usize]);
                         v["boardSequence"] = json!(leg.board_sequence);
                         v["alightSequence"] = json!(leg.alight_sequence);
@@ -420,6 +482,79 @@ impl City {
                 .collect(),
         );
         Ok(value)
+    }
+    /// Run the public selector on exactly the fields it compares. Linked rides and
+    /// station shortcuts must be expanded first: they determine vehicle identity
+    /// and the sum of independently rounded public walking-leg durations.
+    fn selection_summary(&self, journey: &TimetableMatrixJourney) -> Result<Option<Value>> {
+        use crate::presentation::{clock, identifier};
+        let journey = self.expand_transfer_journey(journey)?;
+        let t = self.timetable.as_ref().ok_or("Timetable not active")?;
+        let time = |seconds: f64| clock(&json!(seconds.round() as i64));
+        let id = |value: &str| identifier(&Value::String(value.to_owned()));
+        let mut rides = Vec::new();
+        let mut walking = 0i64;
+        for leg in &journey.legs {
+            if leg.kind == "walk" {
+                walking += leg.arrival.round() as i64 - leg.departure.round() as i64;
+            } else if let ("ride", Some(trip), Some(from), Some(to)) =
+                (leg.kind.as_str(), leg.trip, leg.from_stop, leg.to_stop)
+            {
+                rides.push(
+                    json!({"type":"transit","trip":id(&t.trip_ids[trip as usize]),
+                    "route":{"id":id(&t.route_ids[trip as usize])},
+                    "from":{"stop":id(&t.stop_ids[from as usize])},
+                    "to":{"stop":id(&t.stop_ids[to as usize])},
+                    "departureTime":time(leg.departure),"arrivalTime":time(leg.arrival)}),
+                );
+            } else {
+                return Ok(None);
+            }
+        }
+        if rides.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(
+            json!({"status":"ready","arrivalTime":time(journey.arrival),
+            "boardings":journey.boardings,"walkingSeconds":walking,"legs":rides,
+            "arrivalMinutes":journey.arrival / 60., "walkMinutes":journey.walking_seconds / 60.}),
+        ))
+    }
+
+    pub(super) fn retain_public_candidates(
+        &self,
+        primary: &TimetableMatrixJourney,
+        candidates: &mut Vec<TimetableMatrixJourney>,
+        request: &crate::route_alternatives::RouteAlternativeRequest,
+    ) -> Result<()> {
+        let Some(mut primary) = self.selection_summary(primary)? else {
+            return Ok(());
+        };
+        let mut summaries = Vec::with_capacity(candidates.len());
+        for (index, journey) in candidates.iter().enumerate() {
+            let Some(mut summary) = self.selection_summary(journey)? else {
+                return Ok(());
+            };
+            summary["candidateIndex"] = json!(index);
+            summaries.push(summary);
+        }
+        if request.ranking == "ranked" {
+            super::alternatives::promote_ranked(&mut primary, &mut summaries, false);
+        }
+        let search = request.descriptor(&Value::Null);
+        let mut keep = vec![false; candidates.len()];
+        for plan in crate::route_alternatives::select(&primary, summaries, &search)
+            .iter()
+            .chain([&primary])
+        {
+            if let Some(index) = plan["candidateIndex"].as_u64() {
+                keep[index as usize] = true;
+            }
+        }
+        // Keep native order, including the winner of any tied-primary promotion.
+        let mut keep = keep.into_iter();
+        candidates.retain(|_| keep.next().unwrap());
+        Ok(())
     }
     pub(crate) fn materialize(
         &mut self,
@@ -478,17 +613,7 @@ impl City {
                 let route_id = &t.route_ids[trip as usize];
                 v["tripId"] = json!(trip_id);
                 v["routeId"] = json!(route_id);
-                let route = match self.route_metadata.entry(route_id.clone()) {
-                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        let value = self.db.prepare_cached("SELECT short_name,long_name,route_type,color FROM routes WHERE route_id=?")?
-                            .query_row([route_id], |r| {
-                                Ok(json!({"shortName":r.get::<_,Option<String>>(0)?,"longName":r.get::<_,Option<String>>(1)?,"type":r.get::<_,Option<i32>>(2)?,"color":r.get::<_,Option<String>>(3)?}))
-                            }).optional()?.unwrap_or(Value::Null);
-                        entry.insert(value)
-                    }
-                };
-                v["route"] = route.clone();
+                v["route"] = route_details(&self.db, &mut self.route_metadata, route_id)?;
                 if let Some(service) = self
                     .scenario_view
                     .as_ref()
@@ -610,11 +735,14 @@ impl City {
                             {
                                 // One line definition for every runtime: the
                                 // stops plus every distinct aligned shape vertex.
-                                let (line, meters) = shape.geometry.leg_polyline(
-                                    alignment[first] as usize,
-                                    alignment[last] as usize,
+                                let (start, end) =
+                                    (alignment[first] as usize, alignment[last] as usize);
+                                let (line, meters) = shape.geometry.clip_leg(
+                                    start,
+                                    end,
                                     Some(trip_coordinates[first]).filter(|p| located(*p)),
                                     Some(trip_coordinates[last]).filter(|p| located(*p)),
+                                    !self.omit_ride_lines,
                                 )?;
                                 shaped = Some((line, Some(meters), "gtfs_shape"));
                             }
@@ -630,7 +758,9 @@ impl City {
                     if let Some(distance) = distance {
                         v["distanceMeters"] = json!(distance);
                     }
-                    v["coordinates"] = json!(selected);
+                    if !self.omit_ride_lines {
+                        v["coordinates"] = json!(selected);
+                    }
                     v["geometrySource"] = json!(source);
                 }
             } else {

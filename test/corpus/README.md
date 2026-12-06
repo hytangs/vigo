@@ -41,6 +41,7 @@ These fields differ between runs or builds. Each is replaced by a fixed value of
 | `meta.computeUs`, `profile.timingsUs.*` | Measured time |
 | `meta.cityRevision`, `revision`, `cityRevisions.*` | Build time of the City |
 | `meta.queryFingerprint`, `meta.assumptionsFingerprint` | Hash the City revision |
+| `meta.realtime.observedAt` | Clock used to resolve the live timetable |
 | `meta.realtimeSnapshotFingerprint` | Hashes a snapshot stamped at run time |
 | `memory` anywhere | Process memory |
 | `allocator`, `resourcePolicy.memoryCapacityBytes` | Platform telemetry and host capacity |

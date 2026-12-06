@@ -26,21 +26,41 @@ function describePublicResult(result) {
       if (Array.isArray(result.alternatives)) fields.push(['Alternatives', result.alternatives.length]);
     } else fields.push(['Journey', 'No journey satisfies this request.']);
   } else if (result.schema === 'vigo.matrix.v1') {
-    const rows = result.durationsSeconds;
-    if (!Array.isArray(rows) || rows.some(row => !Array.isArray(row) || row.length !== rows[0].length)) throw new Error('Expected a rectangular durationsSeconds array.');
     let reachable = 0, missing = 0, minimum = Infinity, maximum = -Infinity;
-    for (const row of rows) for (const value of row) {
+    let height, width;
+    const count = value => {
       if (value === null) missing++;
       else if (Number.isFinite(value) && value >= 0) { reachable++; minimum = Math.min(minimum, value); maximum = Math.max(maximum, value); }
       else throw new Error('Matrix cells must be finite nonnegative seconds or null.');
+    };
+    if (result.arrayEncoding === 'i32le-base64') {
+      height = result.query?.origins?.length;
+      width = result.query?.destinations?.length;
+      const encoded = result.durationsSeconds, byteLength = width * height * 4;
+      if (!Number.isSafeInteger(byteLength) || typeof encoded !== 'string' || encoded.length !== 4 * Math.ceil(byteLength / 3)) throw new Error('Invalid packed Matrix dimensions.');
+      const bytes = Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
+      if (bytes.length !== byteLength) throw new Error('Invalid packed Matrix length.');
+      const view = new DataView(bytes.buffer);
+      for (let i = 0; i < byteLength; i += 4) {
+        const seconds = view.getInt32(i, true);
+        count(seconds === -1 ? null : seconds);
+      }
+    } else {
+      const rows = result.durationsSeconds;
+      if (!Array.isArray(rows) || rows.some(row => !Array.isArray(row) || row.length !== rows[0].length)) throw new Error('Expected a rectangular durationsSeconds array.');
+      height = rows.length;
+      width = rows[0]?.length || 0;
+      for (const row of rows) for (const value of row) count(value);
     }
-    fields.push(['Dimensions', `${rows.length} origins × ${rows[0]?.length || 0} destinations`], ['Reachable pairs', reachable], ['Unreachable pairs', missing]);
+    fields.push(['Dimensions', `${height} origins × ${width} destinations`], ['Reachable pairs', reachable], ['Unreachable pairs', missing]);
     if (reachable) fields.push(['Shortest duration', formatSeconds(minimum)], ['Longest duration', formatSeconds(maximum)]);
   } else if (result.schema === 'vigo.reach.v1') {
     const values = result.surface?.valuesSeconds;
     if (values !== undefined) {
       if (!Array.isArray(values) || values.some(value => value !== null && (!Number.isFinite(value) || value < 0))) throw new Error('Expected finite nonnegative surface values or null.');
       fields.push(['Raster cells', values.length], ['Reachable cells', values.filter(value => value !== null).length]);
+    } else if (Array.isArray(result.stops)) {
+      fields.push(['Reached stops', result.stops.length + (result.scenarioStops?.length ?? 0)]);
     } else fields.push(['Surface', result.areas ? 'Map areas (raster omitted)' : 'No raster supplied']);
     if (Array.isArray(result.cutoffsSeconds)) fields.push(['Cutoffs', result.cutoffsSeconds.map(formatSeconds).join(', ')]);
   }

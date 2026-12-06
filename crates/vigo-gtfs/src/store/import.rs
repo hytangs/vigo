@@ -389,6 +389,8 @@ struct FeedState {
     boarding: HashMap<String, f64>,
     excluded_trips: HashSet<String>,
     excluded_order: Vec<String>,
+    /// Wheelchair builds: trips marked accessible, and trips left unmarked.
+    wheelchair_trips: [u64; 2],
     flex_trips: Vec<Option<String>>,
     flex_trip_set: HashSet<Option<String>>,
     booking_trips: Vec<Option<String>>,
@@ -482,7 +484,15 @@ pub(crate) fn import_feed(
         started,
     );
     match outcome {
-        Ok(result) => Ok(result),
+        Ok(mut result) => {
+            // Studio provenance belongs to the import receipt after the store is sealed.
+            if !options.for_city
+                && let Some(origin) = archive.vtfs_origin()
+            {
+                result.set("vtfsOrigin", origin);
+            }
+            Ok(result)
+        }
         Err(error) => {
             if is_shared {
                 remove_file(&stage_path);
@@ -535,6 +545,7 @@ fn import_into(
         boarding: HashMap::new(),
         excluded_trips: HashSet::new(),
         excluded_order: Vec::new(),
+        wheelchair_trips: [0, 0],
         flex_trips: Vec::new(),
         flex_trip_set: HashSet::new(),
         booking_trips: Vec::new(),
@@ -720,15 +731,23 @@ fn import_into(
                     feed.inventory.add("blockTripCount");
                 }
                 let accessible_text = trimmed(row.get("wheelchair_accessible"));
-                if wheelchair
-                    && required_gtfs_enum(
+                let accessible = if wheelchair {
+                    required_gtfs_enum(
                         row.get("wheelchair_accessible"),
                         &[0.0, 1.0, 2.0],
                         "wheelchair_accessible",
                         context,
                         Some(0.0),
-                    )? != 1.0
-                {
+                    )?
+                } else {
+                    1.0
+                };
+                if accessible == 1.0 && wheelchair {
+                    feed.wheelchair_trips[0] += 1;
+                } else if accessible == 0.0 {
+                    feed.wheelchair_trips[1] += 1;
+                }
+                if accessible != 1.0 {
                     let id = trip_id.unwrap_or("undefined").to_owned();
                     if feed.excluded_trips.insert(id.clone()) {
                         feed.excluded_order.push(id);
@@ -1348,6 +1367,29 @@ fn import_into(
         inv.get("unpricedPathwayCount"),
         "Pathways without traversal time, length, or distinct located endpoints are excluded. Their declared station connectivity still suppresses inferred shortcuts.",
     );
+    // A wheelchair City routes only trips marked accessible; unmarked
+    // trips are excluded, and a feed that marks none has no transit at all.
+    let [accessible_trips, unknown_trips] = feed.wheelchair_trips;
+    if wheelchair && unknown_trips > 0 {
+        let detail = if accessible_trips == 0 {
+            "No trip is marked wheelchair_accessible=1, so this wheelchair City has no transit: every journey is a street journey. Trips with an empty or 0 wheelchair_accessible are excluded."
+        } else {
+            "Trips with an empty or 0 wheelchair_accessible are excluded from this wheelchair City; only trips marked 1 are routed."
+        };
+        limitations.push(feature(
+            "wheelchair_unknown_trips",
+            unknown_trips as f64,
+            Some("unsupported"),
+            detail,
+        ));
+    }
+    if wheelchair && accessible_trips == 0 {
+        state.report(
+            "Timetable warning",
+            0.9,
+            "No trip is marked wheelchair_accessible=1: this wheelchair City has no transit.",
+        );
+    }
     limit(
         &mut limitations,
         "wheelchair_accessibility",

@@ -172,6 +172,31 @@ impl Runtime {
         };
         city.install_realtime(message)
     }
+    /// `realtimeInstall` on `vigo stream`.
+    pub(crate) fn install_live_snapshot(&mut self, message: &mut Value) -> Result<Value> {
+        let Self::Single(city) = self else {
+            return fail("realtimeInstall requires a single City");
+        };
+        city.install_live_snapshot(message)
+    }
+    /// Seconds until the stream should derive the last realtime view again.
+    pub(crate) fn realtime_refresh_in(&self) -> Option<f64> {
+        match self {
+            Self::Single(city) => city.realtime_refresh_in(),
+            Self::Collection(_) => None,
+        }
+    }
+    pub(crate) fn refresh_realtime(&mut self) {
+        if let Self::Single(city) = self {
+            city.adopt_prepared();
+            city.refresh_realtime();
+        }
+    }
+    pub(crate) fn retain_realtime_snapshot(&mut self, request: &mut Value) {
+        if let Self::Single(city) = self {
+            city.retain_realtime_snapshot(request);
+        }
+    }
     pub(crate) fn install_traffic(&mut self, value: &Value) -> Result<()> {
         let Self::Single(city) = self else {
             return fail("Automatic NDW polling requires a single City");
