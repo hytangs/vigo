@@ -7,13 +7,19 @@ import { promisify } from 'node:util'
 const run = promisify(execFile)
 
 export async function engineNotices(root, rustTarget) {
-  const sections = ['VIGO Engine third-party license notices\n']
+  const sections = ['VIGO Engine third-party license notices\n', 'The numbers below refer to the full texts following the package list.']
+  // Share only identical texts. Packages with the same license identifier
+  // can have different copyright lines or additional attribution notices.
+  const texts = new Map()
   async function collect(directory, name, version, license) {
-    sections.push(`\n${name} ${version} (${license || 'see license text'})\n`)
+    sections.push(`\n${name} ${version} (${license || 'see license text'})`)
     for (const file of (await readdir(directory)).sort()) {
       if (!/^(?:licen[cs]e|copying|notice)/i.test(file)) continue
       const location = path.join(directory, file)
-      if ((await stat(location)).isFile()) sections.push(await readFile(location, 'utf8'))
+      if (!(await stat(location)).isFile()) continue
+      const text = await readFile(location, 'utf8')
+      if (!texts.has(text)) texts.set(text, texts.size + 1)
+      sections.push(`  ${file} [${texts.get(text)}]`)
     }
   }
   const seen = new Set()
@@ -48,5 +54,6 @@ export async function engineNotices(root, rustTarget) {
   for (const entry of metadata.packages.sort((a, b) => `${a.name}:${a.version}`.localeCompare(`${b.name}:${b.version}`))) {
     if (entry.name !== 'vigo-routing-kernel') await collect(path.dirname(entry.manifest_path), entry.name, entry.version, entry.license)
   }
+  for (const [text, number] of texts) sections.push(`\n--- Notice [${number}] ---\n`, text)
   return sections.join('\n')
 }

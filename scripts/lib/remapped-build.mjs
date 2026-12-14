@@ -16,6 +16,9 @@ export function remappedBuildEnvironment(repositoryRoot, rustFlags = []) {
     `-ffile-prefix-map=${repositoryRoot}=/vigo-source`,
   ]
   return {
+    // aws-lc-sys remaps __FILE__ in release builds only in GNU driver mode.
+    // Scope Clang to that dependency on Windows, leaving MSVC in place elsewhere.
+    AWS_LC_SYS_CC_x86_64_pc_windows_msvc: 'clang',
     ...buildMemoryEnvironment(),
     ...Object.fromEntries(['CFLAGS', 'CXXFLAGS'].map(key => [key,
       [process.env[key] || '', ...cPathFlags.map(flag => JSON.stringify(flag))].filter(Boolean).join(' '),
