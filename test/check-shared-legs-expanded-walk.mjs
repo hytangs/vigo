@@ -86,6 +86,21 @@ try {
     sharedLegs: true,
     requireTransitRide: true,
   }
+  // With a binding 1 km limit the final ride must remain, including
+  // shared-service substitutions. Only explicit expansion can replace it.
+  const strict = { ...request, maxWalkKm: 1, allowLongWalk: false }
+  delete strict.expandedWalkKm
+  const limited = route(strict)
+  assert.equal(limited.status, 'ok')
+  const checkLimit = journey => {
+    assert.equal(journey.expandedWalkingLimitKm, undefined)
+    for (const leg of [journey.legs[0], journey.legs.at(-1)]) {
+      if (leg.type === 'walk') assert(leg.distanceMeters <= 1000)
+    }
+    for (const option of journey.sharedLegAlternatives?.options ?? []) checkLimit(option.journey)
+  }
+  for (const journey of [limited.journey, ...(limited.alternatives ?? [])]) checkLimit(journey)
+  assert(limited.journey.legs.some(leg => leg.type === 'transit' && leg.to.stop.id === 'C'))
   const result = route(request)
   assert.equal(result.status, 'ok', JSON.stringify(result))
   const journeys = [

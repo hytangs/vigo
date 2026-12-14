@@ -84,24 +84,32 @@ pub(super) fn promote_ranked(primary: &mut Value, choices: &mut [Value], arrive:
     let arrival = number(primary, "arrivalMinutes");
     let departure = number(primary, "departureMinutes");
     let current_walk = walking(primary);
-    let best = choices
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| {
-            c["status"] == "ready"
-                && number(c, "arrivalMinutes") == arrival
-                && (!arrive || number(c, "departureMinutes") == departure)
-                && walking(c) < current_walk
-        })
-        .min_by(|(_, a), (_, b)| {
-            walking(a)
-                .total_cmp(&walking(b))
-                .then_with(|| boardings(a).total_cmp(&boardings(b)))
-        })
-        .map(|(i, _)| i);
+    let best = promotion(
+        arrival,
+        current_walk,
+        choices
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                c["status"] == "ready" && (!arrive || number(c, "departureMinutes") == departure)
+            })
+            .map(|(i, c)| (i, number(c, "arrivalMinutes"), walking(c), boardings(c))),
+    );
     if let Some(index) = best {
         std::mem::swap(primary, &mut choices[index]);
     }
+}
+/// A time tie may promote a strictly shorter walk. Keep native candidate
+/// order on complete ties, also when deciding which journeys to materialize.
+pub(super) fn promotion(
+    arrival: f64,
+    current_walk: f64,
+    candidates: impl Iterator<Item = (usize, f64, f64, f64)>,
+) -> Option<usize> {
+    candidates
+        .filter(|&(_, time, walk, _)| time == arrival && walk < current_walk)
+        .min_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.3.total_cmp(&b.3)))
+        .map(|c| c.0)
 }
 fn dominates(a: &Candidate, b: &Candidate, arrive: bool) -> bool {
     a.arrival <= b.arrival

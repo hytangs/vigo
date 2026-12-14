@@ -29,6 +29,26 @@ fn pathway(source: &str) -> bool {
     matches!(source, "gtfs_pathway" | "gtfs_pathway_estimated")
 }
 
+/// A walk that is only a station link: the endpoint, the link's located
+/// stops, then the access stop. Unlocated stops are left out; a link with no
+/// located point at all has no geometry.
+fn station_link_coordinates(endpoints: [[f64; 2]; 2], station: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    let mut path = Vec::with_capacity(station.len() + 2);
+    path.push(endpoints[0]);
+    path.extend_from_slice(station);
+    path.push(endpoints[1]);
+    path.retain(|point| point.iter().all(|v| v.is_finite()));
+    path.dedup_by(|a, b| same_point(*a, *b));
+    if path.len() == 1 {
+        if endpoints.iter().flatten().all(|v| v.is_finite()) {
+            path.push(endpoints[1]);
+        } else {
+            path.clear();
+        }
+    }
+    path
+}
+
 // Endpoint frontiers belong to one coordinate query. Point queries retain both
 // roles; matrix requests may have replaced them while preparing other endpoints.
 // Only reconstruct the selected witness while its token is still current.
@@ -247,11 +267,26 @@ impl City {
                                     self.access.materialized.transfers[i]
                                         .1
                                         .iter()
-                                        .find(|edge| edge.to_stop_id == to)
+                                        .find(|edge| &*edge.to_stop_id == to)
                                 })
                                 .is_none_or(|edge| edge.path_distance_m.is_none())
                         {
                             value["stationDistanceStatus"] = json!("lower_bound");
+                        }
+                    }
+                    // An endpoint placed exactly on a stop prices no street
+                    // walk: its whole walk is the station link. That stop may
+                    // have joined the access set without a street search, so
+                    // no street path is rebuilt; the empty street part is
+                    // labeled as any street path that ends where it starts.
+                    if street_budget == 0. {
+                        source_only = true;
+                        let path = station_link_coordinates(coordinates, &station_coordinates);
+                        if geometry && !path.is_empty() {
+                            value["coordinates"] = json!(path);
+                            value["geometrySource"] = json!("osm_and_station_path");
+                            value["streetSegmentVerified"] = json!(true);
+                            value["streetPathVerified"] = json!(false);
                         }
                     }
                     value["stationPathSources"] = station["sources"].clone();
@@ -267,7 +302,7 @@ impl City {
                 .map(|&i| &self.access.materialized.transfers[i].1);
             let transfer = row.and_then(|rows| {
                 rows.iter().find(|r| {
-                    r.to_stop_id == *to
+                    *r.to_stop_id == **to
                         && r.min_transfer_time
                             .is_some_and(|s| s.trunc() <= duration + 0.001)
                 })
@@ -275,7 +310,7 @@ impl City {
             // Only an OSM-certified transfer is a street walk. A station link
             // without a transfer row keeps its modeled time and claims no path.
             let linked = row
-                .and_then(|rows| rows.iter().find(|r| r.to_stop_id == *to))
+                .and_then(|rows| rows.iter().find(|r| *r.to_stop_id == **to))
                 .and_then(|r| r.provenance.as_deref())
                 .unwrap_or("parent_station_fallback");
             if transfer.is_none() && linked != "osm_certified_radial" {
@@ -363,47 +398,50 @@ impl City {
                 && path_distance * 3.6 / opt.walk_speed.unwrap_or(self.speed)
                     <= street_budget + 0.061
             {
-                let street: Vec<[f64; 2]> = path_coordinates
-                    .chunks_exact(2)
-                    .map(|p| [p[0], p[1]])
-                    .collect();
+                let street = path_coordinates.chunks_exact(2).map(|p| [p[0], p[1]]);
                 // The straight hop from a free coordinate to its street attachment.
                 let connector = match role {
                     Some(0) => street
-                        .first()
-                        .filter(|point| !same_point(**point, coordinates[0]))
-                        .map(|point| [coordinates[0], *point]),
+                        .clone()
+                        .next()
+                        .filter(|point| !same_point(*point, coordinates[0]))
+                        .map(|point| [coordinates[0], point]),
                     Some(1) => street
-                        .last()
-                        .filter(|point| !same_point(**point, coordinates[1]))
-                        .map(|point| [*point, coordinates[1]]),
+                        .clone()
+                        .next_back()
+                        .filter(|point| !same_point(*point, coordinates[1]))
+                        .map(|point| [point, coordinates[1]]),
                     _ => None,
                 };
                 if let Some(connector) = connector {
                     value["endpointConnector"] = json!({"coordinates":connector});
                 }
-                let mut combined = if role == Some(1) {
-                    station_coordinates.clone()
-                } else {
-                    vec![]
-                };
-                combined.extend(street);
-                if role == Some(0) {
-                    combined.extend(station_coordinates);
-                }
-                combined.insert(0, coordinates[0]);
-                combined.push(coordinates[1]);
-                combined.dedup_by(|a, b| same_point(*a, *b));
-                if let Some(first) = combined.first_mut() {
-                    *first = coordinates[0];
-                }
-                if combined.len() == 1 {
+                // The public no-geometry path still verifies the walk and
+                // reports its endpoint connector. Skip only the display line.
+                if !self.omit_leg_lines {
+                    let mut combined = if role == Some(1) {
+                        station_coordinates.clone()
+                    } else {
+                        vec![]
+                    };
+                    combined.extend(street);
+                    if role == Some(0) {
+                        combined.extend(station_coordinates);
+                    }
+                    combined.insert(0, coordinates[0]);
                     combined.push(coordinates[1]);
+                    combined.dedup_by(|a, b| same_point(*a, *b));
+                    if let Some(first) = combined.first_mut() {
+                        *first = coordinates[0];
+                    }
+                    if combined.len() == 1 {
+                        combined.push(coordinates[1]);
+                    }
+                    if let Some(last) = combined.last_mut() {
+                        *last = coordinates[1];
+                    }
+                    value["coordinates"] = json!(combined);
                 }
-                if let Some(last) = combined.last_mut() {
-                    *last = coordinates[1];
-                }
-                value["coordinates"] = json!(combined);
                 value["geometrySource"] = json!(if value.get("accessCost").is_some() {
                     "osm_and_station_path"
                 } else {
@@ -422,7 +460,10 @@ impl City {
         {
             value["distanceMeters"] = json!(distance);
         }
-        if geometry && value.get("coordinates").is_none() {
+        if geometry
+            && value.get("coordinates").is_none()
+            && (!self.omit_leg_lines || value.get("geometrySource").is_none())
+        {
             // An unlocated station endpoint makes the whole source edge
             // unlocated. Filtering it out leaves a misleading one-point path
             // in detailed results; the known endpoint remains in `from`/`to`.

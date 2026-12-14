@@ -60,8 +60,8 @@ use std::time::Instant;
 use std::time::SystemTime;
 use vigo_route::geo::{EARTH_RADIUS_M, haversine_m};
 
-/// Vertex cap for public walking geometry, shared by every runtime so the same
-/// witness produces the same line.
+/// Vertex cap for public walking geometry.
+#[cfg(feature = "standalone")]
 pub(crate) const PUBLIC_WALK_POINTS: u32 = 512;
 
 #[derive(Default)]
@@ -2486,279 +2486,6 @@ pub struct EndpointRouteResult {
 #[cfg_attr(feature = "node", napi(object))]
 #[cfg_attr(not(feature = "node"), derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(not(feature = "node"), serde(rename_all = "camelCase"))]
-pub struct CoordinateTimetableInput {
-    pub origin_lon: f64,
-    pub origin_lat: f64,
-    pub destination_lon: f64,
-    pub destination_lat: f64,
-    pub maximum_walk_m: f64,
-    pub walking_speed_kph: Option<f64>,
-    pub access_padding_factor: Option<f64>,
-    pub access_overhead_seconds: Option<f64>,
-    pub member_timetable_stops: Uint32Array,
-    pub departure: f64,
-    pub horizon: f64,
-    pub arrive_by_earliest: Option<f64>,
-    pub arrive_by_deadline: Option<f64>,
-    pub allow_pre_ride_transfers: bool,
-    pub retain_full_frontier: bool,
-    pub enable_direct_walk_dominance: bool,
-    pub disable_cache: Option<bool>,
-    pub maximum_boardings: Option<u32>,
-}
-
-#[cfg_attr(feature = "node", napi(object))]
-#[cfg_attr(not(feature = "node"), derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(not(feature = "node"), serde(rename_all = "camelCase"))]
-pub struct CoordinateTimetableMatrixInput {
-    pub origin_coordinates: Vec<f64>,
-    pub destination_coordinates: Vec<f64>,
-    pub maximum_walk_m: f64,
-    pub walking_speed_kph: Option<f64>,
-    pub access_padding_factor: Option<f64>,
-    pub access_overhead_seconds: Option<f64>,
-    pub member_timetable_stops: Uint32Array,
-    pub departure: f64,
-    pub horizon: f64,
-    pub arrive_by: bool,
-    pub maximum_boardings: Option<u32>,
-    pub include_journeys: Option<bool>,
-    pub disable_cache: Option<bool>,
-    pub direct_walk_maximum_m: Option<f64>,
-}
-
-#[cfg_attr(feature = "node", napi(object))]
-#[cfg_attr(not(feature = "node"), derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(not(feature = "node"), serde(rename_all = "camelCase"))]
-pub struct CoordinateTimetableMatrixResult {
-    pub direct_walk: Option<StreetMatrixResult>,
-    pub origin_cache_hits: u32,
-    pub destination_cache_hits: u32,
-    pub cache_disabled: bool,
-    pub timetable: TimetableMatrixQueryResult,
-    pub access_ns: f64,
-    pub query_ns: f64,
-}
-
-#[cfg_attr(feature = "node", napi(object))]
-#[cfg_attr(not(feature = "node"), derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(not(feature = "node"), serde(rename_all = "camelCase"))]
-pub struct CoordinateTimetableResult {
-    pub endpoints: Option<EndpointRouteResult>,
-    pub compact_endpoints: Option<CompactEndpointRouteResult>,
-    pub timetable: Option<TimetableQueryResult>,
-    pub arrive_by: Option<TimetableArriveByQueryResult>,
-    pub direct_walk_cch_checked: bool,
-    pub direct_walk_distance_m: Option<f64>,
-    pub direct_walk_query_ns: f64,
-    pub direct_walk_path_checked: bool,
-    pub direct_walk_path: Option<StreetPathResult>,
-    pub direct_walk_path_query_ns: f64,
-    pub direct_walk_access_dominates: bool,
-    pub compact_frontier: bool,
-    pub origin_candidate_count: u32,
-    pub destination_candidate_count: u32,
-    pub minimum_origin_access_seconds: Option<u32>,
-    pub minimum_destination_access_seconds: Option<u32>,
-    pub query_ns: f64,
-    pub access_ns: f64,
-    pub timetable_ns: f64,
-    pub arrive_by_ns: f64,
-    pub forward_timetable_ns: f64,
-}
-
-/// Fused arbitrary-coordinate origin access plus exact one-to-many timetable
-/// search over the same resident timetable image used by scalar point routing.
-#[cfg_attr(feature = "node", napi(object))]
-#[cfg_attr(not(feature = "node"), derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(not(feature = "node"), serde(rename_all = "camelCase"))]
-pub struct CoordinateTimetableManyInput {
-    pub origin_lon: f64,
-    pub origin_lat: f64,
-    pub maximum_walk_m: f64,
-    pub walking_speed_kph: Option<f64>,
-    pub access_padding_factor: Option<f64>,
-    pub access_overhead_seconds: Option<f64>,
-    pub member_timetable_stops: Uint32Array,
-    pub target_timetable_stops: Uint32Array,
-    pub excluded_trips: Uint32Array,
-    pub departure: f64,
-    pub horizon: f64,
-    pub allow_pre_ride_transfers: bool,
-    pub allow_post_ride_transfers: Option<bool>,
-    pub disable_cache: Option<bool>,
-    pub maximum_boardings: Option<u32>,
-}
-
-#[cfg_attr(feature = "node", napi(object))]
-#[cfg_attr(not(feature = "node"), derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(not(feature = "node"), serde(rename_all = "camelCase"))]
-pub struct CoordinateTimetableManyResult {
-    pub access: EndpointRoleResult,
-    pub timetable: TimetableManyQueryResult,
-    pub origin_candidate_count: u32,
-    pub projected_origin_count: u32,
-    pub target_count: u32,
-    pub query_ns: f64,
-    pub access_ns: f64,
-    pub timetable_ns: f64,
-}
-
-#[cfg_attr(feature = "node", napi(object))]
-#[cfg_attr(not(feature = "node"), derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(not(feature = "node"), serde(rename_all = "camelCase"))]
-pub struct CompactEndpointRouteResult {
-    pub query_token: u32,
-    pub cache_hit: bool,
-    pub origin_cache_hit: bool,
-    pub destination_cache_hit: bool,
-    pub origin_values: Vec<f64>,
-    pub destination_values: Vec<f64>,
-    pub origin_path_coordinates: Vec<f64>,
-    pub destination_path_coordinates: Vec<f64>,
-    pub origin_access_reduction_ns: f64,
-    pub destination_access_reduction_ns: f64,
-    pub query_ns: f64,
-    pub access_reduction_ns: f64,
-    pub snap_ns: f64,
-    pub origin_search_ns: f64,
-    pub destination_search_ns: f64,
-    pub origin_settled_nodes: u32,
-    pub destination_settled_nodes: u32,
-    pub origin_relaxed_edges: u32,
-    pub destination_relaxed_edges: u32,
-    pub origin_raw_candidates: u32,
-    pub destination_raw_candidates: u32,
-    pub origin_linked_stations: u32,
-    pub destination_linked_stations: u32,
-    pub origin_cch_accelerated: bool,
-    pub destination_cch_accelerated: bool,
-}
-
-fn compact_endpoint_values(endpoints: &EndpointRouteResult, role: &str, index: usize) -> Vec<f64> {
-    let (
-        member_indices,
-        path_member_indices,
-        distances_m,
-        access_seconds,
-        candidate_kinds,
-        link_from_stop_keys,
-        link_to_stop_keys,
-        link_durations,
-        link_path_distances_m,
-        link_street_verified,
-    ) = if role == "destination" {
-        (
-            &endpoints.destination_member_indices,
-            &endpoints.destination_path_member_indices,
-            &endpoints.destination_distances_m,
-            &endpoints.destination_access_seconds,
-            &endpoints.destination_candidate_kinds,
-            &endpoints.destination_link_from_stop_keys,
-            &endpoints.destination_link_to_stop_keys,
-            &endpoints.destination_link_durations,
-            &endpoints.destination_link_path_distances_m,
-            &endpoints.destination_link_street_verified,
-        )
-    } else {
-        (
-            &endpoints.origin_member_indices,
-            &endpoints.origin_path_member_indices,
-            &endpoints.origin_distances_m,
-            &endpoints.origin_access_seconds,
-            &endpoints.origin_candidate_kinds,
-            &endpoints.origin_link_from_stop_keys,
-            &endpoints.origin_link_to_stop_keys,
-            &endpoints.origin_link_durations,
-            &endpoints.origin_link_path_distances_m,
-            &endpoints.origin_link_street_verified,
-        )
-    };
-    vec![
-        member_indices[index] as f64,
-        path_member_indices[index] as f64,
-        distances_m[index],
-        access_seconds[index] as f64,
-        candidate_kinds[index] as f64,
-        link_from_stop_keys[index] as f64,
-        link_to_stop_keys[index] as f64,
-        link_durations[index] as f64,
-        link_path_distances_m[index],
-        link_street_verified[index] as f64,
-    ]
-}
-
-impl CompactEndpointRouteResult {
-    fn diagnostics_only(endpoints: &EndpointRouteResult) -> Self {
-        Self {
-            query_token: endpoints.query_token,
-            cache_hit: endpoints.cache_hit,
-            origin_cache_hit: endpoints.origin_cache_hit,
-            destination_cache_hit: endpoints.destination_cache_hit,
-            origin_values: Vec::new(),
-            destination_values: Vec::new(),
-            origin_path_coordinates: Vec::new(),
-            destination_path_coordinates: Vec::new(),
-            origin_access_reduction_ns: endpoints.origin_access_reduction_ns,
-            destination_access_reduction_ns: endpoints.destination_access_reduction_ns,
-            query_ns: endpoints.query_ns,
-            access_reduction_ns: endpoints.access_reduction_ns,
-            snap_ns: endpoints.snap_ns,
-            origin_search_ns: endpoints.origin_search_ns,
-            destination_search_ns: endpoints.destination_search_ns,
-            origin_settled_nodes: endpoints.origin_settled_nodes,
-            destination_settled_nodes: endpoints.destination_settled_nodes,
-            origin_relaxed_edges: endpoints.origin_relaxed_edges,
-            destination_relaxed_edges: endpoints.destination_relaxed_edges,
-            origin_raw_candidates: endpoints.origin_raw_candidates,
-            destination_raw_candidates: endpoints.destination_raw_candidates,
-            origin_linked_stations: endpoints.origin_linked_stations,
-            destination_linked_stations: endpoints.destination_linked_stations,
-            origin_cch_accelerated: endpoints.origin_cch_accelerated,
-            destination_cch_accelerated: endpoints.destination_cch_accelerated,
-        }
-    }
-
-    fn from_full(
-        endpoints: &EndpointRouteResult,
-        origin: usize,
-        destination: usize,
-        origin_path_coordinates: Vec<f64>,
-        destination_path_coordinates: Vec<f64>,
-    ) -> Self {
-        Self {
-            query_token: endpoints.query_token,
-            cache_hit: endpoints.cache_hit,
-            origin_cache_hit: endpoints.origin_cache_hit,
-            destination_cache_hit: endpoints.destination_cache_hit,
-            origin_values: compact_endpoint_values(endpoints, "origin", origin),
-            destination_values: compact_endpoint_values(endpoints, "destination", destination),
-            origin_path_coordinates,
-            destination_path_coordinates,
-            origin_access_reduction_ns: endpoints.origin_access_reduction_ns,
-            destination_access_reduction_ns: endpoints.destination_access_reduction_ns,
-            query_ns: endpoints.query_ns,
-            access_reduction_ns: endpoints.access_reduction_ns,
-            snap_ns: endpoints.snap_ns,
-            origin_search_ns: endpoints.origin_search_ns,
-            destination_search_ns: endpoints.destination_search_ns,
-            origin_settled_nodes: endpoints.origin_settled_nodes,
-            destination_settled_nodes: endpoints.destination_settled_nodes,
-            origin_relaxed_edges: endpoints.origin_relaxed_edges,
-            destination_relaxed_edges: endpoints.destination_relaxed_edges,
-            origin_raw_candidates: endpoints.origin_raw_candidates,
-            destination_raw_candidates: endpoints.destination_raw_candidates,
-            origin_linked_stations: endpoints.origin_linked_stations,
-            destination_linked_stations: endpoints.destination_linked_stations,
-            origin_cch_accelerated: endpoints.origin_cch_accelerated,
-            destination_cch_accelerated: endpoints.destination_cch_accelerated,
-        }
-    }
-}
-
-#[cfg_attr(feature = "node", napi(object))]
-#[cfg_attr(not(feature = "node"), derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(not(feature = "node"), serde(rename_all = "camelCase"))]
 pub struct EndpointRoleInput {
     pub longitude: f64,
     pub latitude: f64,
@@ -3804,25 +3531,29 @@ impl CoordinateKernel {
                         .round()
                         .min((cch::INF_WEIGHT - 1) as f64) as u32;
                 let node_count = index.structure.view().node_count() as usize;
-                let mmap = Arc::new(mmap);
-                let origin = CchTargetBuckets::mapped(
-                    Arc::clone(&mmap),
-                    layout.origin_offsets_start,
-                    origin_offsets_len,
-                    layout.origin_entries_start,
-                    origin_entries_len,
-                    maximum_distance,
-                )
-                .map_err(Error::from_reason)?;
-                let destination = CchTargetBuckets::mapped(
-                    mmap,
-                    layout.destination_offsets_start,
-                    destination_offsets_len,
-                    layout.destination_entries_start,
-                    destination_entries_len,
-                    maximum_distance,
-                )
-                .map_err(Error::from_reason)?;
+                let buckets = |mmap: Arc<Mmap>| -> napi::Result<_> {
+                    let origin = CchTargetBuckets::mapped(
+                        Arc::clone(&mmap),
+                        layout.origin_offsets_start,
+                        origin_offsets_len,
+                        layout.origin_entries_start,
+                        origin_entries_len,
+                        maximum_distance,
+                    )
+                    .map_err(Error::from_reason)?;
+                    let destination = CchTargetBuckets::mapped(
+                        mmap,
+                        layout.destination_offsets_start,
+                        destination_offsets_len,
+                        layout.destination_entries_start,
+                        destination_entries_len,
+                        maximum_distance,
+                    )
+                    .map_err(Error::from_reason)?;
+                    Ok((origin, destination))
+                };
+                let length = mmap.len();
+                let (origin, destination) = buckets(Arc::new(mmap))?;
                 origin
                     .validate(
                         node_count,
@@ -3837,6 +3568,20 @@ impl CoordinateKernel {
                         expected_maximum_distance,
                     )
                     .map_err(Error::from_reason)?;
+                // Decoding and validation read the whole file through that
+                // mapping. Serve the buckets from a fresh one, so the process
+                // keeps resident only the bucket pages its searches touch.
+                let serving = unsafe { Mmap::map(&file) }.map_err(|error| {
+                    Error::from_reason(format!(
+                        "Unable to memory-map native access profile: {error}"
+                    ))
+                })?;
+                if serving.len() != length {
+                    return Err(Error::from_reason(
+                        "Persisted native access profile changed while opening.",
+                    ));
+                }
+                let (origin, destination) = buckets(Arc::new(serving))?;
                 index.origin_buckets = Some(origin);
                 index.destination_buckets = Some(destination);
                 index.bucket_build_ns = 0.0;
@@ -4245,436 +3990,6 @@ impl CoordinateKernel {
             destination_linked_stations: destination_access.linked_stations,
             origin_cch_accelerated: origin.cch_accelerated,
             destination_cch_accelerated: destination.cch_accelerated,
-        })
-    }
-
-    /// One native boundary for the complete coordinate-access plus exact
-    /// timetable search. `member_timetable_stops` is a precomputed immutable
-    /// profile-member -> active-kernel-stop projection; `u32::MAX` means the
-    /// member is outside the active service kernel.
-    #[cfg_attr(feature = "node", napi)]
-    pub fn route_endpoints_timetable_scalar(
-        &mut self,
-        mut timetable: ClassInstance<'_, TimetableKernel>,
-        input: CoordinateTimetableInput,
-    ) -> napi::Result<CoordinateTimetableResult> {
-        let started = Instant::now();
-        let member_count = self
-            .profile
-            .as_ref()
-            .ok_or_else(|| Error::from_reason("Rust routing access profile is not configured."))?
-            .member_lons
-            .len();
-        let arrive_by_bounds_valid = match (input.arrive_by_earliest, input.arrive_by_deadline) {
-            (None, None) => true,
-            (Some(earliest), Some(deadline)) => {
-                earliest.is_finite() && deadline.is_finite() && deadline >= earliest
-            }
-            _ => false,
-        };
-        if input.member_timetable_stops.len() != member_count
-            || !arrive_by_bounds_valid
-            || !input.departure.is_finite()
-            || !input.horizon.is_finite()
-            || input.departure < 0.0
-            || input.horizon < input.departure
-        {
-            return Err(Error::from_reason(
-                "Coordinate timetable projection or arrive-by bounds are inconsistent.",
-            ));
-        }
-        timetable::boarding_layers(input.maximum_boardings)?;
-        let access_started = Instant::now();
-        let endpoints = self.route_endpoints(EndpointRouteInput {
-            origin_lon: input.origin_lon,
-            origin_lat: input.origin_lat,
-            destination_lon: input.destination_lon,
-            destination_lat: input.destination_lat,
-            maximum_walk_m: input.maximum_walk_m,
-            walking_speed_kph: input.walking_speed_kph,
-            access_padding_factor: input.access_padding_factor,
-            access_overhead_seconds: input.access_overhead_seconds,
-            disable_cache: input.disable_cache,
-        })?;
-        let access_ns = access_started.elapsed().as_nanos() as f64;
-        let origin_candidate_count = endpoints.origin_member_indices.len() as u32;
-        let destination_candidate_count = endpoints.destination_member_indices.len() as u32;
-        let minimum_origin_access_seconds = endpoints.origin_access_seconds.iter().copied().min();
-        let minimum_destination_access_seconds =
-            endpoints.destination_access_seconds.iter().copied().min();
-        let direct_walk_started = Instant::now();
-        let mut direct_walk_cch_checked = false;
-        let mut direct_walk_distance_m = None;
-        let minimum_origin_access = minimum_origin_access_seconds.unwrap_or(u32::MAX) as f64;
-        let minimum_destination_access =
-            minimum_destination_access_seconds.unwrap_or(u32::MAX) as f64;
-        let walking_speed_kph = input.walking_speed_kph.unwrap_or_else(|| {
-            self.profile
-                .as_ref()
-                .map_or(3.8, |profile| profile.walking_speed_kph)
-        });
-        let crow_flight_m = haversine_m(
-            [input.origin_lon, input.origin_lat],
-            [input.destination_lon, input.destination_lat],
-        );
-        let physical_walk_lower_bound_seconds =
-            crow_flight_m / 1_000.0 / walking_speed_kph * 3_600.0;
-        if input.maximum_walk_m <= CCH_MAXIMUM_QUERY_DISTANCE_M
-            && crow_flight_m <= input.maximum_walk_m
-            && physical_walk_lower_bound_seconds
-                < minimum_origin_access + minimum_destination_access
-            && let (Some(origin), Some(destination), Some(index)) = (
-                self.last_origin_frontier.as_ref(),
-                self.last_destination_frontier.as_ref(),
-                self.street_cch.as_mut(),
-            )
-        {
-            direct_walk_cch_checked = true;
-            let sources = origin
-                .source_snaps
-                .iter()
-                .map(|snap| {
-                    (
-                        snap.node,
-                        (snap.distance_m * CCH_DISTANCE_UNITS_PER_METER)
-                            .round()
-                            .clamp(0.0, (cch::INF_WEIGHT - 1) as f64)
-                            as u32,
-                    )
-                })
-                .collect::<Vec<_>>();
-            let targets = destination
-                .source_snaps
-                .iter()
-                .map(|snap| snap.node)
-                .collect::<Vec<_>>();
-            let structure = index.structure.view();
-            let metric = index.metric.view();
-            let graph_distances = index
-                .forward_query
-                .distances(&structure, &metric, &sources, &targets);
-            let maximum_units = (input.maximum_walk_m * CCH_DISTANCE_UNITS_PER_METER)
-                .round()
-                .min((cch::INF_WEIGHT - 1) as f64) as u32;
-            let best = graph_distances
-                .iter()
-                .zip(&destination.source_snaps)
-                .filter_map(|(&distance, snap)| {
-                    if distance == cch::INF_WEIGHT {
-                        return None;
-                    }
-                    let connector = (snap.distance_m * CCH_DISTANCE_UNITS_PER_METER)
-                        .round()
-                        .clamp(0.0, (cch::INF_WEIGHT - 1) as f64)
-                        as u32;
-                    let total = distance.saturating_add(connector);
-                    (total <= maximum_units).then_some(total)
-                })
-                .min();
-            direct_walk_distance_m =
-                best.map(|distance| distance as f64 / CCH_DISTANCE_UNITS_PER_METER);
-        }
-        if let Some((origin, destination)) = self
-            .last_origin_frontier
-            .as_ref()
-            .zip(self.last_destination_frontier.as_ref())
-            && origin.terminal_attachment.is_none()
-            && destination.terminal_attachment.is_none()
-            && let Some(path) = edge_attachment::path(
-                &self.snapshot,
-                &origin.source_snaps,
-                &destination.source_snaps,
-                [
-                    [input.origin_lon, input.origin_lat],
-                    [input.destination_lon, input.destination_lat],
-                ],
-                input.maximum_walk_m,
-            )?
-        {
-            direct_walk_distance_m =
-                Some(direct_walk_distance_m.map_or(path.distance_m, |d| d.min(path.distance_m)));
-        }
-        let private_direct = self
-            .last_origin_frontier
-            .as_ref()
-            .and_then(|f| f.terminal_attachment.as_ref())
-            .and_then(|a| {
-                self.last_destination_frontier
-                    .as_ref()
-                    .and_then(|f| f.terminal_attachment.as_ref())
-                    .and_then(|b| a.direct_to(b))
-            });
-        if let Some((distance, _)) = private_direct
-            && distance <= input.maximum_walk_m
-        {
-            direct_walk_distance_m =
-                Some(direct_walk_distance_m.map_or(distance, |d| d.min(distance)));
-        }
-        let direct_walk_query_ns = direct_walk_started.elapsed().as_nanos() as f64;
-        // Only the strict endpoint-access lower-bound winner can return before
-        // the timetable result is consumed. Materialize that uncommon path in
-        // this native call, reusing the exact endpoint snaps, so the complete
-        // coordinate OD does not pay for a second Node-API call and a second
-        // spatial snap. No path or endpoint result is cached.
-        let mut direct_walk_path_checked = false;
-        let mut direct_walk_path = None;
-        let mut direct_walk_path_query_ns = 0.0;
-        let mut direct_walk_access_dominates = false;
-        if input.enable_direct_walk_dominance
-            && direct_walk_distance_m.is_some_and(|distance_m| {
-                distance_m / 1_000.0 / walking_speed_kph * 3_600.0
-                    < minimum_origin_access + minimum_destination_access
-            })
-        {
-            direct_walk_path_checked = true;
-            let path_started = Instant::now();
-            let origin_snaps = self
-                .last_origin_frontier
-                .as_ref()
-                .map_or_else(Vec::new, |frontier| frontier.source_snaps.clone());
-            let destination_snaps = self
-                .last_destination_frontier
-                .as_ref()
-                .map_or_else(Vec::new, |frontier| frontier.source_snaps.clone());
-            let path = run_point_path(
-                &self.snapshot,
-                &mut self.path_workspace,
-                &mut self.reverse_path_workspace,
-                &origin_snaps,
-                &destination_snaps,
-                [
-                    [input.origin_lon, input.origin_lat],
-                    [input.destination_lon, input.destination_lat],
-                ],
-                PointPathOptions {
-                    maximum_distance_m: input.maximum_walk_m,
-                    contract_chains: true,
-                },
-            )?;
-            let path = finish_terminal_point_path(
-                path,
-                self.last_origin_frontier
-                    .as_ref()
-                    .and_then(|f| f.terminal_attachment.as_deref()),
-                self.last_destination_frontier
-                    .as_ref()
-                    .and_then(|f| f.terminal_attachment.as_deref()),
-                input.maximum_walk_m,
-            );
-            let mut path_result = street_path_result(
-                &self.snapshot,
-                self.terminal_access.as_deref(),
-                path,
-                160,
-                path_started,
-            )?;
-            edge_attachment::include_path_endpoints(
-                &self.snapshot,
-                &mut path_result,
-                [&origin_snaps, &destination_snaps],
-                [
-                    [input.origin_lon, input.origin_lat],
-                    [input.destination_lon, input.destination_lat],
-                ],
-            )?;
-            direct_walk_access_dominates = path_result.found
-                && path_result.distance_m / 1_000.0 / walking_speed_kph * 3_600.0
-                    < minimum_origin_access + minimum_destination_access;
-            direct_walk_path = Some(path_result);
-            direct_walk_path_query_ns = path_started.elapsed().as_nanos() as f64;
-        }
-        let timetable_started = Instant::now();
-        let mut arrive_by_result = None;
-        let mut arrive_by_ns = 0.0;
-        let mut forward_timetable_ns = 0.0;
-        // An empty endpoint frontier cannot produce a transit journey. In
-        // particular, an empty origin previously scanned the whole timetable
-        // before JavaScript returned the already-known access failure.
-        let skip_timetable = direct_walk_access_dominates
-            || origin_candidate_count == 0
-            || destination_candidate_count == 0;
-        let mut timetable_result = if skip_timetable {
-            None
-        } else {
-            let mut origin_stops = Vec::<u32>::new();
-            let mut origin_walk_seconds = Vec::<f64>::new();
-            let mut origin_candidate_indices = Vec::<u32>::new();
-            for (candidate, (&member, &walk_seconds)) in endpoints
-                .origin_member_indices
-                .iter()
-                .zip(&endpoints.origin_access_seconds)
-                .enumerate()
-            {
-                let stop = input.member_timetable_stops[member as usize];
-                if stop == u32::MAX {
-                    continue;
-                }
-                origin_stops.push(stop);
-                origin_walk_seconds.push(walk_seconds as f64);
-                origin_candidate_indices.push(candidate as u32);
-            }
-            let mut destination_stops = Vec::<u32>::new();
-            let mut destination_walk_seconds = Vec::<f64>::new();
-            let mut destination_candidate_indices = Vec::<u32>::new();
-            for (candidate, (&member, &walk_seconds)) in endpoints
-                .destination_member_indices
-                .iter()
-                .zip(&endpoints.destination_access_seconds)
-                .enumerate()
-            {
-                let stop = input.member_timetable_stops[member as usize];
-                if stop == u32::MAX {
-                    continue;
-                }
-                destination_stops.push(stop);
-                destination_walk_seconds.push(walk_seconds as f64);
-                destination_candidate_indices.push(candidate as u32);
-            }
-
-            let arrive_by_bounds = input.arrive_by_earliest.zip(input.arrive_by_deadline);
-            let departure = if let Some((earliest, deadline)) = arrive_by_bounds {
-                let reverse_started = Instant::now();
-                let reverse = timetable.route_arrive_by_csa(TimetableArriveByQueryInput {
-                    origin_stops: origin_stops.clone(),
-                    origin_walk_seconds: origin_walk_seconds.clone(),
-                    origin_candidate_indices: origin_candidate_indices.clone(),
-                    destination_stops: destination_stops.clone(),
-                    destination_walk_seconds: destination_walk_seconds.clone(),
-                    destination_candidate_indices: destination_candidate_indices.clone(),
-                    earliest,
-                    deadline,
-                    allow_pre_ride_transfers: input.allow_pre_ride_transfers,
-                    allow_post_ride_transfers: Some(false),
-                    maximum_boardings: input.maximum_boardings,
-                })?;
-                arrive_by_ns = reverse_started.elapsed().as_nanos() as f64;
-                let latest_departure = reverse.latest_departure;
-                arrive_by_result = Some(reverse);
-                latest_departure
-            } else {
-                Some(input.departure)
-            };
-
-            if let Some(departure) = departure {
-                let forward_started = Instant::now();
-                let result = timetable.route_scalar_csa(TimetableQueryInput {
-                    origin_stops,
-                    origin_walk_seconds,
-                    origin_candidate_indices,
-                    destination_stops,
-                    destination_walk_seconds,
-                    destination_candidate_indices,
-                    departure,
-                    horizon: input.horizon,
-                    allow_pre_ride_transfers: input.allow_pre_ride_transfers,
-                    allow_post_ride_transfers: Some(false),
-                    maximum_boardings: input.maximum_boardings,
-                })?;
-                forward_timetable_ns = forward_started.elapsed().as_nanos() as f64;
-                Some(result)
-            } else {
-                None
-            }
-        };
-        let timetable_ns = if skip_timetable {
-            0.0
-        } else {
-            timetable_started.elapsed().as_nanos() as f64
-        };
-        let boarding_count = timetable_result.as_ref().map_or(0, |result| {
-            result
-                .chain_kinds
-                .iter()
-                .filter(|kind| **kind != 1 && **kind != 3)
-                .count()
-        });
-        let selected_origin_step = timetable_result
-            .as_ref()
-            .and_then(|result| result.chain_kinds.iter().position(|kind| *kind == 3));
-        let selected_origin = selected_origin_step.and_then(|step| {
-            usize::try_from(timetable_result.as_ref()?.chain_trip_or_candidate[step]).ok()
-        });
-        let selected_destination = timetable_result
-            .as_ref()
-            .and_then(|result| result.best_destination_index)
-            .map(|index| index as usize);
-        // Fastest coordinate queries need the full endpoint frontier only when
-        // a three-or-more-boarding scalar witness still requires the bounded
-        // Pareto certifier. For one boarding there is no lower transit
-        // boarding count; for exactly two, the scalar run state has already
-        // exhausted every one-boarding run and resolves equal-arrival ties by
-        // boardings. Compact both cases before crossing the Node-API boundary.
-        let compact_frontier = !input.retain_full_frontier
-            && !input.allow_pre_ride_transfers
-            && timetable_result
-                .as_ref()
-                .is_some_and(|result| result.status == "ready")
-            && (1..=2).contains(&boarding_count)
-            && selected_origin.is_some_and(|index| index < origin_candidate_count as usize)
-            && selected_destination
-                .is_some_and(|index| index < destination_candidate_count as usize);
-        let compact_endpoints = if direct_walk_access_dominates {
-            Some(CompactEndpointRouteResult::diagnostics_only(&endpoints))
-        } else if compact_frontier {
-            let origin = selected_origin.unwrap_or(0);
-            let destination = selected_destination.unwrap_or(0);
-            // These are the exact, freshly reconstructed access and egress
-            // witnesses selected by the timetable. Returning them with the
-            // compact result removes two later Node-API calls; it is not a
-            // path cache and is scoped to this single query token.
-            let origin_path_coordinates = self
-                .materialize_path(MaterializePathInput {
-                    query_token: endpoints.query_token,
-                    role: "origin".to_owned(),
-                    member_index: endpoints.origin_path_member_indices[origin],
-                    maximum_points: PUBLIC_WALK_POINTS,
-                })?
-                .coordinates;
-            let destination_path_coordinates = self
-                .materialize_path(MaterializePathInput {
-                    query_token: endpoints.query_token,
-                    role: "destination".to_owned(),
-                    member_index: endpoints.destination_path_member_indices[destination],
-                    maximum_points: PUBLIC_WALK_POINTS,
-                })?
-                .coordinates;
-            let compact = CompactEndpointRouteResult::from_full(
-                &endpoints,
-                origin,
-                destination,
-                origin_path_coordinates,
-                destination_path_coordinates,
-            );
-            if let (Some(result), Some(step)) = (&mut timetable_result, selected_origin_step) {
-                result.chain_trip_or_candidate[step] = 0;
-                result.best_destination_index = Some(0);
-            }
-            Some(compact)
-        } else {
-            None
-        };
-        Ok(CoordinateTimetableResult {
-            endpoints: (!(compact_frontier || direct_walk_access_dominates)).then_some(endpoints),
-            compact_endpoints,
-            timetable: timetable_result,
-            arrive_by: arrive_by_result,
-            direct_walk_cch_checked,
-            direct_walk_distance_m,
-            direct_walk_query_ns,
-            direct_walk_path_checked,
-            direct_walk_path,
-            direct_walk_path_query_ns,
-            direct_walk_access_dominates,
-            compact_frontier,
-            origin_candidate_count,
-            destination_candidate_count,
-            minimum_origin_access_seconds,
-            minimum_destination_access_seconds,
-            query_ns: started.elapsed().as_nanos() as f64,
-            access_ns,
-            timetable_ns,
-            arrive_by_ns,
-            forward_timetable_ns,
         })
     }
 
@@ -6472,27 +5787,26 @@ fn access_cell_key(latitude_cell: i32, longitude_cell: i32) -> u64 {
 /// written before their trees are dropped, so freeing thousands of small JSON
 /// nodes need not delay the next request. Falls back to an inline drop.
 pub fn defer_drop(value: serde_json::Value) {
-    use std::sync::{Mutex, OnceLock, mpsc};
+    use std::sync::{OnceLock, mpsc};
     if !matches!(
         value,
         serde_json::Value::Object(_) | serde_json::Value::Array(_)
     ) {
         return;
     }
-    static GRAVEYARD: OnceLock<Option<Mutex<mpsc::Sender<serde_json::Value>>>> = OnceLock::new();
+    static GRAVEYARD: OnceLock<Option<mpsc::SyncSender<serde_json::Value>>> = OnceLock::new();
     let sender = GRAVEYARD.get_or_init(|| {
-        let (sender, receiver) = mpsc::channel::<serde_json::Value>();
+        // Bound outstanding trees, including retired live snapshots. If
+        // cleanup falls behind, release this value on the caller instead.
+        let (sender, receiver) = mpsc::sync_channel::<serde_json::Value>(4);
         std::thread::Builder::new()
             .name("vigo-drop".into())
             .spawn(move || receiver.into_iter().for_each(drop))
             .ok()
-            .map(|_| Mutex::new(sender))
+            .map(|_| sender)
     });
-    if let Some(sender) = sender
-        && let Ok(sender) = sender.lock()
-    {
-        // A closed channel hands the value back; it is then dropped here.
-        let _ = sender.send(value);
+    if let Some(sender) = sender {
+        let _ = sender.try_send(value);
     }
 }
 
@@ -8302,7 +7616,12 @@ fn run_cch_point_path(
     let mut best: Option<PointPath> = None;
     let targets: Vec<_> = destinations.iter().map(|snap| snap.node).collect();
     for origin in origins {
-        let paths = query.paths_from(&metric, origin.node, &targets);
+        // A shortest simple path has fewer edges than nodes. Allow a
+        // whole metric unit per edge for rounding, leave both snap costs
+        // out, and still decide near-boundary paths using raw metres below.
+        let budget = best.as_ref().map_or(maximum_distance_m, |p| p.distance_m);
+        let limit = cch_distance_units(budget).saturating_add(snapshot.header.node_count as u32);
+        let paths = query.paths_from_with_limit(&metric, origin.node, &targets, limit);
         for (destination, nodes) in destinations.iter().zip(paths) {
             let Some(nodes) = nodes else {
                 continue;
@@ -8783,15 +8102,6 @@ fn flatten_path(
         coordinates.push(node_lats[*node as usize]);
     }
     Ok(coordinates)
-}
-
-#[cfg_attr(feature = "node", napi)]
-pub fn select_detailed_route_choices(input: String) -> Result<String> {
-    let v: serde_json::Value =
-        serde_json::from_str(&input).map_err(|e| napi::Error::from_reason(e.to_string()))?;
-    let selected = presentation::detailed_route_choices(&v["request"], &v["result"])
-        .map_err(napi::Error::from_reason)?;
-    serde_json::to_string(&selected).map_err(|e| napi::Error::from_reason(e.to_string()))
 }
 
 #[cfg(feature = "node")]

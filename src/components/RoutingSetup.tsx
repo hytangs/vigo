@@ -3,7 +3,7 @@ import { ScenarioNetworkPicker } from './scenarios/ScenarioNetworkPicker'
 import { Accessibility, ChevronDown, Clock3, SlidersHorizontal } from 'lucide-react'
 import { useEffect, useId, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react'
 import { classNames } from '../domain'
-import { routingTimeOptions } from '../app/uiOptions'
+import { canExpandWalking, routingTimeOptions } from '../app/uiOptions'
 import { publicRouting } from '../app/publicRouting'
 import { formatScheduleClock } from '../scheduledVehicles'
 import type { SidebarPathfinderBoxProps } from './PathfinderPanel'
@@ -14,11 +14,11 @@ type RoutingSetupProps = Pick<SidebarPathfinderBoxProps,
   | 'routingWheelchair' | 'routingWheelchairAvailable' | 'onRoutingWheelchairChange'
   | 'routingWheelchairReason' | 'routingWheelchairPreparing' | 'onPrepareWheelchair'
   | 'routingDepartureWindowMinutes' | 'routingMaxTransfers' | 'routingMinimumTransferBufferMinutes'
-  | 'routingMaxWalkKm' | 'routingAllowStreetTransfers' | 'routingAllowLongWalk'
+  | 'routingMaxWalkKm' | 'routingAllowStreetTransfers' | 'routingAllowMoreWalking' | 'routingAllowLongWalk'
   | 'onRoutingDataModeChange' | 'onRoutingTimePreferenceChange' | 'onRoutingServiceDateChange'
   | 'onScheduleTimeChange' | 'onRoutingDepartureWindowChange' | 'onRoutingMaxTransfersChange'
   | 'onRoutingMinimumTransferBufferChange' | 'onRoutingMaxWalkKmChange'
-  | 'onRoutingAllowStreetTransfersChange' | 'onRoutingAllowLongWalkChange'> & {
+  | 'onRoutingAllowStreetTransfersChange' | 'onRoutingAllowMoreWalkingChange' | 'onRoutingAllowLongWalkChange'> & {
   /** Fold to the summary when journeys first arrive, so results take the panel. */
   resultsShown?: boolean
 }
@@ -31,11 +31,11 @@ export function RoutingSetup(props: RoutingSetupProps) {
     routingMode, routingBike = {profile:'balanced',speedKph:18}, onRoutingBikeChange, routingNetwork, routingDataMode, routingTimePreference, routingServiceDate,
     routingServiceCoverage, routingServiceDateAvailability, scheduleTimeMinutes, routingWaypoints,
     routingDepartureWindowMinutes, routingMaxTransfers, routingMinimumTransferBufferMinutes,
-    routingMaxWalkKm, routingAllowStreetTransfers, routingAllowLongWalk,
+    routingMaxWalkKm, routingAllowStreetTransfers, routingAllowMoreWalking, routingAllowLongWalk,
     onRoutingDataModeChange, onRoutingTimePreferenceChange, onRoutingServiceDateChange,
     onScheduleTimeChange, onRoutingDepartureWindowChange, onRoutingMaxTransfersChange,
     onRoutingMinimumTransferBufferChange, onRoutingMaxWalkKmChange,
-    onRoutingAllowStreetTransfersChange, onRoutingAllowLongWalkChange, resultsShown = false,
+    onRoutingAllowStreetTransfersChange, onRoutingAllowMoreWalkingChange, onRoutingAllowLongWalkChange, resultsShown = false,
   } = props
   const id = useId()
   const [tab, setTab] = useState<'when' | 'preferences'>('when')
@@ -58,12 +58,14 @@ export function RoutingSetup(props: RoutingSetupProps) {
   const transferLimitUnavailable = routingWaypoints.length > 0
   const maxTransfers = transferLimitUnavailable ? undefined : routingMaxTransfers
   const buffer = transferLimitUnavailable ? 0 : routingMinimumTransferBufferMinutes
+  const canExpand = canExpandWalking(routingMaxWalkKm, routingWheelchair, routingWaypoints.length)
   const maximumWalkKm = publicRouting ? 2.4 : 5
   const scenario = routingNetwork?.scenarios.find(item => item.id === routingNetwork.selectedId)
   const searchSummary = departNow || routingTimePreference === 'depart'
     ? routingDepartureWindowMinutes ? 'Later departures' : 'Exact time'
     : routingDepartureWindowMinutes ? 'Earlier arrivals' : 'Arrive by'
   const summary = [scenario?.name ?? '', routingWheelchair ? 'Wheelchair' : '', searchSummary, `${routingMaxWalkKm.toFixed(1)} km access`,
+    canExpand && routingAllowMoreWalking ? 'More walking up to 2.4 km' : '',
     maxTransfers === undefined ? '' : `≤${maxTransfers} transfers`,
     routingAllowStreetTransfers === false ? 'No street transfers' : '', buffer > 0 ? `${buffer} min buffer` : ''].filter(Boolean).join(' · ')
   const whenSummary = departNow ? 'Depart now'
@@ -175,7 +177,11 @@ export function RoutingSetup(props: RoutingSetupProps) {
           style={{ '--range-progress': `${(routingMaxWalkKm - .2) / (maximumWalkKm - .2) * 100}%` } as CSSProperties}
           aria-valuetext={`${routingMaxWalkKm.toFixed(1)} kilometers`} onChange={event => onRoutingMaxWalkKmChange(Number(event.currentTarget.value))} />
         <div className="routing-setup-range-scale" aria-hidden="true"><span>0.2 km</span><span>{maximumWalkKm} km</span></div>
-        {publicRouting ? null : <label className="routing-setup-toggle"><span><strong>Include longer walks</strong><small>Compare with a walk-only journey</small></span>
+        {canExpand ? <label className="routing-setup-toggle"><span><strong>More walking</strong><small id="pathfinder-more-walk-help">Allow faster transit options with up to 2.4 km at each end</small></span>
+          <input id="pathfinder-more-walk" type="checkbox" role="switch" aria-label="More walking" aria-describedby="pathfinder-more-walk-help"
+            checked={routingAllowMoreWalking} onChange={event => onRoutingAllowMoreWalkingChange(event.currentTarget.checked)} />
+        </label> : null}
+        {publicRouting ? null : <label className="routing-setup-toggle"><span><strong>Longer walk-only trips</strong><small>Compare a direct walk beyond the limit</small></span>
           <input id="pathfinder-long-walk" type="checkbox" role="switch" aria-label="Allow longer end-to-end walks" checked={routingAllowLongWalk} onChange={event => onRoutingAllowLongWalkChange(event.currentTarget.checked)} />
         </label>}
       </div>

@@ -67,7 +67,7 @@ Every leg has `type`, `from`, `to`, `departureTime`, `arrivalTime`, `durationSec
 
 `from` and `to` are places: a `coordinate`, plus `stop` and `name` at a stop. Stops, routes, trips and services are identifiers of the form `{"feed": "mbta", "id": "70067"}`; `feed` is `null` in a single-feed City. Requests accept the same form, `{"stop": {"feed": "mbta", "id": "70067"}}`, or the plain `{"stopId": "70067"}`.
 
-A transit leg adds `route` (with `id`, `shortName`, `longName`, `type` and `color`), `trip`, `service`, `serviceDate`, `headsign`, `tripShortName`, `directionId` and `intermediateStops` with their times. It can also carry:
+A transit leg adds `route` (with `id`, `shortName`, `longName`, `type` and `color`), `trip`, `service`, `serviceDate`, `headsign`, `tripShortName`, `directionId` and `intermediateStops` with their times. Set `includeIntermediateStops: false` on Route to omit the intermediate calls from the journey and its alternatives. This preserves boarding and alighting details, warnings and ranking. A transit leg can also carry:
 
 - `fare`: the published fare for a new boarding (`status: "published"`, with the fare `standard`, `options` and `source`), or why there is none (`status: "unavailable"`, with a `code` such as `missing_catalog` or `no_rule`, and a `reason`). See [Published fares](../guide.md#published-fares-on-itineraries).
 - `alerts`: Service Alerts active during the ride, from a realtime snapshot.
@@ -123,7 +123,7 @@ Set `arrayEncoding: "base64"` on a public Matrix request for a packed `durations
 | `areas`, `contours` | GeoJSON FeatureCollections for the requested grid; each feature names its cutoff |
 | `fullAreas`, `fullContours` | The same for the full extent |
 | `stops` | Reached stops and when; `scenarioStops` lists stops a scenario added |
-| `surface.edges`, `surface.nodes` | Street evidence with `includeStreetEdges` and `includeNodes` |
+| `surface.edges`, `surface.nodes` | Street evidence with `includeStreetEdges` and `includeNodes`. With `includeDisplaySurface: false`, read these fields from `fullSurface`. |
 | `allDay` | The sample count and window of an [all-day Reach](../guides/rust-standalone.md#all-day-reach) |
 
 Cell order is row-major from the northwest; [Read the surface](../guides/rust-standalone.md#read-the-surface) gives the cell-center formula. Areas are cumulative: the 30-minute area includes the 15-minute area.
@@ -179,7 +179,7 @@ Set the level with `--diagnostics`, a `diagnostics` field, or the `?diagnostics=
 | `computeUs`, `computeScope` | Microseconds for service-date activation, search and Result construction (`query_dispatch_including_materialization`); excludes formatting, serialization, queueing and the network |
 | `realtime`, `traffic` | Admission and coverage of supplied observations |
 
-The query fingerprint includes scenario content, via points, alternative settings and the identity of an admitted live snapshot, and excludes `id`, `diagnostics`, `includeGeometry`, `includeLimitations` and `reachFormat`. Equivalent requests written differently, such as `time` and `timeMinutes`, can hash differently. Compare Results only when their `assumptionsFingerprint` values match, or when you have checked the differing assumptions yourself. `Server-Timing` headers report serialization, compute and, on the engine, queue time; measure client wall time separately.
+The query fingerprint includes scenario content, via points, alternative settings and the identity of an admitted live snapshot, and excludes `id`, `diagnostics`, `includeGeometry`, `includeIntermediateStops`, `includeLimitations` and `reachFormat`. Equivalent requests written differently, such as `time` and `timeMinutes`, can hash differently. Compare Results only when their `assumptionsFingerprint` values match, or when you have checked the differing assumptions yourself. `Server-Timing` headers report serialization, compute and, on the engine, queue time; measure client wall time separately.
 
 ## Keep a reproducible run
 

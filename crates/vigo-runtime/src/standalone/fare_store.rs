@@ -103,10 +103,7 @@ impl City {
         let linked = legs.iter().any(|leg| leg.get("inSeatSeconds").is_some());
         for leg in legs.iter_mut().filter(|leg| leg["kind"] == "ride") {
             if linked {
-                leg["fare"] = unavailable(
-                    "linked_trip_fare",
-                    "The fare catalog cannot price this through journey.",
-                );
+                leg["fare"] = unavailable("linked_trip_fare", "Through fare unavailable.");
                 continue;
             }
             let fare = self.ride_fare(leg, service_date);

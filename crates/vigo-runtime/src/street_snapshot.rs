@@ -162,6 +162,20 @@ impl Snapshot {
         snapshot.validate()?;
         snapshot.index_long_edges()?;
         snapshot.fixed_heap_bytes = snapshot.measure_fixed_heap_bytes();
+        // Validation and the long-edge index read every array through this
+        // mapping. Serve from a fresh one, so the process keeps resident only
+        // the pages its queries touch; the file cache still holds the rest.
+        let length = snapshot.mmap.len();
+        snapshot.mmap = unsafe {
+            Mmap::map(&file).map_err(|error| {
+                Error::from_reason(format!("Unable to memory-map street snapshot: {error}"))
+            })?
+        };
+        if snapshot.mmap.len() != length {
+            return Err(Error::from_reason(
+                "Street accelerator snapshot changed while opening.",
+            ));
+        }
         Ok(snapshot)
     }
 

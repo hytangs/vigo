@@ -6,6 +6,7 @@ const binding = createRequire(import.meta.url)('../crates/vigo-runtime/vigo-rout
 const plan = { status: 'ready', travelMode: 'transit', departMinutes: 480, arriveMinutes: 482,
   durationMinutes: 2, walkMinutes: 0, waitMinutes: 0, rideMinutes: 2,
   legs: [{ type: 'ride', startMinutes: 480, endMinutes: 482, fromStopId: 'feed\u001fA', toStopId: 'feed\u001fB',
+    intermediateStops: [{ stopId: 'C', arrival: 28860, departure: 28860 }],
     tripId: 'feed\u001fT', coordinates: [[-71, 42], [-71.1, 42.1]],
     routeShortName: '北 "A"', diagnostics: { sentinel: 4294967295 } }],
   diagnostics: { searchStats: { queryMs: .5, kernel: { sourceIdentity: 'immutable source metadata', states: Array(100).fill(4294967295) } },
@@ -32,6 +33,16 @@ for (const [kind, body] of Object.entries(kinds)) for (const diagnostics of [und
   const actual = formatPublicResult(kind, request, raw)
   assert.deepEqual(actual, expected)
   if (kind === 'route') {
+    const compact = formatPublicResult(kind, { ...request, includeIntermediateStops: false }, raw)
+    const stripped = structuredClone(expected)
+    for (const journey of [stripped.journey, ...(stripped.alternatives ?? [])]) {
+      for (const leg of journey.legs) delete leg.intermediateStops
+      for (const option of journey.sharedLegAlternatives?.options ?? []) {
+        for (const leg of option.journey.legs) delete leg.intermediateStops
+      }
+    }
+    assert.equal(actual.journey.sharedLegAlternatives.options[0].journey.legs[0].intermediateStops.length, 1)
+    assert.deepEqual(compact, stripped)
     assert.equal(actual.journey.sharedLegAlternatives.options[0].journey.clockDate,'2026-07-05',
       'Shared journeys inherit the resolved service clock, including searches anchored on the previous date')
   }

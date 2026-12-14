@@ -1,115 +1,8 @@
-//! Shared directed street-matrix execution. Coordinate transit batches may
-//! reuse same-request directed endpoint attachments, even when caches are disabled.
+//! Directed street-matrix execution over the shared pedestrian CCH.
 use super::*;
-
-type MatrixAttachment = (Vec<Snap>, Option<Arc<TerminalAttachment>>);
-type MatrixSnapSets = (Vec<MatrixAttachment>, Vec<MatrixAttachment>);
-
-struct MatrixEndpointProjection {
-    offsets: Vec<u32>,
-    stops: Vec<u32>,
-    seconds: Vec<f64>,
-    snaps: Vec<MatrixAttachment>,
-    cache_hits: u32,
-}
 
 #[cfg_attr(feature = "node", napi)]
 impl CoordinateKernel {
-    /// Coordinate Matrix keeps endpoint frontiers and their timetable
-    /// projection in Rust. It uses the same directed endpoint search and the
-    /// same shared timetable scan as the separately exposed operations.
-    #[cfg_attr(feature = "node", napi)]
-    pub fn route_endpoints_timetable_matrix(
-        &mut self,
-        mut timetable: ClassInstance<'_, TimetableKernel>,
-        input: CoordinateTimetableMatrixInput,
-    ) -> napi::Result<CoordinateTimetableMatrixResult> {
-        let started = Instant::now();
-        if input
-            .direct_walk_maximum_m
-            .is_some_and(|distance| !distance.is_finite() || distance <= 0.0)
-        {
-            return Err(Error::from_reason(
-                "Matrix direct-walk limit must be positive and finite.",
-            ));
-        }
-        let origin_count = input.origin_coordinates.len() / 2;
-        let destination_count = input.destination_coordinates.len() / 2;
-        let member_count = self
-            .profile
-            .as_ref()
-            .ok_or_else(|| Error::from_reason("Rust routing access profile is not configured."))?
-            .member_lons
-            .len();
-        if origin_count == 0
-            || destination_count == 0
-            || !input.origin_coordinates.len().is_multiple_of(2)
-            || !input.destination_coordinates.len().is_multiple_of(2)
-            || origin_count > MAXIMUM_MATRIX_PAIRS / destination_count
-            || input.member_timetable_stops.len() != member_count
-            || input
-                .origin_coordinates
-                .chunks_exact(2)
-                .chain(input.destination_coordinates.chunks_exact(2))
-                .any(|point| {
-                    !point[0].is_finite()
-                        || !point[1].is_finite()
-                        || point[0].abs() > 180.0
-                        || point[1].abs() > 90.0
-                })
-        {
-            return Err(Error::from_reason(
-                "Coordinate Matrix requires valid coordinates, a matching stop projection, and at most 100,000 pairs.",
-            ));
-        }
-        // Restricted attachments contain a bounded directed search. Reuse is
-        // valid only when that search covers the direct-walk query as well.
-        let reuse_snaps = input.direct_walk_maximum_m.is_some_and(|maximum| {
-            self.terminal_access.is_none() || maximum <= input.maximum_walk_m
-        });
-        let destinations =
-            self.project_matrix_endpoints(&input, &input.destination_coordinates, true)?;
-        let origins = self.project_matrix_endpoints(&input, &input.origin_coordinates, false)?;
-        let access_ns = started.elapsed().as_nanos() as f64;
-        let result = timetable.route_matrix_csa(TimetableMatrixQueryInput {
-            origin_offsets: origins.offsets,
-            origin_stops: origins.stops,
-            origin_walk_seconds: origins.seconds,
-            destination_offsets: destinations.offsets,
-            destination_stops: destinations.stops,
-            destination_walk_seconds: destinations.seconds,
-            allow_pre_ride_transfers: vec![false; origin_count],
-            allow_post_ride_transfers: Some(vec![false; destination_count]),
-            departure: input.departure,
-            horizon: input.horizon,
-            arrive_by: input.arrive_by,
-            maximum_boardings: input.maximum_boardings,
-            include_journeys: input.include_journeys,
-        })?;
-        let direct_walk = if let Some(maximum_distance_m) = input.direct_walk_maximum_m {
-            Some(self.street_matrix_with_snaps(
-                StreetMatrixInput {
-                    origin_coordinates: input.origin_coordinates,
-                    destination_coordinates: input.destination_coordinates,
-                    maximum_distance_m,
-                    disable_cache: input.disable_cache,
-                },
-                reuse_snaps.then_some((origins.snaps, destinations.snaps)),
-            )?)
-        } else {
-            None
-        };
-        Ok(CoordinateTimetableMatrixResult {
-            direct_walk,
-            origin_cache_hits: origins.cache_hits,
-            destination_cache_hits: destinations.cache_hits,
-            cache_disabled: input.disable_cache.unwrap_or(false),
-            timetable: result,
-            access_ns,
-            query_ns: started.elapsed().as_nanos() as f64,
-        })
-    }
-
     /// CCH query shares one destination frontier across every source row and
     /// returns scalar distances only; path geometry remains an explicit
     /// point-query concern.
@@ -118,103 +11,14 @@ impl CoordinateKernel {
         &mut self,
         input: StreetMatrixInput,
     ) -> napi::Result<StreetMatrixResult> {
-        self.street_matrix_with_snaps(input, None)
+        self.street_matrix(input)
     }
 }
 
 impl CoordinateKernel {
-    fn project_matrix_endpoints(
-        &mut self,
-        input: &CoordinateTimetableMatrixInput,
-        coordinates: &[f64],
-        reverse: bool,
-    ) -> napi::Result<MatrixEndpointProjection> {
-        let reuse_snaps = input.direct_walk_maximum_m.is_some_and(|maximum| {
-            self.terminal_access.is_none() || maximum <= input.maximum_walk_m
-        });
-        let mut projected = MatrixEndpointProjection {
-            offsets: Vec::with_capacity(coordinates.len() / 2 + 1),
-            stops: Vec::new(),
-            seconds: Vec::new(),
-            snaps: if reuse_snaps {
-                Vec::with_capacity(coordinates.len() / 2)
-            } else {
-                Vec::new()
-            },
-            cache_hits: 0,
-        };
-        projected.offsets.push(0);
-        // Endpoint policies and direction are fixed inside this projection.
-        // Duplicate rows still get their own output cells; only identical
-        // same-request street searches are shared, including with caches off.
-        let mut seen: HashMap<(u64, u64), usize> = HashMap::new();
-        for (index, point) in coordinates.chunks_exact(2).enumerate() {
-            let key = (point[0].to_bits(), point[1].to_bits());
-            if let Some(&previous) = seen.get(&key) {
-                let range =
-                    projected.offsets[previous] as usize..projected.offsets[previous + 1] as usize;
-                projected.stops.extend_from_within(range.clone());
-                projected.seconds.extend_from_within(range);
-                if reuse_snaps {
-                    projected.snaps.push(projected.snaps[previous].clone());
-                }
-                projected
-                    .offsets
-                    .push(u32::try_from(projected.stops.len()).map_err(|_| {
-                        Error::from_reason(
-                            "Coordinate Matrix endpoint frontier exceeds native index capacity.",
-                        )
-                    })?);
-                continue;
-            }
-            if coordinates.len() > 2 {
-                seen.insert(key, index);
-            }
-            let access = self.route_endpoint(EndpointRoleInput {
-                longitude: point[0],
-                latitude: point[1],
-                role: if reverse { "destination" } else { "origin" }.to_owned(),
-                maximum_walk_m: input.maximum_walk_m,
-                walking_speed_kph: input.walking_speed_kph,
-                access_padding_factor: input.access_padding_factor,
-                access_overhead_seconds: input.access_overhead_seconds,
-                disable_cache: input.disable_cache,
-            })?;
-            projected.cache_hits += u32::from(access.cache_hit);
-            if reuse_snaps {
-                let frontier = if reverse {
-                    self.last_destination_frontier.as_ref()
-                } else {
-                    self.last_origin_frontier.as_ref()
-                };
-                let frontier = frontier.expect("route_endpoint retains its frontier");
-                projected.snaps.push((
-                    frontier.source_snaps.clone(),
-                    frontier.terminal_attachment.clone(),
-                ));
-            }
-            for (&member, &walk) in access.member_indices.iter().zip(&access.access_seconds) {
-                let stop = input.member_timetable_stops[member as usize];
-                if stop != u32::MAX {
-                    projected.stops.push(stop);
-                    projected.seconds.push(f64::from(walk));
-                }
-            }
-            projected
-                .offsets
-                .push(u32::try_from(projected.stops.len()).map_err(|_| {
-                    Error::from_reason(
-                        "Coordinate Matrix endpoint frontier exceeds native index capacity.",
-                    )
-                })?);
-        }
-        Ok(projected)
-    }
-
-    pub(crate) fn street_matrix_with_snaps(
+    pub(crate) fn street_matrix(
         &mut self,
         input: StreetMatrixInput,
-        prepared: Option<MatrixSnapSets>,
     ) -> napi::Result<StreetMatrixResult> {
         let (origin_coordinate_pairs, origin_remainder) = input.origin_coordinates.as_chunks::<2>();
         let (destination_coordinate_pairs, destination_remainder) =
@@ -249,19 +53,7 @@ impl CoordinateKernel {
         }
 
         let started = Instant::now();
-        let reused_endpoint_snaps = if prepared.is_some() {
-            (origin_count + destination_count) as u32
-        } else {
-            0
-        };
-        let (origin_access, destination_access) = if let Some((origins, destinations)) = prepared {
-            if origins.len() != origin_count || destinations.len() != destination_count {
-                return Err(Error::from_reason(
-                    "Prepared Matrix street attachments are inconsistent.",
-                ));
-            }
-            (origins, destinations)
-        } else {
+        let (origin_access, destination_access) = {
             let reciprocal_edge_flags = self.snapshot.reciprocal_edge_flags();
             let origin_access = origin_coordinate_pairs
                 .iter()
@@ -442,7 +234,9 @@ impl CoordinateKernel {
         Ok(StreetMatrixResult {
             distances_m,
             ready_pairs,
-            reused_endpoint_snaps,
+            // Kept in the native schema; only the removed fused coordinate
+            // Matrix supplied endpoint attachments.
+            reused_endpoint_snaps: 0,
             source_candidates,
             destination_candidates,
             query_ns: started.elapsed().as_nanos() as f64,

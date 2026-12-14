@@ -90,8 +90,8 @@ fn physical_call(links: &super::linked_trips::Links, trip: u32, sequence: f64) -
         .and_then(|parts| {
             parts.iter().find_map(|part| {
                 let offset = sequence - f64::from(part.first);
-                (offset >= 0. && (offset as usize) < part.sequences.len())
-                    .then(|| (part.trip, f64::from(part.sequences[offset as usize])))
+                (offset >= 0. && offset < f64::from(part.len))
+                    .then(|| (part.trip, f64::from(links.sequence(part, offset as u32))))
             })
         })
         .unwrap_or((trip, sequence))

@@ -326,11 +326,7 @@ impl City {
             canceled[logical as usize] = 0;
             for part in parts {
                 if canceled[part.trip as usize] != 0 {
-                    canceled_spans.extend([
-                        logical,
-                        part.first,
-                        part.first + part.sequences.len() as u32 - 1,
-                    ]);
+                    canceled_spans.extend([logical, part.first, part.last()]);
                 }
             }
         }

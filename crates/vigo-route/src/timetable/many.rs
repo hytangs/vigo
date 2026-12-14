@@ -175,7 +175,7 @@ impl TimetableKernel {
                 for connection in (start..end).rev() {
                     if !input.excluded_trips.is_empty()
                         && self.query.many_workspace.excluded_trip_generation
-                            [self.scan_journeys[connection].trip as usize]
+                            [self.segment_trip[self.scan_segments[connection] as usize] as usize]
                             == excluded_epoch
                     {
                         excluded_departures = excluded_departures.saturating_add(1);
@@ -397,7 +397,7 @@ impl TimetableKernel {
             from_stop: _,
             to_stop: _,
             sequence: _,
-            segment_trip: _,
+            segment_trip,
             segment_run: _,
             continuity_break: _,
             can_board: _,
@@ -415,7 +415,7 @@ impl TimetableKernel {
             scan_time_offsets,
             scan_time_needs_closure,
             scan_arrivals,
-            scan_journeys,
+            scan_segments,
             run_start: _,
             run_end: _,
             reverse_transfer_offset,
@@ -432,6 +432,7 @@ impl TimetableKernel {
                     terminals,
                 },
         } = self;
+        let segment_trip = segment_trip.view();
         let forbidden_same_stop = forbidden_same_stop.as_ref();
         // Every target keeps the best arrival found so far: an alighting at
         // one of its stops, or one transfer before it, plus the walk out. Once
@@ -575,7 +576,7 @@ impl TimetableKernel {
                         let stop = input_offset + base_stop;
                         let run = layer * base_run_count + event.run();
                         if has_excluded_trips {
-                            let trip = scan_journeys[connection].trip as usize;
+                            let trip = segment_trip[scan_segments[connection] as usize] as usize;
                             if many_workspace.excluded_trip_generation[trip] == epoch {
                                 excluded_departures = excluded_departures.saturating_add(1);
                                 continue;
@@ -1009,6 +1010,231 @@ mod tests {
             excluded_trips: vec![],
             allow_post_ride_transfers: Some(true),
             maximum_boardings: None,
+        }
+    }
+
+    #[test]
+    fn restricted_exits_keep_last_transfer_and_honor_terminal_permissions() {
+        // The 2 -> 5 walk takes 9 seconds. Arriving at 110 can
+        // board at 122 with the buffer, but arriving at 111 cannot.
+        let mut k = kernel(
+            &[
+                (0, 2, 90, 110),
+                (0, 2, 95, 111),
+                (5, 3, 122, 130),
+                (6, 4, 170, 190),
+            ],
+            false,
+            3,
+        );
+        let mut input = TimetableArriveByQueryInput {
+            origin_stops: vec![0],
+            origin_walk_seconds: vec![0.5],
+            origin_candidate_indices: vec![0],
+            destination_stops: vec![3],
+            destination_walk_seconds: vec![0.25],
+            destination_candidate_indices: vec![0],
+            earliest: 0.,
+            deadline: 130.25,
+            allow_pre_ride_transfers: false,
+            allow_post_ride_transfers: Some(false),
+            maximum_boardings: None,
+        };
+        let (reverse, scalar) = k.arrive_by_bounds(input.clone()).unwrap();
+        assert_eq!(reverse.latest_departure, Some(89.5));
+        let witness = scalar.unwrap();
+        assert_eq!(witness.best_arrival, Some(130.25));
+        assert_eq!(witness.best_boardings, Some(2));
+        input.deadline = 130.24;
+        let (miss, _) = k.arrive_by_bounds(input.clone()).unwrap();
+        assert_eq!(miss.latest_departure, None);
+        assert_eq!(miss.scanned_departures, 0);
+        input.destination_stops = vec![5];
+        input.deadline = 120.25;
+        let (miss, _) = k.arrive_by_bounds(input.clone()).unwrap();
+        assert_eq!(miss.latest_departure, None);
+        input.allow_post_ride_transfers = Some(true);
+        let (reverse, scalar) = k.arrive_by_bounds(input).unwrap();
+        assert_eq!(reverse.latest_departure, Some(94.5));
+        assert_eq!(scalar.unwrap().best_arrival, Some(120.25));
+    }
+
+    #[test]
+    fn final_egress_can_extend_past_the_depart_at_ride_horizon() {
+        let mut k = kernel(&[(0, 1, 20, 40), (0, 1, 30, 45), (0, 3, 35, 39)], false, 0);
+        let q = TimetableQueryInput {
+            origin_stops: vec![0],
+            origin_walk_seconds: vec![0.],
+            origin_candidate_indices: vec![0],
+            destination_stops: vec![1],
+            destination_walk_seconds: vec![15.],
+            destination_candidate_indices: vec![0],
+            departure: 0.,
+            horizon: 40.,
+            allow_pre_ride_transfers: false,
+            allow_post_ride_transfers: Some(false),
+            maximum_boardings: None,
+        };
+        let result = k.route_scalar_csa(q.clone()).unwrap();
+        assert_eq!(result.best_arrival, Some(55.));
+        let miss = k
+            .route_scalar_csa(TimetableQueryInput { horizon: 39., ..q })
+            .unwrap();
+        assert_eq!(miss.best_arrival, None);
+        assert_eq!(miss.scanned_departures, 0);
+    }
+
+    #[test]
+    fn deadline_pass_keeps_equal_departures_and_does_not_constrain_later_slack() {
+        // Trip 0 is scanned last in reverse but arrives first. Trips 2
+        // and 3 connect at the same second, in reverse-unfriendly order.
+        let mut k = kernel(
+            &[
+                (0, 2, 100, 120),
+                (0, 2, 100, 140),
+                (1, 2, 100, 100),
+                (0, 1, 100, 100),
+                (0, 2, 100, 155),
+                (0, 6, 100, 105),
+            ],
+            false,
+            0,
+        );
+        let input = TimetableArriveByQueryInput {
+            origin_stops: vec![0],
+            origin_walk_seconds: vec![0.25],
+            origin_candidate_indices: vec![0],
+            destination_stops: vec![2],
+            destination_walk_seconds: vec![0.5],
+            destination_candidate_indices: vec![0],
+            earliest: 0.,
+            deadline: 140.5,
+            allow_pre_ride_transfers: false,
+            allow_post_ride_transfers: Some(false),
+            maximum_boardings: None,
+        };
+        let (reverse, witness) = k.arrive_by_bounds(input.clone()).unwrap();
+        assert_eq!(reverse.latest_departure, Some(99.75));
+        let witness = witness.unwrap();
+        assert_eq!(witness.best_arrival, Some(100.5));
+        assert_eq!(witness.best_boardings, Some(2));
+        let mut query = TimetableParetoQueryInput {
+            origin_stops: input.origin_stops,
+            origin_walk_seconds: input.origin_walk_seconds,
+            origin_candidate_indices: input.origin_candidate_indices,
+            destination_stops: input.destination_stops,
+            destination_walk_seconds: input.destination_walk_seconds,
+            destination_candidate_indices: input.destination_candidate_indices,
+            departure: 99.75,
+            horizon: 140.5,
+            earliest_arrival: 140.5,
+            boarding_upper_bound: 2,
+            allow_pre_ride_transfers: false,
+            allow_post_ride_transfers: Some(false),
+            candidate_destination_index: 0,
+            candidate_walking_seconds: f64::MAX,
+            arrival_slack_seconds: 0.,
+            transfer_penalty_seconds: 0.,
+            walk_reluctance: 0.,
+            collect_alternatives: None,
+            alternative_ranking: None,
+            alternative_limit: None,
+            restriction_mode: None,
+            deadline_objective: Some(true),
+        };
+        let result = k.route_pareto_round_csa(query.clone()).unwrap();
+        assert_eq!(result.best_boardings, Some(1));
+        assert_eq!(result.best_arrival, Some(120.5));
+        query.arrival_slack_seconds = 30.;
+        query.deadline_objective = Some(false);
+        query.collect_alternatives = Some(true);
+        query.alternative_ranking = Some("ranked".into());
+        let identity = k.query.forward_workspace.scalar_identity.as_ref().unwrap();
+        assert!(!identity.matches(&query));
+    }
+
+    #[test]
+    fn reverse_mask_matches_unrestricted_boarding_bound() {
+        let mut seed = 12345_u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 8
+        };
+        for buffer in [0, 3] {
+            for _ in 0..12 {
+                let edges: Vec<_> = (0..80)
+                    .map(|_| {
+                        let from = next() % 6;
+                        let to = (from + 1 + next() % 5) % 6;
+                        let departure = (next() % 12) * 5;
+                        (from, to, departure, departure + (next() % 3) * 5)
+                    })
+                    .collect();
+                let mut k = kernel(&edges, false, buffer);
+                for pre in [true, false] {
+                    for post in [true, false] {
+                        for deadline in [10., 25.5, 45.25, 60.] {
+                            let q = TimetableArriveByQueryInput {
+                                origin_stops: vec![4, 0],
+                                origin_walk_seconds: vec![0., 11.25],
+                                origin_candidate_indices: vec![0, 1],
+                                destination_stops: vec![5, 3],
+                                destination_walk_seconds: vec![0., 2.5],
+                                destination_candidate_indices: vec![0, 1],
+                                earliest: 0.,
+                                deadline,
+                                allow_pre_ride_transfers: pre,
+                                allow_post_ride_transfers: Some(post),
+                                maximum_boardings: None,
+                            };
+                            let (reverse, witness) = k.arrive_by_bounds(q.clone()).unwrap();
+                            let independent = k
+                                .route_arrive_by_many_csa(TimetableArriveByManyQueryInput {
+                                    origin_offsets: vec![0, 2],
+                                    origin_stops: q.origin_stops.clone(),
+                                    origin_walk_seconds: q.origin_walk_seconds.clone(),
+                                    allow_pre_ride_transfers: vec![pre],
+                                    destination_stops: q.destination_stops.clone(),
+                                    destination_walk_seconds: q.destination_walk_seconds.clone(),
+                                    earliest: 0.,
+                                    deadline,
+                                    excluded_trips: vec![],
+                                    allow_post_ride_transfers: Some(post),
+                                    maximum_boardings: None,
+                                })
+                                .unwrap();
+                            assert_eq!(
+                                reverse.latest_departure.unwrap_or(f64::NEG_INFINITY),
+                                independent.latest_departures[0]
+                            );
+                            let Some(departure) = reverse.latest_departure else {
+                                assert!(witness.is_none());
+                                continue;
+                            };
+                            let unrestricted = k
+                                .route_scalar_csa(TimetableQueryInput {
+                                    origin_stops: q.origin_stops,
+                                    origin_walk_seconds: q.origin_walk_seconds,
+                                    origin_candidate_indices: q.origin_candidate_indices,
+                                    destination_stops: q.destination_stops,
+                                    destination_walk_seconds: q.destination_walk_seconds,
+                                    destination_candidate_indices: q.destination_candidate_indices,
+                                    departure,
+                                    horizon: deadline,
+                                    allow_pre_ride_transfers: pre,
+                                    allow_post_ride_transfers: Some(post),
+                                    maximum_boardings: None,
+                                })
+                                .unwrap();
+                            let actual = witness.unwrap();
+                            assert_eq!(
+                                (actual.best_arrival, actual.best_boardings),
+                                (unrestricted.best_arrival, unrestricted.best_boardings)
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 

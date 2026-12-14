@@ -126,6 +126,44 @@ pub(crate) struct LiveSnapshot {
     pub generation: u64,
     pub id: String,
     pub snapshot: Value,
+    // Timetables live in this City only. Client IDs and generation
+    // numbers may be reused, but a local publication number never is.
+    pub cache_key: u64,
+}
+
+impl LiveSnapshot {
+    pub(super) fn install(
+        current: &mut Option<Arc<Self>>,
+        generation: u64,
+        id: String,
+        snapshot: Value,
+    ) -> Result<()> {
+        crate::realtime::validate_snapshot(&snapshot)?;
+        // Comparing the contents is necessary only on a retry with the same
+        // public identity. Normal publications never serialize the feed.
+        if let Some(live) = current.as_ref()
+            && live.generation == generation
+            && live.id == id
+            && live.snapshot == snapshot
+        {
+            crate::defer_drop(snapshot);
+            return Ok(());
+        }
+        let cache_key = current
+            .as_ref()
+            .map_or(Some(1), |live| live.cache_key.checked_add(1))
+            .ok_or("Live publication counter exhausted")?;
+        let next = Arc::new(Self {
+            generation,
+            id,
+            snapshot,
+            cache_key,
+        });
+        if let Some(previous) = current.replace(next).and_then(Arc::into_inner) {
+            crate::defer_drop(previous.snapshot);
+        }
+        Ok(())
+    }
 }
 
 /// One published live state. Queries name it by `id`; `generation` orders
@@ -415,6 +453,28 @@ fn read(agent: &ureq::Agent, source: &Source) -> Result<SourceState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn install_distinguishes_retries_changes_and_reverts() {
+        let mut current = None;
+        let updates = json!({"tripUpdates":[{"tripId":"T","delaySeconds":90}]});
+        let canceled = json!({"tripUpdates":[{"tripId":"T","scheduleRelationship":"CANCELED"}]});
+        let mut install = |snapshot| {
+            LiveSnapshot::install(&mut current, 7, "same".into(), snapshot).unwrap();
+            current.as_ref().unwrap().cache_key
+        };
+        let first = install(updates.clone());
+        assert_eq!(install(updates.clone()), first);
+        let replacement = install(canceled);
+        assert_ne!(replacement, first);
+        let reverted = install(updates.clone());
+        assert_ne!(reverted, first);
+        assert_ne!(reverted, replacement);
+        assert!(LiveSnapshot::install(&mut current, 8, "bad".into(), json!({})).is_err());
+        let retained = current.unwrap();
+        assert_eq!(retained.cache_key, reverted);
+        assert_eq!(retained.snapshot, updates);
+    }
+
     fn settings(text: &str) -> Result<Settings> {
         let path = std::env::temp_dir().join(format!(
             "vigo-gtfs-rt-settings-{}-{}.json",

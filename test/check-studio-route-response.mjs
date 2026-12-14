@@ -10,6 +10,17 @@ assert.deepEqual(request.traffic, driveBody.traffic)
 assert.equal(nativeRouteRequest({ ...driveBody, routingDataMode: 'scheduled' }).routingDataMode, 'scheduled')
 assert.equal(nativeRouteRequest({ ...driveBody, routingDataMode: 'scheduled' }).traffic, undefined)
 assert.equal(nativeRouteRequest({ ...driveBody, traffic: undefined }).routingDataMode, 'scheduled')
+const limited = { mode: 'transit', origin: driveBody.origin, destination: driveBody.destination, maxWalkKm: 1, departMinutes: 480 }
+for (const timePreference of ['depart', 'arrive']) {
+  const ordinary = nativeRouteRequest({ ...limited, timePreference })
+  assert.equal(ordinary.maxWalkKm, 1)
+  assert(!Object.hasOwn(ordinary, 'expandedWalkKm'))
+  const wider = { ...limited, timePreference, autoExpandWalking: true }
+  assert.equal(nativeRouteRequest(wider).expandedWalkKm, 2.4)
+  assert.equal(nativeRouteRequest({ ...wider, autoExpandWalking: false }).expandedWalkKm, undefined)
+  assert.equal(nativeRouteRequest(wider, { wheelchair: true }).expandedWalkKm, undefined)
+  assert.equal(nativeRouteRequest({ ...wider, waypoints: [limited.origin] }).expandedWalkKm, undefined)
+}
 const streetLeg = (kind, departureMinutes, arrivalMinutes, distanceMeters, coordinates) => ({
   kind, departureMinutes, arrivalMinutes, distanceMeters, coordinates,
   geometrySource: kind === 'walk' ? 'coordinate-snap' : 'osm', streetPathVerified: kind === 'drive',

@@ -894,9 +894,6 @@ function detailedRankingPlan(plan) {
 
 export function selectDetailedRouteChoices(request, result) {
   const binding = loadNativeBinding()
-  if (typeof binding.selectDetailedRouteChoiceIndices !== 'function') {
-    return JSON.parse(binding.selectDetailedRouteChoices(JSON.stringify({ request, result })))
-  }
   const choices = result.choices ?? []
   const primaryIndex = choices.indexOf(result.result)
   const selected = JSON.parse(binding.selectDetailedRouteChoiceIndices(JSON.stringify({

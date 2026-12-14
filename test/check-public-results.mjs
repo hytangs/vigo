@@ -94,6 +94,15 @@ try {
     assert.equal(compact.journey.arrivalTime, result.journey.arrivalTime)
     assert.equal(compact.meta.queryFingerprint, result.meta.queryFingerprint)
     checks += 3
+    const brief = cli(runtime, 'route', { ...base, includeIntermediateStops: false })
+    assert.deepEqual(brief.journey, {
+      ...result.journey,
+      legs: result.journey.legs.map(({ intermediateStops, ...leg }) => leg),
+    })
+    assert.equal(brief.meta.queryFingerprint, result.meta.queryFingerprint)
+    assert.equal(brief.meta.assumptionsFingerprint, result.meta.assumptionsFingerprint)
+    assert.deepEqual(brief.warnings, result.warnings)
+    checks += 4
     const summary = cli(runtime, 'route', { ...base, diagnostics: 'summary' })
     assert(summary.diagnostics && !summary.trace && !summary.profile)
     assert.match(renderPublicText(result), /08:30:00/)

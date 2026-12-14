@@ -1,6 +1,6 @@
 # API schema
 
-Generated for VIGO 1.0.1 from `crates/vigo-model`, the types that read every public request and write every public Result. Regenerate with `npm run docs:standalone`; the documentation check fails when this page is stale.
+Generated for VIGO 1.0.2 from `crates/vigo-model`, the types that read every public request and write every public Result. Regenerate with `npm run docs:standalone`; the documentation check fails when this page is stale.
 
 Use it to look up a field. The [engine reference](../guides/rust-standalone.md) explains how requests behave, and [public results](results.md) explains how to read answers. The same definitions are in the [OpenAPI document](../standalone-openapi.json). The engine also validates what a schema cannot express, such as combinations of fields, and accepts a few fields the typed model does not list yet; the engine reference documents every accepted field.
 
@@ -41,6 +41,7 @@ Request bodies for `POST /v1/route`, `/v1/matrix`, `/v1/reach` (and `/v1/isochro
 | `horizonMinutes` | number |  | `480` | 1–2880. Default 480. |
 | `id` | any |  |  | Caller's identifier, echoed as `id` and `meta.requestId`. |
 | `includeGeometry` | boolean |  | `true` | Include GeoJSON on legs. |
+| `includeIntermediateStops` | boolean |  | `true` | Include intermediate calls on transit legs in public Route results. |
 | `includeLimitations` | boolean |  | `false` | Add the City's dataset limitations to the Result. Default `false`. |
 | `journeyPolicy` | [JourneyPolicy](#journeypolicy) |  |  | Versioned native alternatives selection; transit only. |
 | `kind` | string |  |  | Query kind on a resident stream. |

@@ -44,6 +44,17 @@ try {
     assert(directChoices.some(j => rides(j)[0].route.id.id === 'TRAM' && j.arrivalTime === '08:20:00'), `${runtime} lost slower direct service`)
     assert.equal(direct.alternativeSearch.status, 'complete')
     if (runtime === 'standalone') {
+      // Trace keeps the entire candidate pool until public projection.
+      // Check that selecting before materialization retains the same trips,
+      // tie order, endpoints and clocks, including a truncated choice list.
+      for (const alternativeRanking of ['ranked', 'pareto']) {
+        const request = { alternativeRanking, alternatives: 2, includeGeometry: false }
+        const fast = run(request)
+        const full = run({ ...request, diagnostics: 'trace' })
+        assert.deepEqual(fast.journey, full.journey)
+        assert.deepEqual(fast.alternatives, full.alternatives)
+        assert.deepEqual(fast.alternativeSearch, full.alternativeSearch)
+      }
       const composed = run({ alternatives: undefined, alternativeRanking: undefined,
         journeyPolicy: 'alternatives-v1', maxTransfers: 3 })
       const choices = [composed.journey, ...composed.alternatives]

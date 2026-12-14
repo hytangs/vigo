@@ -215,6 +215,19 @@ impl<'a> PathQuery<'a> {
         source: u32,
         targets: &[u32],
     ) -> Vec<Option<Vec<u32>>> {
+        self.paths_from_with_limit(metric, source, targets, INF_WEIGHT)
+    }
+
+    /// Share the forward sweep, but skip path reconstruction when the
+    /// shortest distance exceeds the inclusive limit in metric units.
+    #[must_use]
+    pub fn paths_from_with_limit(
+        &mut self,
+        metric: &MetricView,
+        source: u32,
+        targets: &[u32],
+        limit: u32,
+    ) -> Vec<Option<Vec<u32>>> {
         if targets.is_empty() {
             return Vec::new();
         }
@@ -223,7 +236,7 @@ impl<'a> PathQuery<'a> {
             .iter()
             .map(|&target| {
                 self.state
-                    .path_from_prepared_source(self.cch, metric, source, target)
+                    .path_from_prepared_source(self.cch, metric, source, target, limit)
             })
             .collect()
     }
@@ -391,7 +404,7 @@ impl PathQueryState {
             return Some(vec![source]);
         }
         self.prepare_source(cch, metric, source);
-        self.path_from_prepared_source(cch, metric, source, target)
+        self.path_from_prepared_source(cch, metric, source, target, INF_WEIGHT)
     }
 
     /// Elimination-tree distance matrix (routingkit's
@@ -568,6 +581,7 @@ impl PathQueryState {
         metric: &MetricView,
         source: u32,
         target: u32,
+        limit: u32,
     ) -> Option<Vec<u32>> {
         if source == target {
             return Some(vec![source]);
@@ -634,7 +648,7 @@ impl PathQueryState {
             }
         }
 
-        if meeting == INVALID_ID || best == INF_WEIGHT {
+        if meeting == INVALID_ID || best == INF_WEIGHT || best > limit {
             return None;
         }
 
@@ -1076,6 +1090,29 @@ mod tests {
                 "reused PathQuery disagrees with one-shot node_path for ({s} -> {t})"
             );
         }
+    }
+
+    #[test]
+    fn bounded_paths_preserve_equal_cost_and_reuse() {
+        use crate::bundle::{CchBundle, MetricBundle};
+        let (sp, mp) = test_bundle_paths();
+        let cch_bundle = CchBundle::open(&sp).unwrap();
+        let metric_bundle = MetricBundle::open(&mp).unwrap();
+        let (cv, mv) = (cch_bundle.view(), metric_bundle.view());
+        let mut q = PathQuery::new(&cv);
+        let targets = [5, 0, 4, 6, 5];
+        let all = q.paths_from(&mv, 0, &targets);
+        for limit in [5, 0, 4, 6] {
+            let bounded = q.paths_from_with_limit(&mv, 0, &targets, limit);
+            for (i, &target) in targets.iter().enumerate() {
+                if target > limit {
+                    assert!(bounded[i].is_none());
+                } else {
+                    assert_eq!(bounded[i], all[i]);
+                }
+            }
+        }
+        assert_eq!(q.paths_from(&mv, 0, &targets), all);
     }
 
     /// Parity over assorted pairs: `PathQuery::path` == `node_path` (free fn).

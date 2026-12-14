@@ -102,7 +102,7 @@ pub fn route_alternative_request(request: String) -> napi::Result<Option<RouteAl
     parse(&q).map_err(napi::Error::from_reason)
 }
 
-struct Metrics {
+pub(crate) struct Metrics {
     arrival: f64,
     boardings: f64,
     walking: f64,
@@ -147,24 +147,43 @@ impl Metrics {
                 ]
             })
             .collect();
-        let mut vehicles: Vec<Value> = rides.iter().map(|ride| ride[0].clone()).collect();
-        vehicles.dedup();
-        let mut routes: Vec<String> = journey["legs"]
+        let routes: Vec<String> = journey["legs"]
             .as_array()
             .into_iter()
             .flatten()
             .filter(|leg| leg["type"] == "transit")
             .map(|leg| leg["route"]["id"].to_string())
             .collect();
+        Self::from_rides(
+            clock_seconds(&journey["arrivalTime"]),
+            journey["boardings"].as_f64().unwrap_or(0.),
+            journey["walkingSeconds"].as_f64().unwrap_or(0.),
+            &rides,
+            routes,
+        )
+    }
+
+    /// The same ordered identity and vehicle-chain comparison for formatted
+    /// journeys and the native selector. The latter need not build a JSON
+    /// object tree for each discarded candidate.
+    pub(crate) fn from_rides(
+        arrival: f64,
+        boardings: f64,
+        walking: f64,
+        rides: &[[&Value; 5]],
+        mut routes: Vec<String>,
+    ) -> Self {
+        let mut vehicles: Vec<Value> = rides.iter().map(|ride| ride[0].clone()).collect();
+        vehicles.dedup();
         routes.sort();
         routes.dedup();
         Self {
             vehicles,
             routes,
-            arrival: clock_seconds(&journey["arrivalTime"]),
-            boardings: journey["boardings"].as_f64().unwrap_or(0.),
-            walking: journey["walkingSeconds"].as_f64().unwrap_or(0.),
-            identity: serde_json::to_string(&rides).expect("JSON values serialize"),
+            arrival,
+            boardings,
+            walking,
+            identity: serde_json::to_string(rides).expect("JSON values serialize"),
         }
     }
     fn order(&self, other: &Self) -> Ordering {
@@ -185,17 +204,28 @@ impl Metrics {
 /// before the earliest arrivals. Free places then go to journeys within the
 /// arrival slack that ride a set of routes no listed journey rides.
 pub(crate) fn select(primary: &Value, candidates: Vec<Value>, search: &Value) -> Vec<Value> {
-    let maximum = search["maximumJourneys"]
-        .as_u64()
-        .map_or(0, |n| n.saturating_sub(1) as usize);
-    let mut candidates: Vec<_> = candidates
+    let candidates = candidates
         .into_iter()
         .map(|journey| (Metrics::new(&journey), journey))
         .collect();
+    select_metrics(
+        (!primary.is_null()).then(|| Metrics::new(primary)),
+        candidates,
+        search,
+    )
+}
+
+pub(crate) fn select_metrics<T>(
+    primary_metrics: Option<Metrics>,
+    mut candidates: Vec<(Metrics, T)>,
+    search: &Value,
+) -> Vec<T> {
+    let maximum = search["maximumJourneys"]
+        .as_u64()
+        .map_or(0, |n| n.saturating_sub(1) as usize);
     candidates.sort_by(|a, b| a.0.order(&b.0));
     let mut identities = std::collections::HashSet::new();
     candidates.retain(|(metrics, _)| identities.insert(metrics.identity.clone()));
-    let primary_metrics = (!primary.is_null()).then(|| Metrics::new(primary));
     {
         let mut chains: Vec<Vec<Value>> =
             primary_metrics.iter().map(|m| m.vehicles.clone()).collect();
@@ -218,11 +248,7 @@ pub(crate) fn select(primary: &Value, candidates: Vec<Value>, search: &Value) ->
         // Pareto mode never removes an already accepted journey: candidates
         // arrive in order, so a later one cannot dominate an earlier one.
         let point = |m: &Metrics| [m.arrival, m.boardings, m.walking];
-        let mut frontier: Vec<[f64; 3]> = if primary.is_null() {
-            vec![]
-        } else {
-            vec![point(&Metrics::new(primary))]
-        };
+        let mut frontier: Vec<[f64; 3]> = primary_metrics.iter().map(point).collect();
         let (kept, dominated): (Vec<_>, Vec<_>) =
             candidates.into_iter().partition(|(metrics, _)| {
                 let candidate = point(metrics);

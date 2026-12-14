@@ -12,7 +12,7 @@ import {
   type RoutingServiceCoverage,
   type RoutingServiceDateSuggestion,
 } from './routingPlan'
-import type { RoutingDepartureWindowMinutes } from './uiOptions'
+import { canExpandWalking, type RoutingDepartureWindowMinutes } from './uiOptions'
 
 type EarliestTransitEvidence = {
   status: 'ready' | 'none' | 'unavailable'
@@ -158,7 +158,7 @@ export function useNationalRouting({
     allowServiceDateFallback: false,
     requireTransitRide: mode === 'transit' ? false : undefined,
     maxWalkKm,
-    autoExpandWalking,
+    autoExpandWalking: autoExpandWalking && mode === 'transit' && canExpandWalking(maxWalkKm, wheelchair, waypoints.length),
     maxTransfers: mode === 'transit' && waypoints.length ? undefined : maxTransfers,
     allowLongWalk,
     allowStreetTransfers,

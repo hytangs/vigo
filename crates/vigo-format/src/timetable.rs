@@ -25,6 +25,7 @@ pub struct ServiceTimetableInput {
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct ServiceTimetableResult {
     pub stop_ids: Vec<String>,
     pub departure_seconds: U32Buffer,
@@ -47,6 +48,40 @@ pub struct ServiceTimetableResult {
     pub stop_count: u32,
 }
 
+/// Block trips of some calendars, from the compacted rows of a store.
+pub struct StoredBlockTrips {
+    /// Calendar identifiers of every block trip, in byte order.
+    pub services: Vec<String>,
+    /// In trip identifier order.
+    pub trips: Vec<StoredBlockTrip>,
+}
+
+/// A trip that `trip_operations` assigns a block. Its first and last
+/// `connections` rows are packed as SQLite packs `(stop_sequence << 32) |
+/// departure` and `(stop_sequence << 32) | arrival`.
+pub struct StoredBlockTrip {
+    pub trip: String,
+    /// Index of its `trips.service_id` in [`StoredBlockTrips::services`].
+    pub service: u32,
+    /// Rank of its block identifier among all of them, in byte order.
+    pub block: u32,
+    pub head: i64,
+    pub tail: i64,
+}
+
+/// Every trip with a `trip_operations` block, a listed `trips.service_id`
+/// and a `connections` row, from the store at `path` as compacted in memory.
+/// None when no compaction of the file as it is now is retained, or when its
+/// block rows could not be read.
+pub fn stored_block_trips(path: &str, services: &[String]) -> Option<StoredBlockTrips> {
+    scan::block_trips(path, services)
+}
+
+/// Heap bytes of the compacted rows kept in memory for the store at `path`.
+pub fn retained_service_store_bytes(path: &str) -> usize {
+    scan::retained_bytes(path)
+}
+
 fn source_error(error: impl std::fmt::Display) -> Error {
     Error::from_reason(format!("Native service timetable: {error}"))
 }
@@ -64,47 +99,52 @@ fn stop_index(ids: &mut Vec<String>, index: &mut HashMap<String, u32>, id: &str)
 
 // Match JavaScript's U32Buffer assignment for the admitted numeric columns.
 fn seconds(value: f64) -> u32 {
-    value.trunc().rem_euclid(4_294_967_296.0) as u32
+    if (0.0..4_294_967_296.0).contains(&value) {
+        value as u32
+    } else {
+        value.trunc().rem_euclid(4_294_967_296.0) as u32
+    }
 }
 /// The service slice in canonical (offset-major) order, equal to the SQL join
-/// below. The connections primary key is read in parallel trip ranges, with
-/// services, permissions and stops resolved in memory. A full read remembers
-/// each trip's services, so later reads of the unchanged store read only the
-/// runs of trips that carry an active service.
+/// below. The first read of an unchanged store reads its connections primary
+/// key once, in parallel trip ranges, and keeps every row compacted in memory:
+/// trips share stop patterns and time profiles. Later reads of any service
+/// set, such as another service date, replay that memory without SQLite.
 pub fn read_service_timetable(input: ServiceTimetableInput) -> Result<ServiceTimetableResult> {
-    let fixed_stop_count = input.stop_ids.len();
-    let (result, trip_offsets) = scan::read(input)?;
-    Ok(order_service_instances(
-        result,
-        &trip_offsets,
-        fixed_stop_count,
-    ))
+    scan::read(input)
 }
+
+/// FxHash, for the short stop, trip and service identifiers of prepared City
+/// data; it does not resist chosen collisions, so never key it by request input.
+#[derive(Default)]
+pub struct IdHasher(u64);
+impl std::hash::Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        // A multiply carries entropy only toward high bits, while hash tables
+        // pick buckets by the low ones: move the mixed half down, or keys
+        // differing only before their last bytes share a few buckets.
+        self.0.rotate_left(26)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.0 = (self.0.rotate_left(5) ^ u64::from_le_bytes(word))
+                .wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+        }
+    }
+    fn write_u8(&mut self, value: u8) {
+        self.write(&[value]);
+    }
+}
+/// A map keyed by prepared identifiers, hashed with [`IdHasher`].
+pub type IdMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<IdHasher>>;
 
 mod scan {
     use super::*;
-    use std::hash::{BuildHasherDefault, Hasher};
+    use std::sync::{Arc, Mutex};
 
-    /// FxHash: short stop and trip identifiers dominate the read.
-    #[derive(Default)]
-    struct Fx(u64);
-    impl Hasher for Fx {
-        fn finish(&self) -> u64 {
-            self.0
-        }
-        fn write(&mut self, bytes: &[u8]) {
-            for chunk in bytes.chunks(8) {
-                let mut word = [0u8; 8];
-                word[..chunk.len()].copy_from_slice(chunk);
-                self.0 = (self.0.rotate_left(5) ^ u64::from_le_bytes(word))
-                    .wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
-            }
-        }
-        fn write_u8(&mut self, value: u8) {
-            self.write(&[value]);
-        }
-    }
-    type Map<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
+    type Map<K, V> = IdMap<K, V>;
 
     struct Instance {
         offset: i32,
@@ -112,17 +152,6 @@ mod scan {
     }
     /// Stops absent from the caller's dictionary are numbered after it.
     const UNKNOWN: u32 = 1 << 31;
-
-    struct Shared {
-        path: String,
-        stops: Map<String, u32>,
-        instances: Map<String, Vec<Instance>>,
-        // Trip → stop_sequence bits → (can_board, can_alight).
-        permissions: Map<String, Map<u64, (bool, bool)>>,
-        // Inexact (`exact_times=0`) frequency template → its departures.
-        frequencies: Map<String, Vec<f64>>,
-        maximum: f64,
-    }
 
     /// Each inexact frequency template's departures, every headway from each
     /// window's start; GTFS `end_time` is exclusive. These are ordinary
@@ -167,8 +196,6 @@ mod scan {
         from: Vec<u32>,
         to: Vec<u32>,
         sequence: Vec<u32>,
-        trip: Vec<u32>,
-        run: Vec<u32>,
         breaks: Vec<u8>,
         board: Vec<u8>,
         alight: Vec<u8>,
@@ -179,27 +206,9 @@ mod scan {
         direction_ids: Vec<String>,
         trip_service_dates: Vec<String>,
         trip_offsets: Vec<i32>,
-        run_count: u32,
-        // Stops absent from the dictionary: read order, then emission order.
-        pending: Vec<String>,
-        pending_order: Vec<u32>,
-        unknown: Vec<String>,
-    }
-    impl Chunk {
-        fn stop(&mut self, stop: u32) -> u32 {
-            if stop & UNKNOWN == 0 {
-                return stop;
-            }
-            let pending = (stop & !UNKNOWN) as usize;
-            if self.pending_order[pending] == u32::MAX {
-                self.pending_order[pending] = self.unknown.len() as u32;
-                self.unknown.push(self.pending[pending].clone());
-            }
-            UNKNOWN | self.pending_order[pending]
-        }
     }
 
-    /// One row of the trip being read; strings are interned per chunk.
+    /// One row of the trip being emitted, in the caller's stop numbering.
     struct Row {
         departure: f64,
         arrival: f64,
@@ -218,180 +227,595 @@ mod scan {
         (value + 0.0).to_bits()
     }
 
-    pub(super) fn read(input: ServiceTimetableInput) -> Result<(ServiceTimetableResult, Vec<i32>)> {
+    /// Identifiers interned by their bytes; a repeat of the last value is
+    /// resolved without hashing.
+    #[derive(Default)]
+    struct Interner {
+        names: Vec<String>,
+        index: Map<Box<[u8]>, u32>,
+        last: Vec<u8>,
+        last_id: Option<u32>,
+    }
+    impl Interner {
+        fn intern(&mut self, bytes: &[u8]) -> Result<u32> {
+            if let Some(id) = self.last_id
+                && self.last == bytes
+            {
+                return Ok(id);
+            }
+            let id = match self.index.get(bytes) {
+                Some(&id) => id,
+                None => {
+                    let name = std::str::from_utf8(bytes).map_err(source_error)?;
+                    let id = self.names.len() as u32;
+                    self.names.push(name.to_owned());
+                    self.index.insert(bytes.into(), id);
+                    id
+                }
+            };
+            self.last.clear();
+            self.last.extend_from_slice(bytes);
+            self.last_id = Some(id);
+            Ok(id)
+        }
+    }
+
+    /// One stop-to-stop step of a trip pattern, without its times.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    struct Step {
+        route: u32,
+        service: u32,
+        direction: u32,
+        from: u32,
+        to: u32,
+        /// The stored `stop_sequence`, bit for bit.
+        sequence: u64,
+        flags: u8,
+    }
+    const BOARD: u8 = 1;
+    const ALIGHT: u8 = 2;
+    const HEADWAY: u8 = 4;
+
+    struct Pattern {
+        start: u32,
+        end: u32,
+        services: Box<[u32]>,
+    }
+
+    struct StoredTrip {
+        id_end: u32,
+        pattern: u32,
+        /// Start of the trip's times in `offsets`, or with `LITERAL` set, in
+        /// `literal`.
+        times: u32,
+        base: f64,
+    }
+    const LITERAL: u32 = 1 << 31;
+
+    /// Store rows compacted: trips share stop patterns and time profiles.
+    #[derive(Default)]
+    struct Tables {
+        routes: Interner,
+        directions: Interner,
+        services: Interner,
+        stops: Interner,
+        /// Every trip identifier, concatenated in primary-key order.
+        ids: String,
+        trips: Vec<StoredTrip>,
+        patterns: Vec<Pattern>,
+        steps: Vec<Step>,
+        pattern_index: Map<Box<[Step]>, u32>,
+        /// Departure and arrival offsets from a trip's first departure.
+        offsets: Vec<[i32; 2]>,
+        profile_index: Map<Box<[[i32; 2]]>, u32>,
+        /// Times that offsets cannot reproduce bit for bit.
+        literal: Vec<[f64; 2]>,
+    }
+    impl Tables {
+        fn pattern(&mut self, steps: &[Step]) -> u32 {
+            if let Some(&id) = self.pattern_index.get(steps) {
+                return id;
+            }
+            let start = self.steps.len() as u32;
+            self.steps.extend_from_slice(steps);
+            let mut services: Vec<u32> = steps.iter().map(|s| s.service).collect();
+            services.sort_unstable();
+            services.dedup();
+            let id = self.patterns.len() as u32;
+            self.patterns.push(Pattern {
+                start,
+                end: self.steps.len() as u32,
+                services: services.into(),
+            });
+            self.pattern_index.insert(steps.into(), id);
+            id
+        }
+        fn profile(&mut self, offsets: &[[i32; 2]]) -> u32 {
+            if let Some(&start) = self.profile_index.get(offsets) {
+                return start;
+            }
+            let start = self.offsets.len() as u32;
+            self.offsets.extend_from_slice(offsets);
+            self.profile_index.insert(offsets.into(), start);
+            start
+        }
+        /// Fails before an index would reach a reserved bit.
+        fn check(&self) -> Result<()> {
+            let limit = (LITERAL - 1) as usize;
+            if self.ids.len() > u32::MAX as usize
+                || self.steps.len() > limit
+                || self.offsets.len() > limit
+                || self.literal.len() > limit
+                || self.stops.names.len() > limit
+            {
+                return Err(source_error("store too large for one service timetable"));
+            }
+            Ok(())
+        }
+    }
+
+    /// Exact integer offset of `value` from `base`, when adding it back
+    /// reproduces `value` bit for bit.
+    fn offset(base: f64, value: f64) -> Option<i32> {
+        let delta = value - base;
+        let offset = delta as i32;
+        (f64::from(offset) == delta && (base + f64::from(offset)).to_bits() == value.to_bits())
+            .then_some(offset)
+    }
+
+    /// The rows of one trip-id range, in primary-key order.
+    struct Builder<'a> {
+        tables: Tables,
+        permissions: &'a Map<String, Map<u64, (bool, bool)>>,
+        trip_permissions: Option<&'a Map<u64, (bool, bool)>>,
+        trip_id: Vec<u8>,
+        open: bool,
+        steps: Vec<Step>,
+        times: Vec<[f64; 2]>,
+        profile: Vec<[i32; 2]>,
+    }
+    impl<'a> Builder<'a> {
+        fn row(&mut self, row: &rusqlite::Row) -> Result<()> {
+            let bytes = |i| -> Result<&[u8]> {
+                row.get_ref(i)
+                    .map_err(source_error)?
+                    .as_bytes()
+                    .map_err(source_error)
+            };
+            let id = bytes(2)?;
+            if !self.open || id != self.trip_id.as_slice() {
+                self.finish_trip()?;
+                let text = std::str::from_utf8(id).map_err(source_error)?;
+                self.trip_permissions = self.permissions.get(text);
+                self.trip_id.clear();
+                self.trip_id.extend_from_slice(id);
+                self.open = true;
+            }
+            let service = self.tables.services.intern(bytes(4)?)?;
+            let route = self.tables.routes.intern(bytes(3)?)?;
+            let direction = match row.get_ref(5).map_err(source_error)? {
+                rusqlite::types::ValueRef::Null => self.tables.directions.intern(b"")?,
+                value => self
+                    .tables
+                    .directions
+                    .intern(value.as_bytes().map_err(source_error)?)?,
+            };
+            // A trip's next row usually starts where the last one ended,
+            // which the stop interner returns without hashing.
+            let from = self.tables.stops.intern(bytes(6)?)?;
+            let to = self.tables.stops.intern(bytes(7)?)?;
+            let sequence = row.get::<_, f64>(8).map_err(source_error)?;
+            let (board, alight) = self
+                .trip_permissions
+                .and_then(|p| p.get(&key(sequence)).copied())
+                .unwrap_or((true, true));
+            let headway: bool = row.get(9).map_err(source_error)?;
+            self.steps.push(Step {
+                route,
+                service,
+                direction,
+                from,
+                to,
+                sequence: sequence.to_bits(),
+                flags: (u8::from(board) * BOARD)
+                    | (u8::from(alight) * ALIGHT)
+                    | (u8::from(headway) * HEADWAY),
+            });
+            self.times.push([
+                row.get(0).map_err(source_error)?,
+                row.get(1).map_err(source_error)?,
+            ]);
+            Ok(())
+        }
+
+        fn finish_trip(&mut self) -> Result<()> {
+            if !self.open {
+                return Ok(());
+            }
+            let tables = &mut self.tables;
+            let pattern = tables.pattern(&self.steps);
+            let base = self.times[0][0];
+            self.profile.clear();
+            let exact = self.times.iter().all(|&[departure, arrival]| {
+                match (offset(base, departure), offset(base, arrival)) {
+                    (Some(d), Some(a)) => {
+                        self.profile.push([d, a]);
+                        true
+                    }
+                    _ => false,
+                }
+            });
+            let times = if exact {
+                tables.profile(&self.profile)
+            } else {
+                let start = tables.literal.len() as u32 | LITERAL;
+                tables.literal.extend_from_slice(&self.times);
+                start
+            };
+            // The identifier was checked when the trip began.
+            tables
+                .ids
+                .push_str(std::str::from_utf8(&self.trip_id).map_err(source_error)?);
+            tables.trips.push(StoredTrip {
+                id_end: tables.ids.len() as u32,
+                pattern,
+                times,
+                base,
+            });
+            tables.check()?;
+            self.steps.clear();
+            self.times.clear();
+            self.open = false;
+            Ok(())
+        }
+    }
+
+    /// Every row of one unchanged store, compacted for replay. A read of any
+    /// service set then walks memory instead of SQLite.
+    struct Store {
+        routes: Vec<String>,
+        directions: Vec<String>,
+        services: Vec<String>,
+        stops: Vec<String>,
+        ids: String,
+        trips: Vec<StoredTrip>,
+        patterns: Vec<Pattern>,
+        steps: Vec<Step>,
+        offsets: Vec<[i32; 2]>,
+        literal: Vec<[f64; 2]>,
+        frequencies: Map<String, Vec<f64>>,
+        blocks: Option<Blocks>,
+    }
+
+    /// Trips with a block, as (trip, calendar, block rank) in trip order.
+    /// Ranks follow identifier byte order, so they compare as identifiers do.
+    #[derive(Default)]
+    struct Blocks {
+        services: Vec<String>,
+        trips: Vec<[u32; 3]>,
+    }
+
+    /// Block rows as read, before they are matched to stored trips.
+    #[derive(Default)]
+    struct BlockRows {
+        services: Vec<String>,
+        ids: String,
+        /// (end of the trip identifier in `ids`, calendar, block rank).
+        rows: Vec<[u32; 3]>,
+    }
+    impl BlockRows {
+        /// Each row's stored trip. Both lists are in identifier byte order,
+        /// so one forward walk matches them; a row without connections has
+        /// no stored trip and is dropped.
+        fn resolve(self, store: &Store) -> Blocks {
+            let mut trips = Vec::with_capacity(self.rows.len());
+            let mut cursor = 0;
+            let mut start = 0;
+            for &[end, service, block] in &self.rows {
+                let id = &self.ids[start..end as usize];
+                start = end as usize;
+                while cursor < store.trips.len() && store.id(cursor) < id {
+                    cursor += 1;
+                }
+                if cursor < store.trips.len() && store.id(cursor) == id {
+                    trips.push([cursor as u32, service, block]);
+                }
+            }
+            Blocks {
+                services: self.services,
+                trips,
+            }
+        }
+    }
+
+    /// Every block trip of the store, or None when its tables cannot be read
+    /// as text, which callers then query themselves.
+    fn read_blocks(path: &str) -> Option<BlockRows> {
         let db = Connection::open_with_flags(
-            &input.store_path,
+            path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
-        .map_err(source_error)?;
-        let mut instances: Map<String, Vec<Instance>> = Map::default();
-        let mut add = |service: &str, offset: i32, date: &str| {
-            let list = instances.entry(service.to_owned()).or_default();
-            // The SQL reader's (service, offset) key keeps the first date.
-            if !list.iter().any(|i| i.offset == offset) {
-                list.push(Instance {
-                    offset,
-                    date: date.to_owned(),
-                });
-            }
-        };
-        match &input.service_instances {
-            Some(list) => list
-                .iter()
-                .for_each(|i| add(&i.service_id, i.offset_seconds, &i.service_date)),
-            None => input.service_ids.iter().for_each(|id| add(id, 0, "")),
+        .ok()?;
+        let table: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='trip_operations')",
+                [],
+                |r| r.get(0),
+            )
+            .ok()?;
+        if !table {
+            return Some(BlockRows::default());
         }
-        instances
-            .values_mut()
-            .for_each(|list| list.sort_by_key(|i| i.offset));
-        let mut permissions: Map<String, Map<u64, (bool, bool)>> = Map::default();
-        if input.has_connection_permissions {
-            let mut statement = db
-                .prepare(
-                    "SELECT trip_id,stop_sequence,can_board,can_alight FROM connection_permissions",
-                )
-                .map_err(source_error)?;
-            let mut rows = statement.query([]).map_err(source_error)?;
-            while let Some(row) = rows.next().map_err(source_error)? {
-                let flag = |i| row.get::<_, f64>(i).map(|v| v == 1.0);
-                permissions
-                    .entry(row.get::<_, String>(0).map_err(source_error)?)
-                    .or_default()
-                    .entry(key(row.get::<_, f64>(1).map_err(source_error)?))
-                    // A duplicate join row cannot occur: (trip, sequence) is the key.
-                    .or_insert((
-                        flag(2).map_err(source_error)?,
-                        flag(3).map_err(source_error)?,
-                    ));
+        let mut statement = db
+            .prepare(
+                "SELECT o.trip_id,t.service_id,o.block_id FROM trip_operations o
+                JOIN trips t USING(trip_id) WHERE o.block_id IS NOT NULL ORDER BY o.trip_id",
+            )
+            .ok()?;
+        let mut rows = statement.query([]).ok()?;
+        let (mut services, mut blocks) = (Map::<String, u32>::default(), Map::default());
+        let mut read = BlockRows::default();
+        let mut previous = String::new();
+        while let Some(row) = rows.next().ok()? {
+            let text = |i| row.get_ref(i).ok()?.as_str().ok();
+            let id = |names: &mut Map<String, u32>, name: &str| match names.get(name) {
+                Some(&id) => id,
+                None => {
+                    let id = names.len() as u32;
+                    names.insert(name.to_owned(), id);
+                    id
+                }
+            };
+            let trip = text(0)?;
+            // The forward match needs byte order; any other collation
+            // leaves the rows to the caller's own query.
+            if trip <= previous.as_str() && !read.rows.is_empty() {
+                return None;
             }
+            previous.clear();
+            previous.push_str(trip);
+            read.ids.push_str(trip);
+            let service = id(&mut services, text(1)?);
+            let block = id(&mut blocks, text(2)?);
+            read.rows
+                .push([u32::try_from(read.ids.len()).ok()?, service, block]);
         }
-        let threads = std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .min(8);
-        let generation = generation(&input.store_path);
-        let index = generation
-            .as_deref()
-            .and_then(|generation| cached_index(&input.store_path, generation));
-        let bounds = if index.is_none() {
-            trip_bounds(&db, threads)?
-        } else {
-            vec![]
-        };
-        let frequencies = frequency_departures(&db)?;
-        drop(db);
-        let shared = Shared {
-            path: input.store_path,
-            stops: input
-                .stop_ids
-                .iter()
-                .enumerate()
-                .map(|(i, id)| (id.clone(), i as u32))
-                .collect(),
-            instances,
-            permissions,
-            frequencies,
-            maximum: f64::from(input.maximum_departure_seconds.unwrap_or(u32::MAX)),
-        };
-        let chunks = if let Some(index) = index {
-            // Read only the runs of consecutive trips whose rows carry an
-            // active service; trips cluster by service, so runs are few.
-            let active: Vec<bool> = index
-                .names
-                .iter()
-                .map(|name| shared.instances.contains_key(name))
-                .collect();
-            let needed = |trip: &IndexedTrip| trip.services.iter().any(|&s| active[s as usize]);
-            let total: u64 = index
-                .trips
-                .iter()
-                .filter(|trip| needed(trip))
-                .map(|trip| u64::from(trip.rows))
-                .sum();
-            // Runs split between readers at similar row counts.
-            let mut groups: Vec<Vec<(&str, &str)>> = vec![vec![]];
-            let (mut filled, mut open) = (0, false);
-            for trip in &index.trips {
-                if !needed(trip) {
-                    open = false;
-                    continue;
-                }
-                if filled * threads as u64 > total * groups.len() as u64 && groups.len() < threads {
-                    groups.push(vec![]);
-                    open = false;
-                }
-                let group = groups.last_mut().unwrap();
-                match (open, group.last_mut()) {
-                    (true, Some(run)) => run.1 = &trip.id,
-                    _ => group.push((&trip.id, &trip.id)),
-                }
-                open = true;
-                filled += u64::from(trip.rows);
+        // Renumber calendars and blocks by identifier.
+        let ranks = |names: Map<String, u32>| {
+            let mut names: Vec<(String, u32)> = names.into_iter().collect();
+            names.sort_unstable();
+            let mut rank = vec![0; names.len()];
+            for (position, (_, id)) in names.iter().enumerate() {
+                rank[*id as usize] = position as u32;
             }
-            in_parallel(groups.iter().map(|runs| {
-                let shared = &shared;
-                move || read_runs(shared, runs)
-            }))?
-            .into_iter()
-            .map(|(chunk, _)| chunk)
-            .collect()
-        } else {
-            let ranges: Vec<(Option<&str>, Option<&str>)> = (0..=bounds.len())
-                .map(|i| {
-                    (
-                        i.checked_sub(1).map(|j| bounds[j].as_str()),
-                        bounds.get(i).map(String::as_str),
-                    )
-                })
-                .collect();
-            let read = in_parallel(ranges.iter().map(|&range| {
-                let shared = &shared;
-                move || read_range(shared, range)
-            }))?;
-            let mut trips = vec![];
-            let chunks = read
-                .into_iter()
-                .map(|(chunk, recorded)| {
-                    trips.extend(recorded);
-                    chunk
-                })
-                .collect();
-            if let Some(generation) = generation {
-                remember_index(&shared.path, generation, trips);
-            }
-            chunks
+            (
+                names.into_iter().map(|(name, _)| name).collect::<Vec<_>>(),
+                rank,
+            )
         };
-        merge(chunks, input.stop_ids, input.segment_count)
+        let (names, service_rank) = ranks(services);
+        let (_, block_rank) = ranks(blocks);
+        for [_, service, block] in &mut read.rows {
+            *service = service_rank[*service as usize];
+            *block = block_rank[*block as usize];
+        }
+        read.services = names;
+        read.ids.shrink_to_fit();
+        Some(read)
     }
 
-    fn in_parallel<T: Send>(
-        jobs: impl Iterator<Item = impl FnOnce() -> Result<T> + Send>,
-    ) -> Result<Vec<T>> {
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = jobs.map(|job| scope.spawn(job)).collect();
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join()
-                        .unwrap_or_else(|_| Err(source_error("reader thread panicked")))
+    impl Store {
+        /// Joins range tables in key order and renumbers them as one.
+        fn assemble(ranges: Vec<Tables>, frequencies: Map<String, Vec<f64>>) -> Result<Self> {
+            let mut all = Tables::default();
+            for range in ranges {
+                let renumber = |from: &Interner, to: &mut Interner| -> Result<Vec<u32>> {
+                    from.names.iter().map(|n| to.intern(n.as_bytes())).collect()
+                };
+                let routes = renumber(&range.routes, &mut all.routes)?;
+                let directions = renumber(&range.directions, &mut all.directions)?;
+                let services = renumber(&range.services, &mut all.services)?;
+                let stops = renumber(&range.stops, &mut all.stops)?;
+                let patterns: Vec<u32> = range
+                    .patterns
+                    .iter()
+                    .map(|p| {
+                        let steps: Vec<Step> = range.steps[p.start as usize..p.end as usize]
+                            .iter()
+                            .map(|s| Step {
+                                route: routes[s.route as usize],
+                                service: services[s.service as usize],
+                                direction: directions[s.direction as usize],
+                                from: stops[s.from as usize],
+                                to: stops[s.to as usize],
+                                ..*s
+                            })
+                            .collect();
+                        all.pattern(&steps)
+                    })
+                    .collect();
+                let profiles: Map<u32, u32> = range
+                    .profile_index
+                    .iter()
+                    .map(|(offsets, &start)| (start, all.profile(offsets)))
+                    .collect();
+                let literal = all.literal.len() as u32;
+                all.literal.extend_from_slice(&range.literal);
+                let id_base = all.ids.len() as u32;
+                all.ids.push_str(&range.ids);
+                all.trips.extend(range.trips.iter().map(|t| StoredTrip {
+                    id_end: id_base + t.id_end,
+                    pattern: patterns[t.pattern as usize],
+                    times: if t.times & LITERAL != 0 {
+                        (literal + (t.times & !LITERAL)) | LITERAL
+                    } else {
+                        profiles[&t.times]
+                    },
+                    base: t.base,
+                }));
+                all.check()?;
+            }
+            let mut store = Self {
+                routes: all.routes.names,
+                directions: all.directions.names,
+                services: all.services.names,
+                stops: all.stops.names,
+                ids: all.ids,
+                trips: all.trips,
+                patterns: all.patterns,
+                steps: all.steps,
+                offsets: all.offsets,
+                literal: all.literal,
+                frequencies,
+                blocks: None,
+            };
+            store.ids.shrink_to_fit();
+            store.trips.shrink_to_fit();
+            store.steps.shrink_to_fit();
+            store.offsets.shrink_to_fit();
+            Ok(store)
+        }
+
+        fn id(&self, trip: usize) -> &str {
+            let start = trip
+                .checked_sub(1)
+                .map_or(0, |previous| self.trips[previous].id_end as usize);
+            &self.ids[start..self.trips[trip].id_end as usize]
+        }
+
+        /// A trip's first and last `connections` row as SQLite packs them,
+        /// or None when it has only `headway_connections` rows.
+        fn ends(&self, index: usize) -> Option<(i64, i64)> {
+            // SQLite converts a stored real to an integer by truncation, then
+            // shifts and combines it as a 64-bit integer.
+            let integer = |value: f64| value as i64;
+            let pack = |sequence: u64, value: f64| {
+                ((integer(f64::from_bits(sequence)) as u64) << 32) as i64 | integer(value)
+            };
+            let trip = &self.trips[index];
+            let pattern = &self.patterns[trip.pattern as usize];
+            let steps = &self.steps[pattern.start as usize..pattern.end as usize];
+            let first = steps.iter().position(|s| s.flags & HEADWAY == 0)?;
+            let last = steps.iter().rposition(|s| s.flags & HEADWAY == 0)?;
+            Some((
+                pack(steps[first].sequence, self.time(trip, first)[0]),
+                pack(steps[last].sequence, self.time(trip, last)[1]),
+            ))
+        }
+
+        fn time(&self, trip: &StoredTrip, step: usize) -> [f64; 2] {
+            if trip.times & LITERAL != 0 {
+                self.literal[(trip.times & !LITERAL) as usize + step]
+            } else {
+                let [departure, arrival] = self.offsets[trip.times as usize + step];
+                [
+                    trip.base + f64::from(departure),
+                    trip.base + f64::from(arrival),
+                ]
+            }
+        }
+
+        fn bytes(&self) -> usize {
+            let strings = |values: &[String]| {
+                values
+                    .iter()
+                    .map(|v| v.capacity() + size_of::<String>())
+                    .sum::<usize>()
+            };
+            strings(&self.routes)
+                + strings(&self.directions)
+                + strings(&self.services)
+                + strings(&self.stops)
+                + self.ids.capacity()
+                + self.trips.capacity() * size_of::<StoredTrip>()
+                + self
+                    .patterns
+                    .iter()
+                    .map(|p| size_of::<Pattern>() + 4 * p.services.len())
+                    .sum::<usize>()
+                + self.steps.capacity() * size_of::<Step>()
+                + self.offsets.capacity() * size_of::<[i32; 2]>()
+                + self.literal.capacity() * size_of::<[f64; 2]>()
+                + self
+                    .frequencies
+                    .iter()
+                    .map(|(k, v)| k.capacity() + 8 * v.capacity() + 48)
+                    .sum::<usize>()
+                + self.blocks.as_ref().map_or(0, |b| {
+                    strings(&b.services) + b.trips.capacity() * size_of::<[u32; 3]>()
                 })
-                .collect()
+        }
+    }
+
+    struct Retained {
+        path: String,
+        generation: String,
+        permissions: bool,
+        bytes: usize,
+        store: Arc<Store>,
+    }
+    static STORES: Mutex<Vec<Retained>> = Mutex::new(vec![]);
+    /// A collection's members each keep their own store; the least recently
+    /// used beyond either bound is read from SQLite again when next needed.
+    const RETAINED_STORES: usize = 8;
+    const RETAINED_STORE_BYTES: usize = 512 * 1024 * 1024;
+
+    pub(super) fn retained_bytes(path: &str) -> usize {
+        STORES
+            .lock()
+            .map(|stores| {
+                stores
+                    .iter()
+                    .filter(|r| r.path == path)
+                    .map(|r| r.bytes)
+                    .sum()
+            })
+            .unwrap_or(0)
+    }
+
+    /// The retained compaction of the file as it is now.
+    fn current(path: &str) -> Option<Arc<Store>> {
+        let generation = generation(path)?;
+        Some(
+            STORES
+                .lock()
+                .ok()?
+                .iter()
+                .find(|r| r.path == path && r.generation == generation)?
+                .store
+                .clone(),
+        )
+    }
+
+    pub(super) fn block_trips(path: &str, services: &[String]) -> Option<StoredBlockTrips> {
+        let store = current(path)?;
+        let blocks = store.blocks.as_ref()?;
+        let mut wanted = vec![false; blocks.services.len()];
+        for service in services {
+            if let Ok(index) = blocks.services.binary_search(service) {
+                wanted[index] = true;
+            }
+        }
+        let trips = blocks
+            .trips
+            .iter()
+            .filter(|[_, service, _]| wanted[*service as usize])
+            .filter_map(|&[trip, service, block]| {
+                let (head, tail) = store.ends(trip as usize)?;
+                Some(StoredBlockTrip {
+                    trip: store.id(trip as usize).to_owned(),
+                    service,
+                    block,
+                    head,
+                    tail,
+                })
+            })
+            .collect();
+        Some(StoredBlockTrips {
+            services: blocks.services.clone(),
+            trips,
         })
     }
-
-    /// Every trip of one unchanged store with the services its rows carry,
-    /// from a full scan. Later reads of the store seek only active trips.
-    struct TripIndex {
-        names: Vec<String>,
-        trips: Vec<IndexedTrip>,
-    }
-    struct IndexedTrip {
-        id: Box<str>,
-        services: Box<[u32]>,
-        rows: u32,
-    }
-    type Indexes = Vec<(String, String, std::sync::Arc<TripIndex>)>;
-    static INDEXES: std::sync::Mutex<Indexes> = std::sync::Mutex::new(vec![]);
-    const RETAINED_INDEXES: usize = 8;
 
     /// The store file's identity, or None when commits could change rows
     /// without changing it (a WAL journal).
@@ -424,45 +848,176 @@ mod scan {
         ))
     }
 
-    fn cached_index(path: &str, generation: &str) -> Option<std::sync::Arc<TripIndex>> {
-        let indexes = INDEXES.lock().ok()?;
-        indexes
-            .iter()
-            .find(|(p, g, _)| p == path && g == generation)
-            .map(|(_, _, index)| index.clone())
+    /// Held while a store is built, so a concurrent read of the same file
+    /// (a background warm-up and a query) waits for it instead of scanning
+    /// SQLite twice.
+    static BUILDING: Mutex<()> = Mutex::new(());
+
+    fn retained(path: &str, generation: &str, permissions: bool) -> Option<Arc<Store>> {
+        let mut stores = STORES.lock().ok()?;
+        let index = stores.iter().position(|r| {
+            r.path == path && r.generation == generation && r.permissions == permissions
+        })?;
+        // Most recently used last.
+        let retained = stores.remove(index);
+        let store = retained.store.clone();
+        stores.push(retained);
+        Some(store)
     }
 
-    fn remember_index(path: &str, generation: String, trips: Vec<Trip>) {
-        let mut names: Vec<String> = vec![];
-        let mut known: Map<String, u32> = Map::default();
-        let trips = trips
-            .into_iter()
-            .map(|trip| IndexedTrip {
-                id: trip.id.into_boxed_str(),
-                services: trip
-                    .services
-                    .into_iter()
-                    .map(|name| {
-                        *known.entry(name.clone()).or_insert_with(|| {
-                            names.push(name);
-                            names.len() as u32 - 1
-                        })
-                    })
-                    .collect(),
-                rows: trip.rows,
+    /// The compacted store, from memory while its file is unchanged.
+    fn store(path: &str, permissions: bool, threads: usize) -> Result<Arc<Store>> {
+        let generation = generation(path);
+        if let Some(generation) = &generation
+            && let Some(store) = retained(path, generation, permissions)
+        {
+            return Ok(store);
+        }
+        let _building = generation.as_ref().map(|_| BUILDING.lock());
+        if let Some(generation) = &generation
+            && let Some(store) = retained(path, generation, permissions)
+        {
+            return Ok(store);
+        }
+        let store = Arc::new(build(path, permissions, threads)?);
+        if let Some(generation) = generation
+            && let Ok(mut stores) = STORES.lock()
+        {
+            // Another generation of this file is stale.
+            stores.retain(|r| r.path != path || r.generation == generation);
+            stores.push(Retained {
+                path: path.to_owned(),
+                generation,
+                permissions,
+                bytes: store.bytes(),
+                store: store.clone(),
+            });
+            while stores.len() > 1
+                && (stores.len() > RETAINED_STORES
+                    || stores.iter().map(|r| r.bytes).sum::<usize>() > RETAINED_STORE_BYTES)
+            {
+                stores.remove(0);
+            }
+        }
+        Ok(store)
+    }
+
+    /// Reads every connection row once, in parallel trip-id ranges.
+    fn build(path: &str, has_permissions: bool, threads: usize) -> Result<Store> {
+        let db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(source_error)?;
+        let mut permissions: Map<String, Map<u64, (bool, bool)>> = Map::default();
+        if has_permissions {
+            let mut statement = db
+                .prepare(
+                    "SELECT trip_id,stop_sequence,can_board,can_alight FROM connection_permissions",
+                )
+                .map_err(source_error)?;
+            let mut rows = statement.query([]).map_err(source_error)?;
+            while let Some(row) = rows.next().map_err(source_error)? {
+                let flag = |i| row.get::<_, f64>(i).map(|v| v == 1.0);
+                permissions
+                    .entry(row.get::<_, String>(0).map_err(source_error)?)
+                    .or_default()
+                    .entry(key(row.get::<_, f64>(1).map_err(source_error)?))
+                    // A duplicate join row cannot occur: (trip, sequence) is the key.
+                    .or_insert((
+                        flag(2).map_err(source_error)?,
+                        flag(3).map_err(source_error)?,
+                    ));
+            }
+        }
+        // Several ranges per thread: efficiency cores and contended
+        // threads then take fewer of them instead of finishing last.
+        let bounds = trip_bounds(&db, threads * 4)?;
+        let frequencies = frequency_departures(&db)?;
+        drop(db);
+        let ranges: Vec<(Option<&str>, Option<&str>)> = (0..=bounds.len())
+            .map(|i| {
+                (
+                    i.checked_sub(1).map(|j| bounds[j].as_str()),
+                    bounds.get(i).map(String::as_str),
+                )
             })
             .collect();
-        let index = std::sync::Arc::new(TripIndex { names, trips });
-        if let Ok(mut indexes) = INDEXES.lock() {
-            indexes.retain(|(p, _, _)| p != path);
-            if indexes.len() == RETAINED_INDEXES {
-                indexes.remove(0);
-            }
-            indexes.push((path.to_owned(), generation, index));
-        }
+        let permissions = &permissions;
+        // Block rows join two other tables; read them beside the ranges.
+        let (tables, blocks) = std::thread::scope(|scope| {
+            let blocks = scope.spawn(|| read_blocks(path));
+            let tables = on_workers(&ranges, threads, |&range| {
+                read_range(path, permissions, range)
+            });
+            (tables, blocks.join().ok().flatten())
+        });
+        let mut store = Store::assemble(tables?, frequencies)?;
+        store.blocks = blocks.map(|rows| rows.resolve(&store));
+        Ok(store)
     }
 
-    /// Trip identifiers that split the primary key into `parts` similar ranges.
+    /// Runs `job` for every item on up to `workers` threads, each taking
+    /// the next item when it finishes one; results keep the items' order.
+    fn on_workers<I: Sync, T: Send>(
+        items: &[I],
+        workers: usize,
+        job: impl Fn(&I) -> Result<T> + Sync,
+    ) -> Result<Vec<T>> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let work = || -> Result<Vec<(usize, T)>> {
+            let mut done = vec![];
+            while !failed.load(Ordering::Relaxed) {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = items.get(index) else {
+                    break;
+                };
+                match job(item) {
+                    Ok(value) => done.push((index, value)),
+                    Err(error) => {
+                        failed.store(true, Ordering::Relaxed);
+                        return Err(error);
+                    }
+                }
+            }
+            Ok(done)
+        };
+        let parts = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers.clamp(1, items.len().max(1)))
+                .map(|_| scope.spawn(work))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(source_error("reader thread panicked")))
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut results = Vec::with_capacity(items.len());
+        for part in parts {
+            results.extend(part?);
+        }
+        results.sort_unstable_by_key(|&(index, _)| index);
+        Ok(results.into_iter().map(|(_, value)| value).collect())
+    }
+
+    fn in_parallel<T: Send>(
+        jobs: impl Iterator<Item = impl FnOnce() -> Result<T> + Send>,
+    ) -> Result<Vec<T>> {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = jobs.map(|job| scope.spawn(job)).collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(source_error("reader thread panicked")))
+                })
+                .collect()
+        })
+    }
+
     fn trip_bounds(db: &Connection, parts: usize) -> Result<Vec<String>> {
         let has_trips: bool = db
             .query_row(
@@ -524,7 +1079,12 @@ mod scan {
         ))
     }
 
-    fn connect(path: &str) -> Result<Connection> {
+    /// Every row of a trip-id range.
+    fn read_range(
+        path: &str,
+        permissions: &Map<String, Map<u64, (bool, bool)>>,
+        (low, high): (Option<&str>, Option<&str>),
+    ) -> Result<Tables> {
         let db = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -534,15 +1094,6 @@ mod scan {
         // The OS can reclaim these shared, file-backed pages.
         db.execute_batch("PRAGMA mmap_size=268435456; PRAGMA cache_size=-8192;")
             .map_err(source_error)?;
-        Ok(db)
-    }
-
-    /// Every row of a trip-id range, recording each trip's services.
-    fn read_range(
-        shared: &Shared,
-        (low, high): (Option<&str>, Option<&str>),
-    ) -> Result<(Chunk, Vec<Trip>)> {
-        let db = connect(&shared.path)?;
         let mut sql = columns(&db)?;
         let mut parameters = vec![];
         for (bound, comparison) in [(low, ">="), (high, "<")] {
@@ -561,262 +1112,181 @@ mod scan {
         let mut rows = statement
             .query(rusqlite::params_from_iter(parameters))
             .map_err(source_error)?;
-        let mut reader = Reader::new(shared, true);
+        let mut builder = Builder {
+            tables: Tables::default(),
+            permissions,
+            trip_permissions: None,
+            trip_id: vec![],
+            open: false,
+            steps: vec![],
+            times: vec![],
+            profile: vec![],
+        };
         while let Some(row) = rows.next().map_err(source_error)? {
-            reader.row(row)?;
+            builder.row(row)?;
         }
-        reader.finish()
+        builder.finish_trip()?;
+        Ok(builder.tables)
     }
 
-    /// Only the given runs of consecutive trips, in primary-key order.
-    fn read_runs(shared: &Shared, runs: &[(&str, &str)]) -> Result<(Chunk, Vec<Trip>)> {
-        let db = connect(&shared.path)?;
-        let columns = columns(&db)?;
-        let mut statement = db
-            .prepare(&format!(
-                "{columns} WHERE trip_id>=?1 AND trip_id<=?2 ORDER BY trip_id,stop_sequence"
-            ))
-            .map_err(source_error)?;
-        let mut reader = Reader::new(shared, false);
-        for (first, last) in runs {
-            let mut rows = statement.query([first, last]).map_err(source_error)?;
-            while let Some(row) = rows.next().map_err(source_error)? {
-                reader.row(row)?;
-            }
-        }
-        reader.finish()
-    }
-
-    /// A trip in primary-key order, with the services its rows carry.
-    struct Trip {
-        id: String,
-        services: Vec<String>,
-        rows: u32,
-    }
-
-    /// Rows in primary-key order, emitted trip by trip.
-    struct Reader<'a> {
-        shared: &'a Shared,
-        chunk: Chunk,
-        table: Strings,
-        services: Services<'a>,
-        unknown: Map<String, u32>,
-        trip_id: String,
-        trip: Vec<Row>,
-        trip_permissions: Option<&'a Map<u64, (bool, bool)>>,
-        last_to: (String, u32),
-        // With `record`, every trip and its services, active or not.
-        record: bool,
-        trips: Vec<Trip>,
-    }
-
-    impl<'a> Reader<'a> {
-        fn new(shared: &'a Shared, record: bool) -> Self {
-            Self {
-                shared,
-                chunk: Chunk::default(),
-                table: Strings::default(),
-                services: Services::default(),
-                unknown: Map::default(),
-                trip_id: String::new(),
-                trip: vec![],
-                trip_permissions: None,
-                last_to: (String::new(), u32::MAX),
-                record,
-                trips: vec![],
-            }
-        }
-
-        fn row(&mut self, row: &rusqlite::Row) -> Result<()> {
-            let text = |i| -> Result<&str> {
-                row.get_ref(i)
-                    .map_err(source_error)?
-                    .as_str()
-                    .map_err(source_error)
-            };
-            let id = text(2)?;
-            if id != self.trip_id {
-                emit(
-                    self.shared,
-                    &mut self.chunk,
-                    &self.trip_id,
-                    &self.trip,
-                    &self.table,
-                    &self.services,
-                )?;
-                self.trip.clear();
-                self.trip_id.clear();
-                self.trip_id.push_str(id);
-                self.trip_permissions = self.shared.permissions.get(id);
-                if self.record {
-                    self.trips.push(Trip {
-                        id: id.to_owned(),
-                        services: vec![],
-                        rows: 0,
-                    });
-                }
-            }
-            let service_id = text(4)?;
-            let service = self.services.index(self.shared, service_id);
-            if self.record {
-                let trip = self
-                    .trips
-                    .last_mut()
-                    .ok_or_else(|| source_error("missing trip"))?;
-                trip.rows += 1;
-                if !trip.services.iter().any(|s| s == service_id) {
-                    trip.services.push(service_id.to_owned());
-                }
-            }
-            // Rows of services without an active instance never join.
-            if self.services.instances[service as usize].is_empty() {
-                return Ok(());
-            }
-            let route = self.table.index(0, text(3)?);
-            let direction = match row.get_ref(5).map_err(source_error)? {
-                rusqlite::types::ValueRef::Null => self.table.index(1, ""),
-                value => self.table.index(1, value.as_str().map_err(source_error)?),
-            };
-            let (shared, unknown, chunk) = (self.shared, &mut self.unknown, &mut self.chunk);
-            let mut stop = |value: &str| -> u32 {
-                if let Some(&index) = shared.stops.get(value) {
-                    return index;
-                }
-                let next = unknown.len() as u32;
-                *unknown.entry(value.to_owned()).or_insert_with(|| {
-                    chunk.pending.push(value.to_owned());
-                    chunk.pending_order.push(u32::MAX);
-                    UNKNOWN | next
-                })
-            };
-            let from_id = text(6)?;
-            let last_to = &mut self.last_to;
-            let from = if last_to.1 != u32::MAX && last_to.0 == from_id {
-                last_to.1
-            } else {
-                stop(from_id)
-            };
-            let to_id = text(7)?;
-            let to = stop(to_id);
-            last_to.0.clear();
-            last_to.0.push_str(to_id);
-            last_to.1 = to;
-            let sequence = row.get::<_, f64>(8).map_err(source_error)?;
-            let (board, alight) = self
-                .trip_permissions
-                .and_then(|p| p.get(&key(sequence)).copied())
-                .unwrap_or((true, true));
-            self.trip.push(Row {
-                departure: row.get(0).map_err(source_error)?,
-                arrival: row.get(1).map_err(source_error)?,
-                route,
-                service,
-                direction,
-                from,
-                to,
-                sequence,
-                board,
-                alight,
-                headway: row.get(9).map_err(source_error)?,
-            });
-            Ok(())
-        }
-
-        fn finish(mut self) -> Result<(Chunk, Vec<Trip>)> {
-            emit(
-                self.shared,
-                &mut self.chunk,
-                &self.trip_id,
-                &self.trip,
-                &self.table,
-                &self.services,
-            )?;
-            Ok((self.chunk, self.trips))
-        }
-    }
-
-    /// Route and direction identifiers, interned per reader; the previous
-    /// row's value is reused without hashing.
-    #[derive(Default)]
-    struct Strings {
-        values: Vec<String>,
-        index: Map<String, u32>,
-        last: [(String, u32); 2],
-    }
-    impl Strings {
-        fn index(&mut self, slot: usize, value: &str) -> u32 {
-            let last = &mut self.last[slot];
-            if last.1 != 0 && last.0 == value {
-                return last.1 - 1;
-            }
-            let values = &mut self.values;
-            let index = *self.index.entry(value.to_owned()).or_insert_with(|| {
-                values.push(value.to_owned());
-                values.len() as u32 - 1
-            });
-            last.0.clear();
-            last.0.push_str(value);
-            last.1 = index + 1;
-            index
-        }
-    }
-
-    /// Service identifiers with their active instances, resolved once each.
-    #[derive(Default)]
-    struct Services<'a> {
-        names: Vec<String>,
+    /// What one read resolves against the store's identifiers.
+    struct Context<'a> {
+        store: &'a Store,
         instances: Vec<&'a [Instance]>,
-        index: Map<String, u32>,
-        last: (String, u32),
+        maximum: f64,
     }
-    impl<'a> Services<'a> {
-        fn index(&mut self, shared: &'a Shared, value: &str) -> u32 {
-            if self.last.1 != 0 && self.last.0 == value {
-                return self.last.1 - 1;
+
+    pub(super) fn read(input: ServiceTimetableInput) -> Result<ServiceTimetableResult> {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(8);
+        let store = store(&input.store_path, input.has_connection_permissions, threads)?;
+        let mut instances: Map<String, Vec<Instance>> = Map::default();
+        let mut add = |service: &str, offset: i32, date: &str| {
+            let list = instances.entry(service.to_owned()).or_default();
+            // The SQL reader's (service, offset) key keeps the first date.
+            if !list.iter().any(|i| i.offset == offset) {
+                list.push(Instance {
+                    offset,
+                    date: date.to_owned(),
+                });
             }
-            let (names, instances) = (&mut self.names, &mut self.instances);
-            let index = *self.index.entry(value.to_owned()).or_insert_with(|| {
-                names.push(value.to_owned());
-                instances.push(shared.instances.get(value).map_or(&[], Vec::as_slice));
-                names.len() as u32 - 1
-            });
-            self.last.0.clear();
-            self.last.0.push_str(value);
-            self.last.1 = index + 1;
-            index
+        };
+        match &input.service_instances {
+            Some(list) => list
+                .iter()
+                .for_each(|i| add(&i.service_id, i.offset_seconds, &i.service_date)),
+            None => input.service_ids.iter().for_each(|id| add(id, 0, "")),
         }
+        instances
+            .values_mut()
+            .for_each(|list| list.sort_by_key(|i| i.offset));
+        let context = Context {
+            store: &store,
+            instances: store
+                .services
+                .iter()
+                .map(|name| instances.get(name).map_or(&[][..], Vec::as_slice))
+                .collect(),
+            maximum: f64::from(input.maximum_departure_seconds.unwrap_or(u32::MAX)),
+        };
+        // The caller's stop numbers; others take pending numbers in store order.
+        let dictionary: Map<&str, u32> = input
+            .stop_ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.as_str(), i as u32))
+            .collect();
+        let mut pending = vec![];
+        let stops: Vec<u32> = store
+            .stops
+            .iter()
+            .map(|id| match dictionary.get(id.as_str()) {
+                Some(&index) => index,
+                None => {
+                    pending.push(id.clone());
+                    UNKNOWN | (pending.len() as u32 - 1)
+                }
+            })
+            .collect();
+        drop(dictionary);
+        let active: Vec<bool> = store
+            .patterns
+            .iter()
+            .map(|p| {
+                p.services
+                    .iter()
+                    .any(|&s| !context.instances[s as usize].is_empty())
+            })
+            .collect();
+        let rows = |trip: &StoredTrip| -> u64 {
+            let pattern = &store.patterns[trip.pattern as usize];
+            if active[trip.pattern as usize] {
+                u64::from(pattern.end - pattern.start)
+            } else {
+                0
+            }
+        };
+        // Consecutive trips split between threads at similar row counts.
+        let total: u64 = store.trips.iter().map(rows).sum();
+        let mut groups = vec![];
+        let (mut filled, mut start) = (0u64, 0usize);
+        for (i, trip) in store.trips.iter().enumerate() {
+            if filled * threads as u64 > total * (groups.len() as u64 + 1)
+                && groups.len() + 1 < threads
+            {
+                groups.push(start..i);
+                start = i;
+            }
+            filled += rows(trip);
+        }
+        groups.push(start..store.trips.len());
+        let (context, stops, active) = (&context, &stops, &active);
+        let chunks = in_parallel(groups.into_iter().map(|range| {
+            move || {
+                let store = context.store;
+                let mut chunk = Chunk::default();
+                let mut trip_rows = vec![];
+                for index in range {
+                    let trip = &store.trips[index];
+                    if !active[trip.pattern as usize] {
+                        continue;
+                    }
+                    let pattern = &store.patterns[trip.pattern as usize];
+                    trip_rows.clear();
+                    let steps = &store.steps[pattern.start as usize..pattern.end as usize];
+                    for (k, step) in steps.iter().enumerate() {
+                        // Rows of services without an active instance never join.
+                        if context.instances[step.service as usize].is_empty() {
+                            continue;
+                        }
+                        let [departure, arrival] = store.time(trip, k);
+                        trip_rows.push(Row {
+                            departure,
+                            arrival,
+                            route: step.route,
+                            service: step.service,
+                            direction: step.direction,
+                            from: stops[step.from as usize],
+                            to: stops[step.to as usize],
+                            sequence: f64::from_bits(step.sequence),
+                            board: step.flags & BOARD != 0,
+                            alight: step.flags & ALIGHT != 0,
+                            headway: step.flags & HEADWAY != 0,
+                        });
+                    }
+                    emit(context, &mut chunk, store.id(index), &trip_rows);
+                }
+                Ok(chunk)
+            }
+        }))?;
+        merge(chunks, input.stop_ids, pending, input.segment_count)
     }
 
     /// One trip's rows for each active instance, in (offset, sequence) order,
     /// through the same continuity rules as the SQL reader.
-    fn emit(
-        shared: &Shared,
-        chunk: &mut Chunk,
-        trip_id: &str,
-        rows: &[Row],
-        table: &Strings,
-        services: &Services,
-    ) -> Result<()> {
+    fn emit(context: &Context, chunk: &mut Chunk, trip_id: &str, rows: &[Row]) {
         let Some(first) = rows.first() else {
-            return Ok(());
+            return;
         };
-        let instances = |row: &Row| services.instances[row.service as usize];
+        let store = context.store;
+        let instances = |row: &Row| context.instances[row.service as usize];
         let single = rows.iter().all(|r| r.service == first.service);
-        let offsets: Vec<i32> = if single {
-            instances(first).iter().map(|i| i.offset).collect()
-        } else {
-            let mut all: Vec<i32> = rows
-                .iter()
-                .flat_map(|r| instances(r).iter().map(|i| i.offset))
-                .collect();
-            all.sort_unstable();
-            all.dedup();
-            all
-        };
+        // Most trips use one service. Walk its instances directly, without
+        // building a list of offsets or searching it for each segment.
+        let mut mixed = Vec::new();
+        if !single {
+            mixed.extend(
+                rows.iter()
+                    .flat_map(|r| instances(r).iter().map(|i| i.offset)),
+            );
+            mixed.sort_unstable();
+            mixed.dedup();
+        }
         // A frequency template becomes one trip per departure of its windows,
         // shifted from its own first departure; without a window it runs none.
         let starts: &[f64] = if first.headway {
-            shared
+            store
                 .frequencies
                 .get(trip_id)
                 .map_or(&[][..], Vec::as_slice)
@@ -825,29 +1295,35 @@ mod scan {
         };
         // The previous emitted row's state, for continuity.
         let mut previous: Option<(u32, u32, u32, f64, f64)> = None;
-        for offset in offsets {
+        let direct = if single { instances(first) } else { &[] };
+        let offsets = direct
+            .iter()
+            .map(|i| (i.offset, Some(i)))
+            .chain(mixed.into_iter().map(|offset| (offset, None)));
+        for (offset, instance) in offsets {
             for &start in starts {
                 // Each frequency departure is its own vehicle.
-                let mut fresh = first.headway;
-                if first.headway {
-                    previous = None;
-                }
+                let mut fresh = first.headway || previous.is_none();
+                let shift = f64::from(offset) + (start - first.departure);
+                let mut last_service = None;
                 for row in rows {
-                    let Some(instance) = instances(row).iter().find(|i| i.offset == offset) else {
+                    let Some(instance) =
+                        instance.or_else(|| instances(row).iter().find(|i| i.offset == offset))
+                    else {
                         continue;
                     };
-                    let shift = f64::from(offset) + (start - first.departure);
                     let departure = row.departure + shift;
-                    if !(departure >= 0.0 && departure <= shared.maximum) {
+                    if !(departure >= 0.0 && departure <= context.maximum) {
                         continue;
                     }
                     let arrival = row.arrival + shift;
                     let new_trip = std::mem::take(&mut fresh)
-                        || chunk.trip_ids.last().is_none_or(|id| id != trip_id)
-                        || chunk
-                            .trip_service_dates
-                            .last()
-                            .is_none_or(|day| *day != instance.date);
+                        || (last_service != Some(row.service)
+                            && chunk
+                                .trip_service_dates
+                                .last()
+                                .is_none_or(|day| *day != instance.date));
+                    last_service = Some(row.service);
                     let unsafe_gap = !new_trip
                         && previous.is_some_and(|(to, route, service, sequence, arrival)| {
                             to != row.from
@@ -863,25 +1339,20 @@ mod scan {
                         chunk.trip_service_dates.push(instance.date.clone());
                         chunk
                             .route_ids
-                            .push(table.values[row.route as usize].clone());
+                            .push(store.routes[row.route as usize].clone());
                         chunk
                             .service_ids
-                            .push(services.names[row.service as usize].clone());
+                            .push(store.services[row.service as usize].clone());
                         chunk
                             .direction_ids
-                            .push(table.values[row.direction as usize].clone());
+                            .push(store.directions[row.direction as usize].clone());
                     }
-                    if new_trip || unsafe_gap {
-                        chunk.run_count += 1;
-                    }
-                    chunk.departure.push(seconds(departure));
+                    // Already bounded by the departure horizon.
+                    chunk.departure.push(departure as u32);
                     chunk.arrival.push(seconds(arrival));
-                    let (from, to) = (chunk.stop(row.from), chunk.stop(row.to));
-                    chunk.from.push(from);
-                    chunk.to.push(to);
+                    chunk.from.push(row.from);
+                    chunk.to.push(row.to);
                     chunk.sequence.push(seconds(row.sequence));
-                    chunk.trip.push(chunk.trip_ids.len() as u32 - 1);
-                    chunk.run.push(chunk.run_count - 1);
                     chunk.breaks.push(u8::from(unsafe_gap));
                     chunk.board.push(u8::from(row.board));
                     chunk.alight.push(u8::from(row.alight));
@@ -889,103 +1360,126 @@ mod scan {
                 }
             }
         }
-        Ok(())
     }
 
+    /// Merge directly in the SQL join's (offset, trip, sequence) order.
+    /// Worker ranges are already in trip order, including the departures of
+    /// each frequency template. Sort just their trip references, stably.
     fn merge(
-        chunks: Vec<Chunk>,
+        mut chunks: Vec<Chunk>,
         mut stop_ids: Vec<String>,
+        pending: Vec<String>,
         segment_count: Option<u32>,
-    ) -> Result<(ServiceTimetableResult, Vec<i32>)> {
+    ) -> Result<ServiceTimetableResult> {
         let total: usize = chunks.iter().map(|c| c.departure.len()).sum();
         if segment_count.is_some_and(|count| count as usize != total) || total >= u32::MAX as usize
         {
             return Err(source_error("service slice changed while reading"));
         }
+        let trips = chunks.iter().map(|c| c.trip_ids.len()).sum::<usize>();
+        let mut order = Vec::with_capacity(trips);
+        for (worker, chunk) in chunks.iter_mut().enumerate() {
+            chunk.trip_start.push(chunk.departure.len() as u32);
+            order.extend(
+                chunk
+                    .trip_offsets
+                    .iter()
+                    .enumerate()
+                    .map(|(trip, &offset)| (offset, worker, trip)),
+            );
+        }
+        order.sort_by_key(|entry| entry.0);
+
         let mut out = Chunk::default();
         macro_rules! reserve {
-            ($($field:ident),*) => {$(out.$field.reserve(total);)*};
+            ($count:expr, $($field:ident),*) => {$(out.$field.reserve_exact($count);)*};
         }
         reserve!(
-            departure, arrival, from, to, sequence, trip, run, breaks, board, alight
+            total, departure, arrival, from, to, sequence, breaks, board, alight
         );
-        let mut global: Map<String, u32> = Map::default();
-        let (mut trip_base, mut run_base) = (0u32, 0u32);
-        for chunk in chunks {
-            // Unknown stops take dictionary positions in first-encounter order.
-            let local: Vec<u32> = chunk
-                .unknown
-                .into_iter()
-                .map(|id| {
-                    *global.entry(id.clone()).or_insert_with(|| {
-                        stop_ids.push(id);
-                        stop_ids.len() as u32 - 1
-                    })
-                })
-                .collect();
-            let resolve = |stop: u32| {
-                if stop & UNKNOWN != 0 {
-                    local[(stop & !UNKNOWN) as usize]
-                } else {
-                    stop
-                }
-            };
-            let base = out.departure.len() as u32;
-            out.trip_start
-                .extend(chunk.trip_start.iter().map(|s| s + base));
-            out.departure.extend(chunk.departure);
-            out.arrival.extend(chunk.arrival);
-            out.from.extend(chunk.from.into_iter().map(resolve));
-            out.to.extend(chunk.to.into_iter().map(resolve));
-            out.sequence.extend(chunk.sequence);
-            out.trip.extend(chunk.trip.iter().map(|t| t + trip_base));
-            out.run.extend(chunk.run.iter().map(|r| r + run_base));
-            out.breaks.extend(chunk.breaks);
-            out.board.extend(chunk.board);
-            out.alight.extend(chunk.alight);
-            trip_base += chunk.trip_ids.len() as u32;
-            run_base += chunk.run_count;
-            out.trip_ids.extend(chunk.trip_ids);
-            out.route_ids.extend(chunk.route_ids);
-            out.service_ids.extend(chunk.service_ids);
-            out.direction_ids.extend(chunk.direction_ids);
-            out.trip_service_dates.extend(chunk.trip_service_dates);
-            out.trip_offsets.extend(chunk.trip_offsets);
+        reserve!(
+            trips,
+            trip_ids,
+            route_ids,
+            service_ids,
+            direction_ids,
+            trip_service_dates
+        );
+        out.trip_start.reserve_exact(trips + 1);
+        let mut segment_trip = Vec::with_capacity(total);
+        let mut segment_run = Vec::with_capacity(total);
+        let mut run_count = 0u32;
+        for (_, worker, trip) in order {
+            let chunk = &mut chunks[worker];
+            let range = chunk.trip_start[trip] as usize..chunk.trip_start[trip + 1] as usize;
+            out.trip_start.push(out.departure.len() as u32);
+            segment_trip.extend(std::iter::repeat_n(out.trip_ids.len() as u32, range.len()));
+            for (i, &broken) in chunk.breaks[range.clone()].iter().enumerate() {
+                run_count += u32::from(i == 0 || broken != 0);
+                segment_run.push(run_count - 1);
+            }
+            macro_rules! copy_segments {
+                ($($field:ident),*) => {$(out.$field.extend_from_slice(&chunk.$field[range.clone()]);)*};
+            }
+            copy_segments!(
+                departure, arrival, from, to, sequence, breaks, board, alight
+            );
+            macro_rules! move_names {
+                ($($field:ident),*) => {$(out.$field.push(std::mem::take(&mut chunk.$field[trip]));)*};
+            }
+            move_names!(
+                trip_ids,
+                route_ids,
+                service_ids,
+                direction_ids,
+                trip_service_dates
+            );
         }
         out.trip_start.push(total as u32);
-        Ok((
-            ServiceTimetableResult {
-                stop_count: stop_ids.len() as u32,
-                stop_ids,
-                run_count: run_base,
-                departure_seconds: out.departure.into(),
-                arrival_seconds: out.arrival.into(),
-                from_stop: out.from.into(),
-                to_stop: out.to.into(),
-                sequence: out.sequence.into(),
-                segment_trip: out.trip.into(),
-                segment_run: out.run.into(),
-                continuity_break: out.breaks.into(),
-                can_board: out.board.into(),
-                can_alight: out.alight.into(),
-                trip_start: out.trip_start.into(),
-                trip_ids: out.trip_ids,
-                route_ids: out.route_ids,
-                service_ids: out.service_ids,
-                direction_ids: out.direction_ids,
-                trip_service_dates: out.trip_service_dates,
-            },
-            out.trip_offsets,
-        ))
+        // Pending ids are unique across all workers. Only number stops that
+        // survived filtering, in first-encounter order after the fixed prefix.
+        if !pending.is_empty() {
+            let mut resolved = vec![u32::MAX; pending.len()];
+            for (from, to) in out.from.iter_mut().zip(&mut out.to) {
+                for stop in [from, to] {
+                    if *stop & UNKNOWN != 0 {
+                        let index = (*stop & !UNKNOWN) as usize;
+                        if resolved[index] == u32::MAX {
+                            resolved[index] = stop_ids.len() as u32;
+                            stop_ids.push(pending[index].clone());
+                        }
+                        *stop = resolved[index];
+                    }
+                }
+            }
+        }
+        Ok(ServiceTimetableResult {
+            stop_count: stop_ids.len() as u32,
+            stop_ids,
+            run_count,
+            departure_seconds: out.departure.into(),
+            arrival_seconds: out.arrival.into(),
+            from_stop: out.from.into(),
+            to_stop: out.to.into(),
+            sequence: out.sequence.into(),
+            segment_trip: segment_trip.into(),
+            segment_run: segment_run.into(),
+            continuity_break: out.breaks.into(),
+            can_board: out.board.into(),
+            can_alight: out.alight.into(),
+            trip_start: out.trip_start.into(),
+            trip_ids: out.trip_ids,
+            route_ids: out.route_ids,
+            service_ids: out.service_ids,
+            direction_ids: out.direction_ids,
+            trip_service_dates: out.trip_service_dates,
+        })
     }
 }
 
 /// The SQL join the scan reproduces; kept as the reference for tests.
 #[cfg(test)]
-fn read_service_timetable_ordered(
-    input: ServiceTimetableInput,
-    trip_major: bool,
-) -> Result<ServiceTimetableResult> {
+fn read_service_timetable_sql(input: ServiceTimetableInput) -> Result<ServiceTimetableResult> {
     let db = Connection::open_with_flags(
         &input.store_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -1022,13 +1516,8 @@ fn read_service_timetable_ordered(
     } else {
         ("", "1,1")
     };
-    let row_order = if trip_major {
-        "c.trip_id,a.offset_seconds,c.stop_sequence"
-    } else {
-        "a.offset_seconds,c.trip_id,c.stop_sequence"
-    };
     let sql = format!(
-        "SELECT c.departure+a.offset_seconds,c.arrival+a.offset_seconds,c.trip_id,c.route_id,c.service_id,c.direction_id,c.from_stop_id,c.to_stop_id,c.stop_sequence,{},a.service_date,a.offset_seconds FROM connections c JOIN active_kernel_services a ON a.service_id=c.service_id {} WHERE c.departure+a.offset_seconds>=0 AND c.departure+a.offset_seconds<=?1 ORDER BY {row_order}",
+        "SELECT c.departure+a.offset_seconds,c.arrival+a.offset_seconds,c.trip_id,c.route_id,c.service_id,c.direction_id,c.from_stop_id,c.to_stop_id,c.stop_sequence,{},a.service_date FROM connections c JOIN active_kernel_services a ON a.service_id=c.service_id {} WHERE c.departure+a.offset_seconds>=0 AND c.departure+a.offset_seconds<=?1 ORDER BY a.offset_seconds,c.trip_id,c.stop_sequence",
         permission.1, permission.0
     );
     let mut statement = db.prepare(&sql).map_err(source_error)?;
@@ -1037,7 +1526,6 @@ fn read_service_timetable_ordered(
         .map_err(source_error)?;
     let expected = input.segment_count.map(|count| count as usize);
     let capacity = expected.unwrap_or(8192);
-    let fixed_stop_count = input.stop_ids.len();
     let mut stop_ids = input.stop_ids;
     let mut stops: HashMap<String, u32> = stop_ids
         .iter()
@@ -1060,7 +1548,6 @@ fn read_service_timetable_ordered(
     let mut service_ids = Vec::<String>::new();
     let mut direction_ids = Vec::new();
     let mut trip_service_dates = Vec::<String>::new();
-    let mut trip_offsets = Vec::new();
     let mut run_count = 0;
     let mut previous_to = String::new();
     let mut previous_route = String::new();
@@ -1101,7 +1588,6 @@ fn read_service_timetable_ordered(
                 && departure_value >= previous_arrival);
         if new_trip {
             trip_start.push(departure.len() as u32);
-            trip_offsets.push(row.get::<_, i32>(12).map_err(source_error)?);
             trip_ids.push(trip_id.to_owned());
             trip_service_dates.push(service_date.to_owned());
             route_ids.push(route_id.to_owned());
@@ -1159,109 +1645,30 @@ fn read_service_timetable_ordered(
         direction_ids,
         trip_service_dates,
     };
-    Ok(if trip_major {
-        order_service_instances(result, &trip_offsets, fixed_stop_count)
-    } else {
-        result
-    })
-}
-
-// SQLite reads in trip order, matching the source primary key, and sorts only
-// within each trip. Restore the canonical offset-major order with a stable
-// permutation of trip blocks, rather than sorting every row and its strings.
-fn order_service_instances(
-    mut source: ServiceTimetableResult,
-    offsets: &[i32],
-    fixed_stop_count: usize,
-) -> ServiceTimetableResult {
-    if offsets.windows(2).all(|pair| pair[0] <= pair[1]) {
-        return source;
-    }
-    let mut order: Vec<usize> = (0..offsets.len()).collect();
-    order.sort_by_key(|&trip| offsets[trip]);
-    fn segments<T: Copy>(values: &[T], starts: &[u32], order: &[usize]) -> Vec<T> {
-        let mut output = Vec::with_capacity(values.len());
-        for &trip in order {
-            output.extend_from_slice(&values[starts[trip] as usize..starts[trip + 1] as usize]);
-        }
-        output
-    }
-    let starts = source.trip_start.to_vec();
-    macro_rules! reorder {
-        ($($field:ident),* $(,)?) => {$(
-            source.$field = segments(&source.$field, &starts, &order).into();
-        )*};
-    }
-    reorder!(
-        departure_seconds,
-        arrival_seconds,
-        sequence,
-        continuity_break,
-        can_board,
-        can_alight
-    );
-    let mut from_stop = segments(&source.from_stop, &starts, &order);
-    let mut to_stop = segments(&source.to_stop, &starts, &order);
-    // Preserve the original dictionary's prefix and first-encounter order for
-    // source stops absent from the caller's dictionary.
-    if source.stop_ids.len() > fixed_stop_count {
-        let mut ids = source.stop_ids[..fixed_stop_count].to_vec();
-        let mut remap = vec![u32::MAX; source.stop_ids.len()];
-        for (index, value) in remap[..fixed_stop_count].iter_mut().enumerate() {
-            *value = index as u32;
-        }
-        for segment in 0..from_stop.len() {
-            for stop in [&mut from_stop[segment], &mut to_stop[segment]] {
-                let old = *stop as usize;
-                if remap[old] == u32::MAX {
-                    remap[old] = ids.len() as u32;
-                    ids.push(source.stop_ids[old].clone());
-                }
-                *stop = remap[old];
-            }
-        }
-        source.stop_ids = ids;
-    }
-    source.from_stop = from_stop.into();
-    source.to_stop = to_stop.into();
-    let mut segment_trip = Vec::with_capacity(source.segment_trip.len());
-    let mut segment_run = Vec::with_capacity(source.segment_run.len());
-    let mut trip_start = Vec::with_capacity(order.len() + 1);
-    let mut segment = 0;
-    let mut run = 0;
-    for (trip, &old) in order.iter().enumerate() {
-        trip_start.push(segment as u32);
-        for within in 0..(starts[old + 1] - starts[old]) {
-            if within == 0 || source.continuity_break[segment] != 0 {
-                run += 1;
-            }
-            segment_trip.push(trip as u32);
-            segment_run.push(run - 1);
-            segment += 1;
-        }
-    }
-    trip_start.push(segment as u32);
-    source.trip_start = trip_start.into();
-    source.segment_trip = segment_trip.into();
-    source.segment_run = segment_run.into();
-    fn trips(values: Vec<String>, order: &[usize]) -> Vec<String> {
-        let mut values: Vec<Option<String>> = values.into_iter().map(Some).collect();
-        order
-            .iter()
-            .map(|&trip| values[trip].take().unwrap())
-            .collect()
-    }
-    source.trip_ids = trips(source.trip_ids, &order);
-    source.route_ids = trips(source.route_ids, &order);
-    source.service_ids = trips(source.service_ids, &order);
-    source.direction_ids = trips(source.direction_ids, &order);
-    source.trip_service_dates = trips(source.trip_service_dates, &order);
-    source
+    Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seconds_preserves_unsigned_wrapping_and_truncation() {
+        for value in [
+            -4294967297.75_f64,
+            -1.5,
+            -0.5,
+            0.,
+            7.75,
+            4294967295.5,
+            4294967296.,
+            4294967297.25,
+            f64::INFINITY,
+            f64::NAN,
+        ] {
+            assert_eq!(seconds(value), value.trunc().rem_euclid(4294967296.) as u32);
+        }
+    }
 
     #[test]
     fn trip_block_read_matches_full_row_sort() {
@@ -1281,7 +1688,8 @@ mod tests {
             PRIMARY KEY(trip_id,stop_sequence)) WITHOUT ROWID;
             CREATE TABLE connection_permissions(trip_id TEXT,stop_sequence INTEGER,
             can_board INTEGER,can_alight INTEGER,PRIMARY KEY(trip_id,stop_sequence)) WITHOUT ROWID;
-            CREATE TABLE trips(trip_id TEXT PRIMARY KEY);",
+            CREATE TABLE trips(trip_id TEXT PRIMARY KEY,service_id TEXT);
+            CREATE TABLE trip_operations(trip_id TEXT PRIMARY KEY,block_id TEXT) WITHOUT ROWID;",
         )
         .unwrap();
         for trip in (0..60).rev() {
@@ -1320,6 +1728,21 @@ mod tests {
             )
             .unwrap();
         }
+        // Times that no whole-second offset reproduces exactly.
+        for sequence in 0..3 {
+            let shift = f64::from(sequence) * 90.5;
+            db.execute(
+                "INSERT INTO connections VALUES(?,?,'trip-fraction','route','weekday','1',?,?,?)",
+                rusqlite::params![
+                    50_000.25 + shift,
+                    50_060.75 + shift,
+                    format!("s{sequence}"),
+                    format!("s{}", sequence + 1),
+                    sequence,
+                ],
+            )
+            .unwrap();
+        }
         db.execute(
             "INSERT INTO connection_permissions VALUES('trip-03',1,0,1)",
             [],
@@ -1327,7 +1750,12 @@ mod tests {
         .unwrap();
         // Split the scan into several trip ranges.
         db.execute_batch(
-            "INSERT INTO trips SELECT DISTINCT trip_id FROM connections ORDER BY random();",
+            "INSERT INTO trips SELECT trip_id,MIN(service_id) FROM connections
+              GROUP BY trip_id ORDER BY random();
+            INSERT INTO trips VALUES('trip-unrun','weekday');
+            INSERT INTO trip_operations SELECT trip_id,CASE WHEN trip_id LIKE '%5' THEN NULL
+              ELSE 'block-' || (length(trip_id) % 3) || substr(trip_id,-1) END FROM trips;
+            INSERT INTO trip_operations VALUES('trip-unknown','block-9');",
         )
         .unwrap();
         drop(db);
@@ -1359,14 +1787,8 @@ mod tests {
                         }),
                         maximum_departure_seconds: horizon,
                     };
-                    let reference = read_service_timetable_ordered(input(), false).unwrap();
-                    let candidate = read_service_timetable_ordered(input(), true).unwrap();
+                    let reference = read_service_timetable_sql(input()).unwrap();
                     let reference = serde_json::to_value(reference).unwrap();
-                    assert_eq!(
-                        serde_json::to_value(candidate).unwrap(),
-                        reference,
-                        "instances={instances}, permissions={permissions}, horizon={horizon:?}"
-                    );
                     assert_eq!(
                         serde_json::to_value(read_service_timetable(input()).unwrap()).unwrap(),
                         reference,
@@ -1396,11 +1818,65 @@ mod tests {
                 };
                 assert_eq!(
                     serde_json::to_value(read_service_timetable(input()).unwrap()).unwrap(),
-                    serde_json::to_value(read_service_timetable_ordered(input(), false).unwrap())
-                        .unwrap()
+                    serde_json::to_value(read_service_timetable_sql(input()).unwrap()).unwrap()
                 );
             }
         }
+        // Block trips from the compacted rows equal the block-inference SQL.
+        let db = Connection::open(&path).unwrap();
+        let blocks: Vec<String> = db
+            .prepare(
+                "SELECT DISTINCT block_id FROM trip_operations JOIN trips USING(trip_id)
+                WHERE block_id IS NOT NULL ORDER BY block_id",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for services in [
+            vec!["weekday"],
+            vec!["weekend", "no-such-service"],
+            vec!["weekday", "weekend"],
+            vec![],
+        ] {
+            let services: Vec<String> = services.into_iter().map(String::from).collect();
+            let expected: Vec<(String, String, String, i64, i64)> = db
+                .prepare(
+                    "SELECT * FROM (SELECT t.trip_id,t.service_id,o.block_id,
+                      (SELECT (stop_sequence<<32)|departure FROM connections WHERE trip_id=t.trip_id
+                        ORDER BY stop_sequence LIMIT 1) AS head,
+                      (SELECT (stop_sequence<<32)|arrival FROM connections WHERE trip_id=t.trip_id
+                        ORDER BY stop_sequence DESC LIMIT 1) AS tail
+                    FROM trip_operations o JOIN trips t USING(trip_id)
+                    WHERE o.block_id IS NOT NULL AND t.service_id IN (SELECT value FROM json_each(?1)))
+                    WHERE head IS NOT NULL ORDER BY trip_id",
+                )
+                .unwrap()
+                .query_map([serde_json::to_string(&services).unwrap()], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            let stored = stored_block_trips(path.to_str().unwrap(), &services).unwrap();
+            let actual: Vec<(String, String, String, i64, i64)> = stored
+                .trips
+                .into_iter()
+                .map(|t| {
+                    (
+                        t.trip,
+                        stored.services[t.service as usize].clone(),
+                        blocks[t.block as usize].clone(),
+                        t.head,
+                        t.tail,
+                    )
+                })
+                .collect();
+            assert_eq!(actual, expected, "{services:?}");
+            assert_eq!(services.is_empty(), expected.is_empty());
+        }
+        drop(db);
         std::fs::remove_file(path).unwrap();
     }
 
@@ -1460,7 +1936,7 @@ mod tests {
                 maximum_departure_seconds: horizon,
             };
             let started = std::time::Instant::now();
-            let reference = read_service_timetable_ordered(input(), true).unwrap();
+            let reference = read_service_timetable_sql(input()).unwrap();
             let sql = started.elapsed();
             let started = std::time::Instant::now();
             let candidate = read_service_timetable(input()).unwrap();
@@ -1469,9 +1945,10 @@ mod tests {
                 "instances={instances} horizon={horizon:?}: {} segments, SQL {sql:?}, scan {scan:?}",
                 candidate.departure_seconds.len()
             );
-            assert_eq!(
-                serde_json::to_value(candidate).unwrap(),
-                serde_json::to_value(reference).unwrap()
+            // Comparing native columns avoids two multi-million-row JSON trees.
+            assert!(
+                candidate == reference,
+                "instances={instances}, horizon={horizon:?}"
             );
         }
     }

@@ -30,7 +30,7 @@ mod journeys;
 mod shared_legs;
 pub use shared_legs::*;
 mod overlay_quality;
-pub use journeys::{RideVisit, TimetableMatrixJourney, TimetableMatrixLeg};
+pub use journeys::{RideSegment, RideVisit, TimetableMatrixJourney, TimetableMatrixLeg};
 
 const STATE_STRIDE: usize = 8;
 const NO_STATE: i32 = -1;
@@ -39,7 +39,6 @@ const NO_STATE: i32 = -1;
 struct ScalarRunBoarding {
     connection: i32,
     predecessor: i32,
-    sequence: u32,
     boardings: u16,
 }
 
@@ -124,13 +123,6 @@ struct ScanArrival {
 }
 
 #[derive(Clone, Copy)]
-struct ScanJourney {
-    trip: u32,
-    sequence: u32,
-    prior_sequence: u32,
-}
-
-#[derive(Clone, Copy)]
 struct TransferEdge(u64);
 
 impl TransferEdge {
@@ -201,29 +193,39 @@ impl Default for ScalarLabel {
     }
 }
 
-#[derive(Clone, Copy)]
-struct ScalarPredecessor {
+/// The scalar scan needs only source positions. Resolve the trip and
+/// physical stop sequences once, on the selected chain.
+#[derive(Clone, Copy, Default)]
+enum ScanStep {
+    #[default]
+    Unreached,
+    Access {
+        candidate: i32,
+        duration: u32,
+    },
+    Transfer {
+        state: i32,
+        duration: u32,
+    },
+    Ride {
+        state: i32,
+        board: u32,
+        alight: u32,
+        bridge: bool,
+    },
+}
+
+// Overlay rides can refer to trips outside the source columns. Keep the
+// bridge half-step separately so doubling a large u32 sequence cannot clip it.
+#[derive(Clone, Copy, Default)]
+struct OverlayPredecessor {
     state: i32,
     trip: i32,
     duration: u32,
-    board_sequence_twice: u32,
-    alight_sequence_twice: u32,
+    board_sequence: u32,
+    alight_sequence: u32,
+    bridge: bool,
     kind: u8,
-    _padding: [u8; 3],
-}
-
-impl Default for ScalarPredecessor {
-    fn default() -> Self {
-        Self {
-            state: NO_STATE,
-            trip: NO_STATE,
-            duration: 0,
-            board_sequence_twice: 0,
-            alight_sequence_twice: 0,
-            kind: 0,
-            _padding: [0; 3],
-        }
-    }
 }
 
 struct ScalarWorkspace {
@@ -236,22 +238,18 @@ struct ScalarWorkspace {
     active_stop_generation: Vec<u32>,
     active_state_mask: Vec<u8>,
     labels: Vec<ScalarLabel>,
-    predecessors: Vec<ScalarPredecessor>,
+    predecessors: Vec<ScanStep>,
     destination_generation: Vec<u32>,
     destination_egress: Vec<f64>,
     destination_candidate: Vec<i32>,
     expanded_run_start: Vec<i32>,
     run_predecessor_state: Vec<i32>,
-    run_board_sequence: Vec<u32>,
     run_generation: Vec<u32>,
-    touched_runs: Vec<u32>,
     reverse_reached_stops: Vec<u32>,
     reverse_reached_runs: Vec<u32>,
-    // Compact mirrors of this epoch's reached stops and active runs. The scan
-    // tests these cache-resident bits before touching the per-stop and per-run
-    // columns; most scanned departures are unreachable.
+    // Avoid reading cold label rows for unreachable departures. Run bits
+    // live in the forward envelope so certification can use them directly.
     reached_stop_bits: Vec<u64>,
-    active_run_bits: Vec<u64>,
     /// The departure time of the bucket being scanned. Only a label that
     /// arrives by then can board another departure in the same bucket.
     instant_time: f64,
@@ -294,19 +292,16 @@ impl ScalarWorkspace {
             active_stop_generation: vec![0; stop_count],
             active_state_mask: vec![0; stop_count],
             labels: vec![ScalarLabel::default(); state_count],
-            predecessors: vec![ScalarPredecessor::default(); state_count],
+            predecessors: vec![ScanStep::default(); state_count],
             destination_generation: vec![0; stop_count],
             destination_egress: vec![f64::INFINITY; stop_count],
             destination_candidate: vec![NO_STATE; stop_count],
             expanded_run_start: vec![NO_STATE; run_count],
             run_predecessor_state: vec![NO_STATE; run_count],
-            run_board_sequence: vec![0; run_count],
             run_generation: vec![0; run_count],
-            touched_runs: Vec::with_capacity(run_count),
             reverse_reached_stops: vec![0; stop_count],
             reverse_reached_runs: vec![0; run_count],
             reached_stop_bits: vec![0; stop_count.div_ceil(64)],
-            active_run_bits: vec![0; run_count.div_ceil(64)],
             instant_time: f64::NEG_INFINITY,
             instant_labels: 0,
             ride_arrival: vec![[f32::INFINITY; 2]; stop_count],
@@ -327,25 +322,21 @@ impl ScalarWorkspace {
         self.labels
             .resize(stops * STATE_STRIDE, ScalarLabel::default());
         self.predecessors
-            .resize(stops * STATE_STRIDE, ScalarPredecessor::default());
+            .resize(stops * STATE_STRIDE, ScanStep::default());
         self.destination_generation.resize(stops, 0);
         self.destination_egress.resize(stops, f64::INFINITY);
         self.destination_candidate.resize(stops, NO_STATE);
         self.expanded_run_start.resize(runs, NO_STATE);
         self.run_predecessor_state.resize(runs, NO_STATE);
-        self.run_board_sequence.resize(runs, 0);
         self.run_generation.resize(runs, 0);
         self.reached_stop_bits.resize(stops.div_ceil(64), 0);
-        self.active_run_bits.resize(runs.div_ceil(64), 0);
         self.ride_arrival.resize(stops, [f32::INFINITY; 2]);
         self.stop_closure_tick.resize(stops, 0);
         self.run_closure_tick.resize(runs, 0);
     }
 
     fn begin_query(&mut self) -> u32 {
-        self.touched_runs.clear();
         self.reached_stop_bits.fill(0);
-        self.active_run_bits.fill(0);
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             for label in &mut self.labels {
@@ -364,20 +355,17 @@ impl ScalarWorkspace {
     fn byte_length(&self) -> usize {
         self.minimum_stop_boardings.len() * std::mem::size_of::<u16>()
             + self.earliest_stop_arrival.len() * std::mem::size_of::<f64>()
-            + (self.reached_stop_bits.len() + self.active_run_bits.len())
-                * std::mem::size_of::<u64>()
+            + self.reached_stop_bits.len() * std::mem::size_of::<u64>()
             + self.active_stop_generation.len() * std::mem::size_of::<u32>()
             + self.active_state_mask.len() * std::mem::size_of::<u8>()
             + self.labels.len() * std::mem::size_of::<ScalarLabel>()
-            + self.predecessors.len() * std::mem::size_of::<ScalarPredecessor>()
+            + self.predecessors.len() * std::mem::size_of::<ScanStep>()
             + self.destination_generation.len() * std::mem::size_of::<u32>()
             + self.destination_egress.len() * std::mem::size_of::<f64>()
             + self.destination_candidate.len() * std::mem::size_of::<i32>()
             + self.expanded_run_start.len() * std::mem::size_of::<i32>()
             + self.run_predecessor_state.len() * std::mem::size_of::<i32>()
-            + self.run_board_sequence.len() * std::mem::size_of::<u32>()
             + self.run_generation.len() * std::mem::size_of::<u32>()
-            + self.touched_runs.capacity() * std::mem::size_of::<u32>()
             + self.reverse_reached_stops.len() * std::mem::size_of::<u32>()
             + self.reverse_reached_runs.len() * std::mem::size_of::<u32>()
             + self.ride_arrival.len() * std::mem::size_of::<[f32; 2]>()
@@ -413,7 +401,7 @@ struct ManyWorkspace {
     active_state_mask: Vec<u8>,
     state_generation: Vec<u32>,
     labels: Vec<f64>,
-    predecessors: Vec<ScalarPredecessor>,
+    predecessors: Vec<OverlayPredecessor>,
     run_generation: Vec<u32>,
     run_boarding_connection: Vec<u32>,
     run_boarding_state: Vec<i32>,
@@ -469,7 +457,7 @@ impl ManyWorkspace {
             + self.active_state_mask.len() * std::mem::size_of::<u8>()
             + self.state_generation.len() * std::mem::size_of::<u32>()
             + self.labels.len() * std::mem::size_of::<f64>()
-            + self.predecessors.len() * std::mem::size_of::<ScalarPredecessor>()
+            + self.predecessors.len() * std::mem::size_of::<OverlayPredecessor>()
             + self.run_generation.len() * std::mem::size_of::<u32>()
             + self.run_boarding_connection.len() * std::mem::size_of::<u32>()
             + self.run_boarding_state.len() * std::mem::size_of::<i32>()
@@ -861,12 +849,7 @@ fn relax_connection_scan<const RETAIN_JOURNEY: bool>(
     has_ride: bool,
     egress_ready: bool,
     needs_board_slack: bool,
-    from_state: i32,
-    kind: u8,
-    trip: i32,
-    board_sequence: f64,
-    alight_sequence: f64,
-    duration: u32,
+    step: ScanStep,
 ) -> i32 {
     let state = stop * STATE_STRIDE
         + usize::from(has_ride) * 4
@@ -879,22 +862,21 @@ fn relax_connection_scan<const RETAIN_JOURNEY: bool>(
     if arrival > best.arrival || (retained.generation == epoch && arrival > retained.arrival) {
         return NO_STATE;
     }
-    let predecessor_boardings = if from_state >= 0 {
-        workspace.labels[from_state as usize].boardings
-    } else {
-        0
+    let (from_state, walk) = match step {
+        ScanStep::Access { duration, .. } => (NO_STATE, duration),
+        ScanStep::Transfer { state, duration } => (state, duration),
+        ScanStep::Ride { state, .. } => (state, 0),
+        ScanStep::Unreached => unreachable!(),
     };
-    let predecessor_walking_seconds = if from_state >= 0 {
-        workspace.labels[from_state as usize].walking_seconds
+    let (prior_boardings, prior_walking) = if from_state >= 0 {
+        let label = workspace.labels[from_state as usize];
+        (label.boardings, label.walking_seconds)
     } else {
-        0
+        (0, 0)
     };
-    let boardings = predecessor_boardings.saturating_add(u16::from(kind == 2));
-    let walking_seconds = predecessor_walking_seconds.saturating_add(if kind == 1 || kind == 3 {
-        u16::try_from(duration).unwrap_or(u16::MAX)
-    } else {
-        0
-    });
+    let boardings =
+        prior_boardings.saturating_add(u16::from(matches!(step, ScanStep::Ride { .. })));
+    let walking_seconds = prior_walking.saturating_add(u16::try_from(walk).unwrap_or(u16::MAX));
     if retained.generation == epoch
         && !scalar_objective_better(
             arrival,
@@ -925,7 +907,7 @@ fn relax_connection_scan<const RETAIN_JOURNEY: bool>(
         walking_seconds,
     };
     if arrival <= workspace.instant_time {
-        workspace.instant_labels += 1;
+        workspace.instant_labels = workspace.instant_labels.wrapping_add(1);
         workspace.stop_closure_tick[stop] = workspace.instant_stamp;
         if retained.generation == epoch {
             workspace.instant_replacements += 1;
@@ -936,15 +918,7 @@ fn relax_connection_scan<const RETAIN_JOURNEY: bool>(
         workspace.ride_arrival[stop][ride_slot] = f32_at_least(arrival);
     }
     if RETAIN_JOURNEY {
-        workspace.predecessors[state] = ScalarPredecessor {
-            state: from_state,
-            trip,
-            duration,
-            board_sequence_twice: (board_sequence * 2.0) as u32,
-            alight_sequence_twice: (alight_sequence * 2.0) as u32,
-            kind,
-            _padding: [0; 3],
-        };
+        workspace.predecessors[state] = step;
     }
     // A query cannot relax more than the source-bounded event/state product,
     // which is far below u32::MAX under TimetableKernel's admission guards.
@@ -954,7 +928,7 @@ fn relax_connection_scan<const RETAIN_JOURNEY: bool>(
         && destination_index >= 0
         && has_ride
         && egress_ready
-        && (workspace.allow_post_ride_transfers || kind != 1)
+        && (workspace.allow_post_ride_transfers || !matches!(step, ScanStep::Transfer { .. }))
     {
         let destination_arrival = arrival + workspace.destination_egress[stop];
         let destination_walking_seconds =
@@ -1084,6 +1058,33 @@ fn earliest_boardable_departure(
         .fold(f64::INFINITY, f64::min)
 }
 
+/// When an explicit hop after the last ride is forbidden, some indexed
+/// exit at a destination must occur by the ride horizon. Include bridges
+/// and equality. Egress itself may finish beyond a depart-at horizon.
+fn latest_direct_exit(
+    offsets: &[u32],
+    events: &[ExitEvent],
+    stops: &[u32],
+    walks: &[f64],
+    horizon: f64,
+    arrive_by: bool,
+) -> f64 {
+    let mut latest = f64::NEG_INFINITY;
+    for (&stop, &walk) in stops.iter().zip(walks) {
+        let deadline = if arrive_by { horizon - walk } else { horizon };
+        if deadline < 0. || deadline <= latest {
+            continue;
+        }
+        let start = offsets[stop as usize] as usize;
+        let end = offsets[stop as usize + 1] as usize;
+        let upper = exit_event_upper_bound(events, start, end, (deadline as u32).saturating_add(1));
+        if upper > start {
+            latest = latest.max(f64::from(events[upper - 1].time()));
+        }
+    }
+    latest
+}
+
 fn scan_time_lower_bound(times: &[u32], value: f64) -> usize {
     let mut low = 0;
     let mut high = times.len();
@@ -1147,6 +1148,9 @@ fn relax_reverse_post_ride_deadline(
     let base_stop = stop % workspace.reverse_reached_stops.len();
     workspace.reverse_reached_stops[base_stop] = epoch;
     workspace.destination_egress[stop] = deadline;
+    if deadline == workspace.instant_time {
+        workspace.instant_labels = workspace.instant_labels.wrapping_add(1);
+    }
     stats.relaxed_stops = stats.relaxed_stops.saturating_add(1);
 }
 
@@ -1200,6 +1204,7 @@ fn expand_connection_scan_transfer_edges<const RETAIN_JOURNEY: bool>(
     transfer_edges: &[TransferEdge],
     stop: usize,
     arrival: f64,
+    bounds: Option<&arrive::DeadlineBounds>,
     has_ride: bool,
     source_state: i32,
 ) {
@@ -1209,7 +1214,10 @@ fn expand_connection_scan_transfer_edges<const RETAIN_JOURNEY: bool>(
     for edge in &transfer_edges[start..end] {
         let target = edge.stop();
         let duration = edge.duration();
-        if has_ride && workspace.ride_candidate_later(epoch, target, 0, arrival + duration as f64) {
+        if bounds.is_some_and(|b| arrival + f64::from(duration) > b.transfer[target])
+            || (has_ride
+                && workspace.ride_candidate_later(epoch, target, 0, arrival + duration as f64))
+        {
             continue;
         }
         relax_connection_scan::<RETAIN_JOURNEY>(
@@ -1222,12 +1230,10 @@ fn expand_connection_scan_transfer_edges<const RETAIN_JOURNEY: bool>(
             has_ride,
             has_ride,
             !has_ride,
-            source_state,
-            1,
-            NO_STATE,
-            0.0,
-            0.0,
-            duration,
+            ScanStep::Transfer {
+                state: source_state,
+                duration,
+            },
         );
     }
 }
@@ -1268,14 +1274,14 @@ fn relax_many_record(
     workspace.state_generation[state] = epoch;
     workspace.active_state_mask[stop] |= 1 << (state & (STATE_STRIDE - 1));
     workspace.labels[state] = arrival;
-    workspace.predecessors[state] = ScalarPredecessor {
+    workspace.predecessors[state] = OverlayPredecessor {
         state: predecessor,
         trip,
         duration,
-        board_sequence_twice: (board_sequence * 2.0) as u32,
-        alight_sequence_twice: (alight_sequence * 2.0) as u32,
+        board_sequence: board_sequence as u32,
+        alight_sequence: alight_sequence as u32,
+        bridge: alight_sequence.fract() == 0.5,
         kind,
-        _padding: [0; 3],
     };
     stats.relaxed_stops = stats.relaxed_stops.saturating_add(1);
     state as i32
@@ -1648,19 +1654,29 @@ fn collect_ranked_alternatives(
             .then(left.3.cmp(&right.3))
     });
     let mut rides = std::collections::HashSet::new();
+    let mut vehicles = Vec::new();
     let mut alternatives = Vec::new();
     for (arrival, boardings, walking, label, destination) in ranked {
         if alternatives.len() >= limit {
             break;
         }
-        let chain = profile_label_chain(labels, label as i32);
-        let mut vehicles: Vec<i32> = chain
-            .iter()
-            .filter(|step| step.0 == 2)
-            .map(|step| step.3)
-            .collect();
-        vehicles.dedup();
-        if rides.insert(vehicles) {
+        // Test vehicle equality in reverse order, directly on labels.
+        // Only a winning chain needs its full set of legs reconstructed.
+        vehicles.clear();
+        let mut cursor = label as i32;
+        while cursor >= 0 {
+            let step = &labels[cursor as usize];
+            if step.kind == 3 || step.predecessor < 0 {
+                break;
+            }
+            if step.kind == 2 && vehicles.last() != Some(&step.trip) {
+                vehicles.push(step.trip);
+            }
+            cursor = step.predecessor;
+        }
+        if !rides.contains(&vehicles) {
+            rides.insert(vehicles.clone());
+            let chain = profile_label_chain(labels, label as i32);
             alternatives.push(pareto_alternative(
                 arrival,
                 boardings,
@@ -2000,6 +2016,7 @@ fn execute_marked_run_round(
             continue;
         }
         let state = workspace.labels[label as usize].state as usize;
+        debug_assert_eq!((state % STATE_STRIDE) & !1, if round == 1 { 0 } else { 6 });
         global_minimum_walking =
             global_minimum_walking.min(workspace.labels[label as usize].walking_seconds);
         if workspace.transfer_generation[state] != epoch {
@@ -2012,11 +2029,17 @@ fn execute_marked_run_round(
     }
     touched_stops.sort_unstable();
     touched_stops.dedup();
+    // Each round consumes only the immediately preceding boarding count.
+    // Round one reads access and its optional transfer (states 0 and 1).
+    // Later rounds read a ride exit or its transfer (states 6 and 7).
+    // Preserve the original increasing order for exact ties.
+    let first_state = if round == 1 { 0 } else { 6 };
+    let boarding_states = first_state..first_state + 2;
     let mut touched_runs = Vec::new();
     for stop in touched_stops {
         let mut earliest_ready = f64::INFINITY;
         let mut minimum_walking = f64::INFINITY;
-        for flags in 0..STATE_STRIDE {
+        for flags in boarding_states.clone() {
             if flags & 4 != 0
                 && flags & 1 != 0
                 && !transfer_allowed(forbidden_same_stop[stop] != 0, None, false)
@@ -2109,7 +2132,7 @@ fn execute_marked_run_round(
             if can_board[connection] == 1 {
                 let mut candidate = NO_STATE;
                 let mut candidate_walking = predecessor_walking;
-                for flags in 0..STATE_STRIDE {
+                for flags in boarding_states.clone() {
                     if flags & 4 != 0
                         && flags & 1 != 0
                         && !transfer_allowed(forbidden_same_stop[stop] != 0, None, false)
@@ -2220,6 +2243,11 @@ fn execute_marked_run_round(
                 return Vec::new();
             }
         }
+    }
+    // Every direct exit has already been evaluated. No label can board
+    // again after the last round, or finish via a forbidden terminal walk.
+    if round == boarding_upper_bound && !destination_workspace.allow_post_ride_transfers {
+        return Vec::new();
     }
     let direct_label_end = workspace.labels.len();
     let mut transfer_sources: Vec<usize> = (round_label_start..direct_label_end)
@@ -2374,7 +2402,7 @@ fn build_open_deadline_corridor(
         run_layers.push(
             (0..run_count)
                 .map(|run| {
-                    let retained = has_run_bit(forward_universal_runs, run)
+                    let retained = bit_is_set(forward_universal_runs, run)
                         || forward_runs.is_some_and(|runs| runs[run] != 0);
                     if retained {
                         structure.retained_run_layer_memberships += 1;
@@ -2471,12 +2499,14 @@ struct ForwardWorkspace {
     stop_layer_mask: Vec<u32>,
     run_layer_mask: Vec<u32>,
     scalar_runs: Vec<u64>,
+    /// Earliest boardable source segment in each run, or u32::MAX.
     scalar_first_boarding: Vec<u32>,
     scalar_identity: Option<ScalarEnvelopeIdentity>,
     envelope_revision: u64,
 }
 
 struct ScalarEnvelopeIdentity {
+    deadline_only: bool,
     origin_stops: Vec<u32>,
     origin_walk_seconds: Vec<f64>,
     destination_stops: Vec<u32>,
@@ -2490,8 +2520,14 @@ struct ScalarEnvelopeIdentity {
 }
 
 impl ScalarEnvelopeIdentity {
-    fn new(input: &TimetableQueryInput, best: &BestState, next_scan_time_index: usize) -> Self {
+    fn new(
+        input: &TimetableQueryInput,
+        best: &BestState,
+        next_scan_time_index: usize,
+        deadline_only: bool,
+    ) -> Self {
         Self {
+            deadline_only,
             origin_stops: input.origin_stops.clone(),
             origin_walk_seconds: input.origin_walk_seconds.clone(),
             destination_stops: input.destination_stops.clone(),
@@ -2506,7 +2542,13 @@ impl ScalarEnvelopeIdentity {
     }
 
     fn matches(&self, input: &TimetableParetoQueryInput) -> bool {
-        self.origin_stops == input.origin_stops
+        // A reverse-filtered forward pass proves reachability only for
+        // journeys that finish by this deadline. A slack search must rebuild.
+        (!self.deadline_only
+            || (input.deadline_objective == Some(true)
+                && input.earliest_arrival == input.horizon
+                && input.arrival_slack_seconds == 0.))
+        && self.origin_stops == input.origin_stops
             && self.origin_walk_seconds == input.origin_walk_seconds
             && self.destination_stops == input.destination_stops
             && self.destination_walk_seconds == input.destination_walk_seconds
@@ -2562,16 +2604,6 @@ impl ForwardWorkspace {
                 .as_ref()
                 .map_or(0, ScalarEnvelopeIdentity::byte_length)
     }
-}
-
-#[inline(always)]
-fn set_run_bit(run_bits: &mut [u64], run: usize) {
-    run_bits[run >> 6] |= 1_u64 << (run & 63);
-}
-
-#[inline(always)]
-fn has_run_bit(run_bits: &[u64], run: usize) -> bool {
-    run_bits[run >> 6] & (1_u64 << (run & 63)) != 0
 }
 
 fn encoded_deadline(value: f64) -> u32 {
@@ -3012,7 +3044,6 @@ fn build_exact_deadline_corridor(
     expand_terminal_transfers: bool,
     expand_origin_transfers: bool,
     departure_seconds: &columns::View<'_, u32>,
-    sequence: &columns::View<'_, u32>,
     from_stop: &columns::View<'_, u32>,
     can_board: &columns::View<'_, u8>,
     run_start: &[u32],
@@ -3127,7 +3158,7 @@ fn build_exact_deadline_corridor(
             for event in &exit_events[start..end] {
                 let run = event.run();
                 if apply_forward_filter
-                    && !has_run_bit(forward_universal_runs, run)
+                    && !bit_is_set(forward_universal_runs, run)
                     && forward_runs.is_none_or(|runs| runs[run] == 0)
                 {
                     continue;
@@ -3155,15 +3186,7 @@ fn build_exact_deadline_corridor(
                 // is boardable from these origins. A later alighting event
                 // cannot make that unreachable prefix useful in reverse.
                 if first_boarding[run] != u32::MAX {
-                    let mut hi = end;
-                    while start < hi {
-                        let mid = start + (hi - start) / 2;
-                        if sequence[mid] < first_boarding[run] {
-                            start = mid + 1;
-                        } else {
-                            hi = mid;
-                        }
-                    }
+                    start = start.max(first_boarding[run] as usize).min(end);
                 }
             }
             run_segments_scanned = run_segments_scanned.saturating_add((end - start) as u64);
@@ -3336,7 +3359,10 @@ pub struct TimetableKernel {
     scan_time_offsets: Vec<u32>,
     scan_time_needs_closure: Vec<bool>,
     scan_arrivals: Vec<ScanArrival>,
-    scan_journeys: Vec<ScanJourney>,
+    // Departure order maps scan events back to their original segments.
+    // Trip and stop sequence stay in the source columns, including for
+    // bridge exits that need the previous segment in physical order.
+    scan_segments: Vec<u32>,
     run_start: Vec<u32>,
     run_end: Vec<u32>,
     reverse_transfer_offset: Vec<u32>,

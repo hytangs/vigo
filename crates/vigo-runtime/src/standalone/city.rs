@@ -184,6 +184,12 @@ pub(crate) struct Timetable {
 pub(crate) struct RealtimeValidity {
     pub digest: [u8; 32],
     pub observed_at: f64,
+    next_change: Option<f64>,
+}
+impl RealtimeValidity {
+    fn covers(self, now: f64) -> bool {
+        now >= self.observed_at && self.next_change.is_none_or(|at| now < at)
+    }
 }
 /// The realtime view the last live or snapshot query used, so that the
 /// stream can derive it again while idle when its snapshot's freshness
@@ -488,7 +494,8 @@ pub struct City {
     /// Only the outer public fixed-time Route may discard unpublished candidates.
     pub(super) select_public_choices: bool,
     pub(super) profile_point_search: bool,
-    pub(super) omit_ride_lines: bool,
+    pub(super) omit_leg_lines: bool,
+    pub(super) omit_intermediate_stops: bool,
     pub(crate) timetable_blocks: Option<TimetableBlockPool>,
     pub(crate) speed: f64,
     pub(crate) padding: f64,
@@ -909,7 +916,8 @@ impl City {
             public_matrix_encoding: None,
             select_public_choices: false,
             profile_point_search: false,
-            omit_ride_lines: false,
+            omit_leg_lines: false,
+            omit_intermediate_stops: false,
             timetable_blocks: Some(Default::default()),
             speed,
             padding,
@@ -1183,7 +1191,7 @@ impl City {
                 if forbidden.contains(format!("{from}\0{to}").as_str()) {
                     continue;
                 }
-                if let (Some(&a), Some(&b)) = (index.get(from), index.get(to)) {
+                if let (Some(&a), Some(&b)) = (index.get(from), index.get(&**to)) {
                     let duration = edge.min_transfer_time.unwrap_or(0.);
                     // Staying at a stop is governed by its minimum. A self-loop
                     // walk would let a cheaper inherited rule bypass it.
@@ -1206,7 +1214,7 @@ impl City {
         let mut station_members = vec![];
         for (from, shortcuts) in &saved.transfer_shortcuts {
             for edge in shortcuts {
-                if let (Some(&a), Some(&b)) = (index.get(from), index.get(&edge.to_stop_id)) {
+                if let (Some(&a), Some(&b)) = (index.get(from), index.get(&*edge.to_stop_id)) {
                     transfer_from.push(a);
                     transfer_to.push(b);
                     transfer_seconds.push(edge.min_transfer_time);
@@ -1256,22 +1264,14 @@ impl City {
         instances: Option<Vec<ServiceInstance>>,
         coverage_end: Option<u32>,
     ) -> Result<ServiceTimetableResult> {
-        // City identity is owned by this cache. The key retains every service,
-        // date/offset and horizon selector; realtime is applied only afterwards.
-        let cache_key = (coverage_end.is_some() && self.timetable_cache.budget > 0)
-            .then(|| serde_json::to_string(&(&services, &instances, coverage_end)))
-            .transpose()?;
-        if let Some(key) = &cache_key
-            && let Some(source) = self.timetable_cache.compact_source(key)?
-        {
-            return Ok(source);
-        }
+        // The reader keeps the whole store compacted after its first read, so
+        // another date or horizon replays memory instead of SQLite.
         let has_permissions: bool = self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='connection_permissions')",
             [],
             |r| r.get(0),
         )?;
-        let mut source = read_service_timetable(ServiceTimetableInput {
+        Ok(read_service_timetable(ServiceTimetableInput {
             store_path: str_path(&self.routing_db)?,
             stop_ids: self.stops.iter().map(|s| s.id.clone()).collect(),
             service_ids: services.into_iter().collect(),
@@ -1279,11 +1279,7 @@ impl City {
             segment_count: None,
             service_instances: instances,
             maximum_departure_seconds: coverage_end,
-        })?;
-        if let Some(key) = cache_key {
-            self.timetable_cache.insert_compact_source(key, &mut source);
-        }
-        Ok(source)
+        })?)
     }
     /// The transfer buffer is a search parameter, not part of the timetable:
     /// every buffer reuses the same resident, cached or scenario timetable.
@@ -1432,7 +1428,10 @@ impl City {
             } else {
                 &Value::Null
             };
-            let live_id = live.as_ref().filter(|_| inline.is_null()).map(|l| &l.id);
+            let live_id = live
+                .as_ref()
+                .filter(|_| inline.is_null())
+                .map(|l| &l.cache_key);
             let realtime_key = format!(
                 "{:x}",
                 Sha256::digest(serde_json::to_vec(&(
@@ -1452,11 +1451,23 @@ impl City {
         };
         // A realtime view answers while its snapshot's freshness reading is
         // unchanged, and within the grace after it changes.
-        let validity = snapshot
-            .map(|s| -> Result<[u8; 32]> {
-                Ok(Sha256::digest(serde_json::to_vec(&realtime::validity(s, now))?).into())
-            })
-            .transpose()?;
+        // Within the immutable snapshot's next clock boundary there is
+        // no need to walk every record again. A backwards clock or an
+        // elapsed boundary always requires an independent reading.
+        let saved = snapshot.and_then(|_| {
+            self.timetable
+                .iter()
+                .chain(self.timetable_cache.entries())
+                .find(|t| t.key == key)
+                .and_then(|t| t.realtime_validity)
+                .filter(|saved| saved.covers(now))
+        });
+        let validity = snapshot.map(|s| {
+            saved.map_or_else(
+                || Sha256::digest(realtime::validity(s, now)).into(),
+                |v| v.digest,
+            )
+        });
         let grace = if self.realtime_exact {
             0.
         } else {
@@ -1674,6 +1685,7 @@ impl City {
                 resident.realtime_validity = validity.map(|digest| RealtimeValidity {
                     digest,
                     observed_at: now,
+                    next_change: snapshot.and_then(|s| realtime::next_validity_change(s, now)),
                 });
                 resident.heap.take();
                 self.install_query_workspace();
@@ -1727,9 +1739,11 @@ impl City {
             (arrays, names, Value::Null)
         };
         let linked_started = std::time::Instant::now();
-        let (candidates, linked_candidates_reused) = self
-            .linked_candidates
-            .candidates(&self.db, &linked_services)?;
+        let (candidates, linked_candidates_reused) = self.linked_candidates.candidates(
+            &self.db,
+            &str_path(&self.routing_db)?,
+            &linked_services,
+        )?;
         let linked_candidates_ms = linked_started.elapsed().as_secs_f64() * 1000.;
         let links = super::linked_trips::compile(&candidates, &mut source, &mut names)?;
         let linked_ms = linked_started.elapsed().as_secs_f64() * 1000.;
@@ -1812,29 +1826,35 @@ impl City {
         }
         let index_ms = index_started.elapsed().as_secs_f64() * 1000.;
         let kernel_started = std::time::Instant::now();
-        let kernel = TimetableKernel::new(TimetableKernelInput {
-            stop_count: source.stop_count,
-            run_count: source.run_count,
-            departure_seconds: source.departure_seconds,
-            arrival_seconds: source.arrival_seconds,
-            from_stop: source.from_stop,
-            to_stop: source.to_stop,
-            sequence: source.sequence,
-            segment_trip: source.segment_trip,
-            segment_run: source.segment_run,
-            continuity_break: source.continuity_break,
-            can_board: source.can_board,
-            can_alight: source.can_alight,
-            trip_start: source.trip_start,
-            departure_offset: p.departure_offset,
-            departure_order: p.departure_order,
-            transfer_offset: p.transfer_offset,
-            transfer_to: p.transfer_to,
-            transfer_duration: p.transfer_duration,
-            forbidden_same_stop: transfers.forbidden_same_stop.clone().into(),
-            same_stop_transfer_minimum: Some(transfers.same_stop_transfer_minimum.clone().into()),
-            minimum_transfer_buffer_seconds: Some(buffer as u32 * 60),
-        })?;
+        // The retired timetable's workspace serves this one.
+        let kernel = TimetableKernel::with_query_workspace(
+            TimetableKernelInput {
+                stop_count: source.stop_count,
+                run_count: source.run_count,
+                departure_seconds: source.departure_seconds,
+                arrival_seconds: source.arrival_seconds,
+                from_stop: source.from_stop,
+                to_stop: source.to_stop,
+                sequence: source.sequence,
+                segment_trip: source.segment_trip,
+                segment_run: source.segment_run,
+                continuity_break: source.continuity_break,
+                can_board: source.can_board,
+                can_alight: source.can_alight,
+                trip_start: source.trip_start,
+                departure_offset: p.departure_offset,
+                departure_order: p.departure_order,
+                transfer_offset: p.transfer_offset,
+                transfer_to: p.transfer_to,
+                transfer_duration: p.transfer_duration,
+                forbidden_same_stop: transfers.forbidden_same_stop.clone().into(),
+                same_stop_transfer_minimum: Some(
+                    transfers.same_stop_transfer_minimum.clone().into(),
+                ),
+                minimum_transfer_buffer_seconds: Some(buffer as u32 * 60),
+            },
+            self.query_workspace.take(),
+        )?;
         self.timetable_preparation_profile = json!({"setupMs":calendar_ms,"sourceAndRealtimeMs":source_ms,"sourceReused":source_reused,
             "sourceReadMs":source_read_ms,"realtimeOverlayMs":realtime_overlay_ms,"realtimeAlertsMs":realtime_alerts_ms,
             "linkedCandidatesReused":linked_candidates_reused,"linkedCandidatesMs":linked_candidates_ms,"linkedTripsMs":linked_ms,
@@ -1859,6 +1879,7 @@ impl City {
             realtime_validity: validity.map(|digest| RealtimeValidity {
                 digest,
                 observed_at: now,
+                next_change: snapshot.and_then(|s| realtime::next_validity_change(s, now)),
             }),
         });
         self.install_query_workspace();
@@ -1933,8 +1954,10 @@ impl City {
         // records that turn stale one after another cost one rebuild, not one
         // each.
         let spaced = (saved.observed_at + (realtime_grace_seconds() / 3.).min(10.) - now).max(0.);
-        let digest: [u8; 32] =
-            Sha256::digest(serde_json::to_vec(&realtime::validity(snapshot, now)).ok()?).into();
+        if saved.covers(now) {
+            return saved.next_change.map(|at| (at - now).max(spaced));
+        }
+        let digest: [u8; 32] = Sha256::digest(realtime::validity(snapshot, now)).into();
         if digest != saved.digest {
             return Some(retry.max(spaced));
         }
@@ -2361,6 +2384,26 @@ fn percent_decode(value: &str) -> Result<String> {
 #[cfg(test)]
 mod identity_tests {
     use super::*;
+
+    #[test]
+    fn cached_reading_expires_at_clock_boundary_and_on_rollback() {
+        let reading = RealtimeValidity {
+            digest: [0; 32],
+            observed_at: 100.,
+            next_change: Some(120.),
+        };
+        assert!(!reading.covers(99.));
+        assert!(reading.covers(100.));
+        assert!(reading.covers(120_f64.next_down()));
+        assert!(!reading.covers(120.));
+        assert!(
+            RealtimeValidity {
+                next_change: None,
+                ..reading
+            }
+            .covers(500.)
+        );
+    }
 
     #[test]
     fn older_city_optional_counts_match_compiler_identity() {

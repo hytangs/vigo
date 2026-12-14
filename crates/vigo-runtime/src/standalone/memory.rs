@@ -53,6 +53,12 @@ impl<T: Heap> Heap for std::sync::Arc<[T]> {
         self.len() * size_of::<T>() + self.iter().map(Heap::heap_bytes).sum::<usize>()
     }
 }
+// A shared name is charged across its references, so their sum counts it once.
+impl Heap for std::sync::Arc<str> {
+    fn heap_bytes(&self) -> usize {
+        (2 * size_of::<usize>() + self.len()).div_ceil(std::sync::Arc::strong_count(self))
+    }
+}
 impl<K: Heap, V: Heap> Heap for std::sync::Arc<HashMap<K, V>> {
     fn heap_bytes(&self) -> usize {
         self.as_ref().heap_bytes()
@@ -93,7 +99,7 @@ impl Heap for Value {
     }
 }
 macro_rules! scalar { ($($t:ty),*) => { $(impl Heap for $t { fn heap_bytes(&self) -> usize { 0 } })* }; }
-scalar!(u32, usize, f64, bool);
+scalar!(u32, usize, f64, bool, super::linked_trips::Part);
 macro_rules! fields {
     ($t:ty, $($f:ident),+) => { impl Heap for $t { fn heap_bytes(&self) -> usize { 0 $(+ self.$f.heap_bytes())+ } } };
 }
@@ -203,6 +209,10 @@ impl City {
             .sum::<usize>();
         let cache = inactive_timetables
             + self.timetable_cache.source_heap_bytes()
+            + self
+                .routing_db
+                .to_str()
+                .map_or(0, vigo_format::retained_service_store_bytes)
             + self.linked_candidates.estimated_bytes()
             + self.shape_cache.retained_bytes()
             + self.route_metadata.heap_bytes()
@@ -266,12 +276,3 @@ mod tests {
         );
     }
 }
-
-fields!(
-    super::linked_trips::Part,
-    sequences,
-    departures,
-    arrivals,
-    from,
-    to
-);

@@ -1319,6 +1319,8 @@ export interface RouteRequest {
   id?: unknown;
   /** Include GeoJSON on legs. */
   includeGeometry?: boolean;
+  /** Include intermediate calls on transit legs in public Route results. */
+  includeIntermediateStops?: boolean;
   /** Add the City's dataset limitations to the Result. Default `false`. */
   includeLimitations?: boolean;
   /** Versioned native alternatives selection; transit only. */

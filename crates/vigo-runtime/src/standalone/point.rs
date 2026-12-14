@@ -562,7 +562,7 @@ fn certified_arrival(
     let origin_candidate_indices: Vec<u32> = (0..input.origin_stops.len() as u32).collect();
     let destination_candidate_indices: Vec<u32> =
         (0..input.destination_stops.len() as u32).collect();
-    let bound = kernel.route_arrive_by_csa(TimetableArriveByQueryInput {
+    let (bound, scalar) = kernel.arrive_by_bounds(TimetableArriveByQueryInput {
         origin_stops: input.origin_stops.clone(),
         origin_walk_seconds: input.origin_walk_seconds.clone(),
         origin_candidate_indices: origin_candidate_indices.clone(),
@@ -588,19 +588,9 @@ fn certified_arrival(
         output.query_ns = started.elapsed().as_nanos() as f64;
         return Ok(Some(output));
     };
-    let scalar = kernel.route_scalar_csa(TimetableQueryInput {
-        origin_stops: input.origin_stops.clone(),
-        origin_walk_seconds: input.origin_walk_seconds.clone(),
-        origin_candidate_indices: origin_candidate_indices.clone(),
-        destination_stops: input.destination_stops.clone(),
-        destination_walk_seconds: input.destination_walk_seconds.clone(),
-        destination_candidate_indices: destination_candidate_indices.clone(),
-        departure: latest,
-        horizon: input.horizon,
-        allow_pre_ride_transfers: pre_ride_transfers,
-        allow_post_ride_transfers: Some(post_ride_transfers),
-        maximum_boardings: None,
-    })?;
+    let Some(scalar) = scalar else {
+        return Ok(None);
+    };
     let Some(boardings) = scalar.best_boardings.filter(|_| scalar.supported) else {
         return Ok(None);
     };

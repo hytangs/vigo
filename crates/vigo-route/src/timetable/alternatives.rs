@@ -169,7 +169,7 @@ impl TimetableKernel {
             scan_time_offsets,
             scan_time_needs_closure,
             scan_arrivals,
-            scan_journeys: _,
+            scan_segments: _,
             run_start,
             run_end,
             reverse_transfer_offset,
@@ -278,7 +278,7 @@ impl TimetableKernel {
                 let end = scan_time_offsets[time_index + 1] as usize;
                 envelope.departure_events_scanned += (end - start) as u64;
                 for event in &scan_events[start..end] {
-                    set_run_bit(&mut forward_workspace.scalar_runs, event.run());
+                    set_bit(&mut forward_workspace.scalar_runs, event.run());
                 }
                 time_index += 1;
             }
@@ -383,10 +383,11 @@ impl TimetableKernel {
                 scalar_envelope_reused.then_some(&forward_workspace.scalar_first_boarding),
                 destinations,
                 egress,
-                !exact_exits,
-                !exact_exits || input.allow_pre_ride_transfers,
+                // An endpoint without terminal transfers cannot use an
+                // incoming footpath. Keep all intermediate transfer layers.
+                input.allow_post_ride_transfers.unwrap_or(true),
+                input.allow_pre_ride_transfers,
                 departure_seconds,
-                sequence,
                 from_stop,
                 can_board,
                 run_start,

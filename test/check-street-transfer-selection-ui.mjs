@@ -14,7 +14,8 @@ import React,{useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {SidebarPathfinderBox} from '/src/components/PathfinderPanel.tsx';
 import {useNationalRouting} from '/src/app/useNationalRouting.ts';
-import {route} from '/src/state/route.ts';
+import {route,changeRoutingMaxWalkKm,setRoutingAllowMoreWalking} from '/src/state/route.ts';
+import {useStore} from '/src/app/store.ts';
 import '/src/App.css'; import '/src/index.css';
 document.documentElement.dataset.appearance='light';
 const origin={coordinate:[0,0],label:'Origin',source:'map'};
@@ -33,6 +34,7 @@ window.fetch=async (url,options)=>{
   return Response.json({choices:[plan],selectedPlanId:plan.id});
 };
 function Fixture(){
+ const {maxWalkKm,autoExpandWalking}=useStore(route,state=>({maxWalkKm:state.routingMaxWalkKm,autoExpandWalking:state.routingAllowMoreWalking}));
  const [wheelchair,setWheelchair]=useState(false);
  const [allowStreetTransfers,setAllowStreetTransfers]=useState(true);
  const [minimumTransferBufferMinutes,setMinimumTransferBufferMinutes]=useState(route.get().routingMinimumTransferBufferMinutes);
@@ -43,7 +45,7 @@ function Fixture(){
  const [date,setDate]=useState('2026-10-19');
  const routing=useNationalRouting({active:true,projectId:'fixture',feedId:'fixture',storeKey:'fixture',
    origin,waypoints,destination,wheelchair,mode:'transit',routingDataMode,departMinutes:480,timePreference:'depart',
-   serviceDay:'weekday',serviceDate:'2026-07-15',maxWalkKm:1.2,allowLongWalk,allowStreetTransfers,minimumTransferBufferMinutes,
+   serviceDay:'weekday',serviceDate:'2026-07-15',maxWalkKm,autoExpandWalking,allowLongWalk,allowStreetTransfers,minimumTransferBufferMinutes,
    departureWindowMinutes:0,realtimeSnapshot:null,routeAllowed:true,scenario:network==='feed:alternative'?alternative:null});
  return React.createElement('main',{className:'app-shell appearance-light accent-teal page-project view-pathfinder',style:{display:'block',overflowY:'auto',width:'100%',maxWidth:380,margin:'0 auto',padding:12}},
   React.createElement('output',{id:'selection-result',style:{display:'none'}},routing.choices[0]?.id||'pending'),
@@ -53,14 +55,14 @@ function Fixture(){
    routingPlan:null,routingChoices:[],routingScopeStatus:'ready',routingStoreReady:true,
    routingTimePreference:'depart',routingMode:'transit',routingDataMode,routingDepartureWindowMinutes:0,
    routingNetwork:{scenarios:[{id:'scenario',name:'Scenario A',detail:'Weekday timetable · 3 service changes'},{id:'feed:alternative',name:'Alternative network',detail:'Independent timetable'}],selectedId:network,error:'',onChange:setNetwork},
-   routingMaxWalkKm:1.2,routingAllowLongWalk:allowLongWalk,routingAllowStreetTransfers:allowStreetTransfers,routingMinimumTransferBufferMinutes:minimumTransferBufferMinutes,
+   routingMaxWalkKm:maxWalkKm,routingAllowMoreWalking:autoExpandWalking,routingAllowLongWalk:allowLongWalk,routingAllowStreetTransfers:allowStreetTransfers,routingMinimumTransferBufferMinutes:minimumTransferBufferMinutes,
    routingActivity:{kind:'idle',title:'',detail:''},routingAlternativesLoading:false,
    routingServiceDate:date,routingServiceCoverage:null,routingServiceDateAvailability:'covered',
    routingServiceDateOptions:[],storeBackedRouting:true,scheduleTimeMinutes:time,routingPickIndex:null,
    onRunRouting:routing.reset,onRoutingAllowStreetTransfersChange:setAllowStreetTransfers,onRoutingMinimumTransferBufferChange:setMinimumTransferBufferMinutes,
    onPickRoutingPoint:noOp,onReorderRoutingPoints:noOp,onOpenFeed:noOp,onScheduleTimeChange:setTime,
    onRoutingTimePreferenceChange:noOp,onRoutingModeChange:noOp,onRoutingDataModeChange:setRoutingDataMode,
-   onRoutingDepartureWindowChange:noOp,onRoutingMaxWalkKmChange:noOp,onRoutingMaxTransfersChange:noOp,
+   onRoutingDepartureWindowChange:noOp,onRoutingMaxWalkKmChange:changeRoutingMaxWalkKm,onRoutingAllowMoreWalkingChange:setRoutingAllowMoreWalking,onRoutingMaxTransfersChange:noOp,
    onRoutingAllowLongWalkChange:setAllowLongWalk,onRoutingServiceDateChange:setDate,onSelectRoutingPlan:noOp,
    onToggleRouting:noOp,onClearRouting:noOp}));
 }
@@ -90,6 +92,18 @@ try {
     assert.equal(await read('window.selectionRequests.at(-1).requireTransitRide'),false,'Point-to-point transit must admit direct walking');
     await read('[...document.querySelectorAll("[role=tab]")].find(button=>button.textContent==="Preferences").click()');
     await until(()=>read('document.querySelector("[aria-labelledby$=preferences-tab]").hidden===false'));
+    assert.equal(await read('document.getElementById("pathfinder-more-walk").checked'),false);
+    assert.equal(await read('window.selectionRequests.at(-1).autoExpandWalking'),false);
+    await read('document.getElementById("pathfinder-more-walk").click()');
+    await until(()=>read('window.selectionRequests.at(-1).autoExpandWalking===true'));
+    await read('{const range=document.getElementById("pathfinder-walk-range");Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(range,"1");range.dispatchEvent(new Event("input",{bubbles:true}))}');
+    await until(()=>read('window.selectionRequests.at(-1).maxWalkKm===1 && window.selectionRequests.at(-1).autoExpandWalking===false'));
+    assert.equal(await read('document.getElementById("pathfinder-more-walk").checked'),false);
+    await read('document.getElementById("pathfinder-more-walk").click()');
+    await until(()=>read('window.selectionRequests.at(-1).maxWalkKm===1 && window.selectionRequests.at(-1).autoExpandWalking===true'));
+    await read('document.getElementById("pathfinder-more-walk").click()');
+    await until(()=>read('window.selectionRequests.at(-1).autoExpandWalking===false'));
+    assert.equal(await read('window.selectionRequests.at(-1).allowLongWalk'),true,'The walk-only comparison is independent');
     await read('document.getElementById("pathfinder-long-walk").click()');
     await until(()=>read('window.selectionRequests.at(-1).allowLongWalk===false'));
     assert.equal(await read('window.selectionRequests.at(-1).requireTransitRide'),false,'Disabling longer walks must still admit short direct walks');
@@ -182,6 +196,8 @@ try {
     await read('[...document.querySelectorAll("button")].find(button=>button.textContent==="Now").click()');
     await until(()=>read('window.selectionRequests.at(-1).routingDataMode==="realtime"'));
     assert.equal(await read('window.selectionRequests.at(-1).departNow'),true);
+    assert.equal(await read('window.selectionRequests.at(-1).autoExpandWalking'),false);
+    assert.equal(await read('window.selectionRequests.at(-1).maxWalkKm'),1);
     assert.equal(await read('window.selectionRequests.at(-1).requireTransitRide'),false,'Depart now must compare direct walking too');
     window.destroy();
   `)

@@ -621,18 +621,27 @@ fn route_journey(v: &mut Value, q: &Value, geometry: bool) -> Value {
     }
     result
 }
-fn set_journey_clock_date(journey: &mut Value, date: &Value) {
+fn finish_journey(journey: &mut Value, date: &Value, include_stops: bool) {
     if !journey.is_object() {
         return;
     }
     journey["clockDate"] = date.clone();
+    // Filter after ranking and deduplication. Two ride variants that differ
+    // in their calls must retain the same positions in either projection.
+    if !include_stops && let Some(legs) = journey.get_mut("legs").and_then(Value::as_array_mut) {
+        for leg in legs {
+            if let Some(fields) = leg.as_object_mut() {
+                fields.remove("intermediateStops");
+            }
+        }
+    }
     if let Some(options) = journey
         .get_mut("sharedLegAlternatives")
         .and_then(|v| v.get_mut("options"))
         .and_then(Value::as_array_mut)
     {
         for option in options {
-            set_journey_clock_date(&mut option["journey"], date);
+            finish_journey(&mut option["journey"], date, include_stops);
         }
     }
 }
@@ -683,12 +692,13 @@ pub(crate) fn query_fingerprint(
 ) -> String {
     // Hash the caller's request (stop references canonicalized), so the same
     // request has one fingerprint in every runtime. Output switches are excluded.
-    const EXCLUDED: [&str; 10] = [
+    const EXCLUDED: [&str; 11] = [
         "arrayEncoding",
         "id",
         "kind",
         "diagnostics",
         "includeGeometry",
+        "includeIntermediateStops",
         "reachFormat",
         "includeLimitations",
         "includeDisplaySurface",
@@ -848,6 +858,7 @@ pub fn validate(request: &Value) -> Result<(), String> {
     }
     for key in [
         "includeGeometry",
+        "includeIntermediateStops",
         "includeLimitations",
         "includeDisplaySurface",
     ] {
@@ -975,24 +986,48 @@ pub(crate) fn duration_seconds(minutes: f64) -> Option<i64> {
 pub(crate) fn pack_durations(
     cells: impl Iterator<Item = Option<i64>>,
 ) -> Result<Value, &'static str> {
-    let mut bytes = Vec::with_capacity(cells.size_hint().0.saturating_mul(4));
+    // Encode complete groups of three bytes so only the last block is padded.
+    let mut text = String::with_capacity(cells.size_hint().0.saturating_mul(4).div_ceil(3) * 4);
+    let mut bytes = Vec::with_capacity(3072);
     for cell in cells {
         let seconds = i32::try_from(cell.unwrap_or(-1))
             .map_err(|_| "Matrix duration exceeds the i32le-base64 range")?;
         bytes.extend_from_slice(&seconds.to_le_bytes());
+        if bytes.len() == 3072 {
+            STANDARD.encode_string(&bytes, &mut text);
+            bytes.clear();
+        }
     }
-    Ok(Value::String(STANDARD.encode(bytes)))
+    STANDARD.encode_string(bytes, &mut text);
+    Ok(Value::String(text))
 }
 
 fn convert_minutes(v: &Value) -> Value {
     if let Some(a) = v.as_array() {
-        json!(a.iter().map(convert_minutes).collect::<Vec<_>>())
+        Value::Array(a.iter().map(convert_minutes).collect())
     } else {
         v.as_f64()
             .filter(|n| *n >= 0.)
             .map_or(Value::Null, |n| json!((n * 60.).round() as i64))
     }
 }
+/// Move the raster into the public result and convert its cells in place.
+/// A trace keeps its own copy of the original minute values.
+fn reach_surface(source: &mut Value, bounds: &str, values: &str) -> Value {
+    let mut surface =
+        json!({"width":source["width"],"height":source["height"],"bounds":source[bounds]});
+    let mut raster = source.get_mut(values).map(Value::take).unwrap_or_default();
+    if let Some(cells) = raster.as_array_mut() {
+        for cell in cells {
+            *cell = convert_minutes(cell);
+        }
+    } else {
+        raster = convert_minutes(&raster);
+    }
+    surface["valuesSeconds"] = raster;
+    surface
+}
+
 /// Standalone callers that retain the raw result use a borrowing projection.
 /// Node transfers ownership to `format_owned` instead of cloning its payload.
 #[cfg(any(feature = "standalone", test))]
@@ -1234,8 +1269,7 @@ pub fn format_owned(kind: &str, request: &Value, mut raw: Value) -> Value {
                 let origin_count = q["origins"].as_array().map_or(0, Vec::len);
                 let destination_count = q["destinations"].as_array().map_or(0, Vec::len);
                 let mut durations = vec![vec![Value::Null; destination_count]; origin_count];
-                let mut journeys = durations.clone();
-                let mut has_journeys = false;
+                let mut journeys = None;
                 for row in rows {
                     if let (Some(i), Some(j)) = (
                         row["originIndex"].as_u64(),
@@ -1246,14 +1280,16 @@ pub fn format_owned(kind: &str, request: &Value, mut raw: Value) -> Value {
                         durations[i as usize][j as usize] =
                             convert_minutes(&row["durationMinutes"]);
                         if let Some(v) = row.get_mut("journey") {
-                            has_journeys = true;
-                            journeys[i as usize][j as usize] = journey(v, geometry);
+                            let grid = journeys.get_or_insert_with(|| {
+                                vec![vec![Value::Null; destination_count]; origin_count]
+                            });
+                            grid[i as usize][j as usize] = journey(v, geometry);
                         }
                     }
                 }
                 out["durationsSeconds"] =
                     Value::Array(durations.into_iter().map(Value::Array).collect());
-                if has_journeys {
+                if let Some(journeys) = journeys {
                     out["journeys"] =
                         Value::Array(journeys.into_iter().map(Value::Array).collect());
                 }
@@ -1272,11 +1308,12 @@ pub fn format_owned(kind: &str, request: &Value, mut raw: Value) -> Value {
                                 &endpoints["origins"][i],
                                 &endpoints["destinations"][j],
                             );
-                            set_journey_clock_date(
+                            finish_journey(
                                 cell,
                                 raw.get("clockDate")
                                     .filter(|date| date.is_string())
                                     .unwrap_or(&endpoints["serviceDate"]),
+                                true,
                             );
                         }
                     }
@@ -1313,14 +1350,14 @@ pub fn format_owned(kind: &str, request: &Value, mut raw: Value) -> Value {
             } else {
                 for key in ["stops", "scenarioStops"] {
                     if let Some(a) = raw[key].as_array() {
-                        out[key] = json!(
+                        out[key] = Value::Array(
                             a.iter()
                                 .map(|v| {
                                     let mut p = point(v);
                                     p["durationSeconds"] = seconds(v, &[], &["durationMinutes"]);
                                     p
                                 })
-                                .collect::<Vec<_>>()
+                                .collect::<Vec<_>>(),
                         );
                     }
                 }
@@ -1331,19 +1368,27 @@ pub fn format_owned(kind: &str, request: &Value, mut raw: Value) -> Value {
                     }
                 }
                 if request["reachFormat"] != "stops" {
-                    let evidence =
-                        ["edges", "nodes"].map(|key| raw["surface"].get_mut(key).map(Value::take));
-                    let s = &raw["surface"];
-                    // Without the display surface only the reached extent's remains.
-                    if request["includeDisplaySurface"] != false {
-                        out["surface"] = json!({"width":s["width"],"height":s["height"],"bounds":s["bounds"],"valuesSeconds":convert_minutes(&s["values"])});
+                    let s = &mut raw["surface"];
+                    let display = request["includeDisplaySurface"] != false;
+                    if display {
+                        out["surface"] = reach_surface(s, "bounds", "values");
                     }
                     if s["fullValues"].is_array() {
-                        out["fullSurface"] = json!({"width":s["width"],"height":s["height"],"bounds":s["fullBounds"],"valuesSeconds":convert_minutes(&s["fullValues"])});
+                        out["fullSurface"] = reach_surface(s, "fullBounds", "fullValues");
                     }
-                    for (key, value) in ["edges", "nodes"].into_iter().zip(evidence) {
-                        if let Some(value) = value.filter(|v| !v.is_null()) {
-                            out["surface"][key] = value;
+                    // Attach street evidence only to an actual raster. Indexing
+                    // a missing display surface would recreate it as {nodes: []}.
+                    let target = if display { "surface" } else { "fullSurface" };
+                    if let Some(surface) = out.get_mut(target) {
+                        for key in ["edges", "nodes"] {
+                            if let Some(value) = s.get_mut(key).filter(|v| !v.is_null())
+                                && (display
+                                    || key != "nodes"
+                                    || request["includeNodes"] == true
+                                    || value.as_array().is_none_or(|nodes| !nodes.is_empty()))
+                            {
+                                surface[key] = value.take();
+                            }
                         }
                     }
                 }
@@ -1428,10 +1473,11 @@ pub fn format_owned(kind: &str, request: &Value, mut raw: Value) -> Value {
             .or_else(|| out["query"].get("serviceDate"))
             .cloned()
             .unwrap_or(Value::Null);
-        set_journey_clock_date(&mut out["journey"], &date);
+        let include_stops = request["includeIntermediateStops"] != false;
+        finish_journey(&mut out["journey"], &date, include_stops);
         if let Some(choices) = out.get_mut("alternatives").and_then(Value::as_array_mut) {
             for choice in choices {
-                set_journey_clock_date(choice, &date);
+                finish_journey(choice, &date, include_stops);
             }
         }
     }
@@ -1463,6 +1509,36 @@ mod tests {
             leg["geometry"] = json!({"type":"LineString","coordinates":line});
         }
         leg
+    }
+
+    #[test]
+    fn matrix_packing_matches_one_shot_encoding_across_block_boundaries() {
+        for count in [0, 1, 767, 768, 769, 1538] {
+            let cells = (0..count).map(|i| (i % 5 != 0).then_some(i));
+            let expected = cells
+                .clone()
+                .flat_map(|cell| (cell.unwrap_or(-1) as i32).to_le_bytes())
+                .collect::<Vec<_>>();
+            assert_eq!(pack_durations(cells).unwrap(), STANDARD.encode(expected));
+        }
+        assert!(pack_durations([Some(i64::MAX)].into_iter()).is_err());
+    }
+
+    #[test]
+    fn duration_rows_create_a_journey_grid_only_for_journey_results() {
+        let query = json!({"origins":[{},{}],"destinations":[{},{}]});
+        let mut raw =
+            json!({"rows":[{"originIndex":1,"destinationIndex":0,"durationMinutes":2.5}]});
+        let result = format("matrix", &query, &raw);
+        assert_eq!(
+            result["durationsSeconds"],
+            json!([[null, null], [150, null]])
+        );
+        assert!(result.get("journeys").is_none());
+        raw["rows"][0]["journey"] = json!({"departure":10,"arrival":160,"legs":[]});
+        let result = format_owned("matrix", &query, raw);
+        assert_eq!(result["journeys"][1][0]["durationSeconds"], 150);
+        assert_eq!(result["journeys"][0], json!([null, null]));
     }
 
     #[test]
@@ -1656,6 +1732,7 @@ mod tests {
         display["id"] = json!("another display id");
         display["diagnostics"] = json!("trace");
         display["includeGeometry"] = json!(false);
+        display["includeIntermediateStops"] = json!(false);
         assert_eq!(base, identity(&display, &revision, &Value::Null));
     }
     #[test]
@@ -2005,25 +2082,7 @@ pub fn text(result: &Value) -> Option<String> {
     Some(text)
 }
 
-/// Select detailed Python/Node choices using the public journey selection rule.
-/// Only opt-in alternatives take this path; raw itinerary fields remain intact.
-pub(crate) fn detailed_route_choices(request: &Value, raw: &Value) -> Result<Value, String> {
-    let mut choices = raw["choices"].as_array().cloned().unwrap_or_default();
-    let (indices, search) = select_detailed_indices(
-        request,
-        raw["result"].clone(),
-        &mut choices,
-        &raw["alternativeSearch"],
-    )?;
-    let choices = indices
-        .into_iter()
-        .map(|i| raw["choices"][i].clone())
-        .collect();
-    let mut selected = json!({"alternativeSearch":search});
-    selected["choices"] = Value::Array(choices);
-    Ok(selected)
-}
-
+#[cfg(any(feature = "node", test))]
 fn select_detailed_indices(
     request: &Value,
     mut primary: Value,
@@ -2057,7 +2116,7 @@ fn select_detailed_indices(
 }
 
 /// The Node caller already owns every raw journey. Return only positions.
-#[cfg(feature = "node")]
+#[cfg(any(feature = "node", test))]
 pub(crate) fn detailed_choice_indices(input: &mut Value) -> Result<Value, String> {
     let choices = input["choices"].take();
     let Value::Array(mut choices) = choices else {
@@ -2102,7 +2161,16 @@ mod detailed_choice_tests {
         let raw = json!({"kind":"route","result":primary,
             "choices":[latest,later,primary,later],"alternativeSearch":{"status":"complete"}});
         let request = json!({"alternatives":1,"alternativeRanking":"ranked"});
-        let selected = detailed_route_choices(&request, &raw).unwrap();
+        let mut input = json!({"request":request,"alternativeSearch":raw["alternativeSearch"],
+            "choices":raw["choices"],"primaryChoiceIndex":2});
+        let indices = detailed_choice_indices(&mut input).unwrap();
+        let chosen: Vec<Value> = indices["indices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| raw["choices"][i.as_u64().unwrap() as usize].clone())
+            .collect();
+        let selected = json!({"choices":chosen,"alternativeSearch":indices["alternativeSearch"]});
         assert_eq!(selected["choices"], json!([later]));
         assert_eq!(selected["alternativeSearch"]["maximumJourneys"], 2);
         assert!(!selected.to_string().contains("__detailIndex"));
@@ -2119,12 +2187,13 @@ mod detailed_choice_tests {
 /// Routing assumptions shared by raw and public comparisons. Scenario and live
 /// observations are the compared interventions; output options do not affect costs.
 pub(crate) fn comparison_fingerprint(kind: &str, request: &Value, revision: &Value) -> String {
-    const EXCLUDED: [&str; 19] = [
+    const EXCLUDED: [&str; 20] = [
         "arrayEncoding",
         "id",
         "kind",
         "diagnostics",
         "includeGeometry",
+        "includeIntermediateStops",
         "includeLimitations",
         "scenario",
         "scenarioId",
@@ -2184,6 +2253,7 @@ mod fingerprint_tests {
             "kind",
             "diagnostics",
             "includeGeometry",
+            "includeIntermediateStops",
             "reachFormat",
             "includeLimitations",
         ] {
@@ -2201,6 +2271,7 @@ mod fingerprint_tests {
             "kind",
             "diagnostics",
             "includeGeometry",
+            "includeIntermediateStops",
             "includeLimitations",
             "scenario",
             "scenarioId",

@@ -194,7 +194,15 @@ impl City {
         }
         // Coordinates and stopId requests already use the engine's form. In
         // particular, a large public Matrix need not clone its endpoint arrays.
-        for key in ["diagnostics", "includeLimitations", "includeGeometry"] {
+        if command != "route" && request.get("includeIntermediateStops").is_some() {
+            return fail("includeIntermediateStops applies only to Route");
+        }
+        for key in [
+            "diagnostics",
+            "includeLimitations",
+            "includeGeometry",
+            "includeIntermediateStops",
+        ] {
             if (key != "includeGeometry" || command != "matrix") && request.get(key).is_some() {
                 query.to_mut().as_object_mut().unwrap().remove(key);
             }
@@ -261,15 +269,35 @@ impl City {
             .all(|key| query.get(*key).is_none());
         // Shared-service substitutions compare the actual ride paths. Policy,
         // scenario and Flex requests can issue their own nested queries.
-        self.omit_ride_lines = command == "route"
+        self.omit_leg_lines = command == "route"
             && !self.full_access_evidence
             && request["includeGeometry"] == false
             && request["sharedLegs"] != true
             && ["journeyPolicy", "scenario", "flex", "waypoints", "via"]
                 .iter()
                 .all(|key| request.get(*key).is_none());
+        // Ordinary single journeys do not need to construct a call list
+        // that the client excludes. Multi-choice selection needs the full
+        // identity until the shared projection has decided the ordering.
+        self.omit_intermediate_stops = command == "route"
+            && request["includeIntermediateStops"] == false
+            && !self.full_access_evidence
+            && [
+                "alternatives",
+                "sharedLegs",
+                "windowMinutes",
+                "departureWindowMinutes",
+                "journeyPolicy",
+                "scenario",
+                "flex",
+                "waypoints",
+                "via",
+            ]
+            .iter()
+            .all(|key| request.get(*key).is_none());
         let execution = self.execute(command, &query);
-        self.omit_ride_lines = false;
+        self.omit_intermediate_stops = false;
+        self.omit_leg_lines = false;
         self.select_public_choices = false;
         self.profile_point_search = false;
         self.query_start_date = None;
@@ -638,16 +666,17 @@ impl City {
         if !snapshot["tripUpdates"].is_array() {
             return fail("Live GTFS-RT snapshot requires tripUpdates");
         }
-        self.live = Some(std::sync::Arc::new(super::realtime_poll::LiveSnapshot {
-            generation: message["generation"]
+        super::realtime_poll::LiveSnapshot::install(
+            &mut self.live,
+            message["generation"]
                 .as_u64()
                 .ok_or("Missing live generation")?,
-            id: message["id"]
+            message["id"]
                 .as_str()
                 .ok_or("Missing live snapshot id")?
                 .to_owned(),
             snapshot,
-        }));
+        )?;
         if message["warm"] == true
             && let Some((request, start_date)) =
                 self.live_request.clone().or_else(|| self.now_request())
@@ -676,7 +705,11 @@ impl City {
             Some(value) => value
                 .as_u64()
                 .ok_or("generation must be a nonnegative integer")?,
-            None => self.live.as_ref().map_or(1, |live| live.generation + 1),
+            None => self
+                .live
+                .as_ref()
+                .map_or(Some(1), |live| live.generation.checked_add(1))
+                .ok_or("Live generation exhausted; supply an explicit generation")?,
         };
         let id = match message.get("id") {
             Some(value) => value
@@ -695,11 +728,19 @@ impl City {
         }
         let snapshot = message["snapshot"].take();
         let updates = snapshot["tripUpdates"].as_array().map_or(0, Vec::len);
-        self.live = Some(std::sync::Arc::new(super::realtime_poll::LiveSnapshot {
+        super::realtime_poll::LiveSnapshot::install(
+            &mut self.live,
             generation,
-            id: id.clone(),
+            id.clone(),
             snapshot,
-        }));
+        )?;
+        if self
+            .realtime_target
+            .as_ref()
+            .is_some_and(|target| target.live.is_some())
+        {
+            self.realtime_target = None;
+        }
         if warm
             && let Some((request, start_date)) =
                 self.live_request.clone().or_else(|| self.now_request())
@@ -900,7 +941,8 @@ impl City {
             let index = &self.access.materialized.stop_access_index;
             let positions = |ids: &[String]| {
                 let ids: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
-                self.stops
+                let mut positions = self
+                    .stops
                     .iter()
                     .enumerate()
                     .filter(|(_, stop)| {
@@ -909,7 +951,13 @@ impl City {
                             && stop.lat.is_finite()
                     })
                     .map(|(position, _)| position as u32)
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                positions.sort_unstable_by(|&a, &b| {
+                    self.stops[a as usize]
+                        .lat
+                        .total_cmp(&self.stops[b as usize].lat)
+                });
+                positions
             };
             [
                 positions(&index.direct_service_stop_ids),
@@ -921,10 +969,12 @@ impl City {
         // radius, so stops beyond this band cannot be within `radius`.
         let band = radius / 6371008.8 * (1. + 1e-9) + 1e-12;
         let latitude = point.coordinate[1].to_radians();
-        served
+        let delta = |pos: u32| self.stops[pos as usize].lat.to_radians() - latitude;
+        let start = served.partition_point(|&pos| delta(pos) < -band);
+        let end = served.partition_point(|&pos| delta(pos) <= band);
+        served[start..end]
             .iter()
             .map(|&position| &self.stops[position as usize])
-            .filter(|stop| (stop.lat.to_radians() - latitude).abs() <= band)
             .map(|stop| (stop, haversine_m(point.coordinate, [stop.lon, stop.lat])))
             .filter(|(_, meters)| *meters <= radius)
             .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.id.cmp(&b.0.id)))
@@ -1389,10 +1439,20 @@ impl City {
         if self.select_public_choices
             && !collect
             && candidates.len() > 1
-            && output["mode"] == "transit"
             && let (Some(primary), Some(request)) = (journey.as_ref(), requested.as_ref())
         {
-            self.retain_public_candidates(primary, &mut candidates, request)?;
+            if output["mode"] == "transit" {
+                self.retain_public_candidates(Some(primary), &mut candidates, request)?;
+            } else if output["mode"] == "walk"
+                && request.ranking == "ranked"
+                && candidates
+                    .iter()
+                    .all(|j| Some(j.arrival / 60.) != output["arrivalMinutes"].as_f64())
+            {
+                // A strictly faster walk has no vehicle chain to merge and
+                // cannot exchange places with a tied transit candidate.
+                self.retain_public_candidates(None, &mut candidates, request)?;
+            }
         }
         let materialized_count = candidates.len();
         for candidate in candidates {

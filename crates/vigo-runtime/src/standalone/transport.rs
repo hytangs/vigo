@@ -411,7 +411,7 @@ fn run() -> Result<()> {
                             .install_realtime(&mut q)
                             .map(|()| serde_json::json!({"installed":true}))
                             .unwrap_or_else(error);
-                        write_line(&mut stdout, &result)?;
+                        write_json(&mut stdout, &result, false)?;
                         outstanding.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                         continue;
                     }
@@ -424,7 +424,7 @@ fn run() -> Result<()> {
                             result["id"] = id;
                         }
                         result["sequence"] = json!(sequence);
-                        write_line(&mut stdout, &result)?;
+                        write_json(&mut stdout, &result, false)?;
                         outstanding.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                         continue;
                     }
@@ -433,7 +433,7 @@ fn run() -> Result<()> {
                             .install_traffic(&q["snapshot"])
                             .map(|()| serde_json::json!({"installed":true}))
                             .unwrap_or_else(error);
-                        write_line(&mut stdout, &result)?;
+                        write_json(&mut stdout, &result, false)?;
                         outstanding.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                         continue;
                     }
@@ -461,7 +461,7 @@ fn run() -> Result<()> {
             if command == "stream" {
                 result["sequence"] = json!(sequence);
             }
-            write_line(&mut stdout, &result)?;
+            write_json(&mut stdout, &result, false)?;
             outstanding.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             crate::defer_drop(result);
         }
@@ -486,12 +486,17 @@ fn run() -> Result<()> {
     std::mem::forget(city);
     Ok(())
 }
-/// Writes one NDJSON response line. A response larger than the stream buffer
+/// Writes one JSON value and a newline. A response larger than the buffer
 /// reaches the pipe through the serializer, so its write error is returned as
 /// the underlying `io::Error`: a reader that went away is a broken pipe, which
 /// ends the stream quietly, not an unavailable City.
-fn write_line(out: &mut impl Write, value: &Value) -> io::Result<()> {
-    serde_json::to_writer(&mut *out, value).map_err(io::Error::from)?;
+fn write_json(out: &mut impl Write, value: &Value, pretty: bool) -> io::Result<()> {
+    if pretty {
+        serde_json::to_writer_pretty(&mut *out, value)
+    } else {
+        serde_json::to_writer(&mut *out, value)
+    }
+    .map_err(io::Error::from)?;
     out.write_all(b"\n")?;
     out.flush()
 }
@@ -507,12 +512,8 @@ fn output(value: &Value, options: &HashMap<String, String>) -> Result<()> {
         print_out(&text)?;
         return Ok(());
     }
-    let mut bytes = if enabled(options, "pretty")? {
-        serde_json::to_vec_pretty(value)?
-    } else {
-        serde_json::to_vec(value)?
-    };
-    bytes.push(b'\n');
+    // Large matrices and rasters need only bounded serialization scratch.
+    let pretty = enabled(options, "pretty")?;
     if let Some(path) = options.get("output").filter(|p| p.as_str() != "-") {
         let requested = Path::new(path);
         let path = if fs::symlink_metadata(requested).is_ok() {
@@ -528,26 +529,31 @@ fn output(value: &Value, options: &HashMap<String, String>) -> Result<()> {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
         let temp = path.with_extension(format!("{}.{stamp}.tmp", std::process::id()));
-        let result = (|| -> Result<()> {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp)?;
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        let result = (|file: fs::File| -> Result<()> {
             if let Some(metadata) = metadata {
                 file.set_permissions(metadata.permissions())?;
             }
-            file.write_all(&bytes)?;
+            write_json(
+                &mut io::BufWriter::with_capacity(64 * 1024, &file),
+                value,
+                pretty,
+            )?;
             file.sync_all()?;
             drop(file);
             fs::rename(&temp, &path)?;
             Ok(())
-        })();
+        })(file);
         if result.is_err() {
             let _ = fs::remove_file(&temp);
         }
         result?;
     } else {
-        io::stdout().write_all(&bytes)?;
+        let mut out = io::BufWriter::with_capacity(64 * 1024, io::stdout().lock());
+        write_json(&mut out, value, pretty)?;
     }
     Ok(())
 }
@@ -748,6 +754,24 @@ mod tests {
     }
 
     #[test]
+    fn buffered_json_preserves_pretty_and_compact_output() {
+        let result =
+            serde_json::json!({"cells": vec![Some(600), None], "label":"a\nb".repeat(25000)});
+        for pretty in [false, true] {
+            let mut expected = if pretty {
+                serde_json::to_vec_pretty(&result)
+            } else {
+                serde_json::to_vec(&result)
+            }
+            .unwrap();
+            expected.push(b'\n');
+            let mut actual = Vec::new();
+            super::write_json(&mut std::io::BufWriter::new(&mut actual), &result, pretty).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
     fn a_closed_reader_is_a_broken_pipe_for_any_response_size() {
         struct Closed;
         impl std::io::Write for Closed {
@@ -761,8 +785,10 @@ mod tests {
         let large = serde_json::json!({"durationsSeconds": vec![600; 100_000]});
         for buffer in [0, 64 * 1024] {
             let mut out = std::io::BufWriter::with_capacity(buffer, Closed);
-            let error = super::write_line(&mut out, &large).unwrap_err();
-            assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+            for pretty in [false, true] {
+                let error = super::write_json(&mut out, &large, pretty).unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+            }
         }
     }
 }
