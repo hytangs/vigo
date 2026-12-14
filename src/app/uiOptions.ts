@@ -8,3 +8,8 @@ export const routingTimeOptions: Array<{ label: string; value: RoutingTimePrefer
   { label: 'Depart', value: 'depart' },
   { label: 'Arrive', value: 'arrive' },
 ]
+
+/** Studio can widen endpoint access only for point-to-point transit. */
+export function canExpandWalking(maxWalkKm: number, wheelchair: boolean, viaCount: number) {
+  return !wheelchair && viaCount === 0 && maxWalkKm < 2.4
+}

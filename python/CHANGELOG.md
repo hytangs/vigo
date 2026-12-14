@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.2 — 2026-12-14
+
+VIGO Python 1.0.2 bundles Engine 1.0.2. The Python API stays the same.
+The engine reuses compact timetable data across service dates and fixes access at stops reached through station links.
+
 ## 1.0.1 — 2026-12-05
 
 VIGO Python 1.0.1 bundles Engine 1.0.1 and keeps the 1.0.0 API.

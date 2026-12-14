@@ -286,6 +286,7 @@ export type SidebarPathfinderBoxProps = {
   routingDepartureWindowMinutes: RoutingDepartureWindowMinutes
   routingMaxWalkKm: number
   routingMaxTransfers?: number
+  routingAllowMoreWalking: boolean
   routingAllowLongWalk: boolean
   routingAllowStreetTransfers: boolean
   routingWheelchair?: boolean
@@ -316,6 +317,7 @@ export type SidebarPathfinderBoxProps = {
   onRoutingDepartureWindowChange: (minutes: RoutingDepartureWindowMinutes) => void
   onRoutingMaxWalkKmChange: (km: number) => void
   onRoutingMaxTransfersChange: (count: number | undefined) => void
+  onRoutingAllowMoreWalkingChange: (allow: boolean) => void
   onRoutingAllowLongWalkChange: (allow: boolean) => void
   onRoutingAllowStreetTransfersChange: (allow: boolean) => void
   onRoutingMinimumTransferBufferChange: (minutes: number) => void
@@ -343,6 +345,7 @@ export function SidebarPathfinderBox({
   routingDepartureWindowMinutes,
   routingMaxWalkKm,
   routingMaxTransfers,
+  routingAllowMoreWalking,
   routingAllowLongWalk,
   routingAllowStreetTransfers,
   routingWheelchair, routingWheelchairAvailable, onRoutingWheelchairChange, routingWheelchairReason, routingWheelchairPreparing, onPrepareWheelchair,
@@ -368,6 +371,7 @@ export function SidebarPathfinderBox({
   onRoutingDepartureWindowChange,
   onRoutingMaxWalkKmChange,
   onRoutingMaxTransfersChange,
+  onRoutingAllowMoreWalkingChange,
   onRoutingAllowLongWalkChange,
   onRoutingAllowStreetTransfersChange,
   onRoutingMinimumTransferBufferChange,
@@ -488,11 +492,11 @@ export function SidebarPathfinderBox({
             routingServiceCoverage, routingServiceDateAvailability, scheduleTimeMinutes, routingWaypoints,
             routingWheelchair, routingWheelchairAvailable, onRoutingWheelchairChange, routingWheelchairReason, routingWheelchairPreparing, onPrepareWheelchair,
             routingDepartureWindowMinutes, routingMaxTransfers, routingMinimumTransferBufferMinutes,
-            routingMaxWalkKm, routingAllowStreetTransfers, routingAllowLongWalk,
+            routingMaxWalkKm, routingAllowStreetTransfers, routingAllowMoreWalking, routingAllowLongWalk,
             onRoutingDataModeChange, onRoutingTimePreferenceChange, onRoutingServiceDateChange,
             onScheduleTimeChange, onRoutingDepartureWindowChange, onRoutingMaxTransfersChange,
             onRoutingMinimumTransferBufferChange, onRoutingMaxWalkKmChange,
-            onRoutingAllowStreetTransfersChange, onRoutingAllowLongWalkChange,
+            onRoutingAllowStreetTransfersChange, onRoutingAllowMoreWalkingChange, onRoutingAllowLongWalkChange,
           }} resultsShown={resultPlans.length > 0} />
 
           <button type="submit" className="kit-button is-primary is-block pathfinder-directions-button" disabled={!canRun}>

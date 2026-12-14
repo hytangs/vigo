@@ -426,6 +426,10 @@ query_request! {
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
         #[schemars(extend("default" = true))]
         pub include_geometry: Option<bool>,
+        /// Include intermediate calls on transit legs in public Route results.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        #[schemars(extend("default" = true))]
+        pub include_intermediate_stops: Option<bool>,
         pub origin: Point,
         pub destination: Point,
         /// Ordered intermediate places.

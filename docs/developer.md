@@ -1,4 +1,4 @@
-# VIGO 1.0.1 developer guide
+# VIGO 1.0.2 developer guide
 
 The developer chapters of the [VIGO guide](guide.html): how VIGO is built, how to measure it, and how to check that it routes correctly. Edit a chapter, then run `npm run docs:build`.
 
@@ -121,9 +121,9 @@ All Rust code builds from the root Cargo workspace.
 | `vigo-model` | The public request and Result types, and the generated OpenAPI document |
 | `vigo-runtime` | Street, access and driving kernels, the standalone executable, and the Node adapter |
 
-The routing crate has no Node dependency, filesystem access, environment lookups, thread creation or untyped JSON. The executable and the Node addon share these implementations; Node records are generated from the Rust types. ZIP and CSV admission, source scoping, calendars, City publication and application orchestration remain in JavaScript.
+The routing crate has no Node dependency, filesystem access, environment lookups, thread creation or untyped JSON. The executable and the Node addon share these implementations; Node records are generated from the Rust types. City building, including ZIP and CSV admission, calendars and City publication, runs in Rust; Studio orchestration remains in JavaScript.
 
-`npm run check:rust-workspace` runs the model and schema tests, algorithm tests, strict Clippy and the dependency boundary. `npm run check:compiler` compares the connection compiler with retained normalized tables from the earlier reference compiler (`test/fixtures/gtfs-connections-052.json`), 80 seeded feeds, malformed-input rollback, City build equivalence, the frozen routing corpus and the permanent reader/writer gate. `npm run profile:compiler -- --runs 3 --output output/compiler-profile.json` profiles GTFS import on a synthetic or supplied feed; keep private inputs and measurements outside the repository.
+`npm run check:rust-workspace` runs the model and schema tests, algorithm tests, strict Clippy and the dependency boundary. `npm run check:compiler` runs City build equivalence, the permanent reader/writer gate and the frozen routing corpus. The `vigo-gtfs` crate tests compare the connection compiler with retained normalized tables from the earlier reference compiler (`test/fixtures/gtfs-connections-052.json`). `npm run profile:compiler -- --runs 3 --output output/compiler-profile.json` profiles GTFS import on a synthetic or supplied feed; keep private inputs and measurements outside the repository.
 
 ### Module boundaries
 
@@ -308,15 +308,24 @@ For Build comparisons, hold raw inputs and compiler options fixed and compare co
 
 #### Cold service and street preparation
 
-The native service reader opens the admitted SQLite source read-only and packs
-active connections directly into column buffers. JavaScript retains source
-admission and memory guards; Rust retains connection permissions, trip ordering,
-and discontinuity rules. A missing native reader is an error, not a JavaScript
+The native service reader opens the admitted SQLite source read-only, reads
+every connection once, and keeps them compacted by shared stop pattern and time
+profile while the store file is unchanged. The block of each trip is read
+alongside. Each service slice, such as another date, is packed from that memory
+directly into column buffers. Workers emit trips in source order. A stable sort
+of the trip references by service offset gives the final order for the merge.
+The scan index retains the source segment number for each departure so that
+journey reconstruction can read the trip and sequence from the original columns.
+Block inference for a new service ID takes its block trips with their first and
+last calls from the same memory. JavaScript
+retains source admission and memory guards; Rust retains connection
+permissions, trip ordering, and discontinuity rules. A missing native reader is an error, not a JavaScript
 fallback. `VIGO_ACTIVE_KERNEL_PERSIST=0` disables both reading and writing the
 active timetable snapshot when measuring compilation from source.
 
 Prepared street graphs and CCH structures are validated concurrently during
-native construction. Validation still scans every required array. Path-query
+native construction. Validation still scans every required array, through a
+mapping that is then replaced, so only pages that queries touch stay resident. Path-query
 scratch distances use zero-filled storage with an encoded unreachable value,
 so the first path does not need to fill city-wide distance and predecessor
 arrays. These changes do not reuse previous route results.
@@ -422,7 +431,7 @@ Generic street geometry keeps the original directed snap pairs, raw path distanc
 
 The standalone City reader deserializes the used access-context fields directly into native structures and skips unused projections. Scheduled transit can load the compiler's portable active-service snapshot after checking database identity, access policy, active services, transfer projection, dictionaries, canonical array layout, and native kernel invariants. Missing or invalid optional sidecars fall back to the existing SQLite preparation path. Realtime and modified street-transfer policies use source preparation. `timing.timetableSource` exposes the selected preparation path; `timing.totalMs` still excludes process startup and initial City opening.
 
-Rust Matrix defaults to full display and walking-evidence detail. Node Matrix returns compact timed witnesses. For a comparable analytical workload, request Rust `journeyFormat: "compact"` with `includeJourneys: true`, or request duration-only matrices from both. Compact changes response detail only: the same native journey search runs, with the same trips, boarding sequences, clocks, and transfer count. Full remains the default and the required format for geometry and walking-evidence consumers. The stream uses bounded 64 KiB serialization scratch instead of retaining another complete encoded response.
+Rust Matrix defaults to full display and walking-evidence detail. Node Matrix returns compact timed witnesses. For a comparable analytical workload, request Rust `journeyFormat: "compact"` with `includeJourneys: true`, or request duration-only matrices from both. Compact changes response detail only: the same native journey search runs, with the same trips, boarding sequences, clocks, and transfer count. Full remains the default and the required format for geometry and walking-evidence consumers. The stream and single-command JSON outputs use a 64 KiB buffer for serialization. File output writes to a temporary file and renames it after a successful flush and sync.
 
 Forward and reverse batch bounds share one endpoint accumulator. Reverse scans
 minimize negated departure times with nonnegative access offsets, and stop once
@@ -746,12 +755,15 @@ once per timetable view, after realtime updates. Splitting and coupling produce
 bounded through paths. Original trips remain available for partial journeys and
 for reconstructing source trip IDs, shapes, headsigns and service dates. No new
 search algorithm or JavaScript routing path is introduced. Ordinary Cities have
-no extra connection arrays; linked paths add only their own connections. Limits
+no extra connection arrays; linked paths add only their own connections. A
+physical trip on a path keeps only its place there and, where its stop
+sequences skip numbers, those numbers; its times and stops are the path's. Limits
 (512 trips per path, 200,000 paths, and four times the original segment count
 with a 100,000-segment floor) fail explicitly rather than truncate results.
 Path retention is also capped at one million trip references. Before copying
-columns, an estimate including spare vector capacity, physical-part copies and
-name tables must fit one eighth of detected memory capacity, capped at 128 MiB.
+columns, an estimate including spare vector capacity, physical trip places, path
+storage and name tables must fit one eighth of detected memory capacity, up to
+512 MiB (512 MiB where the capacity is unknown).
 This bounds estimated additional allocations; it is not a process RSS guarantee.
 
 A public transit leg following an in-seat continuation has

@@ -1,5 +1,26 @@
 # Version history
 
+## 1.0.2 — 2026-12-14
+
+[Release notes](docs/releases/1.0.2.md) · API 1.0 · City format 1 · Result schema 1
+
+- Studio keeps your walking limit at each end of a transit journey. Under Journey settings → Preferences, enable More walking to compare faster options with up to 2.4 km at each end. Changing the limit turns this option off. Longer walk-only trips have a separate switch.
+- Route accepts `includeIntermediateStops: false` to omit intermediate calls while retaining boarding and alighting stops, warnings and ranked choices.
+- Ranked searches avoid copying ride details for geometry-free responses. Realtime installation avoids serializing the feed again to invalidate cached routes.
+- Replacing a live snapshot now applies new predictions and cancellations even when the producer reuses its ID and generation. Invalid full-snapshot requests leave the installed feed intact. Queries reuse freshness checks until the next feed, record or alert clock boundary.
+- Arrive-by searches process the latest usable boarding at each stop once and skip the part of each vehicle run beyond its last feasible exit. Interchanges and exits between linked segments remain eligible at the deadline.
+- Point searches use the last possible destination exit to bound the timetable scan when the final ride must reach a destination stop directly. Walking searches skip reconstructing paths that are already over budget after accounting for distance rounding.
+- Arrive-by searches reuse the reverse scan to restrict the forward boarding search to runs that can reach the deadline. The complete tied departure time remains eligible. Separate deadlines for alighting and walking to a transfer let the search skip unusable stops while staying aboard an eligible vehicle.
+- Ranked searches compare vehicle chains before reconstructing their legs. The standalone selector ranks compact ride records and reads only the relevant parts of a through trip for display.
+- Timetable preparation merges service days directly into their final column order. The departure scan reuses its ordering index to look up trip and stop sequence details, saving eight bytes per segment.
+- Journey reconstruction preserves stop sequence numbers above 2,147,483,647. The scalar and scenario scans previously clipped those numbers when encoding exits between stops.
+- Reach with `includeDisplaySurface: false` now omits `surface` entirely. Requested street edges and nodes accompany the remaining grid in `fullSurface`. The detailed stream and trace keep the original fields.
+- Reach converts raster cells to seconds in place. Packed Matrix and detailed Reach arrays encode in blocks, and single-command JSON output uses a 64 KiB buffer even for large files.
+- Service-date changes reuse compact timetable data in memory. Linked trips share stop and time columns with their through runs.
+- City readers validate the street graph, pedestrian hierarchy and access profile before mapping them for on-demand reads.
+- When a journey starts or ends exactly at a stop reached through a station link, the walk can now consist of the station link alone.
+- The Node addon drops coordinate-timetable entry points and matrix helpers that nothing called, and the repository drops unused scripts and test fixtures.
+
 ## 1.0.1 — 2026-12-05
 
 API 1.0, City format 1 and Result schema 1 keep their meanings. Cities built with 1.0.0 open without rebuilding, and every new request field is optional. Rebuild a wheelchair City only to get its `wheelchair_unknown_trips` report. The [release notes](docs/releases/1.0.1.md) summarize the changes.

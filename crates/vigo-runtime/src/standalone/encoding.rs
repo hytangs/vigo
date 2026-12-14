@@ -1,60 +1,55 @@
-//! Little-endian arrays as base64 text, for callers that read typed arrays
-//! directly: no decimal formatting here, no number parsing there.
+//! Little-endian arrays as base64 text for typed-array callers.
+use base64::{Engine, engine::general_purpose::STANDARD};
 
-const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-fn base64(bytes: &[u8]) -> String {
-    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let word = (u32::from(chunk[0]) << 16)
-            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*chunk.get(2).unwrap_or(&0));
-        for (position, shift) in [18, 12, 6, 0].into_iter().enumerate() {
-            text.push(if position <= chunk.len() {
-                ALPHABET[(word >> shift & 63) as usize] as char
-            } else {
-                '='
-            });
+fn encode<T: Copy, const N: usize>(values: &[T], bytes: impl Fn(T) -> [u8; N]) -> String {
+    // A multiple of three leaves padding only at the end of the array.
+    let mut block = [[0u8; N]; 768];
+    let mut text = String::with_capacity((values.len() * N).div_ceil(3) * 4);
+    for chunk in values.chunks(block.len()) {
+        for (slot, &value) in block.iter_mut().zip(chunk) {
+            *slot = bytes(value);
         }
+        STANDARD.encode_string(block[..chunk.len()].as_flattened(), &mut text);
     }
     text
 }
 
-/// Each value as a little-endian f64; a value JSON would write as null
-/// (unreached, or not a number) is +infinity.
+/// Unreached and non-finite cells are +infinity in the typed array.
 pub(super) fn f64s(values: &[f64]) -> String {
-    let bytes: Vec<u8> = values
-        .iter()
-        .flat_map(|&value| {
-            if value.is_finite() {
-                value
-            } else {
-                f64::INFINITY
-            }
-            .to_le_bytes()
-        })
-        .collect();
-    base64(&bytes)
+    encode(values, |value| {
+        if value.is_finite() {
+            value
+        } else {
+            f64::INFINITY
+        }
+        .to_le_bytes()
+    })
 }
 
 pub(super) fn u32s(values: &[u32]) -> String {
-    let bytes: Vec<u8> = values
-        .iter()
-        .flat_map(|value| value.to_le_bytes())
-        .collect();
-    base64(&bytes)
+    encode(values, u32::to_le_bytes)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     #[test]
     fn matches_standard_base64_with_padding() {
-        assert_eq!(super::base64(b""), "");
-        assert_eq!(super::base64(b"f"), "Zg==");
-        assert_eq!(super::base64(b"fo"), "Zm8=");
-        assert_eq!(super::base64(b"foo"), "Zm9v");
-        assert_eq!(super::base64(b"foobar"), "Zm9vYmFy");
-        assert_eq!(super::u32s(&[1]), "AQAAAA==");
-        assert_eq!(super::f64s(&[f64::NAN]), super::f64s(&[f64::INFINITY]));
+        for n in [0, 1, 2, 3, 767, 768, 769, 1538] {
+            let ints: Vec<u32> = (0..n).collect();
+            let floats: Vec<f64> = ints.iter().map(|&x| f64::from(x) - 0.25).collect();
+            let bytes = ints
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>();
+            assert_eq!(u32s(&ints), STANDARD.encode(bytes));
+            let bytes = floats
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>();
+            assert_eq!(f64s(&floats), STANDARD.encode(bytes));
+        }
+        assert_eq!(u32s(&[1]), "AQAAAA==");
+        assert_eq!(f64s(&[f64::NAN]), f64s(&[f64::INFINITY]));
     }
 }

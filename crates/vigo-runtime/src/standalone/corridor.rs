@@ -146,15 +146,20 @@ pub(super) fn board_last_pass(
         let mut best: Option<(f64, f64, u32)> = None;
         for part in parts {
             let first = f64::from(part.first);
+            if first > alight {
+                break;
+            }
             if boarded {
-                for j in 0..part.sequences.len() {
-                    let sequence = first + j as f64;
-                    let at = part.from[j];
+                for segment in
+                    kernel.ride_segments(trip, part.first, part.last().min(alight as u32))
+                {
+                    let sequence = f64::from(segment.sequence);
+                    let at = segment.from;
                     let walk = if at == stop {
                         Some(-1.)
                     } else if first_ride {
                         access.get(&at).copied().filter(|&walk| {
-                            journey.departure + walk <= f64::from(part.departures[j])
+                            journey.departure + walk <= f64::from(segment.departure)
                         })
                     } else {
                         None
@@ -170,7 +175,7 @@ pub(super) fn board_last_pass(
                     }
                 }
             }
-            boarded |= first <= board && board < first + part.sequences.len() as f64;
+            boarded |= first <= board && board < first + f64::from(part.len);
         }
         let Some((walk, sequence, at)) = best else {
             continue;
@@ -519,18 +524,10 @@ mod tests {
             minimum_transfer_buffer_seconds: None,
         })
         .unwrap();
-        let part = |first: usize| Part {
-            trip: first as u32 / 2 + 1,
-            first: first as u32,
-            sequences: vec![1, 2],
-            departures: departures[first..first + 2].to_vec(),
-            arrivals: arrivals[first..first + 2].to_vec(),
-            from: stops[first..first + 2].to_vec(),
-            to: stops[first + 1..first + 3].to_vec(),
-        };
+        let part = |first: u32| Part::consecutive(first / 2 + 1, first, 2, 1);
         (
             kernel,
-            Links::new(HashMap::from([(0, vec![part(0), part(2)])])),
+            Links::new(HashMap::from([(0, vec![part(0), part(2)])]), vec![]),
         )
     }
 
@@ -587,6 +584,18 @@ mod tests {
                 walk(Some(to), None, 60.),
             ],
         }
+    }
+
+    #[test]
+    fn parts_read_their_segments_from_the_run() {
+        let (kernel, links) = block([0, 1, 2, 3, 4], &[]);
+        let inbound = links[&0][1];
+        let segments: Vec<_> = kernel
+            .ride_segments(0, inbound.first, inbound.last())
+            .map(|s| (s.sequence, s.from, s.to, s.departure, s.arrival))
+            .collect();
+        assert_eq!(segments, [(2, 2, 3, 40, 50), (3, 3, 4, 50, 60)]);
+        assert_eq!(kernel.ride_segments(1, 0, 3).count(), 0);
     }
 
     #[test]

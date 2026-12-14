@@ -1,10 +1,10 @@
-# VIGO 1.0.1 guide
+# VIGO 1.0.2 guide
 
 The source of the [VIGO guide](guide.html), one offline page that also contains the [engine reference](guides/rust-standalone.md), the [public results reference](reference/results.md), [how VIGO computes answers](reference/methodology.md), [VIGO Python](../python/docs/guide.md) and the [developer guide](developer.md). `docs/navigation.json` arranges the chapters into pages. Edit a chapter, then run `npm run docs:build`.
 
 ## Build a network. Answer a transport question.
 
-VIGO 1.0.1 turns GTFS timetables and OpenStreetMap streets into a reusable City, then answers three questions about it: how to make a journey, how long every trip takes, and how far people can get. It runs on your own machine, explains each answer, and never needs an internet connection to route.
+VIGO 1.0.2 turns GTFS timetables and OpenStreetMap streets into a reusable City, then answers three questions about it: how to make a journey, how long every trip takes, and how far people can get. It runs on your own machine, explains each answer, and never needs an internet connection to route.
 
 ### Start here
 
@@ -57,7 +57,7 @@ Every answer carries its evidence. A Route Result says whether each walk follows
 
 ### Get help
 
-Search this guide with `/`. Check [Troubleshooting](#troubleshooting) and [Known limits](#known-limits) first. Report reproducible problems on [GitHub issues](https://github.com/hytangs/vigo/issues), following [Report a reproducible issue](#report-a-reproducible-issue), and report vulnerabilities through the [security policy](../SECURITY.md). Release history is in the [release notes](releases/1.0.1.md) and the [changelog](../CHANGELOG.md).
+Search this guide with `/`. Check [Troubleshooting](#troubleshooting) and [Known limits](#known-limits) first. Report reproducible problems on [GitHub issues](https://github.com/hytangs/vigo/issues), following [Report a reproducible issue](#report-a-reproducible-issue), and report vulnerabilities through the [security policy](../SECURITY.md). Release history is in the [release notes](releases/1.0.2.md) and the [changelog](../CHANGELOG.md).
 
 ## Install VIGO
 
@@ -484,6 +484,8 @@ vigo route --city ./boston --request journey.json --output journey-result.json
 Check `status`, then the chronological `journey.legs`. A `not_found` Result can reflect the date, the timetable, street access or your constraints; it does not mean the places are disconnected. [When no journey is found](#when-no-journey-is-found) lists the checks.
 
 ### Walking and transit
+
+In Studio, **Journey settings → Preferences** sets the walking limit at each end of a transit trip. Setting 1 km allows up to 1 km to board and up to 1 km after you get off. **More walking** starts off. Enable it to compare faster transit options that allow up to 2.4 km at each end. Moving the slider turns it off again. **Longer walk-only trips** controls the separate direct walk comparison.
 
 Transit Route and Matrix compare a direct OSM walk by default, so a short trip between coordinates can return walking when it arrives sooner. Set `requireTransitRide: true` to require a boarding, or `"mode": "walk"` to ask for walking alone.
 
@@ -1231,7 +1233,7 @@ Run the engine as the HTTP service. It opens a prepared City or scenario collect
 From the repository root with Docker installed:
 
 ```sh
-docker build -f deploy/Dockerfile -t vigo:1.0.1 .
+docker build -f deploy/Dockerfile -t vigo:1.0.2 .
 ```
 
 The image contains the engine with this guide embedded, license notices and a Debian glibc runtime, and runs as UID/GID 65532. Its compiler matches `rust-toolchain.toml`; City data, JavaScript dependencies, desktop bundles and build caches are excluded. Check the image before using it:
@@ -1239,7 +1241,7 @@ The image contains the engine with this guide embedded, license notices and a De
 ```sh
 npm ci
 npm run build:cli-runtime
-npm run check:deployment -- --image vigo:1.0.1
+npm run check:deployment -- --image vigo:1.0.2
 ```
 
 The check builds public synthetic inputs and exercises the real Compose service: a read-only City, authentication, Route, Matrix, Reach, scenario switching, readiness, restart and resource limits, and it confirms that queries never change City files. CI runs it on Linux x64 and ARM64. The small fixture is not a metropolitan memory or latency result: measure your own City and requests before choosing production limits.
@@ -1249,7 +1251,7 @@ The check builds public synthetic inputs and exercises the real Compose service:
 Make the City directory readable by UID 65532, and keep every referenced directory inside the mounted City or collection.
 
 ```sh
-export VIGO_IMAGE=vigo:1.0.1
+export VIGO_IMAGE=vigo:1.0.2
 export VIGO_CITY=/absolute/path/to/prepared-city
 # Set VIGO_API_TOKEN through your shell or deployment secret store (16+ characters).
 docker compose -f deploy/compose.yml up -d --wait
@@ -1350,7 +1352,7 @@ vigo info --city ./city-next
 vigo route --city ./city-next --request route.json
 ```
 
-The runtime checks timetable, transfer, street, access and index formats separately, so the outer `vigo.city.v1` manifest is not enough, and editing a format marker cannot migrate contents. Some fixes, such as improved station or wheelchair preparation, apply only to Cities built after them; the [release notes](releases/1.0.1.md) say when to rebuild.
+The runtime checks timetable, transfer, street, access and index formats separately, so the outer `vigo.city.v1` manifest is not enough, and editing a format marker cannot migrate contents. Some fixes, such as improved station or wheelchair preparation, apply only to Cities built after them; the [release notes](releases/1.0.2.md) say when to rebuild.
 
 ### Validate, switch and recover
 

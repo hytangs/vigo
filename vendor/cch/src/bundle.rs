@@ -209,6 +209,11 @@ impl CchBundle {
             input_arc_count,
         };
         bundle.validate_semantics()?;
+        // Validation read every section through this mapping. Serve from a
+        // fresh one, so the process keeps resident only the pages its searches
+        // touch; the file cache still holds the rest.
+        let mut bundle = bundle;
+        bundle.mmap = remap(&file, bundle.mmap.len())?;
         Ok(bundle)
     }
 
@@ -522,6 +527,17 @@ fn read_u32_le_at(bytes: &[u8], off: usize) -> u32 {
 
 fn invalid_data(message: impl Into<String>) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message.into())
+}
+
+/// A new read-only mapping of an immutable bundle file that was already
+/// validated through another mapping of the same length.
+fn remap(file: &std::fs::File, len: usize) -> std::io::Result<memmap2::Mmap> {
+    // SAFETY: as for the validated mapping; bundles are never edited in place.
+    let mmap = unsafe { memmap2::Mmap::map(file)? };
+    if mmap.len() != len {
+        return Err(invalid_data("CCH bundle changed while opening"));
+    }
+    Ok(mmap)
 }
 
 fn u64_to_usize(value: u64, label: &str) -> std::io::Result<usize> {

@@ -12,7 +12,7 @@ const root = path.resolve(import.meta.dirname, '..')
 import { standaloneBinary as binary } from './helpers/standalone-runtime.mjs'
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vigo-station-evidence-'))
 try {
-  for (const kind of ['transfer', 'pathway', 'missing_coordinate', 'timed_unlocated', 'unpriced', 'boarding_area']) {
+  for (const kind of ['transfer', 'pathway', 'missing_coordinate', 'timed_unlocated', 'unpriced', 'boarding_area', 'exact_entrance']) {
     const folder = path.join(directory, kind)
     fs.mkdirSync(folder)
     const { gtfsPath, osmPath } = await writeCliFixtureInputs(folder)
@@ -29,6 +29,15 @@ try {
       if (kind === 'timed_unlocated') zip.file('pathways.txt', 'pathway_id,from_stop_id,to_stop_id,pathway_mode,is_bidirectional,length,traversal_time\nfirst,X,N,1,0,,12\nsecond,N,Y,1,0,,18\n')
       if (kind === 'unpriced') zip.file('pathways.txt', 'pathway_id,from_stop_id,to_stop_id,pathway_mode,is_bidirectional,length,traversal_time\nfirst,X,N,1,0,,\nsecond,N,Y,1,0,,\n')
     }
+    if (kind === 'exact_entrance') {
+      // The station is outside the OSM extract. An exact entrance coordinate
+      // reaches its platform through the GTFS pathway alone.
+      const stops = await zip.file('stops.txt').async('string')
+      zip.file('stops.txt', stops.replaceAll('38.905', '39.905'))
+      zip.file('pathways.txt', 'pathway_id,from_stop_id,to_stop_id,pathway_mode,is_bidirectional,length,traversal_time\nmoving,X,Y,3,1,90,1\n')
+      zip.file('trips.txt', (await zip.file('trips.txt').async('string')) + 'R2,WKD,T3,1\n')
+      zip.file('stop_times.txt', (await zip.file('stop_times.txt').async('string')) + 'T3,08:15:00,08:15:00,B,1\nT3,08:30:00,08:30:00,Y,2\n')
+    }
     if (kind === 'boarding_area') {
       zip.file('stops.txt', (await zip.file('stops.txt').async('string')) + 'D,Boarding area,,,4,Y\n')
       zip.file('pathways.txt', 'pathway_id,from_stop_id,to_stop_id,pathway_mode,is_bidirectional,length,traversal_time\nslow,X,D,1,0,90,90\narea,X,D,1,0,90,30\n')
@@ -36,7 +45,7 @@ try {
     fs.writeFileSync(gtfsPath, await zip.generateAsync({ type: 'nodebuffer' }))
     const city = path.join(folder, 'city')
     execFileSync(process.execPath, ['public/vigo.mjs', 'build', `--gtfs=${gtfsPath}`, `--osm=${osmPath}`, `--output=${city}`], { cwd: root, stdio: ['ignore', 'ignore', 'pipe'] })
-    const request = { origin: kind === 'transfer' ? { stopId: 'A' } : { coordinate: [-77.0405, 38.90475] },
+    const request = { origin: kind === 'transfer' ? { stopId: 'A' } : { coordinate: kind === 'exact_entrance' ? [-77.040, 39.905] : [-77.0405, 38.90475] },
       destination: { stopId: 'B' }, serviceDate: '2026-07-15', time: '07:55', maxWalkKm: 1.2,
       maxTransfers: 2, requireTransitRide: true }
     const query = body => unpack(JSON.parse(execFileSync(binary, ['route', '--city', city, '--request', '-'], {
@@ -79,6 +88,18 @@ try {
       assert(Math.abs(walk.distanceMeters / 1000 - walk.accessCost.street.distanceKm - distanceKm) < 1e-8)
       assert(walk.accessCost.street.seconds >= walk.accessCost.street.distanceKm / 4.8 * 3600)
       assert.equal(walk.geometrySource, 'osm_and_station_path')
+      if (kind === 'exact_entrance') {
+        // No street walk: the line is the pathway between the stops alone.
+        assert.deepEqual(walk.accessCost.street, { seconds: 0, distanceKm: 0 })
+        assert.deepEqual(walk.coordinates, [[-77.040, 39.905], [-77.039, 39.9051]])
+        assert.equal(walk.streetSegmentVerified, true)
+        assert.equal(walk.streetPathVerified, false)
+        const reverse = query({ ...request, origin: request.destination, destination: request.origin })
+        const egress = reverse.legs.find(leg => leg.accessCost)
+        assert.deepEqual(egress.accessCost.street, { seconds: 0, distanceKm: 0 })
+        assert.deepEqual(egress.coordinates, walk.coordinates.toReversed())
+        assert.equal(egress.geometrySource, 'osm_and_station_path')
+      }
       if (unknown || kind === 'boarding_area') {
         assert.equal(walk.stationGeometryStatus, 'incomplete')
         assert(walk.coordinates.every(([lon, lat]) => lon < -70 && lat > 35), 'Missing interior coordinates cannot become (0, 0).')

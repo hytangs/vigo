@@ -2,7 +2,7 @@ use super::*;
 
 impl TimetableKernel {
     pub fn route_scalar_csa(&mut self, input: TimetableQueryInput) -> Result<TimetableQueryResult> {
-        self.route_scalar_csa_impl::<true>(&input)
+        self.route_scalar_csa_impl::<true>(&input, None)
     }
 
     /// Earliest arrival without retaining a journey, for Flex pruning probes.
@@ -10,12 +10,13 @@ impl TimetableKernel {
         &mut self,
         input: &TimetableQueryInput,
     ) -> Result<Option<TimetableQueryResult>> {
-        self.route_scalar_csa_impl::<false>(input).map(Some)
+        self.route_scalar_csa_impl::<false>(input, None).map(Some)
     }
 
     pub(super) fn route_scalar_csa_impl<const RETAIN_JOURNEY: bool>(
         &mut self,
         input: &TimetableQueryInput,
+        bounds: Option<&arrive::DeadlineBounds>,
     ) -> Result<TimetableQueryResult> {
         let started = Instant::now();
         if input.origin_stops.len() != input.origin_walk_seconds.len()
@@ -48,10 +49,13 @@ impl TimetableKernel {
             // The exact rounds below construct the final journey. This first
             // scan needs only its arrival, boarding bound and run envelope;
             // retain all label/tie semantics without writing unused predecessors.
-            let unrestricted = self.route_scalar_csa_impl::<false>(&TimetableQueryInput {
-                maximum_boardings: None,
-                ..input.clone()
-            })?;
+            let unrestricted = self.route_scalar_csa_impl::<false>(
+                &TimetableQueryInput {
+                    maximum_boardings: None,
+                    ..input.clone()
+                },
+                None,
+            )?;
             if unrestricted.status == "blocked" {
                 return Ok(TimetableQueryResult {
                     query_ns: started.elapsed().as_nanos() as f64,
@@ -171,8 +175,8 @@ impl TimetableKernel {
             arrival_seconds: _,
             from_stop: _,
             to_stop: _,
-            sequence: _,
-            segment_trip: _,
+            sequence,
+            segment_trip,
             segment_run: _,
             continuity_break: _,
             can_board: _,
@@ -190,13 +194,13 @@ impl TimetableKernel {
             scan_time_offsets,
             scan_time_needs_closure,
             scan_arrivals,
-            scan_journeys,
+            scan_segments,
             run_start: _,
             run_end: _,
             reverse_transfer_offset: _,
             reverse_transfer_edges: _,
-            exit_event_offset: _,
-            exit_events: _,
+            exit_event_offset,
+            exit_events,
             query:
                 TimetableQueryWorkspace {
                     workspace,
@@ -207,8 +211,13 @@ impl TimetableKernel {
                     terminals: _,
                 },
         } = self;
+        let sequence = sequence.view();
+        let segment_trip = segment_trip.view();
         let forbidden_same_stop = forbidden_same_stop.as_ref();
         forward_workspace.scalar_identity = None;
+        // The set of active runs is exactly the reachability envelope.
+        // Build it once, without an extra run list or a final replay.
+        forward_workspace.scalar_runs.fill(0);
         forward_workspace.scalar_first_boarding.fill(u32::MAX);
         let epoch = workspace.begin_query();
         workspace.allow_post_ride_transfers = input.allow_post_ride_transfers.unwrap_or(true);
@@ -253,12 +262,10 @@ impl TimetableKernel {
                 false,
                 false,
                 false,
-                NO_STATE,
-                3,
-                input.origin_candidate_indices[index] as i32,
-                0.0,
-                0.0,
-                input.origin_walk_seconds[index].max(0.0).round() as u32,
+                ScanStep::Access {
+                    candidate: input.origin_candidate_indices[index] as i32,
+                    duration: input.origin_walk_seconds[index].max(0.0).round() as u32,
+                },
             );
             if state < 0 {
                 continue;
@@ -274,6 +281,7 @@ impl TimetableKernel {
                     transfer_edges,
                     stop,
                     arrival,
+                    None,
                     false,
                     state,
                 );
@@ -300,6 +308,18 @@ impl TimetableKernel {
                 input.departure,
             )
         };
+        let last_exit = if workspace.allow_post_ride_transfers {
+            input.horizon
+        } else {
+            latest_direct_exit(
+                exit_event_offset,
+                exit_events,
+                &input.destination_stops,
+                &input.destination_walk_seconds,
+                input.horizon,
+                false,
+            )
+        };
         let mut time_index = scan_time_lower_bound(scan_times, scan_start);
         let mut bucket_boardings = RunMap::<Vec<ScalarRunBoarding>>::default();
         while time_index < scan_times.len() {
@@ -307,7 +327,7 @@ impl TimetableKernel {
             // Every remaining journey must spend at least the smallest legal
             // destination-egress time after a departure at this timestamp.
             // A strict bound preserves equal-arrival, fewer-boarding ties.
-            if connection_departure > input.horizon
+            if connection_departure > last_exit
                 || connection_departure + minimum_destination_egress > best.arrival
             {
                 break;
@@ -316,7 +336,7 @@ impl TimetableKernel {
             let end = scan_time_offsets[time_index + 1] as usize;
             let bucket_events = &scan_events[start..end];
             let bucket_arrivals = &scan_arrivals[start..end];
-            let bucket_journeys = &scan_journeys[start..end];
+            let bucket_segments = &scan_segments[start..end];
             // Within a zero-time bucket, a later segment can be boarded first.
             // Its lower boarding count does not dominate a newly reachable
             // earlier segment. Retain both until this timestamp is closed.
@@ -340,6 +360,27 @@ impl TimetableKernel {
                     let scan_flags = event.flags();
                     let stop = event.source_stop();
                     let run = event.run();
+                    // Once past a run's last feasible exit, even an active
+                    // vehicle cannot contribute another ride. A bridge exit
+                    // is processed at the following connection of that run.
+                    if let Some(bounds) = bounds {
+                        let through = bounds.through[run];
+                        if through < connection as i32
+                            && (scan_flags & SCAN_BRIDGE_EXIT == 0
+                                || through != connection as i32 - 1)
+                        {
+                            continue;
+                        }
+                    }
+                    // A previously unreachable event will still be revisited
+                    // when its stop or run gets a newer closure stamp.
+                    let mut run_active = bit_is_set(&forward_workspace.scalar_runs, run);
+                    let can_reach_boarding = scan_flags & SCAN_CAN_BOARD != 0
+                        && bit_is_set(&workspace.reached_stop_bits, stop)
+                        && workspace.earliest_stop_arrival[stop] <= connection_departure;
+                    if !run_active && !can_reach_boarding {
+                        continue;
+                    }
                     if closure {
                         // A revisit repeats this event's last decisions unless
                         // its stop gained a label it can board from, or its run
@@ -360,35 +401,15 @@ impl TimetableKernel {
                         // than this visit; its own run changes are not.
                         workspace.instant_stamp = workspace.closure_tick + 1;
                     }
-                    // Unreachable source and inactive run: nothing to board or ride.
-                    if !bit_is_set(&workspace.active_run_bits, run)
-                        && (scan_flags & SCAN_CAN_BOARD == 0
-                            || !bit_is_set(&workspace.reached_stop_bits, stop))
-                    {
-                        continue;
-                    }
-                    let can_reach_boarding = scan_flags & SCAN_CAN_BOARD != 0
-                        && workspace.active_stop_generation[stop] == epoch
-                        && workspace.active_state_mask[stop] != 0
-                        // A reached stop can still have only future labels.
-                        // Slack and transfer rules can only delay boarding.
-                        && workspace.earliest_stop_arrival[stop] <= connection_departure;
-                    // Most departures are unreachable. Do not load their cold
-                    // arrival and journey columns or inspect boarding states.
-                    if !can_reach_boarding && workspace.run_generation[run] != epoch {
-                        continue;
-                    }
-                    let journey = bucket_journeys[offset];
+                    let segment = bucket_segments[offset];
                     let mut boarding_state = NO_STATE;
-                    // An already boarded run needs no new boarding search if
-                    // even the smallest stop boarding count cannot improve it.
-                    // The sequence guard preserves the first-boardable-position
-                    // envelope; equal-time buckets retain their full closure.
-                    let boarding_dominated = workspace.run_generation[run] == epoch
-                        && !scan_time_needs_closure[time_index]
-                        && workspace.expanded_run_start[run] >= 0
-                        && workspace.expanded_run_start[run] as usize <= connection
-                        && journey.sequence >= forward_workspace.scalar_first_boarding[run]
+                    // Outside a zero-time bucket an active run was boarded at
+                    // a strictly earlier event. No later segment can move its
+                    // first boarding back. Only fewer rides can improve it.
+                    let boarding_dominated = can_reach_boarding
+                        && run_active
+                        && !closure
+                        && segment >= forward_workspace.scalar_first_boarding[run]
                         && workspace.labels[workspace.run_predecessor_state[run] as usize]
                             .boardings
                             <= workspace.minimum_stop_boardings[stop];
@@ -441,16 +462,14 @@ impl TimetableKernel {
                         }
                     }
 
-                    let run_active = workspace.run_generation[run] == epoch;
                     let earlier_start = if run_active {
                         workspace.expanded_run_start[run]
                     } else {
                         NO_STATE
                     };
-                    let mut run_updated = false;
                     if boarding_state >= 0 {
-                        if journey.sequence < forward_workspace.scalar_first_boarding[run] {
-                            forward_workspace.scalar_first_boarding[run] = journey.sequence;
+                        if segment < forward_workspace.scalar_first_boarding[run] {
+                            forward_workspace.scalar_first_boarding[run] = segment;
                             workspace.run_closure_tick[run] = workspace.closure_tick;
                         }
                         let candidate_boardings = workspace.labels[boarding_state as usize]
@@ -478,20 +497,17 @@ impl TimetableKernel {
                                     ScalarRunBoarding {
                                         connection: earlier_start,
                                         predecessor: workspace.run_predecessor_state[run],
-                                        sequence: workspace.run_board_sequence[run],
                                         boardings: retained_boardings,
                                     },
                                 );
                             }
                             if !run_active {
-                                workspace.run_generation[run] = epoch;
-                                set_bit(&mut workspace.active_run_bits, run);
-                                workspace.touched_runs.push(run as u32);
+                                set_bit(&mut forward_workspace.scalar_runs, run);
+                                run_active = true;
                             }
                             workspace.expanded_run_start[run] = connection as i32;
                             workspace.run_predecessor_state[run] = boarding_state;
                             workspace.run_closure_tick[run] = workspace.closure_tick;
-                            run_updated = true;
                             stats.expanded_trip_runs += 1;
                         } else {
                             if (connection as i32) < earlier_start
@@ -501,7 +517,6 @@ impl TimetableKernel {
                                     ScalarRunBoarding {
                                         connection: connection as i32,
                                         predecessor: boarding_state,
-                                        sequence: journey.sequence,
                                         boardings: candidate_boardings,
                                     },
                                 )
@@ -513,17 +528,11 @@ impl TimetableKernel {
                             }
                         }
                     }
-                    if workspace.run_generation[run] != epoch
-                        || workspace.expanded_run_start[run] < 0
-                    {
+                    if !run_active {
                         continue;
-                    }
-                    if run_updated {
-                        workspace.run_board_sequence[run] = journey.sequence;
                     }
                     let mut boarding = workspace.expanded_run_start[run];
                     let mut predecessor = workspace.run_predecessor_state[run];
-                    let mut board_sequence = workspace.run_board_sequence[run] as f64;
                     // Only zero-time buckets retain alternative boardings; avoid
                     // hashing every active run when there are none.
                     if !bucket_boardings.is_empty()
@@ -540,7 +549,6 @@ impl TimetableKernel {
                             {
                                 boarding = candidate.connection;
                                 predecessor = candidate.predecessor;
-                                board_sequence = candidate.sequence as f64;
                                 boardings = candidate.boardings;
                             }
                         }
@@ -549,11 +557,11 @@ impl TimetableKernel {
                         continue;
                     }
                     let boarding = boarding as usize;
-                    let trip = journey.trip as i32;
                     if connection > boarding && scan_flags & SCAN_BRIDGE_EXIT != 0 {
                         let bridge_arrival = connection_departure;
                         let bridge_stop = event.source_stop();
-                        if bridge_arrival <= input.horizon
+                        if bounds.is_none_or(|b| bridge_arrival <= b.exit[bridge_stop])
+                            && bridge_arrival <= input.horizon
                             && bridge_arrival <= best.arrival
                             && !workspace.ride_candidate_later(
                                 epoch,
@@ -572,12 +580,12 @@ impl TimetableKernel {
                                 true,
                                 true,
                                 true,
-                                predecessor,
-                                2,
-                                trip,
-                                board_sequence,
-                                journey.prior_sequence as f64 + 0.5,
-                                0,
+                                ScanStep::Ride {
+                                    state: predecessor,
+                                    board: scan_segments[boarding],
+                                    alight: segment - 1,
+                                    bridge: true,
+                                },
                             );
                             if bridge_state >= 0 {
                                 expand_connection_scan_transfer_edges::<RETAIN_JOURNEY>(
@@ -589,6 +597,7 @@ impl TimetableKernel {
                                     transfer_edges,
                                     bridge_stop,
                                     bridge_arrival,
+                                    bounds,
                                     true,
                                     bridge_state,
                                 );
@@ -604,7 +613,11 @@ impl TimetableKernel {
                         continue;
                     }
                     let alight_stop = arrival.to as usize;
-                    if workspace.ride_candidate_later(epoch, alight_stop, 1, connection_arrival) {
+                    // A feasible run can have many unusable exits. Staying on
+                    // board is still legal when a particular exit misses its deadline.
+                    if bounds.is_some_and(|b| connection_arrival > b.exit[alight_stop])
+                        || workspace.ride_candidate_later(epoch, alight_stop, 1, connection_arrival)
+                    {
                         continue;
                     }
                     let alight_state = relax_connection_scan::<RETAIN_JOURNEY>(
@@ -617,12 +630,12 @@ impl TimetableKernel {
                         true,
                         true,
                         true,
-                        predecessor,
-                        2,
-                        trip,
-                        board_sequence,
-                        journey.sequence as f64,
-                        0,
+                        ScanStep::Ride {
+                            state: predecessor,
+                            board: scan_segments[boarding],
+                            alight: segment,
+                            bridge: false,
+                        },
                     );
                     if alight_state >= 0 {
                         expand_connection_scan_transfer_edges::<RETAIN_JOURNEY>(
@@ -634,6 +647,7 @@ impl TimetableKernel {
                             transfer_edges,
                             alight_stop,
                             connection_arrival,
+                            bounds,
                             true,
                             alight_state,
                         );
@@ -655,12 +669,12 @@ impl TimetableKernel {
         let scan_ns = scan_started.elapsed().as_nanos() as f64;
 
         if best.state >= 0 {
-            forward_workspace.scalar_runs.fill(0);
-            for run in workspace.touched_runs.iter().copied() {
-                set_run_bit(&mut forward_workspace.scalar_runs, run as usize);
-            }
-            forward_workspace.scalar_identity =
-                Some(ScalarEnvelopeIdentity::new(input, &best, time_index));
+            forward_workspace.scalar_identity = Some(ScalarEnvelopeIdentity::new(
+                input,
+                &best,
+                time_index,
+                bounds.is_some(),
+            ));
         }
         if best.state < 0 {
             return Ok(TimetableQueryResult {
@@ -698,35 +712,44 @@ impl TimetableKernel {
             let mut state = best.state;
             while state >= 0 {
                 let state_index = state as usize;
-                let predecessor_record = workspace.predecessors[state_index];
-                let kind = predecessor_record.kind;
                 let stop = (state_index / STATE_STRIDE) as i32;
-                if kind == 3 {
-                    chain.push((
-                        3,
-                        NO_STATE,
-                        stop,
-                        predecessor_record.trip,
-                        0.0,
-                        0.0,
-                        predecessor_record.duration,
-                        workspace.labels[state_index].arrival,
-                    ));
-                    break;
-                }
-                let predecessor = predecessor_record.state;
-                if predecessor < 0 {
-                    break;
-                }
+                let arrival = workspace.labels[state_index].arrival;
+                let (kind, predecessor, trip, board, alight, duration) =
+                    match workspace.predecessors[state_index] {
+                        ScanStep::Access {
+                            candidate,
+                            duration,
+                        } => {
+                            chain.push((3, NO_STATE, stop, candidate, 0., 0., duration, arrival));
+                            break;
+                        }
+                        ScanStep::Transfer { state, duration } => {
+                            (1, state, NO_STATE, 0., 0., duration)
+                        }
+                        ScanStep::Ride {
+                            state,
+                            board,
+                            alight,
+                            bridge,
+                        } => (
+                            2,
+                            state,
+                            segment_trip[board as usize] as i32,
+                            f64::from(sequence[board as usize]),
+                            f64::from(sequence[alight as usize]) + if bridge { 0.5 } else { 0. },
+                            0,
+                        ),
+                        ScanStep::Unreached => unreachable!(),
+                    };
                 chain.push((
-                    kind as u32,
+                    kind,
                     (predecessor as usize / STATE_STRIDE) as i32,
                     stop,
-                    predecessor_record.trip,
-                    f64::from(predecessor_record.board_sequence_twice) * 0.5,
-                    f64::from(predecessor_record.alight_sequence_twice) * 0.5,
-                    predecessor_record.duration,
-                    workspace.labels[state_index].arrival,
+                    trip,
+                    board,
+                    alight,
+                    duration,
+                    arrival,
                 ));
                 state = predecessor;
             }
@@ -763,5 +786,121 @@ impl TimetableKernel {
             dominated_trip_boardings: stats.dominated_trip_boardings,
             explicit_transfer_checks: stats.explicit_transfer_checks,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconstructs_full_width_sequences_and_bridges_in_source_order() {
+        // A different run departs between the two segments of the first run.
+        let mut kernel = TimetableKernel::new(TimetableKernelInput {
+            stop_count: 4,
+            run_count: 2,
+            departure_seconds: vec![10, 30, 20].into(),
+            arrival_seconds: vec![15, 40, 25].into(),
+            from_stop: vec![0, 2, 3].into(),
+            to_stop: vec![1, 3, 0].into(),
+            sequence: vec![3_000_000_000, 3_000_000_009, 1].into(),
+            segment_trip: vec![0, 0, 1].into(),
+            segment_run: vec![0, 0, 1].into(),
+            continuity_break: vec![0; 3].into(),
+            can_board: vec![1; 3].into(),
+            can_alight: vec![1; 3].into(),
+            trip_start: vec![0, 2, 3].into(),
+            departure_offset: vec![0, 1, 1, 2, 3].into(),
+            departure_order: vec![0, 1, 2].into(),
+            transfer_offset: vec![0; 5].into(),
+            transfer_to: vec![].into(),
+            transfer_duration: vec![].into(),
+            forbidden_same_stop: vec![0; 4].into(),
+            same_stop_transfer_minimum: None,
+            minimum_transfer_buffer_seconds: None,
+        })
+        .unwrap();
+        for (stop, exit) in [(2, 3_000_000_000.5), (3, 3_000_000_009.)] {
+            let route = kernel
+                .route_scalar_csa(TimetableQueryInput {
+                    origin_stops: vec![0],
+                    origin_walk_seconds: vec![0.],
+                    origin_candidate_indices: vec![7],
+                    destination_stops: vec![stop],
+                    destination_walk_seconds: vec![0.],
+                    destination_candidate_indices: vec![8],
+                    departure: 0.,
+                    horizon: 60.,
+                    allow_pre_ride_transfers: false,
+                    allow_post_ride_transfers: None,
+                    maximum_boardings: None,
+                })
+                .unwrap();
+            assert_eq!(route.chain_trip_or_candidate, [7, 0]);
+            assert_eq!(route.chain_board_sequences, [0., 3_000_000_000.]);
+            assert_eq!(route.chain_alight_sequences, [0., exit]);
+
+            // A bridge exit is processed on the outgoing connection,
+            // even when other runs occur between the two connections.
+            let (reverse, witness) = kernel
+                .arrive_by_bounds(TimetableArriveByQueryInput {
+                    origin_stops: vec![0],
+                    origin_walk_seconds: vec![0.],
+                    origin_candidate_indices: vec![7],
+                    destination_stops: vec![stop],
+                    destination_walk_seconds: vec![0.],
+                    destination_candidate_indices: vec![8],
+                    earliest: 0.,
+                    deadline: route.best_arrival.unwrap(),
+                    allow_pre_ride_transfers: false,
+                    allow_post_ride_transfers: Some(false),
+                    maximum_boardings: None,
+                })
+                .unwrap();
+            assert_eq!(reverse.latest_departure, Some(10.));
+            assert_eq!(witness.unwrap().best_arrival, route.best_arrival);
+
+            // Exclude the intervening trip in a layered scenario scan.
+            let overlay = kernel
+                .route_overlay_many_csa(TimetableOverlayManyQueryInput {
+                    origin_stops: vec![0],
+                    origin_walk_seconds: vec![0.],
+                    destination_offsets: vec![0, 1],
+                    destination_stops: vec![stop],
+                    destination_walk_seconds: vec![0.],
+                    excluded_trips: vec![1],
+                    departure: 0.,
+                    horizon: 60.,
+                    allow_pre_ride_transfers: false,
+                    overlay_stop_count: 0,
+                    overlay_base_stops: vec![],
+                    direction_offsets: vec![0],
+                    direction_stops: vec![],
+                    direction_stop_offsets_seconds: vec![],
+                    direction_arrival_offsets_seconds: None,
+                    service_start_seconds: vec![],
+                    service_end_seconds: vec![],
+                    service_headway_seconds: vec![],
+                    supplemental_transfer_offsets: vec![0; 5],
+                    supplemental_transfer_to: vec![],
+                    supplemental_transfer_duration: vec![],
+                    origin_candidate_indices: Some(vec![7]),
+                    destination_candidate_indices: Some(vec![8]),
+                    direction_can_board: None,
+                    direction_can_alight: None,
+                    allow_post_ride_transfers: None,
+                    maximum_boardings: Some(2),
+                    certify_journey: None,
+                })
+                .unwrap()
+                .timetable;
+            assert_eq!(overlay.excluded_departures, 2);
+            assert_eq!(
+                overlay.chain_trip_or_candidate,
+                route.chain_trip_or_candidate
+            );
+            assert_eq!(overlay.chain_board_sequences, route.chain_board_sequences);
+            assert_eq!(overlay.chain_alight_sequences, route.chain_alight_sequences);
+        }
     }
 }

@@ -86,23 +86,6 @@ impl<T> Column<T> {
     }
 }
 pub type Utf16String = Vec<u16>;
-pub struct ClassInstance<'a, T>(pub &'a mut T);
-impl<'a, T> From<&'a mut T> for ClassInstance<'a, T> {
-    fn from(value: &'a mut T) -> Self {
-        Self(value)
-    }
-}
-impl<T> std::ops::Deref for ClassInstance<'_, T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        self.0
-    }
-}
-impl<T> std::ops::DerefMut for ClassInstance<'_, T> {
-    fn deref_mut(&mut self) -> &mut T {
-        self.0
-    }
-}
 
 #[derive(Debug, Clone, Copy)]
 pub enum Status {
@@ -135,7 +118,7 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 pub type Result<T> = std::result::Result<T, Error>;
 pub mod bindgen_prelude {
-    pub use super::{ClassInstance, Error, Float64Array, Result, Uint32Array, Utf16String};
+    pub use super::{Error, Float64Array, Result, Uint32Array, Utf16String};
 }
 
 impl From<vigo_route::Error> for Error {

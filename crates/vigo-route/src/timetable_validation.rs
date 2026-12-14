@@ -29,24 +29,12 @@ pub(crate) fn kernel_input_is_valid(
             .same_stop_transfer_minimum
             .as_ref()
             .is_none_or(|values| values.len() == stop_count)
-        && input
-            .from_stop
-            .iter()
-            .chain(input.to_stop.iter())
-            .all(|stop| (*stop as usize) < stop_count)
-        && input
-            .segment_trip
-            .iter()
-            .all(|trip| (*trip as usize) < trip_count)
-        && input
-            .segment_run
-            .iter()
-            .all(|run| (*run as usize) < run_count)
-        && input
-            .departure_seconds
-            .iter()
-            .chain(input.arrival_seconds.iter())
-            .all(|time| *time <= exit_time_mask)
+        && all_below(&input.from_stop, stop_count)
+        && all_below(&input.to_stop, stop_count)
+        && all_below(&input.segment_trip, trip_count)
+        && all_below(&input.segment_run, run_count)
+        && all_below(&input.departure_seconds, exit_time_mask as usize + 1)
+        && all_below(&input.arrival_seconds, exit_time_mask as usize + 1)
         && scalar_invariants_are_valid(
             stop_count,
             &input.departure_seconds,
@@ -74,6 +62,20 @@ pub(crate) fn kernel_input_is_valid(
         )
 }
 
+/// Whether every value is below `bound`. A maximum, unlike a short-circuit
+/// search, vectorizes; these columns hold one value per segment.
+fn all_below(values: &[u32], bound: usize) -> bool {
+    values
+        .iter()
+        .max()
+        .is_none_or(|&max| (max as usize) < bound)
+}
+
+/// Whether every flag is 0 or 1.
+fn all_binary(values: &[u8]) -> bool {
+    values.iter().max().is_none_or(|&max| max <= 1)
+}
+
 pub(crate) fn scalar_invariants_are_valid(
     stop_count: usize,
     departure_seconds: &[u32],
@@ -83,16 +85,16 @@ pub(crate) fn scalar_invariants_are_valid(
     can_board: &[u8],
     can_alight: &[u8],
 ) -> bool {
-    transfer_to
-        .iter()
-        .all(|target| (*target as usize) < stop_count)
+    all_below(transfer_to, stop_count)
         && departure_seconds
             .iter()
             .zip(arrival_seconds)
-            .all(|(departure, arrival)| arrival >= departure)
-        && continuity_break.iter().all(|value| *value <= 1)
-        && can_board.iter().all(|value| *value <= 1)
-        && can_alight.iter().all(|value| *value <= 1)
+            .fold(true, |valid, (departure, arrival)| {
+                valid & (arrival >= departure)
+            })
+        && all_binary(continuity_break)
+        && all_binary(can_board)
+        && all_binary(can_alight)
 }
 
 pub(crate) fn trip_index_is_valid(
@@ -179,9 +181,7 @@ pub(crate) fn transfer_index_is_valid(
         && transfer_offset.first() == Some(&0)
         && transfer_offset.last().copied() == Some(transfer_to.len() as u32)
         && transfer_offset.windows(2).all(|range| range[0] <= range[1])
-        && transfer_to
-            .iter()
-            .all(|target| (*target as usize) < stop_count)
+        && all_below(transfer_to, stop_count)
 }
 
 #[cfg(test)]

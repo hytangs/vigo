@@ -7,6 +7,16 @@ pub struct RideCall {
     pub arrival: Option<u32>,
     pub departure: Option<u32>,
 }
+/// A segment of a ride, numbered as in its trip; see
+/// `TimetableKernel::ride_segments`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RideSegment {
+    pub sequence: u32,
+    pub departure: u32,
+    pub arrival: u32,
+    pub from: u32,
+    pub to: u32,
+}
 /// A stop a ride passes; see `TimetableKernel::ride_visits`.
 #[derive(Clone, Copy)]
 pub struct RideVisit {
@@ -45,6 +55,62 @@ impl TimetableKernel {
             });
         }
         calls
+    }
+    /// A single run is strictly sequence-ordered by construction. Linked
+    /// runs normally use contiguous numbers, but a cancellation can leave a
+    /// gap. Multiple runs of one trip need not have a common sequence order.
+    fn segment_range(&self, trip: usize, first: u32, last: u32) -> std::ops::Range<usize> {
+        if trip + 1 >= self.trip_start.len() || first > last {
+            return 0..0;
+        }
+        let lo = self.trip_start[trip] as usize;
+        let hi = self.trip_start[trip + 1] as usize;
+        if lo == hi || self.segment_run[lo] != self.segment_run[hi - 1] {
+            return lo..hi;
+        }
+        let start = self.sequence[lo];
+        let end = self.sequence[hi - 1];
+        if first > end || last < start {
+            return 0..0;
+        }
+        if (end - start) as usize == hi - lo - 1 {
+            return lo + first.saturating_sub(start) as usize
+                ..hi - end.saturating_sub(last) as usize;
+        }
+        let lower = |key: u32| {
+            let (mut left, mut right) = (lo, hi);
+            while left < right {
+                let mid = left + (right - left) / 2;
+                if self.sequence[mid] < key {
+                    left = mid + 1;
+                } else {
+                    right = mid;
+                }
+            }
+            left
+        };
+        lower(first)..if last >= end { hi } else { lower(last + 1) }
+    }
+
+    /// The segments of `trip` numbered `first..=last`, in trip order. A
+    /// scenario that cancels part of a trip leaves those numbers out.
+    pub fn ride_segments(
+        &self,
+        trip: u32,
+        first: u32,
+        last: u32,
+    ) -> impl DoubleEndedIterator<Item = RideSegment> + '_ {
+        let range = self.segment_range(trip as usize, first, last);
+        range.filter_map(move |i| {
+            let sequence = self.sequence[i];
+            (first..=last).contains(&sequence).then(|| RideSegment {
+                sequence,
+                departure: self.departure_seconds[i],
+                arrival: self.arrival_seconds[i],
+                from: self.from_stop[i],
+                to: self.to_stop[i],
+            })
+        })
     }
     /// The stops a ride passes from `board` to `alight`, in order. Each has
     /// the time the vehicle is there (departure at the boarding stop, arrival
@@ -108,13 +174,9 @@ impl TimetableKernel {
     pub fn ride_can_board(&self, trip: u32, board: f64) -> bool {
         let source_sequence = self.sequence.view();
         let source_can_board = self.can_board.view();
-        let source_trip_start = self.trip_start.view();
-
-        let trip = trip as usize;
-        trip + 1 < self.trip_start.len()
-            && (source_trip_start[trip] as usize..source_trip_start[trip + 1] as usize)
-                .find(|&i| f64::from(source_sequence[i]) == board)
-                .is_some_and(|i| source_can_board[i] == 1)
+        self.segment_range(trip as usize, board as u32, board as u32)
+            .find(|&i| f64::from(source_sequence[i]) == board)
+            .is_some_and(|i| source_can_board[i] == 1)
     }
     pub fn minimum_transfer_buffer_seconds(&self) -> u32 {
         self.minimum_transfer_buffer_seconds
@@ -122,14 +184,9 @@ impl TimetableKernel {
     pub fn ride_departure(&self, trip: u32, board: f64) -> Result<f64> {
         let source_departure_seconds = self.departure_seconds.view();
         let source_sequence = self.sequence.view();
-        let source_trip_start = self.trip_start.view();
-
-        let trip = trip as usize;
-        if trip + 1 < self.trip_start.len() {
-            for i in source_trip_start[trip] as usize..source_trip_start[trip + 1] as usize {
-                if f64::from(source_sequence[i]) == board {
-                    return Ok(f64::from(source_departure_seconds[i]));
-                }
+        for i in self.segment_range(trip as usize, board as u32, board as u32) {
+            if f64::from(source_sequence[i]) == board {
+                return Ok(f64::from(source_departure_seconds[i]));
             }
         }
         Err(Error::from_reason(
@@ -188,8 +245,24 @@ impl TimetableKernel {
         board: f64,
         alight: f64,
     ) -> Result<(Vec<u32>, usize, usize)> {
+        let (calls, first, last) = self.ride_leg_calls(trip, board, alight, None)?;
+        Ok((calls.into_iter().map(|c| c.stop).collect(), first, last))
+    }
+
+    /// Find both selected endpoints as we read the physical trip's calls
+    /// for display and shape alignment. The span excludes other trips in a
+    /// linked block, even when they share its first or last stop.
+    pub fn ride_leg_calls(
+        &self,
+        trip: u32,
+        board: f64,
+        alight: f64,
+        span: Option<[f64; 2]>,
+    ) -> Result<(Vec<RideCall>, usize, usize)> {
         let source_from_stop = self.from_stop.view();
         let source_to_stop = self.to_stop.view();
+        let departures = self.departure_seconds.view();
+        let arrivals = self.arrival_seconds.view();
         let source_sequence = self.sequence.view();
         let source_segment_run = self.segment_run.view();
         let source_continuity_break = self.continuity_break.view();
@@ -199,33 +272,60 @@ impl TimetableKernel {
         if trip + 1 >= self.trip_start.len() {
             return Err(Error::from_reason("Unknown journey trip"));
         }
-        let mut stops = Vec::new();
+        let whole = source_trip_start[trip] as usize..source_trip_start[trip + 1] as usize;
+        let range = if let Some([start, end]) = span {
+            let mut range = self.segment_range(trip, start as u32, end as u32);
+            // A disruption can split the trip into several runs. In that
+            // case segment_range conservatively returns the whole trip.
+            let Some(first) = range.find(|&i| f64::from(source_sequence[i]) == start) else {
+                return Err(Error::from_reason("Missing linked trip start"));
+            };
+            let Some(last) = (first..range.end).rfind(|&i| f64::from(source_sequence[i]) == end)
+            else {
+                return Err(Error::from_reason("Missing linked trip end"));
+            };
+            first..last + 1
+        } else {
+            whole
+        };
+        let mut calls: Vec<RideCall> = Vec::with_capacity(range.len() + 1);
         let (mut first, mut last) = (None, None);
-        for i in source_trip_start[trip] as usize..source_trip_start[trip + 1] as usize {
-            if stops.last() != Some(&source_from_stop[i]) {
-                stops.push(source_from_stop[i]);
+        let start = range.start;
+        for i in range {
+            if let Some(previous) = calls.last_mut().filter(|c| c.stop == source_from_stop[i]) {
+                previous.departure = Some(departures[i]);
+            } else {
+                calls.push(RideCall {
+                    stop: source_from_stop[i],
+                    arrival: None,
+                    departure: Some(departures[i]),
+                });
             }
             // The kernel represents an alighting at the next segment's origin
             // with the preceding sequence plus 0.5. It is an actual selected
             // continuity bridge, not a missing integer GTFS sequence.
-            if i > source_trip_start[trip] as usize
+            if i > start
                 && source_continuity_break[i] == 0
                 && source_segment_run[i] == source_segment_run[i - 1]
                 && source_from_stop[i] != source_to_stop[i - 1]
                 && f64::from(source_sequence[i - 1]) + 0.5 == alight
             {
-                last = Some(stops.len() - 1);
+                last = Some(calls.len() - 1);
             }
             if source_sequence[i] as f64 == board {
-                first = Some(stops.len() - 1);
+                first = Some(calls.len() - 1);
             }
-            stops.push(source_to_stop[i]);
+            calls.push(RideCall {
+                stop: source_to_stop[i],
+                arrival: Some(arrivals[i]),
+                departure: None,
+            });
             if source_sequence[i] as f64 == alight {
-                last = Some(stops.len() - 1);
+                last = Some(calls.len() - 1);
             }
         }
         match (first, last) {
-            (Some(a), Some(b)) if a < b => Ok((stops, a, b)),
+            (Some(a), Some(b)) if a < b => Ok((calls, a, b)),
             _ => Err(Error::from_reason(
                 "Journey sequence is not present in its active timetable",
             )),
@@ -1415,6 +1515,23 @@ mod workspace_tests {
                 .unwrap();
             assert_eq!(&stops[start..=end], &[0, 1, 2]);
         }
+        let (calls, first, last) = kernel.ride_leg_calls(0, 2., 2., Some([2., 2.])).unwrap();
+        assert_eq!((calls.len(), first, last), (2, 0, 1));
+        assert_eq!((calls[0].stop, calls[1].stop), (2, 3));
+        assert_eq!((calls[0].departure, calls[1].arrival), (Some(30), Some(40)));
+        assert!(kernel.ride_leg_calls(0, 2., 2., Some([1., 3.])).is_err());
+        assert_eq!(kernel.ride_segments(0, 2, 1).count(), 0);
+        kernel.sequence = vec![1, u32::MAX].into();
+        assert_eq!(kernel.ride_segments(0, 2, 3).count(), 0);
+        assert_eq!(
+            kernel
+                .ride_segments(0, 3, u32::MAX)
+                .next_back()
+                .unwrap()
+                .sequence,
+            u32::MAX
+        );
+        assert_eq!(kernel.ride_departure(0, f64::from(u32::MAX)).unwrap(), 30.);
         assert!(kernel.ride_stop_sequence(0, 1.0, 1.25).is_err());
     }
     #[test]

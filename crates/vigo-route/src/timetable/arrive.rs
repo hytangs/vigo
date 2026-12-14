@@ -1,9 +1,121 @@
 use super::*;
 
+/// The reverse search has two distinct deadlines at each stop. A rider
+/// alighting here can still walk one transfer edge. A rider reaching the
+/// stop by that edge can only board or finish. Keep these dense for the
+/// point scan, separate from the layered many-to-one workspace.
+pub(super) struct DeadlineBounds {
+    // Last connection that can lead to a valid exit on each run. A
+    // bridge is visited at its outgoing event but exits the prior segment.
+    pub(super) through: Vec<i32>,
+    pub(super) exit: Vec<f64>,
+    pub(super) transfer: Vec<f64>,
+}
+
+impl DeadlineBounds {
+    fn new(stops: usize, runs: usize) -> Self {
+        Self {
+            through: vec![NO_STATE; runs],
+            exit: vec![f64::NEG_INFINITY; stops],
+            transfer: vec![f64::NEG_INFINITY; stops],
+        }
+    }
+
+    #[inline]
+    fn offer_exit(
+        &mut self,
+        stop: usize,
+        time: f64,
+        earliest: f64,
+        stats: &mut SearchStats,
+    ) -> bool {
+        if time < earliest || time <= self.exit[stop] {
+            return false;
+        }
+        self.exit[stop] = time;
+        stats.relaxed_stops = stats.relaxed_stops.saturating_add(1);
+        true
+    }
+
+    /// Return whether the current bucket gained an immediately usable exit.
+    #[inline]
+    fn offer_transfer(
+        &mut self,
+        stop: usize,
+        time: f64,
+        earliest: f64,
+        bucket: f64,
+        edges: &[TransferEdge],
+        stats: &mut SearchStats,
+    ) -> bool {
+        if time < earliest || time <= self.transfer[stop] {
+            return false;
+        }
+        self.transfer[stop] = time;
+        stats.explicit_transfer_checks = stats
+            .explicit_transfer_checks
+            .saturating_add(edges.len() as u32);
+        let mut instant = false;
+        for edge in edges {
+            let exit = time - f64::from(edge.duration());
+            if self.offer_exit(edge.stop(), exit, earliest, stats) {
+                instant |= exit == bucket;
+            }
+        }
+        instant
+    }
+}
+
 impl TimetableKernel {
     pub fn route_arrive_by_csa(
         &mut self,
         input: TimetableArriveByQueryInput,
+    ) -> Result<TimetableArriveByQueryResult> {
+        self.arrive_by_scan(input, None)
+    }
+
+    /// Establish the latest departure and a feasible boarding bound for
+    /// subsequent deadline rounds. The reverse mask belongs only to this
+    /// request. Never use it for a later departure query or a wider window.
+    pub fn arrive_by_bounds(
+        &mut self,
+        input: TimetableArriveByQueryInput,
+    ) -> Result<(TimetableArriveByQueryResult, Option<TimetableQueryResult>)> {
+        // For fractional clocks the reverse subtraction and forward addition
+        // can round differently at an integer stop time. Keep the unrestricted
+        // pass if a forward-feasible exit could miss its reverse deadline.
+        let restrict = input.maximum_boardings.is_none()
+            && input
+                .destination_walk_seconds
+                .iter()
+                .all(|&walk| (input.deadline - walk).floor() + 1. + walk > input.deadline);
+        let mut bounds = restrict.then(|| DeadlineBounds::new(self.stop_count, self.run_count));
+        let bound = self.arrive_by_scan(input.clone(), bounds.as_mut())?;
+        let Some(departure) = bound.latest_departure else {
+            return Ok((bound, None));
+        };
+        let query = TimetableQueryInput {
+            origin_stops: input.origin_stops,
+            origin_walk_seconds: input.origin_walk_seconds,
+            origin_candidate_indices: input.origin_candidate_indices,
+            destination_stops: input.destination_stops,
+            destination_walk_seconds: input.destination_walk_seconds,
+            destination_candidate_indices: input.destination_candidate_indices,
+            departure,
+            horizon: input.deadline,
+            allow_pre_ride_transfers: input.allow_pre_ride_transfers,
+            allow_post_ride_transfers: input.allow_post_ride_transfers,
+            maximum_boardings: input.maximum_boardings,
+        };
+        // The deadline rounds, not this scan, reconstruct the selected journey.
+        let witness = self.route_scalar_csa_impl::<false>(&query, bounds.as_ref())?;
+        Ok((bound, Some(witness)))
+    }
+
+    fn arrive_by_scan(
+        &mut self,
+        input: TimetableArriveByQueryInput,
+        bounds: Option<&mut DeadlineBounds>,
     ) -> Result<TimetableArriveByQueryResult> {
         let started = Instant::now();
         if input.origin_stops.len() != input.origin_walk_seconds.len()
@@ -167,13 +279,13 @@ impl TimetableKernel {
             scan_time_offsets,
             scan_time_needs_closure,
             scan_arrivals,
-            scan_journeys: _,
+            scan_segments: _,
             run_start: _,
             run_end: _,
             reverse_transfer_offset,
             reverse_transfer_edges,
-            exit_event_offset: _,
-            exit_events: _,
+            exit_event_offset,
+            exit_events,
             query:
                 TimetableQueryWorkspace {
                     workspace,
@@ -185,25 +297,37 @@ impl TimetableKernel {
                 },
         } = self;
         let forbidden_same_stop = forbidden_same_stop.as_ref();
-        let epoch = workspace.begin_query();
-
-        // The production transfer projection admits at most one explicit
-        // transfer before the first ride. Store the minimum access offset in
-        // an unused scalar label slot so arrive-by adds no stop-sized query
-        // allocation.
+        let collect = bounds.is_some();
+        let mut scratch;
+        let bounds = match bounds {
+            Some(bounds) => bounds,
+            None => {
+                scratch = DeadlineBounds::new(self.stop_count, self.run_count);
+                &mut scratch
+            }
+        };
+        // Reuse forward scratch only for this scan. Subsequent searches
+        // start a new generation before reading their labels.
+        let origins = &mut workspace.earliest_stop_arrival[..self.stop_count];
+        origins.fill(f64::INFINITY);
+        // In descending time, only the first feasible boarding at a stop
+        // can improve either access or its interchange deadlines. This is
+        // independent of whether the destination already seeded that stop.
+        let boarded = &mut workspace.reached_stop_bits;
+        boarded.fill(0);
+        let incoming = |stop: usize| {
+            &reverse_transfer_edges
+                [reverse_transfer_offset[stop] as usize..reverse_transfer_offset[stop + 1] as usize]
+        };
         let maximum_offset = input.deadline - input.earliest;
         let mut minimum_origin_offset = f64::INFINITY;
         for index in 0..input.origin_stops.len() {
             let stop = input.origin_stops[index] as usize;
             let offset = input.origin_walk_seconds[index];
-            let state = stop * STATE_STRIDE + (STATE_STRIDE - 2);
-            if offset > maximum_offset
-                || (workspace.labels[state].generation == epoch
-                    && offset >= workspace.labels[state].arrival)
-            {
+            if offset > maximum_offset || offset >= origins[stop] {
                 continue;
             }
-            retain_reverse_origin_offset(workspace, epoch, stop, offset);
+            origins[stop] = offset;
             minimum_origin_offset = minimum_origin_offset.min(offset);
         }
         if input.allow_pre_ride_transfers {
@@ -218,14 +342,10 @@ impl TimetableKernel {
                 for edge in &transfer_edges[start..end] {
                     let target = edge.stop();
                     let offset = source_offset + f64::from(edge.duration());
-                    let state = target * STATE_STRIDE + (STATE_STRIDE - 2);
-                    if offset > maximum_offset
-                        || (workspace.labels[state].generation == epoch
-                            && offset >= workspace.labels[state].arrival)
-                    {
+                    if offset > maximum_offset || offset >= origins[target] {
                         continue;
                     }
-                    retain_reverse_origin_offset(workspace, epoch, target, offset);
+                    origins[target] = offset;
                     minimum_origin_offset = minimum_origin_offset.min(offset);
                 }
             }
@@ -247,62 +367,87 @@ impl TimetableKernel {
                 continue;
             }
             latest_destination_deadline = latest_destination_deadline.max(destination_deadline);
-            relax_reverse_post_ride_deadline(
-                workspace,
-                epoch,
-                &mut stats,
-                stop,
-                destination_deadline,
-                input.earliest,
-            );
+            bounds.offer_exit(stop, destination_deadline, input.earliest, &mut stats);
             if input.allow_post_ride_transfers.unwrap_or(true) {
-                relax_reverse_transfer_target_deadline(
-                    workspace,
-                    epoch,
-                    &mut stats,
+                bounds.offer_transfer(
                     stop,
                     destination_deadline,
                     input.earliest,
-                    reverse_transfer_offset,
-                    reverse_transfer_edges,
+                    f64::NEG_INFINITY,
+                    incoming(stop),
+                    &mut stats,
                 );
             }
         }
         let mut latest_departure = None;
         let first_boarding = input.earliest + minimum_origin_offset;
         let first_time = scan_time_lower_bound(scan_times, first_boarding);
+        if input.allow_post_ride_transfers == Some(false) {
+            latest_destination_deadline = latest_direct_exit(
+                exit_event_offset,
+                exit_events,
+                &input.destination_stops,
+                &input.destination_walk_seconds,
+                input.deadline,
+                true,
+            );
+        }
         let time_end = scan_time_upper_bound(scan_times, latest_destination_deadline);
         'time_scan: for time_index in (first_time..time_end).rev() {
             let departure = f64::from(scan_times[time_index]);
             // Events are ordered by decreasing departure. Once even the
             // shortest origin access cannot improve the retained departure,
             // no earlier event can improve it either.
-            if latest_departure.is_some_and(|latest| departure - minimum_origin_offset <= latest) {
+            // When collecting runs, finish the whole tied timestamp, including
+            // any zero-time transfers. Every ride on a feasible journey must
+            // have a reachable exit at or after its first boarding.
+            if latest_departure.is_some_and(|latest| {
+                let possible = departure - minimum_origin_offset;
+                if collect {
+                    departure < latest + minimum_origin_offset && possible < latest
+                } else {
+                    possible <= latest
+                }
+            }) {
                 break;
             }
             let start = scan_time_offsets[time_index] as usize;
             let end = scan_time_offsets[time_index + 1] as usize;
             loop {
-                let previous_changes = (stats.relaxed_stops, stats.expanded_trip_runs);
+                // In descending event order a newly opened run only helps
+                // earlier events. Revisit this bucket only when a changed
+                // stop deadline can admit an exit at this very timestamp.
+                let mut instant = false;
                 stats.scanned_departures += (end - start) as u32;
                 for connection in (start..end).rev() {
                     let event = scan_events[connection];
                     let flags = event.flags();
                     let stop = event.source_stop();
                     let run = event.run();
-                    let arrival = scan_arrivals[connection];
-                    let run_was_feasible = workspace.run_generation[run] == epoch
-                        && workspace.expanded_run_start[run] >= connection as i32;
-                    let direct_exit_feasible = flags & SCAN_CAN_ALIGHT != 0
-                        && workspace.destination_generation[arrival.to as usize] == epoch
-                        && f64::from(arrival.arrival)
-                            <= workspace.destination_egress[arrival.to as usize];
-                    let boardable_path = run_was_feasible || direct_exit_feasible;
-
-                    if flags & SCAN_CAN_BOARD != 0 && boardable_path {
-                        let origin_state = stop * STATE_STRIDE + (STATE_STRIDE - 2);
-                        if workspace.labels[origin_state].generation == epoch {
-                            let origin_offset = workspace.labels[origin_state].arrival;
+                    if bounds.through[run] < connection as i32 {
+                        let arrival = scan_arrivals[connection];
+                        let direct = flags & SCAN_CAN_ALIGHT != 0
+                            && f64::from(arrival.arrival) <= bounds.exit[arrival.to as usize];
+                        if !direct {
+                            if flags & SCAN_BRIDGE_EXIT != 0
+                                && departure <= bounds.exit[stop]
+                                && connection as i32 - 1 > bounds.through[run]
+                            {
+                                bounds.through[run] = connection as i32 - 1;
+                                stats.expanded_trip_runs += 1;
+                            }
+                            // Boarding here cannot use the incoming bridge.
+                            continue;
+                        }
+                        bounds.through[run] = connection as i32;
+                        stats.expanded_trip_runs += 1;
+                    } else if flags & SCAN_CAN_BOARD != 0 {
+                        stats.dominated_trip_boardings += 1;
+                    }
+                    if flags & SCAN_CAN_BOARD != 0 && !bit_is_set(boarded, stop) {
+                        set_bit(boarded, stop);
+                        let origin_offset = origins[stop];
+                        if origin_offset.is_finite() {
                             let candidate = departure - origin_offset;
                             if candidate >= input.earliest
                                 && candidate <= input.deadline
@@ -313,65 +458,41 @@ impl TimetableKernel {
                                 // at the latest timetable time still under
                                 // consideration. Neither the rest of this bucket
                                 // nor an earlier one can improve it.
-                                if origin_offset <= minimum_origin_offset {
+                                if !collect && origin_offset <= minimum_origin_offset {
                                     break 'time_scan;
                                 }
                             }
                         }
 
-                        if transfer_allowed(forbidden_same_stop[stop] != 0, None, false) {
-                            relax_reverse_post_ride_deadline(
-                                workspace,
-                                epoch,
-                                &mut stats,
-                                stop,
-                                transfer_ready_time::<true>(
+                        // The latest opportunity at this stop already covers
+                        // earlier boardings with the same interchange rules.
+                        // Origin access above is independent of those rules.
+                        let transfer_deadline = departure - f64::from(transfer_buffer_seconds);
+                        if transfer_deadline > bounds.transfer[stop] {
+                            if transfer_allowed(forbidden_same_stop[stop] != 0, None, false) {
+                                let ready = transfer_ready_time::<true>(
                                     departure,
                                     departure,
                                     same_stop_transfer_minimum[stop],
                                     transfer_buffer_seconds,
-                                ),
+                                );
+                                if bounds.offer_exit(stop, ready, input.earliest, &mut stats) {
+                                    instant |= ready == departure;
+                                }
+                            }
+                            // A same-stop ban does not rule out a transfer from another stop.
+                            instant |= bounds.offer_transfer(
+                                stop,
+                                transfer_deadline,
                                 input.earliest,
+                                departure,
+                                incoming(stop),
+                                &mut stats,
                             );
                         }
-                        // Pair-specific incoming edges have already passed
-                        // transfer filtering. A same-stop ban cannot forbid
-                        // an explicit transfer from a different stop.
-                        relax_reverse_transfer_target_deadline(
-                            workspace,
-                            epoch,
-                            &mut stats,
-                            stop,
-                            departure - f64::from(transfer_buffer_seconds),
-                            input.earliest,
-                            reverse_transfer_offset,
-                            reverse_transfer_edges,
-                        );
-                    }
-
-                    let bridge_exit_feasible = flags & SCAN_BRIDGE_EXIT != 0
-                        && workspace.destination_generation[stop] == epoch
-                        && departure <= workspace.destination_egress[stop];
-                    let exit_connection = if direct_exit_feasible {
-                        connection as i32
-                    } else {
-                        connection as i32 - 1
-                    };
-                    if (direct_exit_feasible || bridge_exit_feasible)
-                        && (workspace.run_generation[run] != epoch
-                            || exit_connection > workspace.expanded_run_start[run])
-                    {
-                        workspace.run_generation[run] = epoch;
-                        workspace.expanded_run_start[run] = exit_connection;
-                        stats.expanded_trip_runs = stats.expanded_trip_runs.saturating_add(1);
-                    } else if run_was_feasible && flags & SCAN_CAN_BOARD != 0 {
-                        stats.dominated_trip_boardings =
-                            stats.dominated_trip_boardings.saturating_add(1);
                     }
                 }
-                if !scan_time_needs_closure[time_index]
-                    || previous_changes == (stats.relaxed_stops, stats.expanded_trip_runs)
-                {
+                if !scan_time_needs_closure[time_index] || !instant {
                     break;
                 }
             }

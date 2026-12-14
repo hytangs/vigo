@@ -6,17 +6,40 @@ use crate::realtime::TimetableNames;
 use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use vigo_format::ServiceTimetableResult;
+use vigo_format::{IdMap, ServiceTimetableResult};
 
-#[derive(Clone)]
+/// A linked physical trip's place in its through run: the run's segments
+/// numbered `first..first + len`. The timetable kernel holds their times and
+/// stops; [`Links::sequence`] gives the trip's own segment numbers.
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Part {
     pub trip: u32,
     pub first: u32,
-    pub sequences: Vec<u32>,
-    pub departures: Vec<u32>,
-    pub arrivals: Vec<u32>,
-    pub from: Vec<u32>,
-    pub to: Vec<u32>,
+    pub len: u32,
+    numbers: Numbers,
+}
+#[derive(Clone, Copy, Debug)]
+enum Numbers {
+    /// The trip numbers its segments consecutively from this one.
+    From(u32),
+    /// Its numbers start at this index of [`Links::numbers`].
+    Listed(u32),
+}
+impl Part {
+    /// A part whose physical trip numbers its segments from `number` on.
+    #[cfg(test)]
+    pub(crate) fn consecutive(trip: u32, first: u32, len: u32, number: u32) -> Self {
+        Self {
+            trip,
+            first,
+            len,
+            numbers: Numbers::From(number),
+        }
+    }
+    /// The last run segment of the part.
+    pub(crate) fn last(&self) -> u32 {
+        self.first + self.len - 1
+    }
 }
 /// Through runs by their timetable trip, with each linked physical trip's
 /// place in a run. Linked physical trips keep no segments of their own.
@@ -24,6 +47,8 @@ pub(crate) struct Part {
 pub(crate) struct Links {
     runs: HashMap<u32, Vec<Part>>,
     physical: HashMap<u32, (u32, usize)>,
+    /// Segment numbers of the physical trips that skip some.
+    numbers: Vec<u32>,
 }
 
 impl std::ops::Deref for Links {
@@ -41,15 +66,33 @@ impl<'a> IntoIterator for &'a Links {
     }
 }
 
+impl super::memory::Heap for Links {
+    fn heap_bytes(&self) -> usize {
+        self.runs.heap_bytes() + self.physical.heap_bytes() + self.numbers.heap_bytes()
+    }
+}
+
 impl Links {
-    pub(super) fn new(runs: HashMap<u32, Vec<Part>>) -> Self {
+    pub(super) fn new(runs: HashMap<u32, Vec<Part>>, numbers: Vec<u32>) -> Self {
         let mut physical = HashMap::new();
         for (&run, parts) in &runs {
             for (index, part) in parts.iter().enumerate() {
                 physical.entry(part.trip).or_insert((run, index));
             }
         }
-        Self { runs, physical }
+        Self {
+            runs,
+            physical,
+            numbers,
+        }
+    }
+
+    /// The physical trip's own number for segment `offset` of `part`.
+    pub(crate) fn sequence(&self, part: &Part, offset: u32) -> u32 {
+        match part.numbers {
+            Numbers::From(number) => number + offset,
+            Numbers::Listed(start) => self.numbers[(start + offset) as usize],
+        }
     }
 
     /// The through run carrying a linked physical trip, with a call of that
@@ -59,9 +102,9 @@ impl Links {
         let &(run, index) = self.physical.get(&trip)?;
         let part = &self.runs[&run][index];
         let whole = sequence.floor();
-        let offset = part.sequences.iter().position(|&s| f64::from(s) == whole)?;
+        let offset = (0..part.len).find(|&j| f64::from(self.sequence(part, j)) == whole)?;
         let first = f64::from(part.first);
-        let last = first + part.sequences.len() as f64 - 1.;
+        let last = f64::from(part.last());
         Some((
             run,
             first + offset as f64 + (sequence - whole),
@@ -95,6 +138,14 @@ pub(super) fn present(db: &Connection) -> Result<bool> {
             |r| r.get::<_, bool>(0),
         )?;
     Ok(explicit || has_block_trips(db)?)
+}
+
+/// A name column's strings, moved out when no other timetable shares them.
+fn owned(column: &mut Arc<[String]>) -> Vec<String> {
+    match Arc::get_mut(column) {
+        Some(strings) => strings.iter_mut().map(std::mem::take).collect(),
+        None => column.to_vec(),
+    }
 }
 
 fn paths(
@@ -177,9 +228,12 @@ const RETAINED_SERVICE_BYTES: usize = 8 * 1024 * 1024;
 
 impl CandidateCache {
     /// Candidates for `services`, and whether every part was already cached.
+    /// `store` names the routing store whose compacted rows, when retained,
+    /// give the block trips and their first and last calls without a query.
     pub(super) fn candidates(
         &mut self,
         db: &Connection,
+        store: &str,
         services: &[String],
     ) -> Result<(Candidates, bool)> {
         let present = match self.present {
@@ -223,7 +277,7 @@ impl CandidateCache {
             .collect();
         if !missing.is_empty() {
             reused = false;
-            let mut found = infer_block_links(db, &missing, &explicit)?;
+            let mut found = infer_block_links(db, store, &missing, &explicit)?;
             for service in missing {
                 let links = found.remove(&service).unwrap_or_default();
                 self.by_service.insert(service, Arc::new(links));
@@ -356,62 +410,102 @@ fn load_explicit(db: &Connection) -> Result<Explicit> {
 /// instead of guessing cross-calendar continuity.
 fn infer_block_links(
     db: &Connection,
+    store: &str,
     services: &[String],
     explicit: &Explicit,
 ) -> Result<HashMap<String, Vec<Candidate>>> {
     let mut inferred: HashMap<String, Vec<Candidate>> = HashMap::new();
-    let mut statement = db.prepare(
-        "SELECT trip_id,service_id,block_id,head,tail FROM (
-        SELECT t.trip_id,t.service_id,o.block_id,
-          (SELECT (stop_sequence<<32)|departure FROM connections WHERE trip_id=t.trip_id
-            ORDER BY stop_sequence LIMIT 1) AS head,
-          (SELECT (stop_sequence<<32)|arrival FROM connections WHERE trip_id=t.trip_id
-            ORDER BY stop_sequence DESC LIMIT 1) AS tail
-        FROM trip_operations o JOIN trips t USING(trip_id)
-        WHERE o.block_id IS NOT NULL AND t.service_id IN (SELECT value FROM json_each(?1)))
-      WHERE head IS NOT NULL",
-    )?;
     struct Bound {
         trip: String,
-        service: String,
-        block: String,
+        service: u32,
+        block: u32,
         departure: i64,
         arrival: i64,
         terminal: u32,
         first: u32,
     }
-    let mut bounds = statement
-        .query_map([serde_json::to_string(services)?], |r| {
-            let (head, tail): (i64, i64) = (r.get(3)?, r.get(4)?);
-            Ok(Bound {
-                trip: r.get(0)?,
-                service: r.get(1)?,
-                block: r.get(2)?,
-                departure: head & 0xffff_ffff,
-                arrival: tail & 0xffff_ffff,
-                terminal: (tail >> 32) as u32,
-                first: (head >> 32) as u32,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let bound = |trip, service, block, head: i64, tail: i64| Bound {
+        trip,
+        service,
+        block,
+        departure: head & 0xffff_ffff,
+        arrival: tail & 0xffff_ffff,
+        terminal: (tail >> 32) as u32,
+        first: (head >> 32) as u32,
+    };
+    // The compacted store already holds every block trip and its first and
+    // last call; without it, query them through the connections key. Both
+    // number calendars and blocks in identifier order.
+    let (names, mut bounds) = match vigo_format::stored_block_trips(store, services) {
+        Some(stored) => (
+            stored.services,
+            stored
+                .trips
+                .into_iter()
+                .map(|t| bound(t.trip, t.service, t.block, t.head, t.tail))
+                .collect::<Vec<_>>(),
+        ),
+        None => {
+            let rows = db
+                .prepare(
+                    "SELECT trip_id,service_id,block_id,head,tail FROM (
+                    SELECT t.trip_id,t.service_id,o.block_id,
+                      (SELECT (stop_sequence<<32)|departure FROM connections WHERE trip_id=t.trip_id
+                        ORDER BY stop_sequence LIMIT 1) AS head,
+                      (SELECT (stop_sequence<<32)|arrival FROM connections WHERE trip_id=t.trip_id
+                        ORDER BY stop_sequence DESC LIMIT 1) AS tail
+                    FROM trip_operations o JOIN trips t USING(trip_id)
+                    WHERE o.block_id IS NOT NULL AND t.service_id IN (SELECT value FROM json_each(?1)))
+                  WHERE head IS NOT NULL",
+                )?
+                .query_map([serde_json::to_string(services)?], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let ranked = |column: fn(&(String, String, String, i64, i64)) -> &String| {
+                let mut names: Vec<&String> = rows.iter().map(column).collect();
+                names.sort_unstable();
+                names.dedup();
+                names
+            };
+            let service_names = ranked(|r| &r.1);
+            let block_names = ranked(|r| &r.2);
+            let rank =
+                |names: &[&String], name: &String| names.binary_search(&name).unwrap() as u32;
+            let bounds = rows
+                .iter()
+                .map(|(trip, service, block, head, tail)| {
+                    bound(
+                        trip.clone(),
+                        rank(&service_names, service),
+                        rank(&block_names, block),
+                        *head,
+                        *tail,
+                    )
+                })
+                .collect();
+            (service_names.into_iter().cloned().collect(), bounds)
+        }
+    };
     // Adjacent trips of one block and calendar, in departure order (SQL
     // binary text order breaks ties). Unique adjacent departure times are
     // equivalent to both COUNT guards; the running arrival maximum prevents
     // an earlier overlapping trip from being bridged. One sort and one pass
     // replace three SQL window functions that dominated preparation.
     bounds.sort_unstable_by(|a, b| {
-        (&a.block, &a.service, a.departure, &a.trip).cmp(&(
-            &b.block,
-            &b.service,
-            b.departure,
-            &b.trip,
-        ))
+        (a.block, a.service, a.departure, &a.trip).cmp(&(b.block, b.service, b.departure, &b.trip))
     });
     let mut group = 0;
     let mut previous_arrival = None::<i64>;
     for k in 0..bounds.len() {
         let row = &bounds[k];
-        if k > 0 && (&bounds[k - 1].block, &bounds[k - 1].service) != (&row.block, &row.service) {
+        if k > 0 && (bounds[k - 1].block, bounds[k - 1].service) != (row.block, row.service) {
             group = k;
             previous_arrival = None;
         }
@@ -435,7 +529,7 @@ fn infer_block_links(
                 .is_some_and(|targets| targets.contains(&next.trip))
         {
             inferred
-                .entry(row.service.clone())
+                .entry(names[row.service as usize].clone())
                 .or_default()
                 .push(Candidate {
                     from: row.trip.clone(),
@@ -454,7 +548,7 @@ fn infer_block_links(
 /// [`CandidateCache`] per City instead.
 #[cfg(test)]
 fn load_candidates(db: &Connection, services: &[String]) -> Result<Candidates> {
-    Ok(CandidateCache::default().candidates(db, services)?.0)
+    Ok(CandidateCache::default().candidates(db, "", services)?.0)
 }
 
 pub(super) fn compile(
@@ -465,22 +559,40 @@ pub(super) fn compile(
     if candidates.all().next().is_none() {
         return Ok(Links::default());
     }
-    let mut instances: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut instances: IdMap<&str, Vec<usize>> = IdMap::default();
     for (i, id) in names.trip_ids.iter().enumerate() {
         if a.trip_start[i] < a.trip_start[i + 1] {
             instances.entry(id).or_default().push(i);
         }
     }
-    // Trips share a few service dates: resolve each one's next day once.
-    let mut next_day: HashMap<&str, Option<String>> = HashMap::new();
-    for date in names.trip_service_dates.iter() {
-        next_day.entry(date).or_insert_with(|| {
-            chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
-                .ok()
-                .and_then(|d| d.succ_opt())
-                .map(|d| d.to_string())
-        });
+    // Trips share a few service dates: number them, each with its next day.
+    let mut date_ids: IdMap<&str, u32> = IdMap::default();
+    let trip_dates: Vec<u32> = names
+        .trip_service_dates
+        .iter()
+        .map(|date| {
+            let next = date_ids.len() as u32;
+            *date_ids.entry(date).or_insert(next)
+        })
+        .collect();
+    let mut next_day = vec![None; date_ids.len()];
+    for (date, &id) in &date_ids {
+        next_day[id as usize] = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+            .ok()
+            .and_then(|d| d.succ_opt())
+            .and_then(|d| date_ids.get(d.to_string().as_str()).copied());
     }
+    // A trip broken by a cancellation, an untimed discontinuity, or a removed
+    // prefix is never bridged merely because the remaining clocks fit.
+    let intact: Vec<bool> = a
+        .trip_start
+        .windows(2)
+        .map(|trip| {
+            let (start, end) = (trip[0] as usize, trip[1] as usize);
+            (start + 1..end)
+                .all(|i| a.segment_run[i] == a.segment_run[start] && a.continuity_break[i] == 0)
+        })
+        .collect();
     let mut edges = vec![Vec::new(); names.trip_ids.len()];
     let mut incoming = vec![false; edges.len()];
     for Candidate {
@@ -507,10 +619,8 @@ pub(super) fn compile(
                 .copied()
                 .filter(|&target| {
                     let start = a.trip_start[target] as usize;
-                    let date_a = &names.trip_service_dates[source];
-                    let date_b = &names.trip_service_dates[target];
-                    let dates = date_a == date_b
-                        || next_day[date_a.as_str()].as_deref() == Some(date_b.as_str());
+                    let (date_a, date_b) = (trip_dates[source], trip_dates[target]);
+                    let dates = date_a == date_b || next_day[date_a as usize] == Some(date_b);
                     dates
                         && (!*inferred
                             || (date_a == date_b && a.to_stop[end] == a.from_stop[start]))
@@ -518,20 +628,13 @@ pub(super) fn compile(
                         && a.departure_seconds[start] >= a.arrival_seconds[end]
                 })
                 .min_by_key(|&target| a.departure_seconds[a.trip_start[target] as usize]);
-            if let Some(target) = target {
-                // Never bridge a cancellation, an untimed discontinuity, or a
-                // removed trip prefix merely because the remaining clocks fit.
-                let intact = [source, target].iter().all(|&trip| {
-                    let start = a.trip_start[trip] as usize;
-                    let end = a.trip_start[trip + 1] as usize;
-                    (start + 1..end).all(|i| {
-                        a.segment_run[i] == a.segment_run[start] && a.continuity_break[i] == 0
-                    })
-                });
-                if intact && Some(a.sequence[a.trip_start[target] as usize]) == *first {
-                    edges[source].push(target);
-                    incoming[target] = true;
-                }
+            if let Some(target) = target
+                && intact[source]
+                && intact[target]
+                && Some(a.sequence[a.trip_start[target] as usize]) == *first
+            {
+                edges[source].push(target);
+                incoming[target] = true;
             }
         }
     }
@@ -569,7 +672,7 @@ pub(super) fn compile(
         return fail("GTFS linked-trip expansion exceeds the bounded segment limit");
     }
     // Budget additional preparation allocations before cloning any columns.
-    // Includes spare vector capacity, physical-part copies, path storage and
+    // Includes spare vector capacity, physical-part records, path storage and
     // name tables. This is an allocation estimate, not an RSS guarantee.
     let name_bytes = chains
         .iter()
@@ -597,108 +700,49 @@ pub(super) fn compile(
             "GTFS linked-trip expansion needs an estimated {estimated_bytes} additional bytes, exceeding its {budget}-byte preparation budget"
         ));
     }
-    let mut trips = names.trip_ids.to_vec();
-    let mut routes = names.route_ids.to_vec();
-    let mut directions = names.direction_ids.to_vec();
-    let mut dates = names.trip_service_dates.to_vec();
-    let mut links = HashMap::new();
-    macro_rules! column {
-        ($field:ident) => {
-            let mut $field = std::mem::take(&mut a.$field).into_vec();
-        };
-    }
-    column!(departure_seconds);
-    column!(arrival_seconds);
-    column!(from_stop);
-    column!(to_stop);
-    column!(sequence);
-    column!(segment_trip);
-    column!(segment_run);
-    column!(continuity_break);
-    column!(can_board);
-    column!(can_alight);
-    column!(trip_start);
-    for chain in chains {
-        let trip = trips.len() as u32;
-        let head = chain[0];
-        let mut parts = Vec::new();
-        let mut next = 1;
-        for physical in chain {
-            let range = trip_start[physical] as usize..trip_start[physical + 1] as usize;
-            parts.push(Part {
-                trip: physical as u32,
-                first: next,
-                sequences: sequence[range.clone()].to_vec(),
-                departures: departure_seconds[range.clone()].to_vec(),
-                arrivals: arrival_seconds[range.clone()].to_vec(),
-                from: from_stop[range.clone()].to_vec(),
-                to: to_stop[range.clone()].to_vec(),
-            });
-            for i in range {
-                departure_seconds.push(departure_seconds[i]);
-                arrival_seconds.push(arrival_seconds[i]);
-                from_stop.push(from_stop[i]);
-                to_stop.push(to_stop[i]);
-                sequence.push(next);
-                next += 1;
-                segment_trip.push(trip);
-                segment_run.push(a.run_count);
-                continuity_break.push(0);
-                can_board.push(can_board[i]);
-                can_alight.push(can_alight[i]);
-            }
-        }
-        a.run_count += 1;
-        trip_start.push(sequence.len() as u32);
-        trips.push(names.trip_ids[head].clone());
-        routes.push(names.route_ids[head].clone());
-        directions.push(names.direction_ids[head].clone());
-        dates.push(names.trip_service_dates[head].clone());
-        links.insert(trip, parts);
+    // Nothing below fails: move the name strings instead of copying them.
+    let original_trips = names.trip_ids.len();
+    let mut trips = owned(&mut names.trip_ids);
+    let mut routes = owned(&mut names.route_ids);
+    let mut directions = owned(&mut names.direction_ids);
+    let mut dates = owned(&mut names.trip_service_dates);
+    for names in [&mut trips, &mut routes, &mut directions, &mut dates] {
+        names.reserve_exact(chains.len());
     }
     // A through run already serves every call of its physical trips, and a
     // rider may board or alight at any of them. Keeping the original copies
     // too doubled the scanned connections on Cities whose blocks link most
     // trips. Retain each linked trip's identity, but not its segments, as
     // for a canceled trip; presentation maps through-run rides to its parts.
-    let original_trips = names.trip_ids.len();
     let mut chained = vec![false; original_trips];
-    for part in links.values().flatten() {
-        chained[part.trip as usize] = true;
+    for &trip in chains.iter().flatten() {
+        chained[trip] = true;
     }
-    let original_segments = trip_start[original_trips] as usize;
-    let keep: Vec<bool> = (0..departure_seconds.len())
-        .map(|i| i >= original_segments || !chained[segment_trip[i] as usize])
-        .collect();
-    let mut removed = 0;
-    for trip in 0..trip_start.len() {
-        let start = trip_start[trip];
-        trip_start[trip] = start - removed;
-        if trip < original_trips && chained[trip] {
-            removed += trip_start[trip + 1] - start;
-        }
-    }
-    // Kept segments form long runs between linked trips: move each run once
-    // instead of testing every segment of every column.
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    for (i, &kept) in keep.iter().enumerate() {
-        if kept {
-            match runs.last_mut() {
-                Some(run) if run.1 == i => run.1 = i + 1,
-                _ => runs.push((i, i + 1)),
+    // Write each column once at its final length: the unlinked trips'
+    // segments in source order, then one run per chain.
+    let mut trip_start = Vec::with_capacity(original_trips + chains.len() + 1);
+    let mut kept: Vec<(usize, usize)> = Vec::new();
+    let mut length = 0;
+    for (trip, &linked) in chained.iter().enumerate() {
+        trip_start.push(length as u32);
+        if !linked {
+            let (start, end) = (a.trip_start[trip] as usize, a.trip_start[trip + 1] as usize);
+            length += end - start;
+            match kept.last_mut() {
+                Some(range) if range.1 == start => range.1 = end,
+                _ => kept.push((start, end)),
             }
         }
     }
-    let kept: usize = runs.iter().map(|&(start, end)| end - start).sum();
-    macro_rules! compact {($($field:ident),*) => {$(
-        let mut write = 0;
-        for &(start, end) in &runs {
-            $field.copy_within(start..end, write);
-            write += end - start;
+    trip_start.push(length as u32);
+    let total = length + added;
+    macro_rules! column {($($field:ident),*) => {$(
+        let mut $field = Vec::with_capacity(total);
+        for &(start, end) in &kept {
+            $field.extend_from_slice(&a.$field[start..end]);
         }
-        $field.truncate(kept);
     )*};}
-    compact!(
+    column!(
         departure_seconds,
         arrival_seconds,
         from_stop,
@@ -710,6 +754,52 @@ pub(super) fn compile(
         can_board,
         can_alight
     );
+    let mut links = HashMap::new();
+    let mut numbers = vec![];
+    for chain in chains {
+        let trip = trips.len() as u32;
+        let head = chain[0];
+        let mut parts = Vec::with_capacity(chain.len());
+        let mut next = 1;
+        for physical in chain {
+            let range = a.trip_start[physical] as usize..a.trip_start[physical + 1] as usize;
+            let count = range.len();
+            let own = &a.sequence[range.clone()];
+            let consecutive = own
+                .windows(2)
+                .all(|pair| pair[0].checked_add(1) == Some(pair[1]));
+            parts.push(Part {
+                trip: physical as u32,
+                first: next,
+                len: count as u32,
+                numbers: match own.first() {
+                    Some(&number) if consecutive => Numbers::From(number),
+                    _ => {
+                        numbers.extend_from_slice(own);
+                        Numbers::Listed((numbers.len() - count) as u32)
+                    }
+                },
+            });
+            departure_seconds.extend_from_slice(&a.departure_seconds[range.clone()]);
+            arrival_seconds.extend_from_slice(&a.arrival_seconds[range.clone()]);
+            from_stop.extend_from_slice(&a.from_stop[range.clone()]);
+            to_stop.extend_from_slice(&a.to_stop[range.clone()]);
+            can_board.extend_from_slice(&a.can_board[range.clone()]);
+            can_alight.extend_from_slice(&a.can_alight[range]);
+            sequence.extend(next..next + count as u32);
+            next += count as u32;
+            segment_trip.extend(std::iter::repeat_n(trip, count));
+            segment_run.extend(std::iter::repeat_n(a.run_count, count));
+            continuity_break.extend(std::iter::repeat_n(0, count));
+        }
+        a.run_count += 1;
+        trip_start.push(departure_seconds.len() as u32);
+        trips.push(trips[head].clone());
+        routes.push(routes[head].clone());
+        directions.push(directions[head].clone());
+        dates.push(dates[head].clone());
+        links.insert(trip, parts);
+    }
     // Every kernel run must keep at least one segment: renumber the runs
     // that remain, preserving their order.
     let mut run_ids = vec![u32::MAX; a.run_count as usize];
@@ -748,7 +838,8 @@ pub(super) fn compile(
         directions.into(),
         dates.into(),
     );
-    Ok(Links::new(links))
+    numbers.shrink_to_fit();
+    Ok(Links::new(links, numbers))
 }
 
 #[cfg(test)]
@@ -828,14 +919,14 @@ mod tests {
         assert_eq!(actual, [("A", "B", 9, Some(1)), ("A", "missing", 9, None)]);
         // Explicit links do not depend on the calendar: other dates reuse them.
         let mut cache = CandidateCache::default();
-        assert!(!cache.candidates(&db, &["S".into()]).unwrap().1);
+        assert!(!cache.candidates(&db, "", &["S".into()]).unwrap().1);
         assert!(
             cache
-                .candidates(&db, &["different-calendar".into()])
+                .candidates(&db, "", &["different-calendar".into()])
                 .unwrap()
                 .1
         );
-        assert!(cache.candidates(&db, &[]).unwrap().1);
+        assert!(cache.candidates(&db, "", &[]).unwrap().1);
         db.execute_batch(
             "CREATE TABLE trip_operations(trip_id TEXT,block_id TEXT);
           INSERT INTO trip_operations VALUES('A',NULL),('B',NULL);",
@@ -843,8 +934,8 @@ mod tests {
         .unwrap();
         // Empty block metadata never forces a per-calendar query.
         let mut cache = CandidateCache::default();
-        cache.candidates(&db, &["S".into()]).unwrap();
-        assert!(cache.candidates(&db, &["other".into()]).unwrap().1);
+        cache.candidates(&db, "", &["S".into()]).unwrap();
+        assert!(cache.candidates(&db, "", &["other".into()]).unwrap().1);
     }
     #[test]
     fn keeps_next_service_day_clocks_and_original_sequences() {
@@ -866,10 +957,69 @@ mod tests {
         assert_eq!(&*a.sequence, &[1, 2]);
         assert_eq!(&*a.trip_start, &[0, 0, 0, 2]);
         assert_eq!(links[&2][1].trip, 1);
-        assert_eq!(links[&2][1].sequences, vec![1]);
+        let part = &links[&2][1];
+        assert_eq!(
+            (0..part.len)
+                .map(|j| links.sequence(part, j))
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
         assert_eq!(&*a.segment_run, &[0, 0]);
         assert_eq!(a.run_count, 1);
         assert_eq!(links.through(1, 1.), Some((2, 2., [2., 2.])));
+    }
+    #[test]
+    fn parts_keep_skipped_and_consecutive_segment_numbers() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE trip_links(from_trip_id TEXT,to_trip_id TEXT,transfer_type INTEGER); INSERT INTO trip_links VALUES('A','B',4); CREATE TABLE connections(trip_id TEXT,stop_sequence INTEGER); INSERT INTO connections VALUES('A',10),('A',30),('B',4),('B',5);").unwrap();
+        let mut names = TimetableNames::new(
+            (0..5).map(|s| format!("s{s}")).collect::<Vec<_>>().into(),
+            vec!["A".into(), "B".into()].into(),
+            vec!["R".into(); 2].into(),
+            vec!["0".into(); 2].into(),
+            vec!["2026-07-15".into(); 2].into(),
+        );
+        let mut a = ServiceTimetableResult {
+            stop_ids: vec![],
+            departure_seconds: vec![100, 200, 400, 500].into(),
+            arrival_seconds: vec![200, 300, 500, 600].into(),
+            from_stop: vec![0, 1, 2, 3].into(),
+            to_stop: vec![1, 2, 3, 4].into(),
+            sequence: vec![10, 30, 4, 5].into(),
+            segment_trip: vec![0, 0, 1, 1].into(),
+            segment_run: vec![0, 0, 1, 1].into(),
+            continuity_break: vec![1, 0, 1, 0].into(),
+            can_board: vec![1; 4].into(),
+            can_alight: vec![1; 4].into(),
+            trip_start: vec![0, 2, 4].into(),
+            trip_ids: vec![],
+            route_ids: vec![],
+            service_ids: vec![],
+            direction_ids: vec![],
+            trip_service_dates: vec![],
+            run_count: 2,
+            stop_count: 5,
+        };
+        let links = compile(
+            &load_candidates(&db, &["S".into()]).unwrap(),
+            &mut a,
+            &mut names,
+        )
+        .unwrap();
+        assert_eq!(&*a.sequence, &[1, 2, 3, 4]);
+        let own = |index: usize| {
+            let part = &links[&2][index];
+            let numbers: Vec<_> = (0..part.len).map(|j| links.sequence(part, j)).collect();
+            (part.trip, part.first, part.len, numbers)
+        };
+        assert_eq!(own(0), (0, 1, 2, vec![10, 30]));
+        assert_eq!(own(1), (1, 3, 2, vec![4, 5]));
+        // Only the trip that skips numbers keeps them.
+        assert_eq!(links.numbers, [10, 30]);
+        assert_eq!(links.through(0, 30.), Some((2, 2., [1., 2.])));
+        assert_eq!(links.through(0, 10.5), Some((2, 1.5, [1., 2.])));
+        assert_eq!(links.through(1, 5.), Some((2, 4., [3., 4.])));
+        assert_eq!(links.through(0, 20.), None);
     }
     #[test]
     fn rejects_invalid_continuity_without_inventing_a_trip() {
@@ -991,12 +1141,12 @@ mod tests {
         // Each service's continuations are independent and cached: another
         // calendar reuses the explicit links and queries only its own service.
         let mut cache = CandidateCache::default();
-        let (_, reused) = cache.candidates(&db, &["S".into()]).unwrap();
+        let (_, reused) = cache.candidates(&db, "", &["S".into()]).unwrap();
         assert!(!reused);
-        let (other, reused) = cache.candidates(&db, &["other".into()]).unwrap();
+        let (other, reused) = cache.candidates(&db, "", &["other".into()]).unwrap();
         assert!(!reused);
         let (both, reused) = cache
-            .candidates(&db, &["other".into(), "S".into()])
+            .candidates(&db, "", &["other".into(), "S".into()])
             .unwrap();
         assert!(reused);
         assert!(Arc::ptr_eq(&other.explicit, &both.explicit));
@@ -1021,5 +1171,88 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// Block inference from a retained compacted store equals its SQL lookup.
+    #[test]
+    fn stored_block_trips_infer_the_same_blocks() {
+        let path = std::env::temp_dir().join(format!(
+            "vigo-linked-store-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE connections(departure INTEGER,arrival INTEGER,trip_id TEXT,route_id TEXT,
+              service_id TEXT,direction_id TEXT,from_stop_id TEXT,to_stop_id TEXT,stop_sequence INTEGER,
+              PRIMARY KEY(trip_id,stop_sequence)) WITHOUT ROWID;
+            CREATE TABLE trips(trip_id TEXT PRIMARY KEY,service_id TEXT);
+            CREATE TABLE trip_operations(trip_id TEXT PRIMARY KEY,block_id TEXT);",
+        )
+        .unwrap();
+        for trip in 0..40u32 {
+            let service = if trip % 3 == 0 { "weekend" } else { "weekday" };
+            let block = (trip % 4 != 3).then(|| format!("block-{}", trip % 5));
+            let id = format!("t{trip:02}");
+            db.execute("INSERT INTO trips VALUES(?,?)", (&id, service))
+                .unwrap();
+            db.execute("INSERT INTO trip_operations VALUES(?,?)", (&id, &block))
+                .unwrap();
+            let start = 20_000 + trip * 900;
+            for sequence in 1..=3u32 {
+                let departure = start + sequence * 120;
+                db.execute(
+                    "INSERT INTO connections VALUES(?,?,?,'r',?,NULL,?,?,?)",
+                    rusqlite::params![
+                        departure,
+                        departure + 100,
+                        &id,
+                        service,
+                        format!("s{}", (trip + sequence) % 6),
+                        format!("s{}", (trip + sequence + 1) % 6),
+                        sequence * 2 + trip % 2,
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        let store = path.to_str().unwrap();
+        let services = ["weekday".to_owned(), "weekend".to_owned()];
+        vigo_format::read_service_timetable(vigo_format::ServiceTimetableInput {
+            store_path: store.into(),
+            stop_ids: vec![],
+            service_ids: services.to_vec(),
+            has_connection_permissions: false,
+            segment_count: None,
+            service_instances: None,
+            maximum_departure_seconds: None,
+        })
+        .unwrap();
+        let explicit = Explicit::default();
+        // Candidate order within a calendar is part of the result.
+        let key = |links: HashMap<String, Vec<Candidate>>| {
+            links
+                .into_iter()
+                .map(|(service, links)| {
+                    let links: Vec<_> = links
+                        .into_iter()
+                        .map(|c| (c.from, c.to, c.terminal, c.first))
+                        .collect();
+                    (service, links)
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        for services in [&services[..], &services[..1]] {
+            assert!(vigo_format::stored_block_trips(store, services).is_some());
+            let stored = key(infer_block_links(&db, store, services, &explicit).unwrap());
+            let queried = key(infer_block_links(&db, "", services, &explicit).unwrap());
+            assert_eq!(stored.len(), services.len());
+            assert_eq!(stored, queried);
+        }
+        drop(db);
+        std::fs::remove_file(path).unwrap();
     }
 }

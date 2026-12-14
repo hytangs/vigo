@@ -780,14 +780,14 @@ impl City {
         };
         let f64s = |values: &[f64]| {
             if base64 {
-                json!(super::encoding::f64s(values))
+                Value::String(super::encoding::f64s(values))
             } else {
                 json!(values)
             }
         };
         let u32s = |values: &[u32]| {
             if base64 {
-                json!(super::encoding::u32s(values))
+                Value::String(super::encoding::u32s(values))
             } else {
                 json!(values)
             }
@@ -802,6 +802,36 @@ impl City {
             (Some(values), diagnostics)
         } else {
             (None, Value::Null)
+        };
+        // Assign the large arrays directly. Nesting prebuilt Values inside
+        // json! would serialize each raster and geometry into another tree.
+        let output = |values: &[f64],
+                      full_values: &[f64],
+                      full_bounds: &[f64],
+                      areas: (Value, Value),
+                      contours: (Value, Value),
+                      diagnostics: Value| {
+            let mut out = anchored(
+                q,
+                json!({"kind":"reach","mode":mode,"serviceDate":q["serviceDate"],
+                "origin":q["origin"],"cutoffsMinutes":cutoffs,
+                "surface":{"sampling":sampling,"width":size,"height":size,"bounds":bounds,
+                    "fullBounds":full_bounds,"arrayEncoding":raster_encoding,"nodes":[],"edges":null},
+                "warnings":self.metadata["routingLimitations"]}),
+            );
+            out["stops"] = Value::Array(stops);
+            out["diagnostics"] = diagnostics;
+            out["surface"]["values"] = if display { f64s(values) } else { Value::Null };
+            out["surface"]["fullValues"] = f64s(full_values);
+            if polygons {
+                if display {
+                    out["areas"] = areas.0;
+                    out["contours"] = contours.0;
+                }
+                out["fullAreas"] = areas.1;
+                out["fullContours"] = contours.1;
+            }
+            out
         };
         if let Some(values) = &grid
             && (mode == "drive"
@@ -837,19 +867,17 @@ impl City {
             } else {
                 Value::Null
             };
-            return Ok(without_display(
-                without_polygons(
-                    anchored(
-                        q,
-                        json!({"kind":"reach","mode":mode,"serviceDate":q["serviceDate"],"origin":q["origin"],
-                "cutoffsMinutes":cutoffs,"stops":stops,"surface":{"sampling":sampling,"width":size,"height":size,
-                    "bounds":bounds,"values":if display { f64s(values) } else { Value::Null },"fullBounds":bounds,"fullValues":f64s(values),"arrayEncoding":raster_encoding,"nodes":[],"edges":null},
-                "areas":areas,"fullAreas":areas,"contours":contours,"fullContours":contours,
-                "diagnostics":diagnostics,"warnings":self.metadata["routingLimitations"]}),
-                    ),
-                    polygons,
-                ),
-                display,
+            let layers = |full: Value| {
+                let shown = if display { full.clone() } else { Value::Null };
+                (shown, full)
+            };
+            return Ok(output(
+                values,
+                values,
+                &bounds,
+                layers(areas),
+                layers(contours),
+                diagnostics,
             ));
         }
         let mut zone_values = None;
@@ -969,26 +997,35 @@ impl City {
             };
             (shown, full)
         };
-        let (area_features, full_areas) = layers(areas);
-        let (contour_features, full_contours) = layers(contours);
-        Ok(without_display(
-            without_polygons(
-                anchored(
-                    q,
-                    json!({"kind":"reach","mode":mode,"serviceDate":q["serviceDate"],"origin":q["origin"],"cutoffsMinutes":cutoffs,"stops":stops,
-            "surface":{"sampling":sampling,"width":size,"height":size,"bounds":bounds,"values":if display { f64s(&result.values) } else { Value::Null },"fullBounds":full_bounds,"fullValues":f64s(full_values),"arrayEncoding":raster_encoding,"nodes":result.node_evidence,
-                "edges":if include_edges {
-                    let f = |v: &Option<Vec<f64>>| v.as_deref().map_or(Value::Null, f64s);
-                    let u = |v: &Option<Vec<u32>>| v.as_deref().map_or(Value::Null, u32s);
-                    json!({"schemaVersion":"vigo.standalone.street-edges.v2","encoding":if base64 {"indexed-base64-le"} else {"indexed-json"},"count":result.edge_evidence_ids.as_ref().map_or(0,Vec::len),"nodeCount":result.edge_evidence_nodes.as_ref().map_or(0,|v|v.len()/2),"nodes":f(&result.edge_evidence_nodes),"endpoints":u(&result.edge_evidence_endpoints),"edgeIds":u(&result.edge_evidence_ids),"durationMinutes":f(&result.edge_evidence_durations),"fromDurationMinutes":f(&result.edge_evidence_start_durations),"startFractions":f(&result.edge_evidence_start_fractions),"endFractions":f(&result.edge_evidence_end_fractions),"walkDistanceM":f(&result.edge_evidence_walk_distances),"transitArrivalMinutes":f(&result.edge_evidence_transit_arrivals)})
-                } else {Value::Null}},
-            "areas":area_features,"fullAreas":full_areas,"contours":contour_features,"fullContours":full_contours,
-            "diagnostics":{"transit":transit,"surface":{"queryNs":result.query_ns,"seedNs":result.seed_ns,"propagationNs":result.propagation_ns,"envelopeNs":result.envelope_ns,"rasterNs":result.raster_ns,"settledLabels":result.settled_labels,"reusedLabels":result.reused_labels,"retainedLabels":result.retained_labels,"relaxedEdges":result.relaxed_edges,"reachedPixels":result.reached_pixels,"reachedEdgeCount":result.reached_edge_count,"reachedEdgeLengthM":result.reached_edge_length_m,"edgeEvidenceTruncated":result.edge_evidence_truncated,"nodeEvidenceTruncated":result.node_evidence_truncated}},"warnings":self.metadata["routingLimitations"]}),
-                ),
-                polygons,
-            ),
-            display,
-        ))
+        let diagnostics = json!({"transit":transit,"surface":{"queryNs":result.query_ns,"seedNs":result.seed_ns,"propagationNs":result.propagation_ns,"envelopeNs":result.envelope_ns,"rasterNs":result.raster_ns,"settledLabels":result.settled_labels,"reusedLabels":result.reused_labels,"retainedLabels":result.retained_labels,"relaxedEdges":result.relaxed_edges,"reachedPixels":result.reached_pixels,"reachedEdgeCount":result.reached_edge_count,"reachedEdgeLengthM":result.reached_edge_length_m,"edgeEvidenceTruncated":result.edge_evidence_truncated,"nodeEvidenceTruncated":result.node_evidence_truncated}});
+        let mut out = output(
+            &result.values,
+            full_values,
+            full_bounds,
+            layers(areas),
+            layers(contours),
+            diagnostics,
+        );
+        out["surface"]["nodes"] = json!(result.node_evidence);
+        if include_edges {
+            let f = |v: &Option<Vec<f64>>| v.as_deref().map_or(Value::Null, f64s);
+            let u = |v: &Option<Vec<u32>>| v.as_deref().map_or(Value::Null, u32s);
+            let mut edges = json!({"schemaVersion":"vigo.standalone.street-edges.v2",
+                "encoding":if base64 {"indexed-base64-le"} else {"indexed-json"},
+                "count":result.edge_evidence_ids.as_ref().map_or(0,Vec::len),
+                "nodeCount":result.edge_evidence_nodes.as_ref().map_or(0,|v|v.len()/2)});
+            edges["nodes"] = f(&result.edge_evidence_nodes);
+            edges["endpoints"] = u(&result.edge_evidence_endpoints);
+            edges["edgeIds"] = u(&result.edge_evidence_ids);
+            edges["durationMinutes"] = f(&result.edge_evidence_durations);
+            edges["fromDurationMinutes"] = f(&result.edge_evidence_start_durations);
+            edges["startFractions"] = f(&result.edge_evidence_start_fractions);
+            edges["endFractions"] = f(&result.edge_evidence_end_fractions);
+            edges["walkDistanceM"] = f(&result.edge_evidence_walk_distances);
+            edges["transitArrivalMinutes"] = f(&result.edge_evidence_transit_arrivals);
+            out["surface"]["edges"] = edges;
+        }
+        Ok(out)
     }
 }
 impl City {
@@ -1133,27 +1170,6 @@ fn anchored(q: &Value, mut output: Value) -> Value {
     output
 }
 
-/// The Reach Result, or with `reachFormat: "surface"` its stops and rasters
-/// alone: area and contour fields are omitted rather than drawn.
-/// Without the display surface, the requested extent's areas and contours
-/// are not returned; the reached extent's remain.
-fn without_display(mut output: Value, display: bool) -> Value {
-    if !display && let Some(object) = output.as_object_mut() {
-        object.retain(|key, _| !matches!(key.as_str(), "areas" | "contours"));
-    }
-    output
-}
-fn without_polygons(mut output: Value, polygons: bool) -> Value {
-    if !polygons && let Some(object) = output.as_object_mut() {
-        object.retain(|key, _| {
-            !matches!(
-                key.as_str(),
-                "areas" | "fullAreas" | "contours" | "fullContours"
-            )
-        });
-    }
-    output
-}
 type GridPoint = (i32, i32);
 // Split corner-touching boundary walks into simple cycles before simplification.
 fn split_touching_rings(ring: Vec<GridPoint>) -> Vec<Vec<GridPoint>> {

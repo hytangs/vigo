@@ -336,7 +336,7 @@ impl City {
                                 .1
                                 .iter()
                                 .find(|e| {
-                                    e.to_stop_id == t.stop_ids[b as usize]
+                                    *e.to_stop_id == *t.stop_ids[b as usize]
                                         && (e.min_transfer_time - (leg.arrival - leg.departure))
                                             .abs()
                                             < 0.001
@@ -346,30 +346,42 @@ impl City {
             } else {
                 None
             };
-            if let Some(parts) = leg.trip.and_then(|trip| t.links.get(&trip)) {
+            if let Some((run, parts)) = leg
+                .trip
+                .and_then(|trip| t.links.get(&trip).map(|parts| (trip, parts)))
+            {
                 let legs = expanded.get_or_insert_with(|| journey.legs[..i].to_vec());
                 let board = leg.board_sequence.ok_or("Missing linked-trip boarding")?;
                 let alight = leg.alight_sequence.ok_or("Missing linked-trip alighting")?;
                 let mut previous_arrival = None;
-                for part in parts {
-                    let selected: Vec<_> = (0..part.sequences.len())
-                        .filter(|&j| {
-                            let seq = f64::from(part.first) + j as f64;
-                            seq >= board && seq <= alight
-                        })
-                        .collect();
-                    let (Some(&first), Some(&last)) = (selected.first(), selected.last()) else {
+                // Only visit physical trips intersecting this ride. Its
+                // endpoints can be half-integer exits across untimed gaps.
+                let start = parts.partition_point(|p| f64::from(p.last()) < board);
+                for part in &parts[start..] {
+                    if f64::from(part.first) > alight {
+                        break;
+                    }
+                    let mut selected = t.kernel.ride_segments(
+                        run,
+                        part.first.max(board.ceil() as u32),
+                        part.last().min(alight as u32),
+                    );
+                    let Some(first) = selected.next() else {
                         continue;
                     };
-                    let departure = f64::from(part.departures[first]);
-                    let arrival = f64::from(part.arrivals[last]);
+                    let last = selected.next_back().unwrap_or(first);
+                    let departure = f64::from(first.departure);
+                    let arrival = f64::from(last.arrival);
+                    let own = |segment: vigo_route::timetable::RideSegment| {
+                        f64::from(t.links.sequence(part, segment.sequence - part.first))
+                    };
                     legs.push(TimetableMatrixLeg {
                         kind: "ride".into(),
                         trip: Some(part.trip),
-                        board_sequence: Some(f64::from(part.sequences[first])),
-                        alight_sequence: Some(f64::from(part.sequences[last])),
-                        from_stop: Some(part.from[first]),
-                        to_stop: Some(part.to[last]),
+                        board_sequence: Some(own(first)),
+                        alight_sequence: Some(own(last)),
+                        from_stop: Some(first.from),
+                        to_stop: Some(last.to),
                         departure,
                         arrival,
                         in_seat_seconds: previous_arrival.map(|previous| departure - previous),
@@ -382,11 +394,11 @@ impl City {
                 for step in &shortcut.steps {
                     let from = *t
                         .index
-                        .get(&step.from_stop_id)
+                        .get(&*step.from_stop_id)
                         .ok_or("Unknown transfer witness origin")?;
                     let to = *t
                         .index
-                        .get(&step.to_stop_id)
+                        .get(&*step.to_stop_id)
                         .ok_or("Unknown transfer witness destination")?;
                     legs.push(TimetableMatrixLeg {
                         from_stop: Some(from),
@@ -402,10 +414,7 @@ impl City {
             }
         }
         Ok(if let Some(legs) = expanded {
-            Cow::Owned(TimetableMatrixJourney {
-                legs,
-                ..journey.clone()
-            })
+            Cow::Owned(TimetableMatrixJourney { legs, ..*journey })
         } else {
             Cow::Borrowed(journey)
         })
@@ -486,13 +495,18 @@ impl City {
     /// Run the public selector on exactly the fields it compares. Linked rides and
     /// station shortcuts must be expanded first: they determine vehicle identity
     /// and the sum of independently rounded public walking-leg durations.
-    fn selection_summary(&self, journey: &TimetableMatrixJourney) -> Result<Option<Value>> {
+    fn selection_metrics(
+        &self,
+        journey: &TimetableMatrixJourney,
+        ranked: bool,
+    ) -> Result<Option<crate::route_alternatives::Metrics>> {
         use crate::presentation::{clock, identifier};
         let journey = self.expand_transfer_journey(journey)?;
         let t = self.timetable.as_ref().ok_or("Timetable not active")?;
         let time = |seconds: f64| clock(&json!(seconds.round() as i64));
         let id = |value: &str| identifier(&Value::String(value.to_owned()));
-        let mut rides = Vec::new();
+        let mut rides = Vec::with_capacity(journey.boardings as usize);
+        let mut routes = Vec::new();
         let mut walking = 0i64;
         for leg in &journey.legs {
             if leg.kind == "walk" {
@@ -500,13 +514,16 @@ impl City {
             } else if let ("ride", Some(trip), Some(from), Some(to)) =
                 (leg.kind.as_str(), leg.trip, leg.from_stop, leg.to_stop)
             {
-                rides.push(
-                    json!({"type":"transit","trip":id(&t.trip_ids[trip as usize]),
-                    "route":{"id":id(&t.route_ids[trip as usize])},
-                    "from":{"stop":id(&t.stop_ids[from as usize])},
-                    "to":{"stop":id(&t.stop_ids[to as usize])},
-                    "departureTime":time(leg.departure),"arrivalTime":time(leg.arrival)}),
-                );
+                if !ranked {
+                    routes.push(id(&t.route_ids[trip as usize]).to_string());
+                }
+                rides.push([
+                    id(&t.trip_ids[trip as usize]),
+                    id(&t.stop_ids[from as usize]),
+                    id(&t.stop_ids[to as usize]),
+                    time(leg.departure),
+                    time(leg.arrival),
+                ]);
             } else {
                 return Ok(None);
             }
@@ -514,42 +531,67 @@ impl City {
         if rides.is_empty() {
             return Ok(None);
         }
-        Ok(Some(
-            json!({"status":"ready","arrivalTime":time(journey.arrival),
-            "boardings":journey.boardings,"walkingSeconds":walking,"legs":rides,
-            "arrivalMinutes":journey.arrival / 60., "walkMinutes":journey.walking_seconds / 60.}),
-        ))
+        let fields: Vec<_> = rides.iter().map(|ride| ride.each_ref()).collect();
+        Ok(Some(crate::route_alternatives::Metrics::from_rides(
+            journey.arrival.round(),
+            f64::from(journey.boardings),
+            walking as f64,
+            &fields,
+            routes,
+        )))
     }
 
     pub(super) fn retain_public_candidates(
         &self,
-        primary: &TimetableMatrixJourney,
+        primary: Option<&TimetableMatrixJourney>,
         candidates: &mut Vec<TimetableMatrixJourney>,
         request: &crate::route_alternatives::RouteAlternativeRequest,
     ) -> Result<()> {
-        let Some(mut primary) = self.selection_summary(primary)? else {
-            return Ok(());
+        let ranked = request.ranking == "ranked";
+        let mut winner = None;
+        let mut first = if let Some(journey) = primary {
+            let Some(metrics) = self.selection_metrics(journey, ranked)? else {
+                return Ok(());
+            };
+            Some(metrics)
+        } else {
+            None
         };
         let mut summaries = Vec::with_capacity(candidates.len());
         for (index, journey) in candidates.iter().enumerate() {
-            let Some(mut summary) = self.selection_summary(journey)? else {
+            let Some(summary) = self.selection_metrics(journey, ranked)? else {
                 return Ok(());
             };
-            summary["candidateIndex"] = json!(index);
-            summaries.push(summary);
+            summaries.push((summary, Some(index)));
         }
-        if request.ranking == "ranked" {
-            super::alternatives::promote_ranked(&mut primary, &mut summaries, false);
+        // Match promote_ranked before rounding the public walking durations.
+        if ranked
+            && let Some(primary) = primary
+            && let Some(i) = super::alternatives::promotion(
+                primary.arrival / 60.,
+                primary.walking_seconds / 60.,
+                candidates.iter().enumerate().map(|(i, j)| {
+                    (
+                        i,
+                        j.arrival / 60.,
+                        j.walking_seconds / 60.,
+                        f64::from(j.boardings),
+                    )
+                }),
+            )
+        {
+            let (metrics, index) = &mut summaries[i];
+            std::mem::swap(first.as_mut().unwrap(), metrics);
+            std::mem::swap(&mut winner, index);
         }
         let search = request.descriptor(&Value::Null);
         let mut keep = vec![false; candidates.len()];
-        for plan in crate::route_alternatives::select(&primary, summaries, &search)
-            .iter()
-            .chain([&primary])
+        for index in crate::route_alternatives::select_metrics(first, summaries, &search)
+            .into_iter()
+            .flatten()
+            .chain(winner)
         {
-            if let Some(index) = plan["candidateIndex"].as_u64() {
-                keep[index as usize] = true;
-            }
+            keep[index] = true;
         }
         // Keep native order, including the winner of any tied-primary promotion.
         let mut keep = keep.into_iter();
@@ -571,8 +613,14 @@ impl City {
         for (i, leg) in journey.legs.iter().enumerate() {
             let t = self.timetable.as_ref().ok_or("Timetable not active")?;
             let v = &mut value["legs"][i];
+            // A small ranked response normally uses each ride once. With
+            // lines disabled, copying and weighing its entire call list costs
+            // more than reusing the City metadata. Still share street paths.
             let key = cache
                 .as_ref()
+                .filter(|_| {
+                    leg.trip.is_none() || !self.select_public_choices || !self.omit_leg_lines
+                })
                 .map(|_| MatrixMaterializationCache::key(leg, access));
             if let Some(saved) = key
                 .as_ref()
@@ -664,16 +712,9 @@ impl City {
                         }
                         _ => (trip, board, alight, None),
                     };
-                let (mut indexes, mut first, mut last) =
+                let (calls, first, last) =
                     t.kernel
-                        .ride_stop_sequence(ride_trip, ride_board, ride_alight)?;
-                let mut calls = t.kernel.ride_calls(ride_trip);
-                if let Some([start, end]) = span {
-                    let (_, from, to) = t.kernel.ride_stop_sequence(ride_trip, start, end)?;
-                    indexes = indexes[from..=to].to_vec();
-                    calls = calls.drain(from..=to).collect();
-                    (first, last) = (first - from, last - from);
-                }
+                        .ride_leg_calls(ride_trip, ride_board, ride_alight, span)?;
                 // Source timing limitations, flagged exactly as Node flags them.
                 let gaps = t
                     .kernel
@@ -684,30 +725,40 @@ impl City {
                 if leg.arrival == leg.departure && leg.from_stop != leg.to_stop {
                     v["sourceEqualTime"] = json!(true);
                 }
-                let ids: Vec<_> = indexes.iter().map(|&i| &t.stop_ids[i as usize]).collect();
-                v["stopIds"] = json!(&ids[first..=last]);
-                v["stopCount"] = json!(last - first);
+                if !self.select_public_choices {
+                    v["stopIds"] = Value::Array(
+                        calls[first..=last]
+                            .iter()
+                            .map(|c| json!(t.stop_ids[c.stop as usize]))
+                            .collect(),
+                    );
+                    v["stopCount"] = json!(last - first);
+                }
                 if t.realtime_trips.binary_search(&trip).is_ok() {
                     v["realtimeTrip"] = json!(true);
                 }
                 if let Some(alerts) = &t.alerts {
-                    let ride =
-                        alerts.for_ride(trip, &indexes[first..=last], leg.departure, leg.arrival);
+                    let stops: Vec<_> = calls[first..=last].iter().map(|c| c.stop).collect();
+                    let ride = alerts.for_ride(trip, &stops, leg.departure, leg.arrival);
                     if !ride.is_empty() {
                         v["alerts"] = Value::Array(ride);
                     }
                 }
-                let shift = 0.;
-                v["intermediateStops"] = Value::Array(calls[first + 1..last].iter().map(|c| {
+                if !self.omit_intermediate_stops {
+                    v["intermediateStops"] = Value::Array(calls[first + 1..last].iter().map(|c| {
                     let id = &t.stop_ids[c.stop as usize];
                     let stop = self.stop(id)?;
                     Ok(json!({"stopId":id,"name":stop.name,"coordinate":[stop.lon,stop.lat],
-                        "arrival":c.arrival.map(|v|f64::from(v)+shift),"departure":c.departure.map(|v|f64::from(v)+shift)}))
+                        "arrival":c.arrival,"departure":c.departure}))
                 }).collect::<Result<Vec<Value>>>()?);
+                }
                 if geometry {
-                    let trip_coordinates: Vec<_> = ids
+                    let trip_coordinates: Vec<_> = calls
                         .iter()
-                        .map(|id| self.stop(id).map(|s| [s.lon, s.lat]))
+                        .map(|c| {
+                            self.stop(&t.stop_ids[c.stop as usize])
+                                .map(|s| [s.lon, s.lat])
+                        })
                         .collect::<Result<_>>()?;
                     let located = |point: [f64; 2]| point.iter().all(|v| v.is_finite());
                     let mut shaped = None;
@@ -742,7 +793,7 @@ impl City {
                                     end,
                                     Some(trip_coordinates[first]).filter(|p| located(*p)),
                                     Some(trip_coordinates[last]).filter(|p| located(*p)),
-                                    !self.omit_ride_lines,
+                                    !self.omit_leg_lines,
                                 )?;
                                 shaped = Some((line, Some(meters), "gtfs_shape"));
                             }
@@ -758,7 +809,7 @@ impl City {
                     if let Some(distance) = distance {
                         v["distanceMeters"] = json!(distance);
                     }
-                    if !self.omit_ride_lines {
+                    if !self.omit_leg_lines {
                         v["coordinates"] = json!(selected);
                     }
                     v["geometrySource"] = json!(source);

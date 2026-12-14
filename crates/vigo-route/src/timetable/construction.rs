@@ -2,6 +2,15 @@ use super::*;
 
 impl TimetableKernel {
     pub fn new(input: TimetableKernelInput) -> Result<Self> {
+        Self::with_query_workspace(input, None)
+    }
+
+    /// [`Self::new`], searching with `query`, a workspace another timetable
+    /// no longer needs, instead of allocating one for every activation.
+    pub fn with_query_workspace(
+        input: TimetableKernelInput,
+        query: Option<TimetableQueryWorkspace>,
+    ) -> Result<Self> {
         let stop_count = input.stop_count as usize;
         let run_count = input.run_count as usize;
         let segment_count = input.departure_seconds.len();
@@ -36,15 +45,14 @@ impl TimetableKernel {
             from_stop,
             to_stop,
         );
-        let connection_order = departure_order(departure_seconds);
+        let scan_segments = departure_order(departure_seconds);
         let mut scan_events = Vec::with_capacity(segment_count);
         let mut scan_times = Vec::new();
         let mut scan_time_offsets = Vec::new();
         let mut scan_time_needs_closure = Vec::new();
         let mut scan_arrivals = Vec::with_capacity(segment_count);
-        let mut scan_journeys = Vec::with_capacity(segment_count);
         let mut prior_departure = None;
-        for segment in connection_order {
+        for &segment in &scan_segments {
             let index = segment as usize;
             let departure = departure_seconds[index];
             if prior_departure != Some(departure) {
@@ -67,11 +75,6 @@ impl TimetableKernel {
             scan_arrivals.push(ScanArrival {
                 arrival: arrival_seconds[index],
                 to: to_stop[index],
-            });
-            scan_journeys.push(ScanJourney {
-                trip: segment_trip[index],
-                sequence: sequence[index],
-                prior_sequence: if index > 0 { sequence[index - 1] } else { 0 },
             });
         }
         scan_time_offsets.push(scan_events.len() as u32);
@@ -191,14 +194,20 @@ impl TimetableKernel {
             scan_time_offsets,
             scan_time_needs_closure,
             scan_arrivals,
-            scan_journeys,
+            scan_segments,
             run_start,
             run_end,
             reverse_transfer_offset,
             reverse_transfer_edges,
             exit_event_offset,
             exit_events,
-            query: TimetableQueryWorkspace::new(stop_count, run_count, trip_count),
+            query: match query {
+                Some(mut query) => {
+                    query.rebind(stop_count, run_count, trip_count);
+                    query
+                }
+                None => TimetableQueryWorkspace::new(stop_count, run_count, trip_count),
+            },
         })
     }
 }

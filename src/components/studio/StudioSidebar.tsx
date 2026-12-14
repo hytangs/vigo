@@ -31,6 +31,7 @@ import {
   routingDisplayPoints,
   routingNetwork,
   selectRoutingPlan,
+  setRoutingAllowMoreWalking,
   setRoutingAllowLongWalk,
   setRoutingAllowStreetTransfers,
   setRoutingMaxTransfers,
@@ -117,6 +118,7 @@ function SidebarRouteBox() {
     routingDepartureWindowMinutes: state.routingDepartureWindowMinutes,
     routingMaxWalkKm: state.routingMaxWalkKm,
     routingMaxTransfers: state.routingMaxTransfers,
+    routingAllowMoreWalking: state.routingAllowMoreWalking,
     routingAllowLongWalk: state.routingAllowLongWalk,
     routingAllowStreetTransfers: state.routingAllowStreetTransfers,
     routingWheelchair: state.routingWheelchair,
@@ -157,6 +159,7 @@ function SidebarRouteBox() {
       routingDepartureWindowMinutes={settings.routingDepartureWindowMinutes}
       routingMaxWalkKm={settings.routingMaxWalkKm}
       routingMaxTransfers={settings.routingMaxTransfers}
+      routingAllowMoreWalking={settings.routingAllowMoreWalking}
       routingAllowLongWalk={settings.routingAllowLongWalk}
       routingAllowStreetTransfers={settings.routingAllowStreetTransfers}
       routingWheelchair={showWheelchair && settings.routingWheelchair}
@@ -187,6 +190,7 @@ function SidebarRouteBox() {
       onRoutingDepartureWindowChange={changeRoutingDepartureWindow}
       onRoutingMaxWalkKmChange={changeRoutingMaxWalkKm}
       onRoutingMaxTransfersChange={setRoutingMaxTransfers}
+      onRoutingAllowMoreWalkingChange={setRoutingAllowMoreWalking}
       onRoutingAllowLongWalkChange={setRoutingAllowLongWalk}
       onRoutingAllowStreetTransfersChange={setRoutingAllowStreetTransfers}
       onRoutingMinimumTransferBufferChange={setRoutingMinimumTransferBuffer}

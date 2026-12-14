@@ -25,7 +25,7 @@ impl TimetableKernel {
             + self.scan_time_offsets.capacity() * std::mem::size_of::<u32>()
             + self.scan_time_needs_closure.capacity() * std::mem::size_of::<bool>()
             + self.scan_arrivals.capacity() * std::mem::size_of::<ScanArrival>()
-            + self.scan_journeys.capacity() * std::mem::size_of::<ScanJourney>()
+            + self.scan_segments.capacity() * std::mem::size_of::<u32>()
             + self.run_start.capacity() * std::mem::size_of::<u32>()
             + self.run_end.capacity() * std::mem::size_of::<u32>()
             + self.reverse_transfer_offset.capacity() * std::mem::size_of::<u32>()

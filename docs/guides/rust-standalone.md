@@ -1,6 +1,6 @@
 # VIGO engine reference
 
-VIGO 1.0.1 · the `vigo` executable · request schema `vigo.standalone.query.v1` · City format `vigo.city.v1`
+VIGO 1.0.2 · the `vigo` executable · request schema `vigo.standalone.query.v1` · City format `vigo.city.v1`
 
 The engine is one native executable. It builds a City from GTFS and OpenStreetMap, opens it read-only and answers Route, Matrix and Reach from the command line, a resident NDJSON stream, or an HTTP service. The City compiler, the routing kernels, the City loader, the HTTP server and SQLite are compiled in; nothing else is needed to build or to query: no Node, Python, browser or network connection.
 
@@ -325,7 +325,7 @@ For transit requests between coordinates, a direct walk competes with transit an
 
 ### Geometry and fares
 
-Route returns leg geometry by default; `includeGeometry: false` omits it. A transit leg's line runs from the boarding stop along the aligned GTFS shape to the alighting stop, and its `distanceMeters` is that line's length. Without a usable shape, the line joins the stop coordinates and says so. Transit legs carry the published GTFS fare for a new boarding when the City has fare data; see [Published fares](../guide.md#published-fares-on-itineraries).
+Route includes leg geometry and intermediate transit stops by default. For smaller replies, set `includeGeometry: false` to omit lines or `includeIntermediateStops: false` to omit intermediate calls. You can combine both options. Boarding and alighting stops remain visible. A transit leg's line runs from the boarding stop along the aligned GTFS shape to the alighting stop, and its `distanceMeters` is that line's length. Without a usable shape, the line joins the stop coordinates and says so. Transit legs carry the published GTFS fare for a new boarding when the City has fare data; see [Published fares](../guide.md#published-fares-on-itineraries).
 
 ### Alternative journeys
 
@@ -565,6 +565,8 @@ latitude  = north - (y + 0.5) / height * (north - south)
 `reachFormat: "map"` returns only the full reached-area polygons as `areas`, their `bounds`, and the usual metadata: no raster, stops or contours. The polygons equal `fullAreas` from the default `full` format. Map output cannot be compared; use `full` for analysis.
 
 ### Street evidence
+
+With `includeDisplaySurface: false`, read requested street evidence from `fullSurface.edges` and `fullSurface.nodes`. The public result omits `surface` entirely. Detailed output and the optional trace keep their original field names.
 
 `includeStreetEdges: true` (or `--street-edges`) adds `surface.edges` with `schemaVersion: "vigo.standalone.street-edges.v2"` and `encoding: "indexed-json"`: the directed street intervals reached, with times and walking distances. [Decode directed street evidence](#decode-directed-street-evidence) shows how to read them.
 
@@ -1152,6 +1154,7 @@ Clocks are in seconds. For A → B with an **08:40** deadline, the cell is **40 
 | Transit, `includeJourneys: false` | `journeys: null`; durations only |
 | Transit, `includeJourneys: true` | `journeys[row][column]`; null where unreachable |
 | `includeGeometry: false` | Clocks, legs, IDs and stops without lines |
+| `includeIntermediateStops: false` | Omit intermediate calls on Route journeys and alternatives |
 | `includeGeometry: true` | Lines and provenance on transit legs |
 | `journeyFormat: "compact"` | Timed trip and stop witnesses without display metadata |
 | A direct walk wins | A `mode: "walk"` journey with one timed leg |
@@ -1213,7 +1216,7 @@ Cutoff areas are cumulative: the 30-minute area includes the 15-minute area, so 
 
 #### Decode directed street evidence
 
-With `includeStreetEdges: true`, `surface.edges` has `schemaVersion: "vigo.standalone.street-edges.v2"` and `encoding: "indexed-json"`; otherwise it is null.
+With `includeStreetEdges: true`, the `edges` object on the returned surface has `schemaVersion: "vigo.standalone.street-edges.v2"` and `encoding: "indexed-json"`.
 
 | Field | Meaning |
 | --- | --- |
@@ -1344,7 +1347,9 @@ A host that polls GTFS-Realtime itself can install each snapshot once instead of
 {"kind":"route","routingDataMode":"realtime","realtimeGeneration":42,"origin":{"stopId":"A"},"destination":{"stopId":"B"},"departNow":true}
 ```
 
-`realtimeInstall` takes `snapshot` (required, as `realtimeSnapshot`), `generation` (default: the previous one plus 1), `id` (default `generation-N`) and `warm` (default `true`). The answer is `{"installed":true,"generation":…,"id":…,"tripUpdates":…,"warm":…,"sequence":…}`. With `warm`, the stream derives the realtime view while it waits for the next line, for the last live query's date and options or else for now. A realtime query without `realtimeSnapshot` then uses the installed snapshot, and `meta.realtime.snapshot` names its `generation` and `id`. `realtimeGeneration` makes a query fail with `invalid_request` unless that generation is installed, so a host never reads an answer from a snapshot other than the one it meant.
+`realtimeInstall` takes `snapshot` (required, as `realtimeSnapshot`), `generation` (default: the previous one plus 1), `id` (default `generation-N`) and `warm` (default `true`). The answer is `{"installed":true,"generation":…,"id":…,"tripUpdates":…,"warm":…,"sequence":…}`. With `warm`, the stream derives the realtime view while it waits for the next line, for the last live query's date and options or else for now. A realtime query without `realtimeSnapshot` then uses the installed snapshot, and `meta.realtime.snapshot` names its `generation` and `id`.
+
+Each successful installation replaces the previous snapshot, even if the producer reuses both `id` and `generation`. A rejected installation leaves the previous snapshot in place. To pin a query to a publication, use a distinct generation for each installation and send it as `realtimeGeneration`. The stream returns `invalid_request` if that number differs from the installed generation.
 
 A realtime view stays valid while the snapshot's fresh records stay fresh. As records age, the stream keeps serving the view for up to 30 seconds (`VIGO_REALTIME_GRACE_SECONDS`) and refreshes it while idle; `meta.realtime.validityLagSeconds` and `refreshPending` say when an answer used such a view, and `observedAt` when the view was derived. An inline `realtimeSnapshot` repeated on every line is kept the same way. A snapshot with no fresh record and no alert is answered from the scheduled timetable with `meta.realtime.view: "scheduled"` and the usual counts.
 
@@ -1373,7 +1378,7 @@ A realtime view stays valid while the snapshot's fresh records stay fresh. As re
 
 "Protected" means a bearer token when `VIGO_API_TOKEN` is set, and otherwise a loopback `Host` and same-origin browser requests; see [Authentication](#authentication).
 
-The path selects the query; a body `kind` is overwritten. Send `Content-Type: application/json` with a Content-Length or a bounded chunked HTTP/1.1 body. Conflicting length headers are rejected. HTTP/1.1 clients can reuse a socket for up to 100 successful requests. Idle persistent sockets close after five seconds. The request read timeout starts when the next request arrives. The server advertises its reuse window and remaining request count in the Keep-Alive header. Send `Connection: close` to close after a response. Up to half of the data connection limit can be retained. Clients that send `Accept-Encoding: gzip` can receive compressed responses of 8 KiB or larger when compression reduces the body and the response budget allows it. Every response carries a restrictive `Content-Security-Policy` that lets the embedded API console call only this service. Query parameters `diagnostics` (or `vigo_diagnostics`), `includeGeometry` and `includeLimitations` set the matching body fields; conflicting values are rejected.
+The path selects the query; a body `kind` is overwritten. Send `Content-Type: application/json` with a Content-Length or a bounded chunked HTTP/1.1 body. Conflicting length headers are rejected. HTTP/1.1 clients can reuse a socket for up to 100 successful requests. Idle persistent sockets close after five seconds. The request read timeout starts when the next request arrives. The server advertises its reuse window and remaining request count in the Keep-Alive header. Send `Connection: close` to close after a response. Up to half of the data connection limit can be retained. Clients that send `Accept-Encoding: gzip` can receive compressed responses of 8 KiB or larger when compression reduces the body and the response budget allows it. Every response carries a restrictive `Content-Security-Policy` that lets the embedded API console call only this service. Query parameters `diagnostics` (or `vigo_diagnostics`), `includeGeometry`, `includeIntermediateStops` (Route only) and `includeLimitations` set the matching body fields; conflicting values are rejected.
 
 ### HTTP/2 through a proxy
 
@@ -1543,6 +1548,8 @@ A resident `stream` or `serve` process keeps its City, timetables and street ind
 
 Opening a City and answering the first transit query for a date prepares that date's timetable, or loads a compiled snapshot (`timing.timetableSource: "prepared_snapshot"`). Prepared timetables cover at least through 06:00 the next day; longer requests extend coverage in six-hour blocks.
 
+The first timetable a process prepares from a City's routing store also keeps that store's connections compacted in memory, with each trip's block: trips share their stop patterns and time profiles, so this costs a small fraction of the stored rows. That first read covers every trip, not one date's, so it takes somewhat longer than reading one date would. Preparing another date, a longer horizon, a realtime view or the block continuations of another service calendar then reads these instead of SQLite. They stay while the store file is unchanged and count in `cityCacheHeapBytes`.
+
 Each City retains up to eight inactive scheduled timetables, so switching back to a date or transfer policy reuses its arrays. The default budget is 128 MiB, or 1/32 of a smaller detected memory; without `VIGO_TIMETABLE_CACHE_BYTES`, a single City's budget grows to twice the size of a view it retires, up to 1/16 of memory, so a large City keeps its other service day. Setting the variable fixes the budget; `0` disables retention. Least recently used entries are evicted, and oversized entries are not kept. The two latest realtime views are also kept. Calendar rules load once per City, and equal timetable columns are shared across retained dates. In a collection, a member can borrow unused collection budget without evicting another member's dates.
 
 ### Collections
@@ -1551,7 +1558,7 @@ Members share immutable street arrays and hierarchies by path, and equal timetab
 
 ### Caches and scratch
 
-Endpoint and shape caches have byte budgets shared by all resident members. Street search scratch is allocated only where a query writes; path scratch above 32 MiB and hierarchy workspaces above 64 MiB are dropped after each query. On Linux with glibc, freed pages are returned after timetable preparation, Matrix and Reach, and after `VIGO_IDLE_RELEASE_MS` of idleness. Caches hold prepared data and paths, never answers: every query is computed.
+Opening validates every array of the street graph, its hierarchy and the access profile, then serves them from fresh read-only mappings. The process keeps resident only the pages its queries touch; the rest stay in the reclaimable file cache. Endpoint and shape caches have byte budgets shared by all resident members. Street search scratch is allocated only where a query writes; path scratch above 32 MiB and hierarchy workspaces above 64 MiB are dropped after each query. On Linux with glibc, freed pages are returned after timetable preparation, Matrix and Reach, and after `VIGO_IDLE_RELEASE_MS` of idleness. Caches hold prepared data and paths, never answers: every query is computed.
 
 The HTTP supervisor forwards the worker's JSON bytes without rebuilding them. `Server-Timing`'s `serialize` entry measures the supervisor; forwarded results report zero, and serialization in the worker counts in the end-to-end time.
 

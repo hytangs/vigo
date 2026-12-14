@@ -293,21 +293,7 @@ pub(crate) fn resolve_updates(
     let snapshot = input.snapshot;
     let start_date = input.start_date;
     let names = schedule.names;
-    if !snapshot.is_object() {
-        return fail("realtimeSnapshot must be an object");
-    }
-    if snapshot
-        .get("incrementality")
-        .is_some_and(|v| v != "FULL_DATASET" && v != 0)
-    {
-        return fail("Realtime requires a FULL_DATASET snapshot");
-    }
-    let updates = snapshot["tripUpdates"]
-        .as_array()
-        .ok_or("realtimeSnapshot.tripUpdates must be an array")?;
-    if updates.len() > 100_000 {
-        return fail("Realtime snapshot exceeds 100000 updates");
-    }
+    let updates = validate_snapshot(snapshot)?;
     let date = clock.date;
     // Resolved once: every absolute event time is read on this origin.
     let origin = clock.zone.and_then(|zone| service_epoch(zone, date).ok());
@@ -315,59 +301,60 @@ pub(crate) fn resolve_updates(
     let trips = names.trip_index();
     let mut canceled = vec![0; names.trip_ids.len()];
     let mut replacements = vec![];
-    let mut seen = HashSet::new();
     let resolve = |update: &Value| -> Option<usize> {
         let id = update["tripId"]
             .as_str()
             .or_else(|| update["trip"]["tripId"].as_str())?;
-        let matches: Vec<_> = trips
-            .matches(&names.trip_ids, id)
-            .filter(|&i| {
-                let instance_date = names
-                    .trip_service_dates
-                    .get(i)
-                    .filter(|s| !s.is_empty())
-                    .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
-                    .unwrap_or(date);
-                (if supplied_start(update).is_some() || start_date.is_some() {
-                    date_matches(update, &instance_date, start_date)
-                } else {
-                    instance_date == date
-                }) && update["sourceScope"]
-                    .as_str()
-                    .is_none_or(|scope| names.trip_ids[i].split('\u{1f}').next() == Some(scope))
-            })
-            .collect();
-        (matches.len() == 1).then(|| matches[0])
+        let mut matches = trips.matches(&names.trip_ids, id).filter(|&i| {
+            let instance_date = names
+                .trip_service_dates
+                .get(i)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+                .unwrap_or(date);
+            (if supplied_start(update).is_some() || start_date.is_some() {
+                date_matches(update, &instance_date, start_date)
+            } else {
+                instance_date == date
+            }) && update["sourceScope"]
+                .as_str()
+                .is_none_or(|scope| names.trip_ids[i].split('\u{1f}').next() == Some(scope))
+        });
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
     };
+    // Resolve each fresh ID and service day once. Count all identities
+    // before applying anything, so duplicate rejection is order independent.
     let mut identities = HashMap::new();
-    for update in updates {
-        if record_fresh(snapshot, update, now)
-            && let Some(trip) = resolve(update)
-        {
+    let resolved: Vec<_> = updates
+        .iter()
+        .map(|update| {
+            if !record_fresh(snapshot, update, now) {
+                return Err(Outcome::Stale);
+            }
+            if !date_matches(update, &date, start_date)
+                && !trips
+                    .instance_dates
+                    .iter()
+                    .any(|day| date_matches(update, day, start_date))
+            {
+                return Err(Outcome::DateMismatch);
+            }
+            let trip = resolve(update).ok_or(Outcome::Unmatched)?;
             *identities.entry(trip).or_insert(0) += 1;
-        }
-    }
+            Ok(trip)
+        })
+        .collect();
     let mut total = 0;
-    let mut outcome = |update: &Value| -> Outcome {
-        if !record_fresh(snapshot, update, now) {
-            return Outcome::Stale;
-        }
-        if !date_matches(update, &date, start_date)
-            && !trips
-                .instance_dates
-                .iter()
-                .any(|day| date_matches(update, day, start_date))
-        {
-            return Outcome::DateMismatch;
-        }
-        let Some(trip) = resolve(update) else {
-            return Outcome::Unmatched;
+    let outcome = |(update, resolved): (&Value, std::result::Result<usize, Outcome>)| -> Outcome {
+        let trip = match resolved {
+            Ok(trip) => trip,
+            Err(reason) => return reason,
         };
         if headways.iter().any(|id| id == &names.trip_ids[trip]) {
             return Outcome::Unsupported;
         }
-        if identities.get(&trip).copied().unwrap_or(0) > 1 || !seen.insert(trip) {
+        if identities[&trip] > 1 {
             return Outcome::Duplicate;
         }
         let matches_id = |supplied: &Value, actual: &str| {
@@ -437,7 +424,7 @@ pub(crate) fn resolve_updates(
             Err(Invalid) => Outcome::Invalid,
         }
     };
-    let outcomes: Vec<_> = updates.iter().map(&mut outcome).collect();
+    let outcomes: Vec<_> = updates.iter().zip(resolved).map(outcome).collect();
     Ok(ResolvedUpdates {
         canceled,
         replacements,
@@ -948,23 +935,22 @@ pub(crate) fn routing_identity(snapshot: &Value) -> impl serde::Serialize + '_ {
 
 /// Everything about `snapshot` that changes with the observation time. A view
 /// is reusable for an unchanged snapshot while this stays the same.
-pub(crate) fn validity(snapshot: &Value, now: f64) -> Value {
-    let trips: Vec<_> = snapshot["tripUpdates"]
+pub(crate) fn validity(snapshot: &Value, now: f64) -> Vec<u8> {
+    // One byte per record. Alert bytes cannot collide with a trip byte.
+    let updates = snapshot["tripUpdates"]
         .as_array()
-        .into_iter()
-        .flatten()
-        .map(|u| {
-            (
-                record_fresh(snapshot, u, now),
-                past_boundary(snapshot, u, now).is_some(),
-            )
-        })
-        .collect();
-    // Alert feeds age independently of trip update feeds.
-    match alert_validity(snapshot, now) {
-        Some(alerts) => json!([trips, alerts]),
-        None => json!(trips),
+        .map_or(&[][..], Vec::as_slice);
+    let mut reading = Vec::with_capacity(updates.len());
+    for update in updates {
+        reading.push(
+            u8::from(record_fresh(snapshot, update, now))
+                | (u8::from(past_boundary(snapshot, update, now).is_some()) << 1),
+        );
     }
+    if let Some(alerts) = alert_validity(snapshot, now) {
+        reading.extend(alerts.into_iter().map(|fresh| 4 | u8::from(fresh)));
+    }
+    reading
 }
 
 pub(crate) fn alert_validity(snapshot: &Value, now: f64) -> Option<Vec<bool>> {
@@ -982,6 +968,25 @@ pub(crate) fn alert_validity(snapshot: &Value, now: f64) -> Option<Vec<bool>> {
             .collect(),
     )
 }
+pub(crate) fn validate_snapshot(snapshot: &Value) -> Result<&[Value]> {
+    if !snapshot.is_object() {
+        return fail("realtimeSnapshot must be an object");
+    }
+    if snapshot
+        .get("incrementality")
+        .is_some_and(|v| v != "FULL_DATASET" && v != 0)
+    {
+        return fail("Realtime requires a FULL_DATASET snapshot");
+    }
+    let updates = snapshot["tripUpdates"]
+        .as_array()
+        .ok_or("realtimeSnapshot.tripUpdates must be an array")?;
+    if updates.len() > 100_000 {
+        return fail("Realtime snapshot exceeds 100000 updates");
+    }
+    Ok(updates)
+}
+
 /// The number of trip updates in `snapshot` when none of them is fresh at
 /// `now` and it carries no Service Alerts. Such a snapshot changes nothing:
 /// every update is [`Outcome::Stale`], so the scheduled view answers for it.
@@ -992,7 +997,7 @@ pub(crate) fn inert(snapshot: &Value, now: f64) -> Option<u64> {
     {
         return None;
     }
-    let updates = snapshot["tripUpdates"].as_array()?;
+    let updates = validate_snapshot(snapshot).ok()?;
     if updates.iter().any(|u| record_fresh(snapshot, u, now)) {
         return None;
     }

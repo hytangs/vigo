@@ -122,6 +122,7 @@ impl Request {
             "includeStreetEdges",
             "includeNodes",
             "includeGeometry",
+            "includeIntermediateStops",
             "includeLimitations",
         ] {
             if let Some(raw) = fields.get(key) {
@@ -142,11 +143,13 @@ impl Request {
             };
             let value = match key {
                 "diagnostics" => json!(value),
-                "includeGeometry" | "includeLimitations" => match value {
-                    "true" => json!(true),
-                    "false" => json!(false),
-                    _ => return Err("Output query flags must be true or false".into()),
-                },
+                "includeGeometry" | "includeIntermediateStops" | "includeLimitations" => {
+                    match value {
+                        "true" => json!(true),
+                        "false" => json!(false),
+                        _ => return Err("Output query flags must be true or false".into()),
+                    }
+                }
                 _ => return Err("Unknown URL query option".into()),
             };
             if flags.get(key).is_some_and(|old| old != &value) {

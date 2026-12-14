@@ -37,7 +37,7 @@ export function presentationRequest(request, args = new Map()) {
     if (args.has(option)) q[key] = ['true', 'yes', '1'].includes(String(args.get(option).at(-1)).toLowerCase())
   }
   if (q.diagnostics !== undefined && !['none', 'summary', 'profile', 'trace'].includes(q.diagnostics)) throw new Error('diagnostics must be none, summary, profile, or trace')
-  for (const key of ['wheelchair', 'includeGeometry', 'includeLimitations']) if (q[key] !== undefined && typeof q[key] !== 'boolean') throw new Error(`${key} must be boolean`)
+  for (const key of ['wheelchair', 'includeGeometry', 'includeIntermediateStops', 'includeLimitations']) if (q[key] !== undefined && typeof q[key] !== 'boolean') throw new Error(`${key} must be boolean`)
   return q
 }
 

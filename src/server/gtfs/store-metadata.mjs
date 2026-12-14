@@ -13,8 +13,6 @@ export const storeSchemaVersion = 'vigo.routing.store.v4'
 
 export const transferSemanticsVersion = 'vigo.routing.transfers.v4'
 
-export const stopAccessRoleIndexVersion = 'vigo.routing.stop-access-roles.v1'
-
 // Admission checks only the objects needed to identify a current store and
 // execute the routing queries. SQLite remains the source of truth for column
 // details; keeping a second copy of every table and index definition here was

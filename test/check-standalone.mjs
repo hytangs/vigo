@@ -218,6 +218,24 @@ try {
   assert.equal(reached.areas, undefined)
   assert.equal(reached.contours, undefined)
   assert.deepEqual(reached.fullAreas, reach.fullAreas)
+  // Public output must not recreate an incomplete display grid for evidence.
+  for (const evidence of [false, true]) {
+    const publicReach = JSON.parse(invoke('reach', { ...reachQuery, includeDisplaySurface: false,
+      includeNodes: evidence, includeStreetEdges: evidence }).stdout)
+    assert.equal(publicReach.surface, undefined)
+    assert.equal(publicReach.areas, undefined)
+    assert.equal(publicReach.contours, undefined)
+    assert.deepEqual(publicReach.fullSurface.valuesSeconds,
+      reach.surface.fullValues.map(v => v === null ? null : Math.round(v * 60)))
+    if (evidence) {
+      assert.deepEqual(publicReach.fullSurface.edges, publicReach.trace.surface.edges)
+      assert.deepEqual(publicReach.fullSurface.nodes, publicReach.trace.surface.nodes)
+      assert(publicReach.fullSurface.nodes.length > 0)
+    } else {
+      assert.equal(publicReach.fullSurface.nodes, undefined)
+      assert.equal(publicReach.fullSurface.edges, undefined)
+    }
+  }
   const scenario = { services: [{ operation: 'add', timeModel: 'preserve-scheduled', stops: [base.origin, base.destination], startMinutes: 475, endMinutes: 600, headwayMinutes: 5, segmentRuntimeMinutes: [5] }] }
   const proposed = run('reach', { ...reachQuery, scenario })
   assert(proposed.stops.some(stop => stop.stopId === 'B' && stop.durationMinutes <= 5))
@@ -286,6 +304,7 @@ try {
   rejects('route', { ...base, maxTransfers: 1.5 }, /maxTransfers/)
   rejects('route', { ...base, serviceDate: '2026-02-30' }, /range|invalid/i)
   rejects('route', { ...base, serviceDay: 'sunday' }, /disagrees/)
+  rejects('route', { ...base, includeIntermediateStops: 'false' }, /includeIntermediateStops must be boolean/)
   rejects('route', { ...base, surprise: true }, /Unknown route option/)
   rejects('route', { ...base, time: null }, /time/)
   rejects('route', { ...base, mode: false }, /mode/)
@@ -352,6 +371,7 @@ try {
     assert.equal(inert.diagnostics.realtime.view, 'scheduled')
     assert.equal(inert.diagnostics.realtime.staleTrips, snapshot.tripUpdates.length)
   }
+  rejects('route', { ...base, realtimeSnapshot: { incrementality: 'DIFFERENTIAL', tripUpdates: [] } }, /FULL_DATASET/)
   // `vigo stream` installs a live snapshot ahead of its queries. A realtime
   // query without a snapshot routes on it and may name its generation.
   const installed = spawnSync(binary, ['stream', '--city', city], { input: [
@@ -378,6 +398,29 @@ try {
   assert.equal(live[5].meta.realtime.status, 'no_matches')
   assert.equal(live[6].error.code, 'invalid_request')
   assert.match(live[7].error.message, /deadlineMs must be an integer/)
+  count++
+  // An upstream feed can reuse both its name and its generation. Installing
+  // a new snapshot must change the actual route, even with warming disabled.
+  const replace = { kind: 'realtimeInstall', id: 'feed', generation: 8, warm: false }
+  const ask = { kind: 'route', ...base, routingDataMode: 'realtime' }
+  const replay = spawnSync(binary, ['stream', '--city', city], { input: [
+    { ...replace, generation: 7, snapshot: realtimeSnapshot }, ask,
+    { ...replace, snapshot: { feedTimestamp, tripUpdates: [{ tripId: 'T1', scheduleRelationship: 'CANCELED' }] } }, ask,
+    { ...replace, snapshot: { feedTimestamp, tripUpdates: [{ tripId: 'T2', delaySeconds: 300 }] } }, ask,
+    { ...replace, snapshot: { incrementality: 'DIFFERENTIAL', tripUpdates: [] } }, ask,
+    { ...ask, realtimeSnapshot }, ask,
+  ].map(q => JSON.stringify(q)).join('\n') + '\n', env, encoding: 'utf8' })
+  assert.equal(replay.status, 0, replay.stderr)
+  const answers = replay.stdout.trim().split('\n').map(line => JSON.parse(line))
+  assert.equal(answers[1].journey.arrivalTime, '08:40:00')
+  assert.equal(answers[3].meta.realtime.snapshot.generation, 8)
+  assert.equal(answers[3].meta.realtime.canceledTrips, 1)
+  assert.equal(answers[3].status, 'not_found')
+  assert.equal(answers[5].journey.arrivalTime, '08:35:00')
+  assert.equal(answers[6].error.code, 'invalid_request')
+  assert.equal(answers[7].journey.arrivalTime, '08:35:00')
+  assert.equal(answers[8].journey.arrivalTime, '08:40:00')
+  assert.equal(answers[9].journey.arrivalTime, '08:35:00')
   count++
   // A reader that goes away ends the stream quietly, also when the response
   // is larger than the stream's write buffer and reaches the pipe directly.

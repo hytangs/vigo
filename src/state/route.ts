@@ -54,7 +54,7 @@ export type RouteState = {
   routingBike: RoutingBikeOptions
   routingDataMode: RoutingDataMode
   routingDepartureWindowMinutes: RoutingDepartureWindowMinutes
-  routingWalkLimitExplicit: boolean
+  routingAllowMoreWalking: boolean
   routingMaxWalkKm: number
   routingMaxTransfers: number | undefined
   routingAllowLongWalk: boolean
@@ -90,7 +90,7 @@ const initialRouteState = (): RouteState => ({
   routingDataMode: readRoutingDataModePreference(),
   routingDepartureWindowMinutes: 20,
   routingMaxWalkKm: 1.2,
-  routingWalkLimitExplicit: false,
+  routingAllowMoreWalking: false,
   routingMaxTransfers: undefined,
   // Walk-only fallbacks are opt-in. Walks between nearby stops stay on: without
   // them a rider cannot cross the street to the opposite-direction stop.
@@ -299,7 +299,11 @@ export function changeRoutingDepartureWindow(routingDepartureWindowMinutes: Rout
 }
 
 export function changeRoutingMaxWalkKm(km: number) {
-  route.set({ routingWalkLimitExplicit: true, routingMaxWalkKm: Math.max(0.2, Math.min(5, km)), selectedRoutingPlanId: '' })
+  route.set({ routingAllowMoreWalking: false, routingMaxWalkKm: Math.max(0.2, Math.min(5, km)), selectedRoutingPlanId: '' })
+}
+
+export function setRoutingAllowMoreWalking(routingAllowMoreWalking: boolean) {
+  route.set({ routingAllowMoreWalking, selectedRoutingPlanId: '' })
 }
 
 export const setRoutingMaxTransfers = (routingMaxTransfers: number | undefined) => route.set({ routingMaxTransfers })

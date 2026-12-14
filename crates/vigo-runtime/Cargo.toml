@@ -1,6 +1,6 @@
 [package]
 name = "vigo-routing-kernel"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 publish = false
 description = "Native timetable, street-routing, and accessibility kernel for VIGO."
@@ -26,7 +26,6 @@ vigo-model = { path = "../vigo-model" }
 vigo-traffic = { path = "../vigo-traffic" }
 vigo-route = { path = "../vigo-route" }
 vigo-format = { path = "../vigo-format" }
-vigo-prepare = { path = "../vigo-prepare" }
 vigo-gtfs = { path = "../vigo-gtfs" }
 vigo-osm = { path = "../vigo-osm" }
 bincode = { package = "grovedb-bincode", version = "=2.1.0", default-features = false, features = ["std", "serde"] }

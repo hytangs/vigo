@@ -1,7 +1,7 @@
 {
   "name": "vigo",
   "private": true,
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Build, inspect, and query city transport networks from GTFS, GTFS-RT, and OSM.",
   "license": "Apache-2.0",
   "repository": {
@@ -42,7 +42,6 @@
     "rebuild:project:street": "node scripts/rebuild-project-street-store.mjs",
     "rebuild:project:cch": "node scripts/rebuild-project-street-cch.mjs",
     "backfill:project:places": "node scripts/backfill-project-place-names.mjs",
-    "batch:routing": "npm run build:cli --silent && node public/vigo.mjs route",
     "check:icons": "node test/check-desktop-icons.mjs",
     "typecheck": "tsc --noEmit",
     "check:studio": "node scripts/run-checks.mjs check:studio",

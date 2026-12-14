@@ -394,9 +394,17 @@ try {
   // escaped strings through the encoded worker handoff.
   await new Promise(resolve => setTimeout(resolve, 50))
   const pretty = JSON.stringify({ ...JSON.parse(body), origin: { stopId: 'A', name: 'A \"quoted\" \\ stop\nnext' } }, null, 2)
-  const formatted = await fetch(`http://127.0.0.1:${port}/v1/route?includeGeometry=false`, { method: 'POST', headers, body: pretty })
+  const formatted = await fetch(`http://127.0.0.1:${port}/v1/route?includeGeometry=false&includeIntermediateStops=false`, { method: 'POST', headers, body: pretty })
   assert.equal(formatted.status, 200)
-  assert.equal((await formatted.json()).trace.arrivalMinutes, 510); checks++
+  const reply = await formatted.json()
+  assert.equal(reply.trace.arrivalMinutes, 510)
+  assert(reply.journey.legs.every(leg => !Object.hasOwn(leg, 'intermediateStops')))
+  const conflicting = await fetch(`http://127.0.0.1:${port}/v1/route?includeIntermediateStops=false`, {
+    method: 'POST', headers, body: JSON.stringify({ ...JSON.parse(body), includeIntermediateStops: true }),
+  })
+  assert.equal(conflicting.status, 400)
+  await conflicting.arrayBuffer()
+  checks += 3
   await status(prefix + 'Content-Length: 8388608\r\nExpect: 100-continue\r\n\r\n', 100)
   // With a token, Host and Origin are not policed; the bearer token is the boundary.
   await status(`GET /v1/capabilities HTTP/1.1\r\nHost: rebound.example\r\nOrigin: http://rebound.example\r\nAuthorization: Bearer ${token}\r\n\r\n`, 200)

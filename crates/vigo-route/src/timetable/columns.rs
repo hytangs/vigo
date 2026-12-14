@@ -3,12 +3,44 @@
 //! Weak references let a retired service day release all of its unique data.
 use std::{
     collections::HashMap,
-    hash::{Hash, Hasher},
+    hash::{BuildHasherDefault, Hash, Hasher},
     ops::Index,
     sync::{Arc, Weak},
 };
 
 const BLOCK: usize = 1024;
+
+/// Multiply-rotate hashing, a word at a time. Every activation hashes each
+/// column block, and a hash here only selects candidates, so speed matters
+/// more than resistance to chosen collisions.
+#[derive(Default)]
+struct BlockHasher(u64);
+impl BlockHasher {
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+impl Hasher for BlockHasher {
+    fn finish(&self) -> u64 {
+        // Multiplication mixes toward high bits; buckets use the low ones.
+        self.0.rotate_left(26)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        let mut words = bytes.chunks_exact(8);
+        for word in &mut words {
+            self.mix(u64::from_le_bytes(word.try_into().unwrap()));
+        }
+        let rest = words.remainder();
+        if !rest.is_empty() {
+            let mut word = [0; 8];
+            word[..rest.len()].copy_from_slice(rest);
+            self.mix(u64::from_le_bytes(word));
+        }
+    }
+    fn write_u64(&mut self, value: u64) {
+        self.mix(value);
+    }
+}
 
 pub(super) enum Column<T> {
     Owned(crate::Buffer<T>),
@@ -101,18 +133,18 @@ impl<T> Index<usize> for Column<T> {
 }
 
 struct Pool<T> {
-    blocks: HashMap<u64, Vec<Weak<[T]>>>,
+    blocks: HashMap<u64, Vec<Weak<[T]>>, BuildHasherDefault<BlockHasher>>,
 }
 impl<T> Default for Pool<T> {
     fn default() -> Self {
         Self {
-            blocks: HashMap::new(),
+            blocks: HashMap::default(),
         }
     }
 }
 impl<T: Copy + Hash + Eq> Pool<T> {
     fn intern(&mut self, values: &[T]) -> Arc<[T]> {
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        let mut hash = BlockHasher::default();
         values.hash(&mut hash);
         let candidates = self.blocks.entry(hash.finish()).or_default();
         candidates.retain(|block| block.strong_count() > 0);

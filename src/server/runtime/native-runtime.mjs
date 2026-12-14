@@ -248,9 +248,14 @@ class StreamProcess {
         this.stop(new NativeCityUnavailableError('The VIGO runtime response exceeds its byte limit.'))
         return
       }
-      this.chunks.push(chunk.subarray(start, newline))
-      const line = Buffer.concat(this.chunks)
-      this.chunks = []
+      // Most Route replies fit in one read. Decode that slice directly
+      // and only join buffers when a line crosses a read boundary.
+      let line = chunk.subarray(start, newline)
+      if (this.chunks.length) {
+        this.chunks.push(line)
+        line = Buffer.concat(this.chunks)
+        this.chunks = []
+      }
       // The line stays counted against the response budget until decoded.
       this.events.buffered(this, line.length - this.bufferedBytes)
       this.bufferedBytes = line.length

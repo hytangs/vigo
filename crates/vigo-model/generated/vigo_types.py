@@ -1825,6 +1825,8 @@ RouteRequest = TypedDict(
         "id": NotRequired[Any],
         # Include GeoJSON on legs.
         "includeGeometry": NotRequired[bool],
+        # Include intermediate calls on transit legs in public Route results.
+        "includeIntermediateStops": NotRequired[bool],
         # Add the City's dataset limitations to the Result. Default `false`.
         "includeLimitations": NotRequired[bool],
         # Versioned native alternatives selection; transit only.
