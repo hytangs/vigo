@@ -71,6 +71,8 @@ def main():
     for original, replacement in [(str(Path.home()), "/vigo-home"), (str(ROOT), "/vigo-source")]:
         flags += ["--remap-path-prefix", f"{original}={replacement}"]
     env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
+    # Match remapped-build.mjs. The cl driver leaves AWS-LC source paths in __FILE__.
+    env.setdefault("AWS_LC_SYS_CC_x86_64_pc_windows_msvc", "clang")
     if "windows" not in target:
         env["CFLAGS"] = " ".join([env.get("CFLAGS", ""), shlex.quote(f"-ffile-prefix-map={Path.home()}=/vigo-home"), shlex.quote(f"-ffile-prefix-map={ROOT}=/vigo-source")])
         env["CC_SHELL_ESCAPED_FLAGS"] = "1"
