@@ -1,5 +1,9 @@
 # Version history
 
+## Unreleased
+
+- Transit journeys no longer ride past a transfer and back. When the onward vehicle comes back through a stop the first vehicle already served, or a platform a transfer walk away, the rider now changes there and waits instead. This includes a bus that turns at its terminal and continues as another trip: the rider meets it on the way back instead of riding to the end of the line. The vehicles, departure, arrival and boardings stay the same, and every rule the search applies still holds: platform minimums, the requested buffer, forbidden transfers and pickup or drop-off restrictions. The walk between platforms must take less time than the ride it removes. Alternatives and journey windows choose among the changed journeys, so a journey that was listed only because riding out and back saved walking can give way to another. Previously the least-walking tie-break could send a rider one stop past a two-level station to change on a shared island platform and ride back.
+
 ## 1.0.2 — 2026-12-14
 
 [Release notes](docs/releases/1.0.2.md) · API 1.0 · City format 1 · Result schema 1
