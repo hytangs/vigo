@@ -243,3 +243,169 @@ fn owned_and_borrowed_paths_match_one_shot_across_metric_changes() {
         }
     }
 }
+
+/// The full sweep `range_targets` replaced: collect and sort every ancestor
+/// of every accepted source, then scan the whole union.
+fn reference_range_targets(
+    view: &cch::bundle::CchView<'_>,
+    forward: &[u32],
+    buckets: &CchTargetBuckets,
+    sources: &[(u32, u32)],
+    maximum: u32,
+    target_count: usize,
+) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let n = view.node_count() as usize;
+    let (mut labels, mut label_sources) = (vec![0u32; n], vec![0u32; n]);
+    let offer =
+        |labels: &mut [u32], label_sources: &mut [u32], node: u32, distance: u32, source: u32| {
+            let encoded = distance.min(cch::INF_WEIGHT).saturating_add(1);
+            let slot = &mut labels[node as usize];
+            if *slot == 0
+                || encoded < *slot
+                || (encoded == *slot && source < label_sources[node as usize])
+            {
+                *slot = encoded;
+                label_sources[node as usize] = source;
+            }
+        };
+    let (mut seen, mut nodes) = (vec![false; n], Vec::new());
+    for &(source, initial) in sources {
+        if initial > maximum {
+            continue;
+        }
+        let ranked = view.rank[source as usize];
+        offer(&mut labels, &mut label_sources, ranked, initial, source);
+        let mut node = ranked;
+        while node != u32::MAX && !seen[node as usize] {
+            seen[node as usize] = true;
+            nodes.push(node);
+            node = view.elimination_tree_parent[node as usize];
+        }
+    }
+    nodes.sort_unstable();
+    let (mut best, mut best_sources) = (
+        vec![cch::INF_WEIGHT; target_count],
+        vec![u32::MAX; target_count],
+    );
+    let (mut touched_flags, mut touched) = (vec![false; target_count], Vec::new());
+    for node in nodes {
+        if labels[node as usize] == 0 || labels[node as usize] - 1 > maximum {
+            continue;
+        }
+        let distance = labels[node as usize] - 1;
+        let source = label_sources[node as usize];
+        let (start, end) = (
+            view.up_first_out[node as usize] as usize,
+            view.up_first_out[node as usize + 1] as usize,
+        );
+        for (&head, &weight) in view.up_head[start..end].iter().zip(&forward[start..end]) {
+            let candidate = distance.saturating_add(weight).min(cch::INF_WEIGHT);
+            if candidate <= maximum {
+                offer(&mut labels, &mut label_sources, head, candidate, source);
+            }
+        }
+        let (bucket_start, bucket_end) = buckets.range(node as usize);
+        for entry in &buckets.entries()[bucket_start..bucket_end] {
+            let candidate = distance.saturating_add(entry.distance);
+            if candidate > maximum {
+                break;
+            }
+            let target = entry.target_index as usize;
+            if touched_flags[target] && candidate >= best[target] {
+                continue;
+            }
+            if !touched_flags[target] {
+                touched_flags[target] = true;
+                touched.push(entry.target_index);
+            }
+            best[target] = candidate;
+            best_sources[target] = label_sources[node as usize];
+        }
+    }
+    let distances = touched.iter().map(|&t| best[t as usize]).collect();
+    let target_sources = touched.iter().map(|&t| best_sources[t as usize]).collect();
+    (touched, distances, target_sources)
+}
+
+/// A budgeted sweep stops below the root; the order in which targets are
+/// first reached, their distances and their sources stay the full sweep's.
+#[test]
+fn bounded_bucket_sweep_matches_the_full_union_sweep() {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = |bound: u32| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        u32::try_from(state % u64::from(bound)).unwrap()
+    };
+    let mut query = DynamicCchQuery::new(0);
+    let (mut compared, mut reached, mut many) = (0usize, 0usize, 0usize);
+    for _ in 0..40 {
+        let nodes = 10 + next(90);
+        let mut graph = cch::graph::Graph {
+            first_out: vec![0],
+            head: Vec::new(),
+            weight: Vec::new(),
+        };
+        for node in 0..nodes {
+            for _ in 0..=next(3) {
+                let head = if next(3) == 0 {
+                    next(nodes)
+                } else {
+                    (node + 1 + next(3)).min(nodes - 1)
+                };
+                if head != node {
+                    graph.head.push(head);
+                    graph.weight.push(next(6));
+                }
+            }
+            graph.first_out.push(graph.head.len() as u32);
+        }
+        let structure = cch::Cch::build(&graph, &cch::degree_order(&graph));
+        let metric = structure.customize(&graph.weight);
+        let view = structure.view();
+        let targets: Vec<u32> = (0..nodes).filter(|_| next(3) == 0).collect();
+        for maximum in [0, 1 + next(8), 4 + next(20), cch::INF_WEIGHT - 1] {
+            let buckets =
+                build_cch_target_buckets(&view, metric.view().backward, &targets, maximum).unwrap();
+            for _ in 0..30 {
+                let count = if next(5) == 0 { 9 + next(4) } else { next(4) };
+                let sources: Vec<(u32, u32)> = (0..count)
+                    .map(|_| (next(nodes), next(maximum.min(30) + 2)))
+                    .collect();
+                let expected = reference_range_targets(
+                    &view,
+                    metric.view().forward,
+                    &buckets,
+                    &sources,
+                    maximum,
+                    targets.len(),
+                );
+                let (indices, distances, target_sources) = query.range_targets(
+                    &view,
+                    metric.view().forward,
+                    &buckets,
+                    &sources,
+                    maximum,
+                    targets.len(),
+                );
+                assert_eq!(
+                    (
+                        indices.to_vec(),
+                        distances.to_vec(),
+                        target_sources.to_vec()
+                    ),
+                    expected,
+                    "sources {sources:?} maximum {maximum}"
+                );
+                compared += 1;
+                reached += expected.0.len();
+                many += usize::from(sources.len() > 8);
+            }
+        }
+    }
+    assert!(
+        compared == 4_800 && reached > 10_000 && many > 500,
+        "{compared} {reached} {many}"
+    );
+}

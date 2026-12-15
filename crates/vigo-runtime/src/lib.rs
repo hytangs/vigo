@@ -765,13 +765,29 @@ impl DynamicCchQuery {
             self.bucket_generations = vec![0; target_count];
             self.bucket_touched.clear();
         }
+        // Labels start at the sources and move only along up arcs, which
+        // point to elimination-tree ancestors, so every label lies on an
+        // accepted source's ancestor chain. The chains are swept in ascending
+        // rank, a topological order, and the sweep ends once no label lies
+        // at or above the next node: the rest of every chain is unreached.
+        // A few sources merge their chains lazily from one cursor each;
+        // many sources collect and sort the chain union instead.
         let elimination_tree_parent = cch.elimination_tree_parent;
+        let lazy = sources.len() <= 8;
+        let mut highest = 0;
         for &(source, initial_distance) in sources {
             if initial_distance > maximum_distance {
                 continue;
             }
             let ranked_source = cch.rank[source as usize];
             self.offer_distance_from(ranked_source, initial_distance, source, generation);
+            highest = highest.max(ranked_source);
+            if lazy {
+                if !self.forward_nodes.contains(&ranked_source) {
+                    self.forward_nodes.push(ranked_source);
+                }
+                continue;
+            }
             let mut node = ranked_source;
             while node != u32::MAX {
                 if self.source_generations[node as usize] != generation {
@@ -783,10 +799,34 @@ impl DynamicCchQuery {
                 node = elimination_tree_parent[node as usize];
             }
         }
-        self.forward_nodes.sort_unstable();
+        if !lazy {
+            self.forward_nodes.sort_unstable();
+        }
         let bucket_entries = buckets.entries();
-        for offset in 0..self.forward_nodes.len() {
-            let node = self.forward_nodes[offset];
+        let mut offset = 0;
+        loop {
+            let node = if lazy {
+                let Some(&node) = self.forward_nodes.iter().min() else {
+                    break;
+                };
+                if node > highest {
+                    break;
+                }
+                self.forward_nodes.retain(|&cursor| cursor != node);
+                let parent = elimination_tree_parent[node as usize];
+                if parent != u32::MAX && !self.forward_nodes.contains(&parent) {
+                    self.forward_nodes.push(parent);
+                }
+                node
+            } else {
+                match self.forward_nodes.get(offset) {
+                    Some(&node) if node <= highest => {
+                        offset += 1;
+                        node
+                    }
+                    _ => break,
+                }
+            };
             let distance = self.distance(node, generation);
             if distance == cch::INF_WEIGHT || distance > maximum_distance {
                 continue;
@@ -801,24 +841,18 @@ impl DynamicCchQuery {
                 let remaining = maximum_distance - distance;
                 for (offset, &weight) in forward_weights[edge_start..edge_end].iter().enumerate() {
                     if weight <= remaining {
-                        self.offer_distance_from(
-                            cch.up_head[edge_start + offset],
-                            distance + weight,
-                            source,
-                            generation,
-                        );
+                        let head = cch.up_head[edge_start + offset];
+                        highest = highest.max(head);
+                        self.offer_distance_from(head, distance + weight, source, generation);
                     }
                 }
             } else {
                 for (offset, &weight) in forward_weights[edge_start..edge_end].iter().enumerate() {
                     let candidate = distance.saturating_add(weight).min(cch::INF_WEIGHT);
                     if candidate <= maximum_distance {
-                        self.offer_distance_from(
-                            cch.up_head[edge_start + offset],
-                            candidate,
-                            source,
-                            generation,
-                        );
+                        let head = cch.up_head[edge_start + offset];
+                        highest = highest.max(head);
+                        self.offer_distance_from(head, candidate, source, generation);
                     }
                 }
             }
@@ -3075,20 +3109,22 @@ impl CoordinateKernel {
         }
         if let Some(profile) = &self.profile {
             let components = self.snapshot.i32_array("componentByNode")?;
-            let (connected, _) = street_attachment_in_components(
+            // A nearest attachment on the public network settles it; only
+            // otherwise is a public attachment searched for.
+            if snaps.iter().all(|s| {
+                !profile
+                    .public_components
+                    .contains(&components[s.node as usize])
+            }) && street_attachment_in_components(
                 &self.snapshot,
                 reciprocal,
                 &mut SnapWorkspace::default(),
                 longitude,
                 latitude,
                 Some(&profile.public_components),
-            )?;
-            if connected.is_empty()
-                && snaps.iter().all(|s| {
-                    !profile
-                        .public_components
-                        .contains(&components[s.node as usize])
-                })
+            )?
+            .0
+            .is_empty()
             {
                 return Ok("disconnected_street_attachment".into());
             }
