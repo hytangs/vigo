@@ -1,5 +1,10 @@
 # Version history
 
+## Unreleased
+
+- Studio no longer loses a City's timetable when you add a GTFS feed to a City prepared from raw GTFS in one build. That timetable is a single combined file that Studio cannot recombine. Adding a feed beside it, recombining, or deleting another feed next to it is now refused before anything changes, and the message names the source ZIPs to import as separate feeds. Deleting the combined timetable or replacing the whole schedule still works. Either one renames the build's `network.json` to `network.built.json`, so the runtime, CLI and Python stop trusting a manifest that no longer describes the City's store.
+- Deleting a source from a City prepared outside Studio no longer fails when the City has no job or artifact records.
+
 ## 1.0.2 — 2026-12-14
 
 [Release notes](docs/releases/1.0.2.md) · API 1.0 · City format 1 · Result schema 1
