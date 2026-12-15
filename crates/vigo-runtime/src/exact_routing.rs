@@ -226,6 +226,44 @@ impl PersistedDriveCch {
     }
 }
 
+/// A drive graph's edges, with the time each edge takes now.
+#[derive(Clone, Copy)]
+struct DriveEdges<'a> {
+    offsets: &'a [u32],
+    targets: &'a [u32],
+    times: &'a [u32],
+    distances: &'a [u32],
+}
+
+/// The (time, distance) of the edge a drive path takes from `source` to
+/// `target`: the least time, then distance, or the least distance, then time.
+fn cheapest_edge(
+    edges: DriveEdges<'_>,
+    source: u32,
+    target: u32,
+    minimize_distance: bool,
+) -> Option<(u32, u32)> {
+    let source = source as usize;
+    let mut selected: Option<(u32, u32)> = None;
+    for edge in edges.offsets[source] as usize..edges.offsets[source + 1] as usize {
+        if edges.targets[edge] != target {
+            continue;
+        }
+        let candidate = (edges.times[edge], edges.distances[edge]);
+        let better = selected.is_none_or(|current| {
+            if minimize_distance {
+                candidate.1 < current.1 || (candidate.1 == current.1 && candidate.0 < current.0)
+            } else {
+                candidate.0 < current.0 || (candidate.0 == current.0 && candidate.1 < current.1)
+            }
+        });
+        if better {
+            selected = Some(candidate);
+        }
+    }
+    selected
+}
+
 /// The metric a query minimizes: distance, or time under active traffic.
 fn chosen_metric<'a>(
     minimize_distance: bool,
@@ -310,6 +348,28 @@ impl DriveCch {
                 query.path(&metric, source, target)
             }
             Self::Persisted(index) => index.path(minimize_distance, source, target),
+        }
+    }
+
+    /// Folded costs of the paths [`Self::path`] returns from `source` to each
+    /// target, sharing the forward sweep and each shortcut's interior.
+    fn fold_paths_from<C: Copy, E>(
+        &mut self,
+        minimize_distance: bool,
+        source: u32,
+        targets: &[u32],
+        fold: &mut cch::PathFold<C>,
+        pair: impl FnMut(u32, u32) -> std::result::Result<C, E>,
+    ) -> std::result::Result<Vec<Option<(C, usize)>>, E> {
+        match self {
+            Self::InMemory(index) => {
+                let (query, metric) = index.query_and_metric(minimize_distance);
+                query.fold_paths_from(&metric, source, targets, fold, pair)
+            }
+            Self::Persisted(index) => {
+                let (query, metric) = index.query_and_metric(minimize_distance);
+                query.fold_paths_from(&metric, source, targets, fold, pair)
+            }
         }
     }
 
@@ -1147,31 +1207,17 @@ impl DriveKernel {
         let mut time_units = 0.0;
         let mut distance_units = 0.0;
         for pair in nodes.windows(2) {
-            let source = pair[0] as usize;
-            let target = pair[1];
-            let mut selected: Option<(u32, u32)> = None;
-            for edge in self.edge_offsets[source] as usize..self.edge_offsets[source + 1] as usize {
-                if self.edge_targets[edge] != target {
-                    continue;
-                }
-                let candidate = (
-                    self.active_edge_time_units()[edge],
-                    self.edge_distance_units[edge],
-                );
-                let better = selected.is_none_or(|current| {
-                    if minimize_distance {
-                        candidate.1 < current.1
-                            || (candidate.1 == current.1 && candidate.0 < current.0)
-                    } else {
-                        candidate.0 < current.0
-                            || (candidate.0 == current.0 && candidate.1 < current.1)
-                    }
-                });
-                if better {
-                    selected = Some(candidate);
-                }
-            }
-            let Some((edge_time, edge_distance)) = selected else {
+            let Some((edge_time, edge_distance)) = cheapest_edge(
+                DriveEdges {
+                    offsets: &self.edge_offsets,
+                    targets: &self.edge_targets,
+                    times: self.active_edge_time_units(),
+                    distances: &self.edge_distance_units,
+                },
+                pair[0],
+                pair[1],
+                minimize_distance,
+            ) else {
                 return Err(Error::from_reason(
                     "Drive CCH witness contains an edge absent from the resident graph.",
                 ));
@@ -2232,6 +2278,8 @@ impl DriveKernel {
             .len()
             .saturating_mul(target_nodes.len())
             .min(u32::MAX as usize) as u32;
+        // Pairs whose candidates tie on the best time, in candidate order.
+        let mut tied = Vec::new();
         for (origin, origin_group) in origin_candidates.iter().enumerate() {
             for (target, target_group) in target_candidates.iter().enumerate() {
                 let mut best_time_units = f64::INFINITY;
@@ -2266,7 +2314,6 @@ impl DriveKernel {
                     continue;
                 }
 
-                let mut best_path: Option<(f64, f64)> = None;
                 for source in origin_group {
                     for destination in target_group {
                         if source.snap_distance_units + destination.snap_distance_units
@@ -2288,40 +2335,103 @@ impl DriveKernel {
                         }
                         cch_candidate_queries = cch_candidate_queries.saturating_add(1);
                         path_queries = path_queries.saturating_add(1);
-                        let Some(nodes) = self.cch.path(false, source.node, destination.node)
-                        else {
-                            continue;
-                        };
-                        let (path_time, path_distance) =
-                            self.evaluate_cch_node_path(&nodes, false)?;
-                        let total_path_time =
-                            source.snap_time_units + path_time + destination.snap_time_units;
-                        let total_path_distance = source.snap_distance_units
-                            + path_distance
-                            + destination.snap_distance_units;
-                        let better = best_path.is_none_or(|(current_time, current_distance)| {
-                            drive_value_better(
-                                total_path_time,
-                                total_path_distance,
-                                current_time,
-                                current_distance,
-                            )
-                        });
-                        if better {
-                            best_path = Some((total_path_time, total_path_distance));
-                        }
+                        tied.push((origin * target_count + target, source, destination));
                     }
                 }
+            }
+        }
 
-                let output_index = origin * target_count + target;
-                if let Some((best_path_time, best_path_distance)) =
-                    best_path.filter(|(_, distance)| *distance <= maximum_distance_units + EPSILON)
-                {
-                    distances_m[output_index] = best_path_distance / DRIVE_DISTANCE_UNITS_PER_METER;
-                    durations_s[output_index] = best_path_time / DRIVE_TIME_UNITS_PER_SECOND;
-                    ready_pairs = ready_pairs.saturating_add(1);
-                    continue;
+        // Price each tied pair's path once. Paths from one road node share its
+        // forward sweep, and shortcuts shared between paths are priced once.
+        // Costs are sums of whole edge units, exact in any order, so they
+        // equal summing the node path edge by edge.
+        let mut targets_by_source = HashMap::<u32, Vec<u32>>::new();
+        for (_, source, destination) in &tied {
+            targets_by_source
+                .entry(source.node)
+                .or_default()
+                .push(destination.node);
+        }
+        let mut path_costs = HashMap::<(u32, u32), Option<(f64, f64)>>::new();
+        {
+            let Self {
+                cch,
+                edge_offsets,
+                edge_targets,
+                edge_distance_units,
+                edge_time_units,
+                traffic_edge_time_units,
+                node_count,
+                ..
+            } = self;
+            let edges = DriveEdges {
+                offsets: edge_offsets,
+                targets: edge_targets,
+                times: if cch.traffic_active() {
+                    traffic_edge_time_units
+                } else {
+                    edge_time_units
+                },
+                distances: edge_distance_units,
+            };
+            let mut fold = cch::PathFold::new((0.0, 0.0), |a: (f64, f64), b: (f64, f64)| {
+                (a.0 + b.0, a.1 + b.1)
+            });
+            for (source, mut destinations) in targets_by_source {
+                destinations.sort_unstable();
+                destinations.dedup();
+                let costs = cch.fold_paths_from(false, source, &destinations, &mut fold, |from, to| {
+                    cheapest_edge(edges, from, to, false)
+                        .map(|(time, distance)| (f64::from(time), f64::from(distance)))
+                        .ok_or_else(|| {
+                            Error::from_reason(
+                                "Drive CCH witness contains an edge absent from the resident graph.",
+                            )
+                        })
+                })?;
+                for (destination, cost) in destinations.into_iter().zip(costs) {
+                    if cost.is_some_and(|(_, nodes)| nodes > *node_count) {
+                        return Err(Error::from_reason(
+                            "Drive CCH returned an invalid node witness.",
+                        ));
+                    }
+                    path_costs.insert((source, destination), cost.map(|(cost, _)| cost));
                 }
+            }
+        }
+
+        let mut tied = tied.into_iter().peekable();
+        while let Some(&(output_index, _, _)) = tied.peek() {
+            let mut best_path: Option<(f64, f64)> = None;
+            while let Some((_, source, destination)) =
+                tied.next_if(|(index, _, _)| *index == output_index)
+            {
+                let Some((path_time, path_distance)) = path_costs[&(source.node, destination.node)]
+                else {
+                    continue;
+                };
+                let total_path_time =
+                    source.snap_time_units + path_time + destination.snap_time_units;
+                let total_path_distance =
+                    source.snap_distance_units + path_distance + destination.snap_distance_units;
+                let better = best_path.is_none_or(|(current_time, current_distance)| {
+                    drive_value_better(
+                        total_path_time,
+                        total_path_distance,
+                        current_time,
+                        current_distance,
+                    )
+                });
+                if better {
+                    best_path = Some((total_path_time, total_path_distance));
+                }
+            }
+            if let Some((best_path_time, best_path_distance)) =
+                best_path.filter(|(_, distance)| *distance <= maximum_distance_units + EPSILON)
+            {
+                distances_m[output_index] = best_path_distance / DRIVE_DISTANCE_UNITS_PER_METER;
+                durations_s[output_index] = best_path_time / DRIVE_TIME_UNITS_PER_SECOND;
+                ready_pairs = ready_pairs.saturating_add(1);
             }
         }
 
