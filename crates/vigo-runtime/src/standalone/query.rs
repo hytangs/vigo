@@ -332,11 +332,7 @@ impl City {
             raw["warnings"] = self.metadata["routingLimitations"].clone();
         }
         if matches!(command, "route" | "matrix") {
-            raw["timeZone"] = self.metadata["agencyTimezones"]
-                .as_array()
-                .and_then(|zones| zones.first())
-                .cloned()
-                .unwrap_or(json!("UTC"));
+            raw["timeZone"] = json!(self.zones.name().unwrap_or("UTC"));
             raw["walkingAccessPermission"] =
                 self.manifest["streetStore"]["terminalAccess"]["model"]
                     .as_str()
@@ -461,12 +457,7 @@ impl City {
             return Ok(None);
         }
         let mut date = Self::validated_service_date(query)?;
-        let zone: chrono_tz::Tz = self.metadata["agencyTimezones"]
-            .as_array()
-            .and_then(|a| a.first())
-            .and_then(Value::as_str)
-            .unwrap_or("UTC")
-            .parse()?;
+        let zone = self.zones.clock()?;
         let epoch = |day: NaiveDate| super::calendar::service_epoch(zone, day);
         let initial = epoch(date)?;
         let mut time = opt.time;
@@ -760,11 +751,7 @@ impl City {
     /// Until a live query arrives, warm the view a departure now would use:
     /// the current local date and time in the City's timezone.
     fn now_request(&self) -> Option<(Value, Option<String>)> {
-        let zone: chrono_tz::Tz = self.metadata["agencyTimezones"][0]
-            .as_str()
-            .unwrap_or("UTC")
-            .parse()
-            .ok()?;
+        let zone = self.zones.clock().ok()?;
         let seconds = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?
@@ -2457,13 +2444,7 @@ impl City {
         };
         let zone = self.metadata["agencyTimezone"]
             .as_str()
-            .or_else(|| self.metadata["timezone"].as_str())
-            .or_else(|| {
-                self.metadata["agencyTimezones"]
-                    .as_array()
-                    .filter(|z| z.len() == 1)
-                    .and_then(|z| z[0].as_str())
-            });
+            .or_else(|| self.zones.name());
         let Some(zone) = zone else {
             return Ok(None);
         };

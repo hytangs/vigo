@@ -19,7 +19,8 @@ export function nativeStoreContext(storePath, streetPath) {
     const permissions = db.prepare("SELECT 1 AS ready FROM sqlite_master WHERE type = 'table' AND name = 'connection_permissions'").get()
     const { routingDataSemantics } = routingSemanticsFromMetadata(metadata, permissions?.ready === 1)
     context = {
-      timeZone: metadata.agencyTimezones?.[0] || 'UTC',
+      // Feeds in several zones share the City clock recorded as timezone.
+      timeZone: metadata.timezone || metadata.agencyTimezones?.[0] || 'UTC',
       staticTimetableIdentity: String(routingDataSemantics.sourceFingerprint ?? ''),
       streetIdentity,
       dataSemantics: Object.fromEntries(['blockingFeatures', 'limitations', 'sourceFingerprint', 'transferSemanticsVersion']

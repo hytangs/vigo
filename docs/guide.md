@@ -362,6 +362,8 @@ A Result is the immutable answer to one Query: status, values, warnings, the Cit
 
 Service dates use the City's timetable timezone. A GTFS event at `25:10` belongs to the service date it was published on, even though it happens after midnight. Request clocks may exceed 24 hours, so always give the exact service date with the clock. Realtime observation timestamps are a separate clock, used only to admit or reject predictions.
 
+When feeds declare different timezones, the City's clock is the zone with the most service, recorded as its `timezone`. Each feed keeps its own service days, and every date places them on that clock with both zones' daylight-saving rules, so transfers between the feeds stay exact. Request and Result times read the City clock. A link such as `US/Eastern` and its zone `America/New_York` count as one timezone.
+
 VIGO keeps four durations separate: Build, Open, Compute and End-to-end. Reusing an open process saves opening work; it never reuses an answer.
 
 ## Build a City
@@ -419,7 +421,7 @@ A scope names a **source feed**, not a route. The combined City namespaces stops
 Before combining feeds:
 
 - Use compatible service dates: a trip runs only on days its own calendar activates.
-- Keep all agencies in one timezone. A City with several agency timezones cannot route.
+- Give every agency in one feed the same timezone, as GTFS requires. A feed whose agencies declare different timezones cannot route; separate feeds in different timezones can.
 - Avoid importing two editions of one agency's timetable unless you mean to.
 - Keep declared transfers and check street coverage between the feeds. Nearby stops alone do not prove a usable connection.
 

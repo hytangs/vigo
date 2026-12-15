@@ -60,24 +60,37 @@ impl City {
             Some(i) => (route[..i].to_owned(), format!("{}\u{1f}", &route[..i])),
             None => (String::new(), String::new()),
         };
-        let Some(engine) = self.fare_engine(&scope) else {
-            return missing();
-        };
         if !prefix.is_empty() && !(from.starts_with(&prefix) && to.starts_with(&prefix)) {
             return missing();
         }
         let local = |id: &str| id.strip_prefix(prefix.as_str()).unwrap_or(id).to_owned();
         let seconds = |key: &str| leg[key].as_f64().map_or(f64::NAN, f64::round);
+        let (mut departure, mut arrival) = (seconds("departure"), seconds("arrival"));
+        // Fare timeframes read the agency's own service clock. A feed in
+        // another zone than the City's has the same instants on another day.
+        let mut feed_date = None;
+        if let Some(zone) = self.zones.scope(&scope)
+            && departure.is_finite()
+            && let Ok(date) = chrono::NaiveDate::parse_from_str(service_date, "%Y-%m-%d")
+            && let Ok((day, shifted)) = self.zones.feed_clock(zone, date, departure)
+        {
+            arrival += shifted - departure;
+            departure = shifted;
+            feed_date = Some(day.to_string());
+        }
+        let Some(engine) = self.fare_engine(&scope) else {
+            return missing();
+        };
         engine.quote(
             &FareLeg {
                 route_id: &local(&route),
                 from_stop_id: &local(&from),
                 to_stop_id: &local(&to),
-                departure_seconds: seconds("departure"),
-                arrival_seconds: seconds("arrival"),
+                departure_seconds: departure,
+                arrival_seconds: arrival,
                 realtime_adjusted: false,
             },
-            service_date,
+            feed_date.as_deref().unwrap_or(service_date),
         )
     }
 

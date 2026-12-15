@@ -282,24 +282,32 @@ impl City {
                 .ok_or("Flex requires serviceDate")?,
             "%Y-%m-%d",
         )?;
-        let zone: chrono_tz::Tz = self.metadata["agencyTimezones"]
-            .as_array()
-            .and_then(|a| a.first())
-            .and_then(Value::as_str)
-            .unwrap_or("UTC")
-            .parse()?;
+        let zone = self.zones.clock()?;
         let epoch = super::calendar::service_epoch(zone, date)?;
         let scopes = self.selected_scopes(q)?;
         let first_day = ((opt.start - index.maximum_clock) / 86400.).floor() as i64 - 1;
         let last_day = (opt.end / 86400.).ceil() as i64 + 1;
         let mut active = vec![];
+        // Feeds in other zones start each service day at their own noon.
+        let mut feed_offsets: Vec<Vec<(chrono_tz::Tz, f64)>> = vec![];
         for delta in first_day..=last_day {
             let day = date
                 .checked_add_signed(chrono::Duration::days(delta))
                 .ok_or("Flex service date overflow")?;
             let offset = (super::calendar::service_epoch(zone, day)? - epoch) as f64;
             hops.days.push((day, offset));
-            active.push(self.services_on(day)?);
+            let services = self.services_on(day)?;
+            let mut offsets: Vec<(chrono_tz::Tz, f64)> = vec![];
+            for service in &services {
+                if let Some(feed) = self.zones.feed(service)
+                    && !offsets.iter().any(|(z, _)| *z == feed)
+                {
+                    let start = super::calendar::service_epoch(feed, day)?;
+                    offsets.push((feed, (start - epoch) as f64));
+                }
+            }
+            feed_offsets.push(offsets);
+            active.push(services);
         }
         let mut walkq = q.clone();
         walkq["allowLongWalk"] = json!(false);
@@ -463,10 +471,15 @@ impl City {
         }
         let none: Rc<Vec<End>> = Rc::new(vec![]);
         for (day, services) in active.iter().enumerate() {
-            let offset = hops.days[day].1;
+            let city_offset = hops.days[day].1;
             for &t in &touched {
                 let trip = &index.trips[t as usize];
                 let service = &trip.service_id;
+                let offset = self
+                    .zones
+                    .feed(service)
+                    .and_then(|feed| feed_offsets[day].iter().find(|(z, _)| *z == feed))
+                    .map_or(city_offset, |&(_, offset)| offset);
                 if !services.contains(service)
                     || scopes.as_ref().is_some_and(|scopes| {
                         service
