@@ -492,13 +492,82 @@ fn run() -> Result<()> {
 /// ends the stream quietly, not an unavailable City.
 fn write_json(out: &mut impl Write, value: &Value, pretty: bool) -> io::Result<()> {
     if pretty {
-        serde_json::to_writer_pretty(&mut *out, value)
+        serde_json::to_writer_pretty(&mut *out, value).map_err(io::Error::from)?;
     } else {
-        serde_json::to_writer(&mut *out, value)
+        write_compact(out, value)?;
     }
-    .map_err(io::Error::from)?;
     out.write_all(b"\n")?;
     out.flush()
+}
+
+/// Compact JSON, byte for byte what `serde_json::to_writer` writes: keys,
+/// strings and numbers go through `serde_json` itself. A long array carrying
+/// enough work, such as a matrix row of journeys, is serialized on the
+/// endpoint pool in order-preserving chunks and written window by window,
+/// so a large response neither waits on one thread nor doubles in memory.
+fn write_compact(out: &mut impl Write, value: &Value) -> io::Result<()> {
+    match value {
+        Value::Array(items) => {
+            out.write_all(b"[")?;
+            if let Some(per_item) = crate::presentation::shared_work(items) {
+                let window = (WINDOW_NODES / per_item).max(1);
+                for (index, items) in items.chunks(window).enumerate() {
+                    for (chunk, bytes) in serialized_chunks(items, per_item).iter().enumerate() {
+                        if index + chunk > 0 {
+                            out.write_all(b",")?;
+                        }
+                        out.write_all(bytes)?;
+                    }
+                }
+            } else {
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.write_all(b",")?;
+                    }
+                    write_compact(out, item)?;
+                }
+            }
+            out.write_all(b"]")
+        }
+        Value::Object(fields) => {
+            out.write_all(b"{")?;
+            for (index, (key, item)) in fields.iter().enumerate() {
+                if index > 0 {
+                    out.write_all(b",")?;
+                }
+                serde_json::to_writer(&mut *out, key).map_err(io::Error::from)?;
+                out.write_all(b":")?;
+                write_compact(out, item)?;
+            }
+            out.write_all(b"}")
+        }
+        scalar => serde_json::to_writer(&mut *out, scalar).map_err(io::Error::from),
+    }
+}
+
+/// JSON nodes of a long array held serialized at once, a few megabytes.
+const WINDOW_NODES: usize = 1 << 18;
+
+/// The elements of `items` as comma-separated compact JSON, split into chunks
+/// of about `SHARED_NODES` nodes, serialized in parallel and kept in order.
+fn serialized_chunks(items: &[Value], per_item: usize) -> Vec<Vec<u8>> {
+    if items.len() < 2 || items.len() * per_item <= crate::presentation::SHARED_NODES {
+        let mut bytes = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            if index > 0 {
+                bytes.push(b',');
+            }
+            serde_json::to_writer(&mut bytes, item).expect("JSON values serialize");
+        }
+        return vec![bytes];
+    }
+    let (left, right) = items.split_at(items.len() / 2);
+    let (mut left, right) = crate::join_endpoint_access(
+        || serialized_chunks(left, per_item),
+        || serialized_chunks(right, per_item),
+    );
+    left.extend(right);
+    left
 }
 fn output(value: &Value, options: &HashMap<String, String>) -> Result<()> {
     let format = options.get("format").map(String::as_str).unwrap_or("auto");
@@ -768,6 +837,59 @@ mod tests {
             let mut actual = Vec::new();
             super::write_json(&mut std::io::BufWriter::new(&mut actual), &result, pretty).unwrap();
             assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn compact_json_matches_serde_json_for_long_and_nested_arrays() {
+        let journey = |i: usize, points: usize| {
+            let line: Vec<_> = (0..points)
+                .map(|p| [-71.05 - (i + p) as f64 * 1e-7, 42.36])
+                .collect();
+            serde_json::json!({"legs":[{"type":"walk","coordinates":line,
+                "name":format!("Stop \u{1f} \"{i}\"\n\u{e9}"),"distanceMeters":i as f64 * 0.1,"ok":i.is_multiple_of(3)}],
+                "transfers":i,"fare":null,"empty":{},"none":[],"edge":[1e-9, -0.0]})
+        };
+        let mut values = vec![
+            serde_json::json!(null),
+            serde_json::json!([]),
+            serde_json::json!({}),
+        ];
+        let (mut windows, mut chunks) = (0, 0);
+        for points in [0, 200] {
+            for n in [1_usize, 2, 63, 64, 127, 128, 129, 1000, 3000] {
+                let cells: Vec<_> = (0..n)
+                    .map(|i| {
+                        if i.is_multiple_of(7) {
+                            serde_json::Value::Null
+                        } else {
+                            journey(i, points)
+                        }
+                    })
+                    .collect();
+                if let Some(per_item) = crate::presentation::shared_work(&cells) {
+                    windows = windows.max(n.div_ceil((super::WINDOW_NODES / per_item).max(1)));
+                    chunks = chunks.max(super::serialized_chunks(&cells, per_item).len());
+                }
+                values.push(serde_json::json!({"journeys":[cells.clone()],"durations":[(0..n).collect::<Vec<_>>()],
+                    "rows":cells.iter().map(|c| vec![c.clone()]).collect::<Vec<_>>(),"numbers":(0..n).map(|i| i as f64 / 3.).collect::<Vec<_>>()}));
+                values.push(serde_json::Value::Array(cells));
+            }
+        }
+        // The cases cross window and chunk boundaries.
+        assert!(
+            windows > 2 && chunks > 8,
+            "{windows} windows, {chunks} chunks"
+        );
+        for value in values {
+            let mut expected = serde_json::to_vec(&value).unwrap();
+            expected.push(b'\n');
+            let mut actual = Vec::new();
+            super::write_json(&mut actual, &value, false).unwrap();
+            assert_eq!(
+                String::from_utf8(actual).unwrap(),
+                String::from_utf8(expected).unwrap()
+            );
         }
     }
 
