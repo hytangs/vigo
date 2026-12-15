@@ -51,7 +51,7 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::Hasher;
 use std::io::{BufWriter, Write};
 use std::mem::{align_of, size_of};
 use std::path::{Path, PathBuf};
@@ -91,9 +91,9 @@ impl Hasher for IntegerHasher {
     }
 }
 
-type IntegerHashSet<T> = HashSet<T, BuildHasherDefault<IntegerHasher>>;
-
 mod coordinate_matrix;
+mod street_attach;
+use street_attach::SnapWorkspace;
 mod route_materialization;
 pub use route_materialization::{ShapeGeometry, ShapeGeometrySource, stable_key_suffix};
 // Addon exports defined in crate-private modules.
@@ -2845,23 +2845,6 @@ fn temporary_access_profile_path(snapshot_path: &Path) -> PathBuf {
     let mut value = snapshot_path.as_os_str().to_os_string();
     value.push(format!(".{}.{}.tmp", std::process::id(), nonce));
     PathBuf::from(value)
-}
-
-#[derive(Default)]
-struct SnapWorkspace {
-    evaluated_from_nodes: IntegerHashSet<u32>,
-    candidate_nodes: Vec<Snap>,
-    projected_edges: Vec<ReciprocalEdgeSnap>,
-}
-
-impl SnapWorkspace {
-    fn begin(&mut self, expected_nodes: usize) {
-        self.evaluated_from_nodes.clear();
-        if self.evaluated_from_nodes.capacity() < expected_nodes {
-            self.evaluated_from_nodes
-                .reserve(expected_nodes - self.evaluated_from_nodes.capacity());
-        }
-    }
 }
 
 #[cfg_attr(feature = "node", napi)]
@@ -5883,175 +5866,6 @@ fn maximum_spatial_tile_len(snapshot: &Snapshot, maximum_distance_m: f64) -> nap
     Ok(maximum)
 }
 
-fn nodes_in_radius(
-    snapshot: &Snapshot,
-    longitude: f64,
-    latitude: f64,
-    maximum_distance_m: f64,
-    mut candidates: Vec<Snap>,
-) -> napi::Result<Vec<Snap>> {
-    let node_lats = snapshot.f64_array("nodeLats")?;
-    let node_lons = snapshot.f64_array("nodeLons")?;
-    let spatial_offsets = snapshot.u32_array("spatialOffsets")?;
-    let maximum_distance_km = maximum_distance_m / 1000.0;
-    let latitude_delta = maximum_distance_km / 110.574;
-    let longitude_delta =
-        maximum_distance_km / (111.32 * latitude.to_radians().cos().abs()).max(1.0);
-    let minimum_row = ((latitude - latitude_delta - snapshot.header.spatial_min_lat)
-        / snapshot.header.spatial_cell_degrees)
-        .floor()
-        .max(0.0) as usize;
-    let maximum_row = ((latitude + latitude_delta - snapshot.header.spatial_min_lat)
-        / snapshot.header.spatial_cell_degrees)
-        .floor()
-        .min(snapshot.header.spatial_rows.saturating_sub(1) as f64)
-        .max(-1.0) as isize;
-    let minimum_column = ((longitude - longitude_delta - snapshot.header.spatial_min_lon)
-        / snapshot.header.spatial_cell_degrees)
-        .floor()
-        .max(0.0) as usize;
-    let maximum_column = ((longitude + longitude_delta - snapshot.header.spatial_min_lon)
-        / snapshot.header.spatial_cell_degrees)
-        .floor()
-        .min(snapshot.header.spatial_columns.saturating_sub(1) as f64)
-        .max(-1.0) as isize;
-    if maximum_row < minimum_row as isize || maximum_column < minimum_column as isize {
-        candidates.clear();
-        return Ok(candidates);
-    }
-    let latitude_limit_radians = (latitude.to_radians().abs()
-        + maximum_distance_m / EARTH_RADIUS_M)
-        .min(std::f64::consts::FRAC_PI_2);
-    let longitude_lower_bound_scale = latitude_limit_radians.cos().max(0.0);
-    let earth_radius_squared_m = EARTH_RADIUS_M * EARTH_RADIUS_M;
-    let maximum_distance_squared_m = maximum_distance_m * maximum_distance_m;
-    candidates.clear();
-    for row in minimum_row..=maximum_row as usize {
-        for column in minimum_column..=maximum_column as usize {
-            let cell = row * snapshot.header.spatial_columns + column;
-            let start = spatial_offsets[cell] as usize;
-            let end = spatial_offsets[cell + 1] as usize;
-            for node in start..end {
-                let node_latitude = node_lats[node];
-                let node_longitude = node_lons[node];
-                if node_latitude < latitude - latitude_delta
-                    || node_latitude > latitude + latitude_delta
-                    || node_longitude < longitude - longitude_delta
-                    || node_longitude > longitude + longitude_delta
-                {
-                    continue;
-                }
-                // This scaled equirectangular metric is a lower bound on the
-                // spherical distance throughout the bounded latitude band.
-                // Reject the square's corner nodes before paying for the full
-                // haversine while preserving the exact snap frontier.
-                let latitude_radians = (node_latitude - latitude).to_radians();
-                let longitude_radians = (node_longitude - longitude).to_radians().abs();
-                let wrapped_longitude_radians = if longitude_radians > std::f64::consts::PI {
-                    std::f64::consts::TAU - longitude_radians
-                } else {
-                    longitude_radians
-                };
-                let scaled_longitude_radians =
-                    longitude_lower_bound_scale * wrapped_longitude_radians;
-                let lower_bound_squared_m = earth_radius_squared_m
-                    * (latitude_radians * latitude_radians
-                        + scaled_longitude_radians * scaled_longitude_radians);
-                if lower_bound_squared_m > maximum_distance_squared_m {
-                    continue;
-                }
-                let distance_m =
-                    haversine_m([longitude, latitude], [node_longitude, node_latitude]);
-                if distance_m <= maximum_distance_m {
-                    candidates.push(Snap {
-                        node: node as u32,
-                        distance_m,
-                    });
-                }
-            }
-        }
-    }
-    candidates.sort_by(|left, right| {
-        left.distance_m
-            .total_cmp(&right.distance_m)
-            .then_with(|| left.node.cmp(&right.node))
-    });
-    Ok(candidates)
-}
-
-fn reciprocal_edge_snaps(
-    snapshot: &Snapshot,
-    reciprocal_edge_flags: &[u8],
-    ordered_nodes: &[Snap],
-    coordinate: [f64; 2],
-    evaluated_from_nodes: &mut IntegerHashSet<u32>,
-    mut snaps: Vec<ReciprocalEdgeSnap>,
-) -> napi::Result<Vec<ReciprocalEdgeSnap>> {
-    let [longitude, latitude] = coordinate;
-    let offsets = snapshot.u32_array("edgeOffsets")?;
-    let targets = snapshot.u32_array("edgeTargets")?;
-    let distances = snapshot.f64_array("edgeDistances")?;
-    let lats = snapshot.f64_array("nodeLats")?;
-    let lons = snapshot.f64_array("nodeLons")?;
-    let longitude_scale = 111.32 * latitude.to_radians().cos();
-    snaps.clear();
-    for candidate in ordered_nodes {
-        let left = candidate.node;
-        for edge in offsets[left as usize] as usize..offsets[left as usize + 1] as usize {
-            let right = targets[edge];
-            // Preserve the established closest-endpoint orientation. Once
-            // the other endpoint has been visited, this reciprocal edge was
-            // evaluated.
-            if evaluated_from_nodes.contains(&right) {
-                continue;
-            }
-            if reciprocal_edge_flags[edge] == 0 {
-                continue;
-            }
-            let left_x = (lons[left as usize] - longitude) * longitude_scale;
-            let left_y = (lats[left as usize] - latitude) * 110.574;
-            let right_x = (lons[right as usize] - longitude) * longitude_scale;
-            let right_y = (lats[right as usize] - latitude) * 110.574;
-            let edge_x = right_x - left_x;
-            let edge_y = right_y - left_y;
-            let edge_length_squared = edge_x * edge_x + edge_y * edge_y;
-            if edge_length_squared <= 0.0 {
-                continue;
-            }
-            let projection = -(left_x * edge_x + left_y * edge_y) / edge_length_squared;
-            if !(0.0..=1.0).contains(&projection) {
-                continue;
-            }
-            let projection_x = left_x + projection * edge_x;
-            let projection_y = left_y + projection * edge_y;
-            let projection_distance_m =
-                (projection_x * projection_x + projection_y * projection_y).sqrt() * 1000.0;
-            if projection_distance_m > SNAP_RADIUS_M {
-                continue;
-            }
-            // The edge is discoverable through its nearby endpoint. Its
-            // other endpoint may be farther away: attachment distance is to
-            // the projected point, and travel along the edge is charged below.
-            let edge_distance_m = distances[edge];
-            snaps.push(ReciprocalEdgeSnap {
-                left: Snap {
-                    node: left,
-                    distance_m: projection_distance_m + projection * edge_distance_m,
-                },
-                right: Snap {
-                    node: right,
-                    distance_m: projection_distance_m + (1.0 - projection) * edge_distance_m,
-                },
-                projection_distance_m,
-                edge_index: edge,
-                fraction: projection,
-            });
-        }
-        evaluated_from_nodes.insert(left);
-    }
-    Ok(snaps)
-}
-
 fn snaps_for_coordinate(
     snapshot: &Snapshot,
     reciprocal_edge_flags: &[u8],
@@ -6114,91 +5928,15 @@ fn street_attachment_in_components(
             "Coordinate longitude and latitude must be finite.",
         ));
     }
-    let mut ordered = nodes_in_radius(
-        snapshot,
+    let layout = street_attach::StreetLayout::of(snapshot, reciprocal_edge_flags)?;
+    Ok(street_attach::attach(
+        &layout,
+        |add| snapshot.for_each_long_edge(longitude, latitude, add),
+        workspace,
         longitude,
         latitude,
-        RECOVERY_SNAP_RADIUS_M,
-        std::mem::take(&mut workspace.candidate_nodes),
-    )?;
-    let component_ids = snapshot.i32_array("componentByNode")?;
-    let eligible = |node: u32| components.is_none_or(|c| c.contains(&component_ids[node as usize]));
-    // Recovery is bounded by the edge snap radius, not the more permissive
-    // vertex-search radius. Remote vertices are still used to discover edges.
-    let nearest = ordered
-        .iter()
-        .find(|s| eligible(s.node) && (components.is_none() || s.distance_m <= SNAP_RADIUS_M))
-        .copied();
-    let lons = snapshot.f64_array("nodeLons")?;
-    let lats = snapshot.f64_array("nodeLats")?;
-    snapshot.for_each_long_edge(longitude, latitude, |nodes| {
-        for node in nodes {
-            ordered.push(Snap {
-                node,
-                distance_m: haversine_m(
-                    [longitude, latitude],
-                    [lons[node as usize], lats[node as usize]],
-                ),
-            });
-        }
-    });
-    ordered.sort_by(|a, b| {
-        a.distance_m
-            .total_cmp(&b.distance_m)
-            .then_with(|| a.node.cmp(&b.node))
-    });
-    ordered.dedup_by_key(|snap| snap.node);
-    workspace.begin(ordered.len());
-    let projected = reciprocal_edge_snaps(
-        snapshot,
-        reciprocal_edge_flags,
-        &ordered,
-        [longitude, latitude],
-        &mut workspace.evaluated_from_nodes,
-        std::mem::take(&mut workspace.projected_edges),
-    )?;
-    let edge = projected
-        .iter()
-        .filter(|edge| eligible(edge.left.node) && eligible(edge.right.node))
-        .min_by(|left, right| {
-            left.projection_distance_m
-                .total_cmp(&right.projection_distance_m)
-                .then_with(|| {
-                    (
-                        left.left.node.min(left.right.node),
-                        left.left.node.max(left.right.node),
-                    )
-                        .cmp(&(
-                            right.left.node.min(right.right.node),
-                            right.left.node.max(right.right.node),
-                        ))
-                })
-        });
-    let projection = edge
-        .filter(|edge| nearest.is_none_or(|n| edge.projection_distance_m < n.distance_m))
-        .copied();
-    let mut selected = match (projection, nearest) {
-        (Some(edge), nearest)
-            if nearest.is_none_or(|n| edge.projection_distance_m < n.distance_m) =>
-        {
-            vec![edge.left, edge.right]
-        }
-        (_, Some(nearest)) => vec![nearest],
-        _ => Vec::new(),
-    };
-    // Every physical coordinate has one fixed street attachment, including
-    // transit stops. Multiple nearby components cannot be joined through a
-    // stop connector that ordinary walking cannot traverse.
-    // The nearest vertex wins an exact tie with a projected reciprocal edge.
-    selected.sort_by(|left, right| {
-        left.distance_m
-            .total_cmp(&right.distance_m)
-            .then_with(|| left.node.cmp(&right.node))
-    });
-    selected.dedup_by_key(|snap| snap.node);
-    workspace.candidate_nodes = ordered;
-    workspace.projected_edges = projected;
-    Ok((selected, projection))
+        components,
+    ))
 }
 
 struct FrontierTargets {

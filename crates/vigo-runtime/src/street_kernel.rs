@@ -52,9 +52,7 @@ impl CoordinateKernel {
             &self.origin_snap_workspace,
             &self.destination_snap_workspace,
         ] {
-            workspace += w.evaluated_from_nodes.capacity() * 5
-                + w.candidate_nodes.capacity() * size_of::<Snap>()
-                + w.projected_edges.capacity() * size_of::<ReciprocalEdgeSnap>();
+            workspace += w.heap_bytes();
         }
         for w in [
             &self.origin_access_reduction_workspace,
