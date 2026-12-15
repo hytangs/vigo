@@ -231,7 +231,7 @@ impl<'a> PathQuery<'a> {
         if targets.is_empty() {
             return Vec::new();
         }
-        self.state.prepare_source(self.cch, metric, source);
+        self.state.prepare_source(self.cch, metric, source, limit);
         targets
             .iter()
             .map(|&target| {
@@ -326,6 +326,9 @@ struct PathQueryState {
     /// Reconstruction scratch holding the forward elim-path `[meeting, .., s]`.
     /// Reused across queries; capacity grows monotonically.
     up_path: Vec<u32>,
+    /// Inclusive distance limit of the prepared forward sweep: labels above it
+    /// were never written, so a target query may not ask for more.
+    prepared_limit: u32,
 }
 
 impl PathQueryState {
@@ -377,6 +380,7 @@ impl PathQueryState {
             bwd_dist: PagedVec::new(n, 0),
             bwd_pred: PagedVec::new(n, 0),
             up_path: Vec::new(),
+            prepared_limit: INF_WEIGHT,
         }
     }
 
@@ -403,7 +407,7 @@ impl PathQueryState {
         if source == target {
             return Some(vec![source]);
         }
-        self.prepare_source(cch, metric, source);
+        self.prepare_source(cch, metric, source, INF_WEIGHT);
         self.path_from_prepared_source(cch, metric, source, target, INF_WEIGHT)
     }
 
@@ -523,8 +527,9 @@ impl PathQueryState {
     }
 
     #[allow(clippy::many_single_char_names)]
-    fn prepare_source(&mut self, cch: &CchView<'_>, metric: &MetricView, source: u32) {
+    fn prepare_source(&mut self, cch: &CchView<'_>, metric: &MetricView, source: u32, limit: u32) {
         self.trim_scratch();
+        self.prepared_limit = limit;
         // Preserve the immutable order but release pages from earlier origins.
         self.fwd_dist.recycle(0);
         self.fwd_pred.recycle(INVALID_ID);
@@ -541,12 +546,21 @@ impl PathQueryState {
 
         // Forward sweep from s (up-arcs, forward weights). Relax along the
         // elimination-tree ancestor chain of s, recording predecessors.
-        // Mirrors routingkit's `run()`.
+        // Mirrors routingkit's `run()`, except that a label above the limit
+        // is never written: no path within the limit passes through it, and
+        // it is never the first offer of a smaller label, so every label and
+        // predecessor within the limit is the full sweep's. One comparison
+        // against the smaller of the label and `ceiling`, at most INF_WEIGHT,
+        // keeps the loop's single branch. Up-arcs point to ancestors, so once
+        // no label lies above `x` the rest of the chain is unreached and the
+        // sweep ends.
+        let ceiling = limit.min(INF_WEIGHT - 1) + 1;
         self.fwd_dist[s as usize] = INF_WEIGHT;
         self.fwd_pred[s as usize] = INVALID_ID;
         {
             let fwd_dist = &mut self.fwd_dist;
             let fwd_pred = &mut self.fwd_pred;
+            let mut highest = s;
             let mut x = s;
             loop {
                 let dx = fwd_dist[x as usize] ^ INF_WEIGHT;
@@ -559,11 +573,15 @@ impl PathQueryState {
                         let y = yv as usize;
                         let cand = dx.saturating_add(w);
                         let slot = &mut fwd_dist[y];
-                        if cand < (*slot ^ INF_WEIGHT) {
+                        if cand < (*slot ^ INF_WEIGHT).min(ceiling) {
                             *slot = cand ^ INF_WEIGHT;
                             fwd_pred[y] = x;
+                            highest = highest.max(yv);
                         }
                     }
+                }
+                if highest <= x {
+                    break;
                 }
                 let parent = elim[x as usize];
                 if parent == INVALID_ID {
@@ -586,6 +604,7 @@ impl PathQueryState {
         if source == target {
             return Some(vec![source]);
         }
+        debug_assert!(limit <= self.prepared_limit, "target limit exceeds the prepared sweep");
         // Forward scratch is shared by every target of this prepared source.
         self.bwd_dist.recycle(0);
         self.bwd_pred.recycle(INVALID_ID);
@@ -600,6 +619,14 @@ impl PathQueryState {
         // meeting node with a STRICT `<` test. This reproduces routingkit's
         // tie-break (first equal-cost ancestor wins) so node paths are
         // byte-identical to `get_node_path`.
+        //
+        // As forward, labels above the limit are never written. Neither is
+        // one at or above the best meeting found so far: a meeting below the
+        // final one costs more than it, so such a label is never the first
+        // offer of a label on the final path, and a meeting through it could
+        // not win the strict test. Once no label lies above `x`, no later
+        // ancestor can meet or relax, and the sweep ends.
+        let bound = limit.min(INF_WEIGHT - 1);
         self.bwd_dist[t as usize] = INF_WEIGHT;
         self.bwd_pred[t as usize] = INVALID_ID;
         let mut meeting = INVALID_ID;
@@ -607,10 +634,14 @@ impl PathQueryState {
         {
             let bwd_dist = &mut self.bwd_dist;
             let bwd_pred = &mut self.bwd_pred;
+            let mut highest = t;
             let mut x = t;
             loop {
                 let dx = bwd_dist[x as usize] ^ INF_WEIGHT;
-                if dx != INF_WEIGHT {
+                // Labels below `ceiling` are within the limit and below the
+                // best meeting so far; it is at most INF_WEIGHT.
+                let ceiling = bound.min(best.saturating_sub(1)) + 1;
+                if dx < ceiling {
                     let from = up_first_out[x as usize] as usize;
                     let to = up_first_out[x as usize + 1] as usize;
                     let heads = &up_head[from..to];
@@ -619,9 +650,10 @@ impl PathQueryState {
                         let y = yv as usize;
                         let cand = dx.saturating_add(w);
                         let slot = &mut bwd_dist[y];
-                        if cand < (*slot ^ INF_WEIGHT) {
+                        if cand < (*slot ^ INF_WEIGHT).min(ceiling) {
                             *slot = cand ^ INF_WEIGHT;
                             bwd_pred[y] = x;
+                            highest = highest.max(yv);
                         }
                     }
                 }
@@ -639,6 +671,9 @@ impl PathQueryState {
                             meeting = x;
                         }
                     }
+                }
+                if highest <= x {
+                    break;
                 }
                 let parent = elim[x as usize];
                 if parent == INVALID_ID {
@@ -1113,6 +1148,92 @@ mod tests {
             }
         }
         assert_eq!(q.paths_from(&mv, 0, &targets), all);
+    }
+
+    /// Bounded sweeps against the full one-shot sweep of `node_path` on random
+    /// graphs with zero weights, parallel arcs and many equal-cost paths: each
+    /// path within the limit is the same node sequence, and none beyond it.
+    #[test]
+    fn bounded_sweeps_match_full_sweeps_on_random_graphs() {
+        use crate::query::distance_matrix;
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = |bound: u32| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            u32::try_from(state % u64::from(bound)).expect("below a u32 bound")
+        };
+        let (mut compared, mut bounded_out, mut found) = (0usize, 0usize, 0usize);
+        for _ in 0..20 {
+            let n = 8 + next(50);
+            let mut arcs: Vec<(u32, u32, u32)> = Vec::new();
+            for v in 0..n {
+                for _ in 0..=next(3) {
+                    let head = if next(4) == 0 { next(n) } else { (v + 1 + next(4)).min(n - 1) };
+                    if head != v {
+                        arcs.push((v, head, next(5)));
+                    }
+                }
+            }
+            arcs.sort_unstable();
+            let mut first_out = vec![0u32; n as usize + 1];
+            for &(tail, _, _) in &arcs {
+                first_out[tail as usize + 1] += 1;
+            }
+            for v in 0..n as usize {
+                first_out[v + 1] += first_out[v];
+            }
+            let graph = crate::graph::Graph {
+                first_out,
+                head: arcs.iter().map(|a| a.1).collect(),
+                weight: arcs.iter().map(|a| a.2).collect(),
+            };
+            let mut order: Vec<u32> = (0..n).collect();
+            for i in (1..order.len()).rev() {
+                order.swap(i, next(u32::try_from(i).unwrap() + 1) as usize);
+            }
+            let cch = crate::Cch::build(&graph, &order);
+            let metric = cch.customize(&graph.weight);
+            let (cv, mv) = (cch.view(), metric.view());
+            let mut q = PathQuery::new(&cv);
+            for source in 0..n {
+                let targets: Vec<u32> = (0..n).collect();
+                let distances = distance_matrix(&cv, &mv, &[source], &targets);
+                let full: Vec<_> =
+                    targets.iter().map(|&t| node_path(&cv, &mv, source, t)).collect();
+                let reachable: Vec<u32> =
+                    distances.iter().copied().filter(|&d| d != INF_WEIGHT).collect();
+                let mut limits = vec![0, 1, INF_WEIGHT, u32::MAX, next(12)];
+                for _ in 0..6 {
+                    let d = reachable[next(u32::try_from(reachable.len()).unwrap()) as usize];
+                    limits.extend([d, d.saturating_sub(1), d + 1]);
+                }
+                for limit in limits {
+                    let bounded = q.paths_from_with_limit(&mv, source, &targets, limit);
+                    for (i, path) in bounded.into_iter().enumerate() {
+                        let expected = if distances[i] <= limit && distances[i] != INF_WEIGHT {
+                            full[i].clone()
+                        } else {
+                            None
+                        };
+                        assert_eq!(path, expected, "source {source} target {i} limit {limit}");
+                        compared += 1;
+                        if expected.is_some() {
+                            found += 1;
+                        } else if full[i].is_some() {
+                            bounded_out += 1;
+                        }
+                    }
+                }
+                for &t in &targets {
+                    assert_eq!(q.path(&mv, source, t), full[t as usize]);
+                }
+            }
+        }
+        assert!(
+            compared > 100_000 && found > 20_000 && bounded_out > 20_000,
+            "{compared} {found} {bounded_out}"
+        );
     }
 
     /// Parity over assorted pairs: `PathQuery::path` == `node_path` (free fn).

@@ -331,7 +331,7 @@ VIGO rejects an unsupported combination before computing. It never silently drop
 | Matrix | Travel time between sets of origins and destinations | A single origin is a one-row Matrix; journeys are optional |
 | Reach | Where the network can take you within stated time limits | As reached streets, areas or contours |
 
-Depart-at minimizes arrival time, then boardings, then walking. Arrive-by maximizes departure time; among journeys leaving at that time and arriving by the deadline, it minimizes boardings, walking and actual arrival.
+Depart-at minimizes arrival time, then boardings, then walking. Arrive-by maximizes departure time; among journeys leaving at that time and arriving by the deadline, it minimizes boardings, walking and actual arrival. A journey then keeps its vehicles and clocks but can change where the rider moves between them: when the onward vehicle comes back through a stop the first one already served, the rider changes there instead of riding out and back, provided the walk between the platforms takes less time than the ride it removes.
 
 Reach is not accessibility. An accessibility measure also needs opportunities, such as jobs, people, schools or clinics, and a stated way to combine them.
 
