@@ -4,6 +4,7 @@
 
 - Studio no longer loses a City's timetable when you add a GTFS feed to a City prepared from raw GTFS in one build. That timetable is a single combined file that Studio cannot recombine. Adding a feed beside it, recombining, or deleting another feed next to it is now refused before anything changes, and the message names the source ZIPs to import as separate feeds. Deleting the combined timetable or replacing the whole schedule still works. Either one renames the build's `network.json` to `network.built.json`, so the runtime, CLI and Python stop trusting a manifest that no longer describes the City's store.
 - Deleting a source from a City prepared outside Studio no longer fails when the City has no job or artifact records.
+- Cities can combine feeds whose agencies declare different timezones. The City's clock is the zone with the most service, and each date places every feed's service days on that clock under both zones' daylight-saving rules, so transfers between feeds stay exact. Request and Result times read the City clock. Flex windows and fares use each feed's own local time. A link such as `US/Eastern` and its zone `America/New_York` count as one zone, so Cities that earlier releases blocked only for such a link now route without a rebuild. One feed whose agencies declare different zones is still blocked, as GTFS requires one zone per feed. Readers from 1.0.2 and earlier open multi-zone Cities but read every feed on the City clock. See [Feed timezones](docs/reference/city-format.md#feed-timezones).
 
 ## 1.0.2 — 2026-12-14
 
