@@ -64,6 +64,7 @@ Each extension below is optional: readers that predate it ignore it, and Cities 
 | [Bicycle walking access](#bicycle-walking-access) | `bikeWalkAccess` | Walking to and from the bicycle network |
 | [Street names](#add-street-names-to-an-existing-city) | `place_streets`, `place_areas` tables | Names for map points |
 | [Scenario street bases](#scenario-street-bases-and-endpoint-overlays) | `streets/<osm-sha256>/` | Shared streets in scenario collections |
+| [Feed timezones](#feed-timezones) | `timezone`, `sourceStores[].timezone` metadata | Feeds in different timezones on one City clock |
 
 ### Bicycle profile
 
@@ -191,6 +192,23 @@ a coordinate search to refresh already displayed labels. Studio also needs a
 build containing coordinate-search naming: quit an older running Studio before
 opening the updated application, because its single-instance lock otherwise
 keeps the older process active.
+
+### Feed timezones
+
+Routing metadata may name the City clock's zone as `timezone`, and each entry of
+`sourceStores` the zone its feed's service days use. Writers list canonical IANA
+names in `agencyTimezones`, with the City clock first. A reader places a feed in
+another zone on the City clock by the difference between the two zones'
+service-day starts (local noon minus twelve hours) on each date. Without the
+extension, the first agency zone is the clock of every feed.
+
+A writer adds `multiple_agency_timezones` to `routingLimitations` instead of
+`blockingRoutingFeatures` when feeds differ in zone. Readers that predate the
+extension therefore open such a City and read every feed on the City clock,
+which is off by the zones' difference for feeds in another zone. Cities whose
+`blockingRoutingFeatures` hold `multiple_agency_timezones` only for a link and
+its zone (`US/Eastern`, `America/New_York`) route on current readers without a
+rebuild; a real zone difference among them still needs one.
 
 ### Scenario street bases and endpoint overlays
 

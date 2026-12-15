@@ -25,17 +25,13 @@ pub(super) fn depart_now(city: &City, request: &Value) -> Result<Option<Value>> 
     if request["mode"].as_str().unwrap_or("transit") != "transit" {
         return fail("departNow requires transit routing");
     }
-    let mut zones: Vec<&str> = city.metadata["agencyTimezones"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
+    // Feeds in several zones share the City clock, which names one of them.
+    let Some(zone) = city
+        .zones
+        .name()
         .map(str::trim)
         .filter(|zone| !zone.is_empty())
-        .collect();
-    zones.sort_unstable();
-    zones.dedup();
-    let [zone] = zones.as_slice() else {
+    else {
         return fail(
             "Depart now requires one agency timezone in the City's GTFS; rebuild it with a valid agency_timezone",
         );

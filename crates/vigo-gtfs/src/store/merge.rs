@@ -186,18 +186,32 @@ pub(crate) fn merged_metadata(
         .map(|(scope, fp)| format!("{scope}:{fp}"))
         .collect::<Vec<_>>()
         .join("|");
-    let mut zones: Vec<String> = Vec::new();
-    for source in sources {
-        if let Some(Js::Array(items)) = source.get("agencyTimezones") {
-            for item in items {
-                let zone = js_to_string(item);
-                if !zones.contains(&zone) {
-                    zones.push(zone);
+    // Each source's zones in canonical spelling. Older feed stores kept the
+    // declared names, so `US/Eastern` and `America/New_York` meet here too.
+    let source_zones: Vec<Vec<String>> = sources
+        .iter()
+        .map(|source| {
+            let mut zones: Vec<String> = Vec::new();
+            if let Some(Js::Array(items)) = source.get("agencyTimezones") {
+                for item in items {
+                    let zone = crate::canonical_timezone(&js_to_string(item)).to_owned();
+                    if !zone.is_empty() && !zones.contains(&zone) {
+                        zones.push(zone);
+                    }
                 }
             }
-        }
-    }
+            zones
+        })
+        .collect();
+    let city_zone = city_timezone(&source_zones, sources);
+    let mut zones: Vec<String> = source_zones.iter().flatten().cloned().collect();
     zones.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    zones.dedup();
+    // The City clock's zone leads, so readers of the first zone share it.
+    if let Some(city_zone) = &city_zone {
+        zones.retain(|zone| zone != city_zone);
+        zones.insert(0, city_zone.clone());
+    }
     let mut blocking: Vec<(String, Js)> = Vec::new();
     let mut limitations: Vec<(String, Js)> = Vec::new();
     let merge = |target: &mut Vec<(String, Js)>, features: Option<&Js>, skip: Option<&str>| {
@@ -221,25 +235,34 @@ pub(crate) fn merged_metadata(
             }
         }
     };
-    for source in sources {
-        merge(&mut blocking, source.get("blockingRoutingFeatures"), None);
+    for (source, own_zones) in sources.iter().zip(&source_zones) {
+        // An older feed store blocked declared names that are one zone.
+        let aliases_only = (own_zones.len() <= 1).then_some("multiple_agency_timezones");
+        merge(
+            &mut blocking,
+            source.get("blockingRoutingFeatures"),
+            aliases_only,
+        );
         merge(
             &mut limitations,
             source.get("routingLimitations"),
             Some("generated_radial_transfers"),
         );
     }
-    if zones.len() > 1 {
+    // Feeds in different zones route on the City clock: each feed's service
+    // days are placed on it date by date when a timetable is activated.
+    if let (true, Some(city_zone)) = (zones.len() > 1, &city_zone) {
         let value = Js::object()
             .with("code", "multiple_agency_timezones")
             .with("count", zones.len())
-            .with("detail", "The merged store contains agencies in multiple timezones; cross-timezone service-day routing is unsupported.");
-        match blocking
+            .with("exactness", "approximate")
+            .with("detail", format!("Source feeds declare {} timezones. Each feed's service days are placed on the City clock in {city_zone} for every date, including dates when daylight-saving rules differ, so transit times and transfers between feeds are exact. Request and result times read the City clock, and bicycle time restrictions are evaluated in its zone.", zones.len()));
+        match limitations
             .iter_mut()
             .find(|(c, _)| c == "multiple_agency_timezones")
         {
             Some(entry) => entry.1 = value,
-            None => blocking.push(("multiple_agency_timezones".into(), value)),
+            None => limitations.push(("multiple_agency_timezones".into(), value)),
         }
     }
     let sorted = |mut list: Vec<(String, Js)>| {
@@ -252,6 +275,9 @@ pub(crate) fn merged_metadata(
     let mut metadata = Js::object().with("schemaVersion", STORE_SCHEMA_VERSION);
     if let Some(accessibility) = sources[0].get("accessibility").filter(|v| jsval::truthy(v)) {
         metadata.set("accessibility", accessibility.clone());
+    }
+    if let Some(city_zone) = &city_zone {
+        metadata.set("timezone", city_zone.clone());
     }
     metadata
         .set("storeId", format!("merged-{}", store_scopes.join("+")))
@@ -324,7 +350,8 @@ pub(crate) fn merged_metadata(
                 scopes
                     .iter()
                     .zip(sources)
-                    .map(|(scope, s)| {
+                    .zip(&source_zones)
+                    .map(|((scope, s), own_zones)| {
                         // Absent (undefined) members are omitted by JSON.stringify.
                         let mut store = Js::object().with("scope", scope.clone());
                         for key in ["storeId", "sourceFingerprint", "sourceFile"] {
@@ -332,12 +359,38 @@ pub(crate) fn merged_metadata(
                                 store.set(key, value.clone());
                             }
                         }
+                        // The feed's service-day zone. Absent: the City clock's.
+                        if let [zone] = own_zones.as_slice() {
+                            store.set("timezone", zone.clone());
+                        }
                         store
                     })
                     .collect(),
             ),
         );
     Ok(metadata)
+}
+
+/// The City clock's zone: the one whose feeds hold the most connections,
+/// ties to the first name in byte order. It depends on the sources alone, so
+/// rebuilding the same feeds keeps the same clock.
+fn city_timezone(source_zones: &[Vec<String>], sources: &[Js]) -> Option<String> {
+    let mut weights: Vec<(&str, f64)> = Vec::new();
+    for (zones, source) in source_zones.iter().zip(sources) {
+        let weight = Some(number_field(source, "connectionCount"))
+            .filter(|count| count.is_finite() && *count > 0.0)
+            .unwrap_or(0.0);
+        for zone in zones {
+            match weights.iter_mut().find(|(z, _)| z == zone) {
+                Some(entry) => entry.1 += weight,
+                None => weights.push((zone, weight)),
+            }
+        }
+    }
+    weights
+        .into_iter()
+        .min_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)))
+        .map(|(zone, _)| zone.to_owned())
 }
 
 fn sql_literal(value: &str) -> String {

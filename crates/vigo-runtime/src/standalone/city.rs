@@ -319,7 +319,12 @@ fn activation_options(request: &Value) -> Value {
     Value::Object(options)
 }
 /// The query's service date and, when one is known, the City clock's zone.
-fn realtime_clock(snapshot: &Value, request: &Value, metadata: &Value) -> Result<realtime::Clock> {
+fn realtime_clock(
+    snapshot: &Value,
+    request: &Value,
+    metadata: &Value,
+    city_zone: Option<&str>,
+) -> Result<realtime::Clock> {
     let date = NaiveDate::parse_from_str(
         request["serviceDate"]
             .as_str()
@@ -329,13 +334,7 @@ fn realtime_clock(snapshot: &Value, request: &Value, metadata: &Value) -> Result
     let timezone = snapshot["timezone"]
         .as_str()
         .or_else(|| metadata["agencyTimezone"].as_str())
-        .or_else(|| metadata["timezone"].as_str())
-        .or_else(|| {
-            metadata["agencyTimezones"]
-                .as_array()
-                .filter(|z| z.len() == 1)
-                .and_then(|z| z[0].as_str())
-        });
+        .or(city_zone);
     Ok(realtime::Clock {
         date,
         zone: timezone.map(str::parse).transpose()?,
@@ -419,6 +418,8 @@ pub struct City {
     pub(crate) db: Connection,
     pub(crate) manifest: Value,
     pub(crate) metadata: Value,
+    /// The City clock and the zones of feeds whose service days it shifts.
+    pub(crate) zones: super::zones::ServiceZones,
     pub(crate) street_bounds: Value,
     pub(crate) street_directory: PathBuf,
     pub(crate) context: Image,
@@ -633,12 +634,7 @@ impl City {
         ) {
             return fail("Rebuild City from GTFS; only exact-date service models are supported");
         }
-        if metadata["blockingRoutingFeatures"]
-            .as_array()
-            .is_some_and(|x| !x.is_empty())
-        {
-            return fail("City contains blocking routing features");
-        }
+        let zones = super::zones::ServiceZones::admit(&metadata)?;
         let (context, mut access) =
             Image::open_with_metadata::<AccessContext>(&layout.sidecar(".access-context.bin"))?;
         if access.schema_version != "vigo.routing.access-context.v2"
@@ -865,6 +861,7 @@ impl City {
             db,
             manifest,
             metadata,
+            zones,
             street_bounds,
             street_directory,
             context,
@@ -990,15 +987,10 @@ impl City {
         coverage_end: Option<u32>,
     ) -> Result<Option<Vec<ServiceInstance>>> {
         if request.get("time").is_none() && request.get("timeMinutes").is_none() {
-            return Ok(None);
+            return self.feed_service_instances(date, None);
         }
         let opt = super::query::Options::parse(request)?;
-        let zone: chrono_tz::Tz = self.metadata["agencyTimezones"]
-            .as_array()
-            .and_then(|a| a.first())
-            .and_then(Value::as_str)
-            .unwrap_or("UTC")
-            .parse()?;
+        let zone = self.zones.clock()?;
         let epoch = |day: NaiveDate| super::calendar::service_epoch(zone, day);
         let origin = epoch(date)?;
         let maximum = self.metadata["maximumServiceTimeSeconds"]
@@ -1011,6 +1003,10 @@ impl City {
         } else {
             0.
         };
+        let end = coverage_end.map_or(opt.end, f64::from);
+        if self.zones.shifted() {
+            return self.feed_service_instances(date, Some((minimum, maximum, end)));
+        }
         let mut days = vec![];
         for delta in -3..=5 {
             let Some(day) = date.checked_add_signed(chrono::Duration::days(delta)) else {
@@ -1020,10 +1016,7 @@ impl City {
             // Keep the previous service days' overnight tails throughout the
             // clock date. Otherwise changing depart/arrive horizons repeatedly
             // discards and rebuilds an almost identical timetable.
-            if delta != 0
-                && ((offset as f64) + minimum > coverage_end.map_or(opt.end, f64::from)
-                    || (offset as f64) + maximum < 0.)
-            {
+            if delta != 0 && ((offset as f64) + minimum > end || (offset as f64) + maximum < 0.) {
                 continue;
             }
             days.push((day, offset as i32));
@@ -1042,6 +1035,19 @@ impl City {
             }
         }
         Ok(Some(instances))
+    }
+    /// Every feed's service days on the City clock of `date`, when some
+    /// feed keeps another zone's; see [`super::zones::ServiceZones::instances`].
+    fn feed_service_instances(
+        &self,
+        date: NaiveDate,
+        reach: Option<(f64, f64, f64)>,
+    ) -> Result<Option<Vec<ServiceInstance>>> {
+        if !self.zones.shifted() {
+            return Ok(None);
+        }
+        self.zones
+            .instances(date, reach, |day| self.services_on(day))
     }
     pub(crate) fn validated_service_date(request: &Value) -> Result<NaiveDate> {
         let date_text = request["serviceDate"]
@@ -1646,7 +1652,7 @@ impl City {
                 snapshot: snapshot.ok_or("Realtime view requires a snapshot")?,
                 start_date: start_date.as_deref(),
             };
-            let clock = realtime_clock(input.snapshot, request, &self.metadata)?;
+            let clock = realtime_clock(input.snapshot, request, &self.metadata, self.zones.name())?;
             let headways: Vec<String> = self
                 .db
                 .prepare("SELECT DISTINCT trip_id FROM frequencies WHERE exact_times=0")?
@@ -2271,12 +2277,7 @@ impl City {
         if self.stops.is_empty() {
             return None;
         }
-        let zone: chrono_tz::Tz = self.metadata["agencyTimezones"]
-            .as_array()
-            .and_then(|zones| zones.first())
-            .and_then(Value::as_str)
-            .and_then(|zone| zone.parse().ok())
-            .unwrap_or(chrono_tz::UTC);
+        let zone = self.zones.clock().unwrap_or(chrono_tz::UTC);
         let seconds = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?

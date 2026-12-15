@@ -1633,6 +1633,8 @@ dependencies = [
 name = "vigo-gtfs"
 version = "1.0.2"
 dependencies = [
+ "chrono",
+ "chrono-tz",
  "flate2",
  "libc",
  "rusqlite",

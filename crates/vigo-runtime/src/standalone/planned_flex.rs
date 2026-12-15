@@ -270,10 +270,7 @@ impl City {
         )?;
         let offset = if let Some(original) = &self.query_start_date {
             let original = chrono::NaiveDate::parse_from_str(original, "%Y-%m-%d")?;
-            let tz: chrono_tz::Tz = self.metadata["agencyTimezones"][0]
-                .as_str()
-                .unwrap_or("UTC")
-                .parse()?;
+            let tz = self.zones.clock()?;
             (super::calendar::service_epoch(tz, original)?
                 - super::calendar::service_epoch(tz, date)?) as f64
         } else {

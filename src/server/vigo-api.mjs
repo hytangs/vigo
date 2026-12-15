@@ -3160,7 +3160,9 @@ function nationalRequestServiceContext(body, defaultContext = currentNationalRou
 
 function resolveStoreDepartNow(storePath, body) {
   if (body?.departNow === undefined || body.departNow === false) return body
-  return resolveDepartNowRequest(body, readNationalGtfsStoreMetadata(storePath).agencyTimezones)
+  const metadata = readNationalGtfsStoreMetadata(storePath)
+  // A City whose feeds keep several zones departs on its recorded clock.
+  return resolveDepartNowRequest(body, metadata.timezone ? [metadata.timezone] : metadata.agencyTimezones)
 }
 
 async function runNationalRoute(projectId, body, signal) {
