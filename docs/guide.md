@@ -774,8 +774,9 @@ Transit Route can use GTFS-Realtime Trip Updates and Service Alerts, and in the 
 1. Open **City → Data sources → GTFS-RT live feeds**, or feed settings in **Network**.
 2. Paste an endpoint URL and choose what it contains. A combined endpoint may contain several entity types.
 3. In a City with several timetables, select the endpoint's **Timetable**.
-4. Choose **Add feed** for each endpoint, then **Connect live**.
-5. Expand **Feed status** for individual failures and freshness.
+4. If the agency gives trips that carry no passengers, such as deadheads, a trip ID prefix of their own, enter it under **Non-revenue trip IDs start with**. Separate several prefixes with commas. Journeys never ride those trips. The **MBTA · Boston** quick setup fills in `NONREV-`.
+5. Choose **Add feed** for each endpoint, then **Connect live**.
+6. Expand **Feed status** for individual failures and freshness.
 
 | Data | What VIGO uses it for |
 | --- | --- |
@@ -811,7 +812,7 @@ Feeds also leave out the calls a vehicle has passed. When an early-running trip'
 
 Feeds also add trips the schedule lacks, declared `ADDED` or `NEW` under a trip ID of their own. VIGO routes such a trip on its reported calls when it names one route of its feed and known stops with increasing sequences and absolute times, and counts it in `addedTrips`. Its legs report `quality.schedule: "realtime"` and have no headsign or service ID. An added trip that reuses a scheduled trip's ID is unsupported, as are duplicated and unscheduled trips.
 
-Feeds have no field for a vehicle that carries no passengers, so a record marked `nonRevenue: true` is left out and counted in `nonRevenueTrips`, not rejected. The server's poller marks trips whose IDs begin with a source's [`nonRevenueTripIdPrefixes`](guides/rust-standalone.md#automatic-gtfs-rt-polling). Vehicle Positions and alert text never create predictions. VIGO does not compare the GTFS-Realtime `feed_version` with the static feed's, so connect the matching timetable edition yourself.
+Feeds have no field for a vehicle that carries no passengers, so a record marked `nonRevenue: true` is left out and counted in `nonRevenueTrips`, not rejected. Studio and the server's poller mark trips whose IDs begin with a source's non-revenue prefixes: see [Connect live feeds in Studio](#connect-live-feeds-in-studio) and [`nonRevenueTripIdPrefixes`](guides/rust-standalone.md#automatic-gtfs-rt-polling). Vehicle Positions and alert text never create predictions. VIGO does not compare the GTFS-Realtime `feed_version` with the static feed's, so connect the matching timetable edition yourself.
 
 ### Read the realtime status
 

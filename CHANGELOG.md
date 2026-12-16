@@ -9,7 +9,7 @@
   - A stop the feed leaves out between two predictions, such as a closed station the timetable still lists, no longer rejects the trip when the next prediction comes before the delay carried into it. The stop leaves that trip like a skipped call.
   - A call predicted only by its departure arrives no later than it leaves, so a vehicle recovering a delay at a stop no longer rejects the trip.
 - Realtime routing runs trips that a feed adds to the schedule. A trip declared `ADDED` or `NEW` under a trip ID of its own rides on its reported calls when it names one route of its feed and known stops with increasing sequences and absolute times. Before, every added trip was counted unmatched or unsupported, so journeys could not use extra service. `meta.realtime.addedTrips` counts them, and their legs report `quality.schedule: "realtime"`.
-- Feeds have no field for a vehicle that carries no passengers, so an added deadhead could otherwise be offered as a ride. A trip update with `nonRevenue: true` is left out of routing and counted in `meta.realtime.nonRevenueTrips`, not rejected. `vigo serve --realtime-poll` marks the trips whose IDs begin with a source's `nonRevenueTripIdPrefixes`.
+- Feeds have no field for a vehicle that carries no passengers, so an added deadhead could otherwise be offered as a ride. A trip update with `nonRevenue: true` is left out of routing and counted in `meta.realtime.nonRevenueTrips`, not rejected. `vigo serve --realtime-poll` marks the trips whose IDs begin with a source's `nonRevenueTripIdPrefixes`. In Studio, enter the prefixes under **Non-revenue trip IDs start with** for each live feed; the **MBTA · Boston** quick setup fills in MBTA's.
 
 ## 1.0.3 — 2026-12-15
 

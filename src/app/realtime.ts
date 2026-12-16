@@ -6,7 +6,8 @@ export type RealtimeInspectRequest = { sources: RealtimeSource[] }
 export const realtimeRefreshMs = 60_000
 export const mbtaRealtimeSources: RealtimeSource[] = [
   { kind: 'vehicles', url: 'https://cdn.mbta.com/realtime/VehiclePositions.pb' },
-  { kind: 'tripUpdates', url: 'https://cdn.mbta.com/realtime/TripUpdates.pb' },
+  // MBTA names trips that carry no passengers NONREV-.
+  { kind: 'tripUpdates', url: 'https://cdn.mbta.com/realtime/TripUpdates.pb', nonRevenueTripIdPrefixes: ['NONREV-'] },
   { kind: 'alerts', url: 'https://cdn.mbta.com/realtime/Alerts.pb' },
 ]
 

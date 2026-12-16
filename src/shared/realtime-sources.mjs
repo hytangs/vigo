@@ -1,4 +1,5 @@
 export const maximumRealtimeSources = 16
+export const maximumNonRevenuePrefixes = 16
 
 const kinds = new Set(['feed', 'vehicles', 'tripUpdates', 'alerts'])
 const invalid = message => Object.assign(new Error(message), { statusCode: 400 })
@@ -10,6 +11,19 @@ function endpoint(value) {
     throw invalid('GTFS-RT URLs must use HTTP or HTTPS without embedded credentials.')
   }
   return url
+}
+
+// Feeds have no field for vehicles that carry no passengers. A source may list
+// the trip ID prefixes it gives them; their trip updates are left out of routing.
+function nonRevenuePrefixes(value) {
+  if (value == null) return []
+  const values = Array.isArray(value) ? value : typeof value === 'string' ? value.split(',') : null
+  if (!values || values.some(prefix => typeof prefix !== 'string')) throw invalid('List non-revenue trip ID prefixes as text.')
+  const prefixes = [...new Set(values.map(prefix => prefix.trim()).filter(Boolean))]
+  if (prefixes.length > maximumNonRevenuePrefixes || prefixes.some(prefix => prefix.length > 160 || /[\x00-\x1f\x7f]/.test(prefix))) {
+    throw invalid(`Enter at most ${maximumNonRevenuePrefixes} non-revenue trip ID prefixes of up to 160 characters.`)
+  }
+  return prefixes
 }
 
 // Current requests identify each endpoint explicitly; do not infer additional
@@ -36,7 +50,9 @@ export function realtimeSources(request) {
     const sourceScope = scope?.trim() || undefined
     const previous = unique.get(url.href)
     if (previous && previous.sourceScope !== sourceScope) throw invalid('One GTFS-RT URL cannot belong to two static GTFS sources.')
-    unique.set(url.href, { url: url.href, kind: previous && previous.kind !== kind ? 'feed' : kind, ...(sourceScope ? { sourceScope } : {}) })
+    const prefixes = [...new Set([...previous?.nonRevenueTripIdPrefixes ?? [], ...nonRevenuePrefixes(source.nonRevenueTripIdPrefixes)])]
+    unique.set(url.href, { url: url.href, kind: previous && previous.kind !== kind ? 'feed' : kind, ...(sourceScope ? { sourceScope } : {}),
+      ...(prefixes.length ? { nonRevenueTripIdPrefixes: prefixes } : {}) })
   }
   return [...unique.values()]
 }

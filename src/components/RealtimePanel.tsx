@@ -89,6 +89,11 @@ export function RealtimePanel({ snapshot, request, staticFeeds = [], message, lo
             </select></label> : null}
             {sources.length > 1 ? <button className="button button-secondary" type="button" aria-label={`Remove live feed ${index + 1}`} onClick={() => setSources(current => current.filter((_, i) => i !== index))}><X size={14} /></button> : null}
           </div>
+          {source.kind === 'vehicles' || source.kind === 'alerts' ? null : <label><span>Non-revenue trip IDs start with</span>
+            <input aria-label={`Non-revenue trip ID prefixes ${index + 1}`} type="text" autoComplete="off" spellCheck={false}
+              value={source.nonRevenueTripIdPrefixes?.join(',') ?? ''} placeholder="Optional, comma-separated"
+              title="Trips with these ID prefixes carry no passengers and are left out of journeys."
+              onChange={event => changeSource(index, { nonRevenueTripIdPrefixes: event.target.value ? event.target.value.split(',') : undefined })} /></label>}
         </fieldset>)}
         <button className="button button-secondary" type="button" disabled={loading || sources.length >= maximumRealtimeSources} onClick={() => setSources(current => [...current, { url: '', kind: 'feed' }])}><Plus size={14} />Add feed</button>
         {error ? <div className="realtime-error" role="alert"><AlertTriangle size={15} /><div>{error}</div></div> : null}

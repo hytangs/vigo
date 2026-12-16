@@ -140,9 +140,12 @@ function alertToRecord(entity) {
   })
 }
 
-export function realtimeSnapshotFromFeed(feed, sourceUrl, fetchedAt, contentType, sourceScope) {
+export function realtimeSnapshotFromFeed(feed, sourceUrl, fetchedAt, contentType, sourceScope, nonRevenueTripIdPrefixes = []) {
   const feedTimestamp = numeric(feed.header?.timestamp)
   const identity = (record) => ({ ...record, ...(sourceScope ? { sourceScope } : {}), sourceUrl, sourceFeedTimestamp: feedTimestamp })
+  // Routing leaves out the trip updates of vehicles that carry no passengers.
+  const nonRevenue = (record) => typeof record.tripId === 'string' && nonRevenueTripIdPrefixes.some(prefix => record.tripId.startsWith(prefix))
+    ? { ...record, nonRevenue: true } : record
   const vehicles = [], tripUpdates = [], alerts = []
   let entityCount = 0
   for (const entity of feed.entity ?? []) {
@@ -151,7 +154,7 @@ export function realtimeSnapshotFromFeed(feed, sourceUrl, fetchedAt, contentType
     // Retain each supported record, even if a source supplies multiple kinds
     // in one entity; unknown kinds still contribute to the entity count.
     if (entity.vehicle) vehicles.push(identity(vehiclePositionToRecord(entity)))
-    if (entity.tripUpdate) tripUpdates.push(identity(tripUpdateToRecord(entity)))
+    if (entity.tripUpdate) tripUpdates.push(nonRevenue(identity(tripUpdateToRecord(entity))))
     if (entity.alert) alerts.push(identity(alertToRecord(entity)))
   }
   const classified = vehicles.length + tripUpdates.length + alerts.length
@@ -193,6 +196,7 @@ export function realtimeSnapshotFromFeeds(records) {
     record.fetchedAt,
     record.contentType,
     record.sourceScope,
+    record.nonRevenueTripIdPrefixes,
   ))
   const first = snapshots[0] ?? { fetchedAt: new Date().toISOString() }
   const sourceUrls = snapshots.map((snapshot) => snapshot.sourceUrl).filter(Boolean)
