@@ -855,6 +855,7 @@ fn omitted_calls_remove_prefix_boarding() {
         snapshot: &snapshot,
         start_date: None,
         stations: &[],
+        routes: &[],
     };
     let clock = Clock {
         date: NaiveDate::from_ymd_opt(2026, 9, 15).unwrap(),
@@ -921,6 +922,7 @@ fn outcomes_classify_every_update_in_feed_order() {
         snapshot: &snapshot,
         start_date: None,
         stations: &[],
+        routes: &[],
     };
     let overlay = apply(&schedule, &input, clock, now).unwrap();
     assert_eq!(
@@ -961,6 +963,7 @@ fn outcomes_classify_every_update_in_feed_order() {
         snapshot: &unique,
         start_date: None,
         stations: &[],
+        routes: &[],
     };
     assert_eq!(
         apply(&schedule, &input, clock, now).unwrap().outcomes,
@@ -1064,6 +1067,7 @@ fn replacement_overlay_does_not_retain_the_original_stop_sequence() {
                 snapshot: &snapshot,
                 start_date: None,
                 stations: &[],
+                routes: &[],
             },
             Clock {
                 date,
@@ -1113,6 +1117,7 @@ fn vehicle_prediction_does_not_retime_an_entire_headway_template() {
             snapshot: &snapshot,
             start_date: None,
             stations: &[],
+            routes: &[],
         };
         let overlay =
             apply_with_headways(&schedule, &input, clock, feed as f64, &["T0".into()]).unwrap();
@@ -1192,6 +1197,7 @@ fn a_supplied_direction_is_ignored_when_the_timetable_has_none() {
         snapshot: &snapshot,
         start_date: None,
         stations: &[],
+        routes: &[],
     };
     assert_eq!(
         apply(&schedule, &input, clock, feed as f64)
@@ -1245,4 +1251,210 @@ fn validity_holds_until_its_next_change() {
     // Every record is stale for good after its last change.
     assert_eq!(validity(&snapshot, now), validity(&snapshot, now + 10_000.));
     assert!(changes > 3);
+}
+
+#[test]
+fn added_trips_follow_the_schedule_with_names_of_their_own() {
+    let names = names(&["A", "B", "C"], 1);
+    let columns = Columns::new([
+        vec![36000, 36600],
+        vec![36300, 36900],
+        vec![0, 1],
+        vec![1, 2],
+        vec![1, 2],
+        vec![0, 0],
+        vec![0, 2],
+    ]);
+    let schedule = columns.schedule(&names);
+    let date = NaiveDate::from_ymd_opt(2026, 9, 15).unwrap();
+    let midnight = date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+    let feed = midnight + 36000;
+    let at = |minute: i64| json!({"time": midnight + minute * 60});
+    // A feed's first call often reports only its departure, its last only
+    // its arrival; a NEW trip without sequences is numbered in feed order.
+    let x1 = json!({"tripId":"X1","scheduleRelationship":"ADDED","routeId":"R","directionId":1,
+        "startDate":"20260915","stopTimeUpdates":[
+        {"stopId":"A","stopSequence":1,"departure":at(610)},
+        {"stopId":"B","stopSequence":10,"arrival":at(615),"departure":at(616)},
+        {"stopId":"C","stopSequence":20,"arrival":at(621)}]});
+    let x2 = json!({"trip":{"tripId":"X2","scheduleRelationship":"NEW"},"routeId":"S","stopTimeUpdates":[
+        {"stopId":"C","departure":at(620)},
+        {"stopId":"B","scheduleRelationship":"SKIPPED"},
+        {"stopId":"A","arrival":at(630),"stopTimeProperties":{"dropOffType":1}}]});
+    let added = |id: &str, route: &str, stops: [&str; 2]| {
+        json!({"tripId":id,"scheduleRelationship":"ADDED","routeId":route,"stopTimeUpdates":[
+            {"stopId":stops[0],"departure":at(640)},{"stopId":stops[1],"arrival":at(650)}]})
+    };
+    let snapshot = json!({"feedTimestamp":feed,"tripUpdates":[
+        x1,
+        x2,
+        // A scheduled trip's identity cannot be added again.
+        added("T0", "R", ["A", "C"]),
+        added("X3", "elsewhere", ["A", "C"]),
+        added("X4", "R", ["A", "Z"]),
+        added("X5", "R", ["A", "C"]),
+        added("X5", "R", ["B", "C"]),
+        // A trip at its last stop has nothing to ride; one without calls is
+        // not described at all.
+        json!({"tripId":"X6","scheduleRelationship":"ADDED","routeId":"R",
+            "stopTimeUpdates":[{"stopId":"C","arrival":at(640)}]}),
+        json!({"tripId":"X7","scheduleRelationship":"ADDED","routeId":"R",
+            "stopTimeUpdates":[{"stopId":"A","scheduleRelationship":"SKIPPED"}]}),
+    ]});
+    let input = Input {
+        snapshot: &snapshot,
+        start_date: None,
+        stations: &[],
+        routes: &["R", "S"],
+    };
+    let clock = Clock {
+        date,
+        zone: Some(chrono_tz::UTC),
+    };
+    let changes = resolve_updates(&schedule, &input, clock, feed as f64, &[]).unwrap();
+    assert_eq!(
+        changes.outcomes,
+        [
+            Outcome::Added { trip: 1 },
+            Outcome::Added { trip: 2 },
+            Outcome::Unsupported,
+            Outcome::Invalid,
+            Outcome::Invalid,
+            Outcome::Duplicate,
+            Outcome::Duplicate,
+            Outcome::Added { trip: 3 },
+            Outcome::Invalid,
+        ]
+    );
+    assert_eq!(Counts::of(&changes.outcomes).added, 3);
+    let view = changes.compile(&schedule).unwrap();
+    assert_eq!(view.trip_start.as_ref(), &[0, 2, 4, 5, 5]);
+    assert_eq!(view.realtime_trip_indices.as_ref(), &[1, 2, 3]);
+    assert_eq!(&view.from_stop.as_ref()[2..], &[0, 1, 2]);
+    assert_eq!(
+        &view.departure_seconds.as_ref()[2..],
+        &[36600, 36960, 37200]
+    );
+    assert_eq!(&view.arrival_seconds.as_ref()[2..], &[36900, 37260, 37800]);
+    assert_eq!(&view.sequence.as_ref()[2..], &[1, 10, 1]);
+    assert_eq!(&view.can_alight.as_ref()[2..], &[1, 1, 0]);
+    let named = changes.names(&names);
+    let column = |c: &Arc<[String]>| c.to_vec();
+    assert_eq!(column(&named.trip_ids), ["T0", "X1", "X2", "X6"]);
+    assert_eq!(column(&named.route_ids), ["R", "R", "S", "R"]);
+    assert_eq!(column(&named.direction_ids), ["0", "1", "", ""]);
+    assert_eq!(
+        column(&named.trip_service_dates),
+        ["", "2026-09-15", "2026-09-15", "2026-09-15"]
+    );
+    // The scheduled tables are untouched.
+    assert_eq!(names.trip_ids.len(), 1);
+}
+
+#[test]
+fn added_trips_need_one_route_of_their_feed() {
+    let names = names(&["a\u{1f}A", "a\u{1f}B", "b\u{1f}A"], 1);
+    let columns = Columns::new([
+        vec![36000],
+        vec![36300],
+        vec![0],
+        vec![1],
+        vec![1],
+        vec![0],
+        vec![0, 1],
+    ]);
+    let schedule = columns.schedule(&names);
+    let date = NaiveDate::from_ymd_opt(2026, 9, 15).unwrap();
+    let midnight = date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+    let feed = midnight + 36000;
+    let trip = |scope: Option<&str>, route: &str| {
+        let mut update = json!({"tripId":"X","scheduleRelationship":1,"routeId":route,"stopTimeUpdates":[
+            {"stopId":"A","departure":{"time":midnight + 36600}},
+            {"stopId":"B","arrival":{"time":midnight + 36900}}]});
+        if let Some(scope) = scope {
+            update["sourceScope"] = json!(scope);
+        }
+        update
+    };
+    let routes = ["a\u{1f}R", "b\u{1f}R"];
+    let outcome = |update: Value| {
+        let snapshot = json!({"feedTimestamp":feed,"tripUpdates":[update]});
+        let input = Input {
+            snapshot: &snapshot,
+            start_date: None,
+            stations: &[],
+            routes: &routes,
+        };
+        let clock = Clock {
+            date,
+            zone: Some(chrono_tz::UTC),
+        };
+        let changes = resolve_updates(&schedule, &input, clock, feed as f64, &[]).unwrap();
+        let names = changes.names(&names);
+        (
+            changes.outcomes[0],
+            names.trip_ids.get(1).cloned(),
+            names.route_ids.get(1).cloned(),
+        )
+    };
+    // Unscoped, the route is ambiguous between the two feeds.
+    assert_eq!(outcome(trip(None, "R")).0, Outcome::Invalid);
+    assert_eq!(
+        outcome(trip(Some("a"), "R")),
+        (
+            Outcome::Added { trip: 1 },
+            Some("a\u{1f}X".into()),
+            Some("a\u{1f}R".into())
+        )
+    );
+    // A scoped route selects its feed; feed b has no stop B.
+    assert_eq!(
+        outcome(trip(None, "a\u{1f}R")).0,
+        Outcome::Added { trip: 1 }
+    );
+    assert_eq!(outcome(trip(Some("b"), "R")).0, Outcome::Invalid);
+}
+
+#[test]
+fn non_revenue_records_are_left_out() {
+    let names = names(&["A", "B"], 1);
+    let columns = Columns::new([
+        vec![100],
+        vec![150],
+        vec![0],
+        vec![1],
+        vec![1],
+        vec![0],
+        vec![0, 1],
+    ]);
+    let schedule = columns.schedule(&names);
+    let feed = 1_789_444_800_i64;
+    let snapshot = json!({"feedTimestamp":feed,"tripUpdates":[
+        {"tripId":"T0","delaySeconds":60,"nonRevenue":true},
+        {"tripId":"Y","scheduleRelationship":"ADDED","routeId":"R","nonRevenue":true},
+        {"tripId":"T0","delaySeconds":60,"nonRevenue":false},
+    ]});
+    let input = Input {
+        snapshot: &snapshot,
+        start_date: None,
+        stations: &[],
+        routes: &["R"],
+    };
+    let clock = Clock {
+        date: NaiveDate::from_ymd_opt(2026, 9, 15).unwrap(),
+        zone: None,
+    };
+    let overlay = apply(&schedule, &input, clock, feed as f64).unwrap();
+    assert_eq!(
+        overlay.outcomes,
+        [
+            Outcome::NonRevenue,
+            Outcome::NonRevenue,
+            Outcome::Applied {
+                trip: 0,
+                omitted: 0
+            }
+        ]
+    );
+    assert_eq!(Counts::of(&overlay.outcomes).non_revenue, 2);
 }

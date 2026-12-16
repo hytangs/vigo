@@ -2,7 +2,8 @@
 //! compiles a new view from the retained schedule arrays, so every later
 //! snapshot reuses the same resident source. Predictions replace the calls of
 //! their trips and cancellations remove trips; [`alerts`] closes service.
-//! Views keep the original trip indices and so share the schedule's names.
+//! Views keep the original trip indices and so share the schedule's names;
+//! trips a feed adds follow them, with names of their own.
 pub(crate) mod alerts;
 
 use chrono::NaiveDate;
@@ -166,6 +167,8 @@ pub(crate) struct Input<'a> {
     /// Each stop's parent station index, or `u32::MAX`; empty when unknown.
     /// A reported platform of the scheduled call's station names that call.
     pub stations: &'a [u32],
+    /// The City's route identifiers. An added trip names exactly one.
+    pub routes: &'a [&'a str],
 }
 
 /// What became of one trip update.
@@ -180,7 +183,8 @@ pub(crate) enum Outcome {
     /// Another fresh update names the same trip.
     Duplicate,
     Invalid,
-    /// A valid record of a relationship routing does not model, such as ADDED.
+    /// A valid record of a relationship routing does not model, such as
+    /// DUPLICATED.
     Unsupported,
     Canceled {
         trip: u32,
@@ -191,6 +195,13 @@ pub(crate) enum Outcome {
         trip: u32,
         omitted: u32,
     },
+    /// A trip absent from the schedule, routed on its reported calls. `trip`
+    /// numbers it after the schedule's trips.
+    Added {
+        trip: u32,
+    },
+    /// A record marked `nonRevenue`: a vehicle that carries no passengers.
+    NonRevenue,
 }
 
 /// One snapshot compiled against one schedule. Callers that prepare their own
@@ -214,6 +225,8 @@ pub(crate) struct Counts {
     pub duplicate: u64,
     pub invalid: u64,
     pub unsupported: u64,
+    pub added: u64,
+    pub non_revenue: u64,
     pub past_prefix_trips: u64,
     pub omitted_past_prefix_stops: u64,
 }
@@ -232,6 +245,8 @@ impl Counts {
                 Outcome::Invalid => counts.invalid += 1,
                 Outcome::Unsupported => counts.unsupported += 1,
                 Outcome::Canceled { .. } => counts.canceled += 1,
+                Outcome::Added { .. } => counts.added += 1,
+                Outcome::NonRevenue => counts.non_revenue += 1,
                 Outcome::Applied { omitted, .. } => {
                     counts.applied += 1;
                     if omitted > 0 {
@@ -284,6 +299,37 @@ pub(crate) struct ResolvedUpdates {
     pub(crate) outcomes: Vec<Outcome>,
     canceled: Vec<u8>,
     replacements: Vec<RealtimeTripInput>,
+    /// Added trips in view order, and their trip, route, direction and
+    /// service date names.
+    added: Vec<RealtimeTripInput>,
+    added_names: Vec<[String; 4]>,
+}
+
+fn relationship(update: &Value) -> Option<&Value> {
+    update.get("scheduleRelationship").or_else(|| {
+        update
+            .get("trip")
+            .and_then(|v| v.get("scheduleRelationship"))
+    })
+}
+/// ADDED, or NEW, which supersedes it: an extra trip absent from the schedule.
+fn is_added(update: &Value) -> bool {
+    relationship(update).is_some_and(|v| v == "ADDED" || v == "NEW" || v == 1 || v == 8)
+}
+fn trip_id(update: &Value) -> Option<&str> {
+    update["tripId"]
+        .as_str()
+        .or_else(|| update["trip"]["tripId"].as_str())
+}
+fn scope_of(id: &str) -> Option<&str> {
+    id.rsplit_once('\u{1f}').map(|(scope, _)| scope)
+}
+
+/// Where a fresh update on the view's service days points.
+enum Target {
+    Trip(usize),
+    /// An added trip, by its supplied identity.
+    Added(String),
 }
 
 pub(crate) fn resolve_updates(
@@ -305,10 +351,10 @@ pub(crate) fn resolve_updates(
     let stations = Stations::new(input.stations, &names.stop_ids);
     let mut canceled = vec![0; names.trip_ids.len()];
     let mut replacements = vec![];
+    let mut added = vec![];
+    let mut added_names = vec![];
     let resolve = |update: &Value| -> Option<usize> {
-        let id = update["tripId"]
-            .as_str()
-            .or_else(|| update["trip"]["tripId"].as_str())?;
+        let id = trip_id(update)?;
         let mut matches = trips.matches(&names.trip_ids, id).filter(|&i| {
             let instance_date = names
                 .trip_service_dates
@@ -330,11 +376,15 @@ pub(crate) fn resolve_updates(
     // Resolve each fresh ID and service day once. Count all identities
     // before applying anything, so duplicate rejection is order independent.
     let mut identities = HashMap::new();
+    let mut added_identities = HashMap::new();
     let resolved: Vec<_> = updates
         .iter()
         .map(|update| {
             if !record_fresh(snapshot, update, now) {
                 return Err(Outcome::Stale);
+            }
+            if update["nonRevenue"] == true {
+                return Err(Outcome::NonRevenue);
             }
             if !date_matches(update, &date, start_date)
                 && !trips
@@ -344,15 +394,90 @@ pub(crate) fn resolve_updates(
             {
                 return Err(Outcome::DateMismatch);
             }
+            // An added trip needs an identity of its own. One the schedule
+            // uses would run a scheduled trip again, which is unsupported.
+            if let Some(id) = trip_id(update).filter(|id| {
+                is_added(update)
+                    && !id.is_empty()
+                    && trips.matches(&names.trip_ids, id).next().is_none()
+            }) {
+                let key = format!(
+                    "{}\u{1f}{}\u{1f}{}",
+                    update["sourceScope"]
+                        .as_str()
+                        .or(scope_of(id))
+                        .unwrap_or(""),
+                    local_id(id),
+                    supplied_start(update)
+                        .and_then(Value::as_str)
+                        .map_or_else(|| date.format("%Y%m%d").to_string(), |s| s.replace('-', ""))
+                );
+                *added_identities.entry(key.clone()).or_insert(0) += 1;
+                return Ok(Target::Added(key));
+            }
             let trip = resolve(update).ok_or(Outcome::Unmatched)?;
             *identities.entry(trip).or_insert(0) += 1;
-            Ok(trip)
+            Ok(Target::Trip(trip))
         })
         .collect();
     let mut total = 0;
-    let outcome = |(update, resolved): (&Value, std::result::Result<usize, Outcome>)| -> Outcome {
+    let outcome = |(update, resolved): (&Value, std::result::Result<Target, Outcome>)| -> Outcome {
         let trip = match resolved {
-            Ok(trip) => trip,
+            Ok(Target::Trip(trip)) => trip,
+            Ok(Target::Added(key)) => {
+                if added_identities[&key] > 1 {
+                    return Outcome::Duplicate;
+                }
+                let route = update["routeId"]
+                    .as_str()
+                    .or_else(|| update["trip"]["routeId"].as_str());
+                let added_trip = route
+                    .and_then(|route| {
+                        let mut routes = input.routes.iter().filter(|r| {
+                            same_id(route, r)
+                                && update["sourceScope"]
+                                    .as_str()
+                                    .is_none_or(|scope| scope_of(r) == Some(scope))
+                        });
+                        let first = routes.next()?;
+                        routes.next().is_none().then_some(*first)
+                    })
+                    .ok_or(Invalid)
+                    .and_then(|route| {
+                        let scope = scope_of(route);
+                        let id = trip_id(update).unwrap_or_default();
+                        if id.contains('\u{1f}') && scope_of(id) != scope {
+                            return Err(Invalid);
+                        }
+                        let calls =
+                            added_calls(&stations, update, &service_seconds, &mut total, scope)?;
+                        let direction = match update.get("directionId") {
+                            None | Some(Value::Null) => String::new(),
+                            Some(Value::String(s)) => s.clone(),
+                            Some(other) => other.to_string(),
+                        };
+                        let day = supplied_start(update)
+                            .and_then(Value::as_str)
+                            .and_then(|s| {
+                                NaiveDate::parse_from_str(&s.replace('-', ""), "%Y%m%d").ok()
+                            })
+                            .unwrap_or(date);
+                        let local = local_id(id);
+                        let name =
+                            scope.map_or_else(|| local.to_owned(), |s| format!("{s}\u{1f}{local}"));
+                        Ok((calls, [name, route.to_owned(), direction, day.to_string()]))
+                    });
+                return match added_trip {
+                    Ok((stops, trip_names)) => {
+                        let trip = (names.trip_ids.len() + added.len()) as u32;
+                        added.push(RealtimeTripInput { trip, stops });
+                        added_names.push(trip_names);
+                        Outcome::Added { trip }
+                    }
+                    Err(Unsupported) => Outcome::Unsupported,
+                    Err(Invalid) => Outcome::Invalid,
+                };
+            }
             Err(reason) => return reason,
         };
         if headways.iter().any(|id| id == &names.trip_ids[trip]) {
@@ -377,11 +502,7 @@ pub(crate) fn resolve_updates(
         {
             return Outcome::Invalid;
         }
-        let relationship = update.get("scheduleRelationship").or_else(|| {
-            update
-                .get("trip")
-                .and_then(|v| v.get("scheduleRelationship"))
-        });
+        let relationship = relationship(update);
         if relationship.is_some_and(|v| v == "CANCELED" || v == "DELETED" || v == 3 || v == 7) {
             canceled[trip] = 1;
             return Outcome::Canceled { trip: trip as u32 };
@@ -432,6 +553,8 @@ pub(crate) fn resolve_updates(
         canceled,
         replacements,
         outcomes,
+        added,
+        added_names,
     })
 }
 
@@ -444,7 +567,11 @@ impl ResolvedUpdates {
         use sha2::Digest;
         hash.update((self.canceled.len() as u64).to_le_bytes());
         hash.update(&self.canceled);
-        for trip in &self.replacements {
+        for name in self.added_names.iter().flatten() {
+            hash.update((name.len() as u64).to_le_bytes());
+            hash.update(name.as_bytes());
+        }
+        for trip in self.replacements.iter().chain(&self.added) {
             hash.update(trip.trip.to_le_bytes());
             hash.update((trip.stops.len() as u64).to_le_bytes());
             for call in &trip.stops {
@@ -472,9 +599,33 @@ impl ResolvedUpdates {
             trip_start: schedule.trip_start,
             canceled: &self.canceled,
             replacements: &self.replacements,
+            added: &self.added,
             // Alerts may still close boardings; callers index the final view.
             index_departures: false,
         })?)
+    }
+}
+
+impl ResolvedUpdates {
+    /// The names of the compiled view: the schedule's, then added trips'.
+    pub(crate) fn names(&self, schedule: &TimetableNames) -> TimetableNames {
+        if self.added_names.is_empty() {
+            return schedule.clone();
+        }
+        let column = |names: &[String], field: usize| -> Arc<[String]> {
+            names
+                .iter()
+                .cloned()
+                .chain(self.added_names.iter().map(|n| n[field].clone()))
+                .collect()
+        };
+        TimetableNames::new(
+            schedule.stop_ids.clone(),
+            column(&schedule.trip_ids, 0),
+            column(&schedule.route_ids, 1),
+            column(&schedule.direction_ids, 2),
+            column(&schedule.trip_service_dates, 3),
+        )
     }
 }
 
@@ -591,17 +742,6 @@ fn replacement_calls(
         {
             return Err(Invalid);
         }
-        let permitted = |key: &str| -> std::result::Result<bool, Rejection> {
-            match properties.get(key) {
-                None => Ok(true),
-                Some(value) => match value.as_u64() {
-                    // Fixed flag stops require signaling the driver, not booking.
-                    Some(0 | 3) => Ok(true),
-                    Some(1 | 2) => Ok(false),
-                    _ => Err(Invalid),
-                },
-            }
-        };
         if !arrival.is_finite()
             || !departure.is_finite()
             || arrival < previous
@@ -619,11 +759,115 @@ fn replacement_calls(
             arrival,
             departure,
             sequence: seq as f64,
-            can_board: permitted("pickupType")?,
-            can_alight: permitted("dropOffType")?,
+            can_board: permitted(properties, "pickupType")?,
+            can_alight: permitted(properties, "dropOffType")?,
         });
     }
     Ok((calls, 0))
+}
+
+/// Whether a stop time property allows boarding or alighting.
+fn permitted(properties: &Value, key: &str) -> std::result::Result<bool, Rejection> {
+    match properties.get(key) {
+        None => Ok(true),
+        Some(value) => match value.as_u64() {
+            // Fixed flag stops require signaling the driver, not booking.
+            Some(0 | 3) => Ok(true),
+            Some(1 | 2) => Ok(false),
+            _ => Err(Invalid),
+        },
+    }
+}
+
+/// An added trip has no schedule: each call names a City stop and its clock,
+/// as for a replacement. A call reporting only its arrival or departure
+/// keeps that one time; skipped and unpredicted calls are left out, so the
+/// trip serves the rest at their reported times. Sequences are all given or
+/// all absent, which numbers the calls in feed order. A trip with one call
+/// left, as at its last stop, has nothing to ride but is not invalid.
+fn added_calls(
+    stations: &Stations,
+    update: &Value,
+    service_seconds: &dyn Fn(i64) -> Option<f64>,
+    total: &mut usize,
+    scope: Option<&str>,
+) -> std::result::Result<Vec<RealtimeCallInput>, Rejection> {
+    let rows = update["stopTimeUpdates"].as_array().ok_or(Invalid)?;
+    *total += rows.len();
+    if rows.len() > 32768 || *total > 500_000 {
+        return Err(Invalid);
+    }
+    let numbered = rows
+        .iter()
+        .filter(|r| r.get("stopSequence").is_some())
+        .count();
+    if numbered != 0 && numbered != rows.len() {
+        return Err(Invalid);
+    }
+    let mut calls: Vec<RealtimeCallInput> = Vec::with_capacity(rows.len());
+    let mut last_sequence = None;
+    for (index, row) in rows.iter().enumerate() {
+        let sequence = match row.get("stopSequence") {
+            Some(value) => value
+                .as_u64()
+                .filter(|n| *n <= u64::from(u32::MAX))
+                .ok_or(Invalid)?,
+            None => index as u64 + 1,
+        };
+        if last_sequence.is_some_and(|last| sequence <= last) {
+            return Err(Invalid);
+        }
+        last_sequence = Some(sequence);
+        let state = row.get("scheduleRelationship");
+        if state.is_some_and(|v| v == "SKIPPED" || v == "NO_DATA" || v == 1 || v == 2) {
+            continue;
+        }
+        if state.is_some_and(|v| v != "SCHEDULED" && v != 0) {
+            return Err(Unsupported);
+        }
+        let id = row["stopId"].as_str().ok_or(Invalid)?;
+        let stop = stations.stop(id, scope).ok_or(Invalid)?;
+        let properties = &row["stopTimeProperties"];
+        if properties
+            .get("assignedStopId")
+            .is_some_and(|v| v.as_str() != Some(id))
+        {
+            return Err(Invalid);
+        }
+        let clock = |key: &str| -> std::result::Result<Option<f64>, Rejection> {
+            row.get(key)
+                .map(|event| service_seconds(event["time"].as_i64().ok_or(Invalid)?).ok_or(Invalid))
+                .transpose()
+        };
+        let (arrival, departure) = match (clock("arrival")?, clock("departure")?) {
+            (Some(arrival), Some(departure)) => (arrival, departure),
+            (Some(time), None) | (None, Some(time)) => (time, time),
+            (None, None) => return Err(Invalid),
+        };
+        if !arrival.is_finite()
+            || !departure.is_finite()
+            || calls.last().is_some_and(|last| arrival < last.departure)
+            || arrival < 0.
+            || departure < arrival
+            || departure > MAXIMUM_TIME
+            || arrival.fract() != 0.
+            || departure.fract() != 0.
+        {
+            return Err(Invalid);
+        }
+        calls.push(RealtimeCallInput {
+            stop,
+            arrival,
+            departure,
+            sequence: sequence as f64,
+            can_board: permitted(properties, "pickupType")?,
+            can_alight: permitted(properties, "dropOffType")?,
+        });
+    }
+    if calls.is_empty() {
+        return Err(Invalid);
+    }
+    Ok(calls)
 }
 
 /// Parent stations of a City's stops. Feeds commonly report the platform or
@@ -648,12 +892,8 @@ impl<'a> Stations<'a> {
             .copied()
             .filter(|&p| p != u32::MAX)
     }
-    /// Whether the reported stop `id` is the station of the scheduled stop or
-    /// another of its platforms. Identifiers match as [`same_id`] does.
-    fn shared(&self, id: &str, scheduled: u32) -> bool {
-        let Some(station) = self.parent(scheduled) else {
-            return false;
-        };
+    /// The City stops a reported identifier names, as [`same_id`] matches.
+    fn named(&self, id: &str) -> &[u32] {
         let index = self.index.get_or_init(|| {
             let mut index: HashMap<&str, Vec<u32>> = HashMap::new();
             for (i, name) in self.stop_ids.iter().enumerate() {
@@ -664,10 +904,24 @@ impl<'a> Stations<'a> {
             }
             index
         });
-        index
-            .get(id)
-            .into_iter()
-            .flatten()
+        index.get(id).map_or(&[], Vec::as_slice)
+    }
+    /// The one stop of the feed `scope` that `id` names.
+    fn stop(&self, id: &str, scope: Option<&str>) -> Option<u32> {
+        let mut stops = self.named(id).iter().copied().filter(|&stop| {
+            scope.is_none_or(|scope| scope_of(&self.stop_ids[stop as usize]) == Some(scope))
+        });
+        let first = stops.next()?;
+        stops.next().is_none().then_some(first)
+    }
+    /// Whether the reported stop `id` is the station of the scheduled stop or
+    /// another of its platforms. Identifiers match as [`same_id`] does.
+    fn shared(&self, id: &str, scheduled: u32) -> bool {
+        let Some(station) = self.parent(scheduled) else {
+            return false;
+        };
+        self.named(id)
+            .iter()
             .any(|&stop| stop == station || self.parent(stop) == Some(station))
     }
 }
@@ -1071,7 +1325,7 @@ pub(crate) fn inert(snapshot: &Value, now: f64) -> Option<u64> {
 /// The realtime diagnostics of an [`inert`] snapshot of `stale` updates.
 pub(crate) fn inert_diagnostics(stale: u64, snapshot: &Value) -> Value {
     json!({"mode":"full-snapshot","feedTripUpdates":stale,"appliedTrips":0,
-        "canceledTrips":0,"staleTrips":stale,"unmatchedTrips":0,"invalidTrips":0,
+        "addedTrips":0,"nonRevenueTrips":0,"canceledTrips":0,"staleTrips":stale,"unmatchedTrips":0,"invalidTrips":0,
         "duplicateTrips":0,"dateMismatches":0,"pastPrefixTrips":0,"omittedPastPrefixStops":0,
         "status":if stale > 0 { "stale_fallback" } else { "no_matches" },
         "coverage":{"appliedUpdates":0,"rejectedUpdates":stale,

@@ -280,6 +280,7 @@ Source: `crates/vigo-route/src/timetable/realtime.rs`.
 | `tripStart` | `U32Buffer` | Yes | — |
 | `canceled` | `U8Buffer` | Yes | Per-trip cancellation flags in the supplied baseline timetable. |
 | `replacements` | `Vec<RealtimeTripInput>` | Yes | Explicit effective calls replacing identified baseline trips. |
+| `added` | `Vec<RealtimeTripInput>` | Yes | Trips absent from the schedule, numbered after its trips in order. |
 
 ## RealtimeTimetableResult
 

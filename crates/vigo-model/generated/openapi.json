@@ -3782,6 +3782,13 @@
       "RealtimeReport": {
         "description": "How a supplied realtime snapshot was admitted and applied.",
         "properties": {
+          "addedTrips": {
+            "default": 0,
+            "description": "Trips absent from the schedule that the feed adds, routed on their\nreported calls.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "alerts": {
             "$ref": "#/components/schemas/AlertReport",
             "description": "Present when the snapshot carries Service Alerts."
@@ -3821,6 +3828,13 @@
           },
           "mode": {
             "type": "string"
+          },
+          "nonRevenueTrips": {
+            "default": 0,
+            "description": "Records marked `nonRevenue`, left out of routing.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "observedAt": {
             "description": "Unix seconds at which the snapshot was evaluated.",
@@ -3874,6 +3888,8 @@
           "coverage",
           "feedTripUpdates",
           "appliedTrips",
+          "addedTrips",
+          "nonRevenueTrips",
           "canceledTrips",
           "staleTrips",
           "unmatchedTrips",
@@ -5627,12 +5643,16 @@
             "type": "integer"
           },
           "directionId": true,
+          "nonRevenue": {
+            "description": "A vehicle that carries no passengers, such as a deadhead. Its record\nis left out of routing.",
+            "type": "boolean"
+          },
           "routeId": {
             "type": "string"
           },
           "scheduleRelationship": {
             "$ref": "#/components/schemas/Enumerated",
-            "description": "`SCHEDULED`, `CANCELED` or `DELETED`, or their codes 0, 3 and 7."
+            "description": "`SCHEDULED`, `ADDED`, `CANCELED`, `REPLACEMENT`, `DELETED` or `NEW`,\nor their codes 0, 1, 3, 5, 7 and 8."
           },
           "sourceFeedTimestamp": {
             "format": "uint64",

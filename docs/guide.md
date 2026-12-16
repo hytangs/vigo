@@ -809,7 +809,9 @@ Feeds often report the platform or track a vehicle actually uses. A prediction w
 
 Feeds also leave out the calls a vehicle has passed. When an early-running trip's first prediction comes before those unreported calls were scheduled, the vehicle has passed them, or will, at times no one reported. VIGO omits them instead of inventing times, and reports `pastPrefixTrips` and `omittedPastPrefixStops`. A trip delay or an earlier stop update describes those calls, so such a trip stays invalid. Likewise, a call left out between two predictions carries the earlier one's delay; when the later prediction comes before that, as at a stop the vehicle no longer serves, the call leaves the trip like a skipped one.
 
-Added, duplicated and unscheduled trips are unsupported for routing, although Studio can [display added service](#added-service). Vehicle Positions and alert text never create predictions. VIGO does not compare the GTFS-Realtime `feed_version` with the static feed's, so connect the matching timetable edition yourself.
+Feeds also add trips the schedule lacks, declared `ADDED` or `NEW` under a trip ID of their own. VIGO routes such a trip on its reported calls when it names one route of its feed and known stops with increasing sequences and absolute times, and counts it in `addedTrips`. Its legs report `quality.schedule: "realtime"` and have no headsign or service ID. An added trip that reuses a scheduled trip's ID is unsupported, as are duplicated and unscheduled trips.
+
+Feeds have no field for a vehicle that carries no passengers, so a record marked `nonRevenue: true` is left out and counted in `nonRevenueTrips`, not rejected. The server's poller marks trips whose IDs begin with a source's [`nonRevenueTripIdPrefixes`](guides/rust-standalone.md#automatic-gtfs-rt-polling). Vehicle Positions and alert text never create predictions. VIGO does not compare the GTFS-Realtime `feed_version` with the static feed's, so connect the matching timetable edition yourself.
 
 ### Read the realtime status
 
@@ -1222,7 +1224,7 @@ Spacing is schematic: it shows stop order, not distance or headway. The **↔** 
 
 #### Added service
 
-Trips declared `ADDED` or `NEW` in GTFS-Realtime appear in the line view and **Trip times** even when absent from the static timetable. Their reported stops supply placement and timing; scheduled times and delays are unavailable. Added-service display does not make a trip available to journey routing.
+Trips declared `ADDED` or `NEW` in GTFS-Realtime appear in the line view and **Trip times** even when absent from the static timetable. Their reported stops supply placement and timing; scheduled times and delays are unavailable. Journey routing admits added trips by the stricter rules in [Admission and coverage](#admission-and-coverage).
 
 ### Evidence limits
 
@@ -1414,7 +1416,7 @@ VIGO models the City revision and query it is given. It does not certify real-wo
 ### Realtime
 
 - Realtime transit needs explicit realtime selection and a snapshot, supplied or polled. It applies to Route in every runtime and to transit Matrix and Reach only in the engine. Vehicle Positions never change routing. In the engine, a fresh `NO_SERVICE` [Service Alert](guides/rust-standalone.md#service-alerts) closes what it selects; other alerts are reported on legs.
-- Only `FULL_DATASET` feeds are decoded. Added, duplicated and unscheduled trips are unsupported for routing.
+- Only `FULL_DATASET` feeds are decoded. Added trips are routed only on their reported calls; duplicated and unscheduled trips are unsupported for routing. Non-revenue trips are recognized only when marked.
 - Feed and record timestamps must be at most 180 seconds old and 60 seconds ahead. Missing timestamps do not establish freshness.
 
 ### City reuse and platforms
