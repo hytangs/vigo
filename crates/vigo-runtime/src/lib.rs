@@ -4925,124 +4925,72 @@ impl CoordinateKernel {
 
     #[cfg_attr(feature = "node", napi)]
     pub fn route_path(&mut self, input: StreetPathInput) -> napi::Result<StreetPathResult> {
-        if !input.maximum_distance_m.is_finite() || input.maximum_distance_m <= 0.0 {
-            return Err(Error::from_reason(
-                "maximumDistanceM must be a positive finite number.",
-            ));
+        let parts = StreetPathParts {
+            snapshot: &self.snapshot,
+            terminal_access: self.terminal_access.as_deref(),
+            profile: self.profile.as_ref(),
+        };
+        let (query, metric) = match self.street_cch.as_mut() {
+            Some(index) => {
+                index.prepare_path_query();
+                let StreetCchIndex {
+                    path_query, metric, ..
+                } = index;
+                (path_query.as_mut(), Some(metric.view()))
+            }
+            None => (None, None),
+        };
+        street_route_path(parts, query.zip(metric.as_ref()), &input)
+    }
+
+    /// `route_path` for each input, searched in parallel on the endpoint pool,
+    /// each worker with its own query scratch. An input whose search fails is
+    /// `None`; its caller searches it again to report the error in order.
+    #[cfg(feature = "standalone")]
+    pub(crate) fn route_paths(
+        &mut self,
+        inputs: &[StreetPathInput],
+    ) -> Vec<Option<StreetPathResult>> {
+        let Some(index) = self.street_cch.as_mut() else {
+            return inputs.iter().map(|_| None).collect();
+        };
+        index.prepare_path_query();
+        let order = index
+            .path_query
+            .as_ref()
+            .expect("street CCH path query was prepared")
+            .order();
+        let view = index.structure.view();
+        let metric = index.metric.view();
+        let parts = StreetPathParts {
+            snapshot: &self.snapshot,
+            terminal_access: self.terminal_access.as_deref(),
+            profile: self.profile.as_ref(),
+        };
+        fn search(
+            parts: StreetPathParts<'_>,
+            view: &cch::CchView<'_>,
+            order: &cch::ValidatedOrder,
+            metric: &cch::MetricView<'_>,
+            inputs: &[StreetPathInput],
+        ) -> Vec<Option<StreetPathResult>> {
+            const PATHS_PER_TASK: usize = 16;
+            if inputs.len() <= PATHS_PER_TASK {
+                let mut query = cch::PathQuery::with_order(view, order);
+                return inputs
+                    .iter()
+                    .map(|input| street_route_path(parts, Some((&mut query, metric)), input).ok())
+                    .collect();
+            }
+            let (left, right) = inputs.split_at(inputs.len() / 2);
+            let (mut left, right) = join_endpoint_access(
+                || search(parts, view, order, metric, left),
+                || search(parts, view, order, metric, right),
+            );
+            left.extend(right);
+            left
         }
-        let started = Instant::now();
-        // Generic point-to-point paths retain anonymous-coordinate semantics.
-        // Public-anchor identity belongs to route_endpoints; applying it here
-        // would silently reinterpret internal linked-station path requests.
-        let origins = snaps_for_coordinate(
-            &self.snapshot,
-            self.snapshot.reciprocal_edge_flags(),
-            input.origin_lon,
-            input.origin_lat,
-        )?;
-        let destinations = snaps_for_coordinate(
-            &self.snapshot,
-            self.snapshot.reciprocal_edge_flags(),
-            input.destination_lon,
-            input.destination_lat,
-        )?;
-        let (origins, origin_access) = terminal_endpoint_snaps(
-            &self.snapshot,
-            self.terminal_access.as_deref(),
-            self.profile.as_ref(),
-            origins,
-            input.origin_lon,
-            input.origin_lat,
-            input.maximum_distance_m,
-            false,
-        )?;
-        let (destinations, destination_access) = terminal_endpoint_snaps(
-            &self.snapshot,
-            self.terminal_access.as_deref(),
-            self.profile.as_ref(),
-            destinations,
-            input.destination_lon,
-            input.destination_lat,
-            input.maximum_distance_m,
-            true,
-        )?;
-        let index = self.street_cch.as_mut().ok_or_else(|| {
-            Error::from_reason("Rust pedestrian point routing requires a loaded current CCH index.")
-        })?;
-        let path = run_cch_point_path(
-            &self.snapshot,
-            index,
-            &origins,
-            &destinations,
-            input.maximum_distance_m,
-        )?;
-        let path = if origin_access.is_none() && destination_access.is_none() {
-            edge_attachment::choose(
-                path,
-                edge_attachment::path(
-                    &self.snapshot,
-                    &origins,
-                    &destinations,
-                    [
-                        [input.origin_lon, input.origin_lat],
-                        [input.destination_lon, input.destination_lat],
-                    ],
-                    input.maximum_distance_m,
-                )?,
-            )
-        } else {
-            path
-        };
-        let path = finish_terminal_point_path(
-            path,
-            origin_access.as_deref(),
-            destination_access.as_deref(),
-            input.maximum_distance_m,
-        );
-        // A terminal frontier charges travel to the public boundary. Staying
-        // at the identical attached coordinate requires none of that travel.
-        // Use the original attachments, as Matrix does for coordinate identity.
-        let path = if input.origin_lon == input.destination_lon
-            && input.origin_lat == input.destination_lat
-            && (origin_access.is_some() || destination_access.is_some())
-        {
-            edge_attachment::choose(
-                path,
-                edge_attachment::path(
-                    &self.snapshot,
-                    origin_access
-                        .as_ref()
-                        .map_or(origins.as_slice(), |a| a.original_snaps.as_slice()),
-                    destination_access
-                        .as_ref()
-                        .map_or(destinations.as_slice(), |a| a.original_snaps.as_slice()),
-                    [
-                        [input.origin_lon, input.origin_lat],
-                        [input.destination_lon, input.destination_lat],
-                    ],
-                    input.maximum_distance_m,
-                )?,
-            )
-        } else {
-            path
-        };
-        let mut result = street_path_result(
-            &self.snapshot,
-            self.terminal_access.as_deref(),
-            path,
-            input.maximum_points,
-            started,
-        )?;
-        edge_attachment::include_path_endpoints(
-            &self.snapshot,
-            &mut result,
-            [&origins, &destinations],
-            [
-                [input.origin_lon, input.origin_lat],
-                [input.destination_lon, input.destination_lat],
-            ],
-        )?;
-        Ok(result)
+        search(parts, &view, &order, &metric, inputs)
     }
 
     #[cfg_attr(feature = "node", napi)]
@@ -7371,9 +7319,146 @@ fn run_cch_coordinate_distance_matrix(
     ))
 }
 
+/// The read-only parts of a coordinate kernel that a street path search reads.
+#[derive(Clone, Copy)]
+struct StreetPathParts<'a> {
+    snapshot: &'a Snapshot,
+    terminal_access: Option<&'a TerminalAccessGraph>,
+    profile: Option<&'a AccessProfile>,
+}
+
+/// `CoordinateKernel::route_path` with the given street CCH query scratch,
+/// which leaves no trace in the answer: any scratch gives the same path.
+fn street_route_path(
+    parts: StreetPathParts<'_>,
+    query: Option<(&mut cch::PathQuery<'_>, &cch::MetricView<'_>)>,
+    input: &StreetPathInput,
+) -> napi::Result<StreetPathResult> {
+    if !input.maximum_distance_m.is_finite() || input.maximum_distance_m <= 0.0 {
+        return Err(Error::from_reason(
+            "maximumDistanceM must be a positive finite number.",
+        ));
+    }
+    let started = Instant::now();
+    // Generic point-to-point paths retain anonymous-coordinate semantics.
+    // Public-anchor identity belongs to route_endpoints; applying it here
+    // would silently reinterpret internal linked-station path requests.
+    let origins = snaps_for_coordinate(
+        parts.snapshot,
+        parts.snapshot.reciprocal_edge_flags(),
+        input.origin_lon,
+        input.origin_lat,
+    )?;
+    let destinations = snaps_for_coordinate(
+        parts.snapshot,
+        parts.snapshot.reciprocal_edge_flags(),
+        input.destination_lon,
+        input.destination_lat,
+    )?;
+    let (origins, origin_access) = terminal_endpoint_snaps(
+        parts.snapshot,
+        parts.terminal_access,
+        parts.profile,
+        origins,
+        input.origin_lon,
+        input.origin_lat,
+        input.maximum_distance_m,
+        false,
+    )?;
+    let (destinations, destination_access) = terminal_endpoint_snaps(
+        parts.snapshot,
+        parts.terminal_access,
+        parts.profile,
+        destinations,
+        input.destination_lon,
+        input.destination_lat,
+        input.maximum_distance_m,
+        true,
+    )?;
+    let (query, metric) = query.ok_or_else(|| {
+        Error::from_reason("Rust pedestrian point routing requires a loaded current CCH index.")
+    })?;
+    let path = run_cch_point_path(
+        parts.snapshot,
+        query,
+        metric,
+        &origins,
+        &destinations,
+        input.maximum_distance_m,
+    )?;
+    let path = if origin_access.is_none() && destination_access.is_none() {
+        edge_attachment::choose(
+            path,
+            edge_attachment::path(
+                parts.snapshot,
+                &origins,
+                &destinations,
+                [
+                    [input.origin_lon, input.origin_lat],
+                    [input.destination_lon, input.destination_lat],
+                ],
+                input.maximum_distance_m,
+            )?,
+        )
+    } else {
+        path
+    };
+    let path = finish_terminal_point_path(
+        path,
+        origin_access.as_deref(),
+        destination_access.as_deref(),
+        input.maximum_distance_m,
+    );
+    // A terminal frontier charges travel to the public boundary. Staying
+    // at the identical attached coordinate requires none of that travel.
+    // Use the original attachments, as Matrix does for coordinate identity.
+    let path = if input.origin_lon == input.destination_lon
+        && input.origin_lat == input.destination_lat
+        && (origin_access.is_some() || destination_access.is_some())
+    {
+        edge_attachment::choose(
+            path,
+            edge_attachment::path(
+                parts.snapshot,
+                origin_access
+                    .as_ref()
+                    .map_or(origins.as_slice(), |a| a.original_snaps.as_slice()),
+                destination_access
+                    .as_ref()
+                    .map_or(destinations.as_slice(), |a| a.original_snaps.as_slice()),
+                [
+                    [input.origin_lon, input.origin_lat],
+                    [input.destination_lon, input.destination_lat],
+                ],
+                input.maximum_distance_m,
+            )?,
+        )
+    } else {
+        path
+    };
+    let mut result = street_path_result(
+        parts.snapshot,
+        parts.terminal_access,
+        path,
+        input.maximum_points,
+        started,
+    )?;
+    edge_attachment::include_path_endpoints(
+        parts.snapshot,
+        &mut result,
+        [&origins, &destinations],
+        [
+            [input.origin_lon, input.origin_lat],
+            [input.destination_lon, input.destination_lat],
+        ],
+    )?;
+    Ok(result)
+}
+
 fn run_cch_point_path(
     snapshot: &Snapshot,
-    index: &mut StreetCchIndex,
+    query: &mut cch::PathQuery<'_>,
+    metric: &cch::MetricView<'_>,
     origins: &[Snap],
     destinations: &[Snap],
     maximum_distance_m: f64,
@@ -7381,12 +7466,6 @@ fn run_cch_point_path(
     if origins.is_empty() || destinations.is_empty() {
         return Ok(None);
     }
-    index.prepare_path_query();
-    let metric = index.metric.view();
-    let query = index
-        .path_query
-        .as_mut()
-        .expect("street CCH path query was prepared");
     let mut best: Option<PointPath> = None;
     let targets: Vec<_> = destinations.iter().map(|snap| snap.node).collect();
     for origin in origins {
@@ -7395,7 +7474,7 @@ fn run_cch_point_path(
         // out, and still decide near-boundary paths using raw metres below.
         let budget = best.as_ref().map_or(maximum_distance_m, |p| p.distance_m);
         let limit = cch_distance_units(budget).saturating_add(snapshot.header.node_count as u32);
-        let paths = query.paths_from_with_limit(&metric, origin.node, &targets, limit);
+        let paths = query.paths_from_with_limit(metric, origin.node, &targets, limit);
         for (destination, nodes) in destinations.iter().zip(paths) {
             let Some(nodes) = nodes else {
                 continue;

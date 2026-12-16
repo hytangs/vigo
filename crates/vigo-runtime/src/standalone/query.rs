@@ -130,6 +130,10 @@ impl Options {
         })
     }
 }
+/// Journeys of a Matrix whose walk paths are searched ahead together. Each
+/// window's paths are dropped before the next is searched, which bounds them.
+const WALK_PATHS_AHEAD_JOURNEYS: usize = 1024;
+
 impl City {
     pub(super) fn direct_walk_limit(&self, q: &Value, opt: &Options) -> Result<f64> {
         // Explicit Walk is bounded by street distance, not the transit scan
@@ -1945,37 +1949,62 @@ impl City {
         let mut journeys = result
             .journeys
             .take()
-            .map(|rows| {
-                rows.into_iter()
-                    .enumerate()
-                    .map(|(i, mut j)| {
+            .map(|mut rows| -> Result<Vec<Value>> {
+                // Adjust every journey before materializing any, so the walk
+                // paths of many journeys are searched together. Adjusting
+                // reads only the timetable, which materializing never changes,
+                // and an adjustment error still surfaces at its own row.
+                let adjusted: Vec<Result<()>> = rows
+                    .iter_mut()
+                    .map(|j| {
                         if let Some(journey) = j.as_mut() {
                             let t = self.timetable.as_ref().unwrap();
                             super::corridor::alight_before_return(&t.kernel, &t.links, journey);
                             super::shared_legs::depart_later(t, journey)?;
                             t.kernel.improve_interchanges(journey);
                         }
-                        j.as_ref().map_or(Ok(Value::Null), |j| {
-                            if compact {
-                                return self.compact_journey(j);
-                            }
-                            self.materialize(
-                                j,
-                                [
-                                    &search_origins[i / search_destinations.len()],
-                                    &search_destinations[i % search_destinations.len()],
-                                ],
-                                include_geometry,
-                                &opt,
-                                [
-                                    &a[i / search_destinations.len()],
-                                    &b[i % search_destinations.len()],
-                                ],
-                                Some(&mut materialization),
-                            )
-                        })
+                        Ok(())
                     })
-                    .collect::<Result<Vec<_>>>()
+                    .collect();
+                let usable: Vec<bool> = adjusted.iter().map(Result::is_ok).collect();
+                let width = search_destinations.len();
+                let endpoints = |i: usize| {
+                    (
+                        [&search_origins[i / width], &search_destinations[i % width]],
+                        [&a[i / width], &b[i % width]],
+                    )
+                };
+                let mut values = Vec::with_capacity(rows.len());
+                for (i, (j, adjusted)) in rows.iter().zip(adjusted).enumerate() {
+                    if include_geometry && !compact && i % WALK_PATHS_AHEAD_JOURNEYS == 0 {
+                        let window =
+                            (i..rows.len().min(i + WALK_PATHS_AHEAD_JOURNEYS)).filter_map(|k| {
+                                let journey = rows[k].as_ref().filter(|_| usable[k])?;
+                                let (points, access) = endpoints(k);
+                                Some((journey, points, access))
+                            });
+                        self.search_walk_paths_ahead(window, &opt, &mut materialization);
+                    }
+                    adjusted?;
+                    let Some(j) = j else {
+                        values.push(Value::Null);
+                        continue;
+                    };
+                    values.push(if compact {
+                        self.compact_journey(j)?
+                    } else {
+                        let (points, access) = endpoints(i);
+                        self.materialize(
+                            j,
+                            points,
+                            include_geometry,
+                            &opt,
+                            access,
+                            Some(&mut materialization),
+                        )?
+                    });
+                }
+                Ok(values)
             })
             .transpose()?;
         if !flag(q, "requireTransitRide", false)? {

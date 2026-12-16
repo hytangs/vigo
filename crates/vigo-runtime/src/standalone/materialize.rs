@@ -1,10 +1,11 @@
 use super::query::{Candidates, Options, Point};
+use super::walking::{WalkPaths, street_path_key};
 use super::{City, Result, memory::Heap};
-use crate::{ShapeGeometry, TimetableMatrixJourney, TimetableMatrixLeg};
+use crate::{ShapeGeometry, StreetPathResult, TimetableMatrixJourney, TimetableMatrixLeg};
 use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Debug, Eq, Hash, PartialEq)]
 enum LegKey {
@@ -47,6 +48,8 @@ pub(crate) struct MatrixMaterializationCache {
     trip_details: HashMap<String, Value>,
     bytes: usize,
     parked: Option<Vec<Value>>,
+    /// Walk paths searched ahead for this request, by exact search input.
+    paths: HashMap<[u64; 6], StreetPathResult>,
 }
 /// A request's cached journeys are freed with its response trees, off the
 /// request path: a departure window caches thousands of small legs.
@@ -598,6 +601,47 @@ impl City {
         candidates.retain(|_| keep.next().unwrap());
         Ok(())
     }
+    /// Search ahead, in parallel, the street paths the walk legs of
+    /// `journeys` will need with geometry, so `materialize` with `cache` finds
+    /// each by its exact input. Paths searched ahead earlier are dropped. The
+    /// same leg code plans each search; a leg whose path was not searched
+    /// ahead searches it as before.
+    pub(crate) fn search_walk_paths_ahead<'a>(
+        &mut self,
+        journeys: impl Iterator<
+            Item = (
+                &'a TimetableMatrixJourney,
+                [&'a Point; 2],
+                [&'a Candidates; 2],
+            ),
+        >,
+        opt: &Options,
+        cache: &mut MatrixMaterializationCache,
+    ) {
+        cache.paths.clear();
+        let mut inputs = vec![];
+        let mut planned = HashSet::new();
+        for (journey, endpoints, access) in journeys {
+            let Ok(journey) = self.expand_transfer_journey(journey) else {
+                continue;
+            };
+            for leg in journey.legs.iter().filter(|leg| leg.trip.is_none()) {
+                if planned.insert(MatrixMaterializationCache::key(leg, access)) {
+                    let collect = WalkPaths::Collect(&mut inputs);
+                    let _ = self.walk_evidence(leg, endpoints, access, opt, true, collect);
+                }
+            }
+        }
+        let mut searched = HashSet::new();
+        inputs.retain(|input| searched.insert(street_path_key(input)));
+        let paths = self.street.route_paths(&inputs);
+        for (input, path) in inputs.iter().zip(paths) {
+            if let Some(path) = path {
+                cache.paths.insert(street_path_key(input), path);
+            }
+        }
+    }
+
     pub(crate) fn materialize(
         &mut self,
         journey: &TimetableMatrixJourney,
@@ -815,8 +859,12 @@ impl City {
                     v["geometrySource"] = json!(source);
                 }
             } else {
+                let paths = match cache.as_deref() {
+                    Some(cache) if !cache.paths.is_empty() => WalkPaths::Ahead(&cache.paths),
+                    _ => WalkPaths::Search,
+                };
                 let evidence =
-                    self.walk_evidence(leg, [origin, destination], access, opt, geometry)?;
+                    self.walk_evidence(leg, [origin, destination], access, opt, geometry, paths)?;
                 if let Value::Object(evidence) = evidence {
                     v.as_object_mut().unwrap().extend(evidence);
                 }
