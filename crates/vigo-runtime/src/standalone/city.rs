@@ -1648,9 +1648,11 @@ impl City {
             };
             source_read_ms = source_started.elapsed().as_secs_f64() * 1000.;
             let overlay_started = std::time::Instant::now();
+            let stations = self.transfers_for(&base.names.stop_ids);
             let input = realtime::Input {
                 snapshot: snapshot.ok_or("Realtime view requires a snapshot")?,
                 start_date: start_date.as_deref(),
+                stations: &stations.parents,
             };
             let clock = realtime_clock(input.snapshot, request, &self.metadata, self.zones.name())?;
             let headways: Vec<String> = self

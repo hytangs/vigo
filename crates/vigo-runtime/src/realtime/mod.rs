@@ -163,6 +163,9 @@ pub(crate) struct Input<'a> {
     /// search runs on the preceding date, yet its updates still describe the
     /// requested one.
     pub start_date: Option<&'a str>,
+    /// Each stop's parent station index, or `u32::MAX`; empty when unknown.
+    /// A reported platform of the scheduled call's station names that call.
+    pub stations: &'a [u32],
 }
 
 /// What became of one trip update.
@@ -182,8 +185,8 @@ pub(crate) enum Outcome {
     Canceled {
         trip: u32,
     },
-    /// Predictions replace the trip's calls; `omitted` past calls had unknown
-    /// actual times before an early first prediction.
+    /// Predictions replace the trip's calls; `omitted` unreported calls
+    /// before an earlier-running first prediction have unknown times.
     Applied {
         trip: u32,
         omitted: u32,
@@ -299,6 +302,7 @@ pub(crate) fn resolve_updates(
     let origin = clock.zone.and_then(|zone| service_epoch(zone, date).ok());
     let service_seconds = |epoch: i64| origin.map(|origin| (epoch - origin) as f64);
     let trips = names.trip_index();
+    let stations = Stations::new(input.stations, &names.stop_ids);
     let mut canceled = vec![0; names.trip_ids.len()];
     let mut replacements = vec![];
     let resolve = |update: &Value| -> Option<usize> {
@@ -386,7 +390,6 @@ pub(crate) fn resolve_updates(
         if !replacement && relationship.is_some_and(|v| v != "SCHEDULED" && v != 0) {
             return Outcome::Unsupported;
         }
-        let boundary = source_boundary(snapshot, update, now, &service_seconds);
         let predicted = if replacement {
             replacement_calls(
                 &names.stop_ids,
@@ -402,9 +405,9 @@ pub(crate) fn resolve_updates(
                 predict(
                     calls,
                     &names.stop_ids,
+                    &stations,
                     update,
                     &service_seconds,
-                    boundary,
                     &mut total,
                 )
             })
@@ -623,18 +626,63 @@ fn replacement_calls(
     Ok((calls, 0))
 }
 
+/// Parent stations of a City's stops. Feeds commonly report the platform or
+/// track a vehicle actually uses, a sibling of the scheduled stop.
+pub(crate) struct Stations<'a> {
+    parents: &'a [u32],
+    stop_ids: &'a [String],
+    // Built on the first reconciliation; most snapshots need none.
+    index: OnceLock<HashMap<&'a str, Vec<u32>>>,
+}
+impl<'a> Stations<'a> {
+    pub(crate) fn new(parents: &'a [u32], stop_ids: &'a [String]) -> Self {
+        Self {
+            parents,
+            stop_ids,
+            index: OnceLock::new(),
+        }
+    }
+    fn parent(&self, stop: u32) -> Option<u32> {
+        self.parents
+            .get(stop as usize)
+            .copied()
+            .filter(|&p| p != u32::MAX)
+    }
+    /// Whether the reported stop `id` is the station of the scheduled stop or
+    /// another of its platforms. Identifiers match as [`same_id`] does.
+    fn shared(&self, id: &str, scheduled: u32) -> bool {
+        let Some(station) = self.parent(scheduled) else {
+            return false;
+        };
+        let index = self.index.get_or_init(|| {
+            let mut index: HashMap<&str, Vec<u32>> = HashMap::new();
+            for (i, name) in self.stop_ids.iter().enumerate() {
+                index.entry(name).or_default().push(i as u32);
+                if name.contains('\u{1f}') {
+                    index.entry(local_id(name)).or_default().push(i as u32);
+                }
+            }
+            index
+        });
+        index
+            .get(id)
+            .into_iter()
+            .flatten()
+            .any(|&stop| stop == station || self.parent(stop) == Some(station))
+    }
+}
+
 /// Applies one trip update to its scheduled calls. Arrival and departure stay
 /// distinct; a delay propagates forward until a new prediction or NO_DATA.
-/// `boundary` is the update's source clock as POSIX and service seconds, once
-/// both feed and record clocks have passed: an early first prediction may then
-/// drop the omitted calls before it, which have unknown actual times. Returns
-/// the predicted calls and how many past calls were omitted.
+/// A feed may leave out the calls a vehicle has already passed. When the
+/// first prediction is earlier than those unreported calls, they have unknown
+/// times and are omitted. Returns the predicted calls and how many were.
 fn predict(
     mut calls: Vec<RealtimeCallInput>,
     stop_ids: &[String],
+    stations: &Stations,
     update: &Value,
     service_seconds: &dyn Fn(i64) -> Option<f64>,
-    boundary: Option<(i64, f64)>,
     total: &mut usize,
 ) -> std::result::Result<(Vec<RealtimeCallInput>, usize), Rejection> {
     let stop_updates = match update.get("stopTimeUpdates") {
@@ -649,15 +697,23 @@ fn predict(
     // call on a loop; a stop alone must not be ambiguous.
     let mut matched = HashMap::new();
     let mut last_sequence = None;
+    // Calls bound by reconciling a disagreeing stop and sequence must still
+    // follow the feed's order.
+    let (mut reconciled, mut ordered, mut last_index) = (false, true, None);
     for u in stop_updates {
         if u.get("scheduleRelationship").is_some_and(|v| {
             v != "SCHEDULED" && v != "SKIPPED" && v != "NO_DATA" && v != 0 && v != 1 && v != 2
         }) {
             return Err(Unsupported);
         }
+        // GTFS stop sequences are native 32-bit values.
         let sequence = u
             .get("stopSequence")
-            .map(|v| v.as_u64().ok_or(Invalid))
+            .map(|v| {
+                v.as_u64()
+                    .filter(|&n| n <= u64::from(u32::MAX))
+                    .ok_or(Invalid)
+            })
             .transpose()?;
         if let Some(n) = sequence {
             if last_sequence.is_some_and(|last| last >= n) {
@@ -677,19 +733,48 @@ fn predict(
             .map(|(i, _)| i)
             .collect();
         // The terminal's inferred sequence yields to a later one that the
-        // feed reports for the same stop.
+        // feed reports for the same stop, or another platform of its station.
         if indexes.is_empty()
             && sequence.is_some_and(|n| n as f64 > calls[calls.len() - 2].sequence)
-            && u["stopId"].is_string()
-            && stop_matches(calls.last().unwrap())
+            && let Some(id) = u["stopId"].as_str()
         {
             let i = calls.len() - 1;
-            calls[i].sequence = sequence.unwrap() as f64;
-            indexes.push(i);
+            let platform = stations.shared(id, calls[i].stop);
+            if stop_matches(&calls[i]) || platform {
+                calls[i].sequence = sequence.unwrap() as f64;
+                indexes.push(i);
+                reconciled |= platform && !stop_matches(&calls[i]);
+            }
+        }
+        // A sequence and stop that disagree still name one call when the stop
+        // is another platform of the call at that sequence, or when the trip
+        // has no such sequence and the stop occurs once.
+        if indexes.is_empty()
+            && let (Some(n), Some(id)) = (sequence, u["stopId"].as_str())
+        {
+            let at_sequence: Vec<_> = (0..calls.len())
+                .filter(|&i| calls[i].sequence == n as f64)
+                .collect();
+            indexes = if at_sequence.is_empty() {
+                (0..calls.len())
+                    .filter(|&i| same_id(id, &stop_ids[calls[i].stop as usize]))
+                    .collect()
+            } else {
+                at_sequence
+                    .into_iter()
+                    .filter(|&i| stations.shared(id, calls[i].stop))
+                    .collect()
+            };
+            reconciled |= !indexes.is_empty();
         }
         if indexes.len() != 1 || matched.insert(indexes[0], u).is_some() {
             return Err(Invalid);
         }
+        ordered &= last_index.is_none_or(|last| last < indexes[0]);
+        last_index = Some(indexes[0]);
+    }
+    if reconciled && !ordered {
+        return Err(Invalid);
     }
     let mut delay = update
         .get("delaySeconds")
@@ -697,6 +782,8 @@ fn predict(
         .transpose()?;
     let trip_delay = update.get("delaySeconds").is_some();
     let mut output: Vec<RealtimeCallInput> = vec![];
+    // How many output calls precede the calls left out since the last update.
+    let mut reported = None;
     let mut used = 0;
     let mut omitted = 0;
     for (i, mut call) in calls.into_iter().enumerate() {
@@ -736,6 +823,11 @@ fn predict(
             delay = departure_delay;
         }
         call.departure += delay.unwrap_or(0.);
+        // An observed departure bounds an arrival inferred from an earlier
+        // delay: a vehicle making up time cannot leave before it arrives.
+        if arrival_delay.is_none() && departure_delay.is_some() {
+            call.arrival = call.arrival.min(call.departure);
+        }
         // A skipped call is not a routing vertex. Its event may still update
         // the propagated delay; connecting the remaining calls preserves
         // through travel without inventing a passing time.
@@ -746,36 +838,33 @@ fn predict(
             {
                 return Err(Invalid);
             }
+            reported = Some(output.len());
             continue;
         }
-        let predicted = update
-            .and_then(|u| {
-                u["arrival"]
-                    .get("time")
-                    .or_else(|| u["departure"].get("time"))
-            })
-            .and_then(Value::as_i64);
-        let first_arrival = if arrival_delay.is_none() {
-            call.arrival.min(call.departure)
-        } else {
-            call.arrival
-        };
-        // Never back-propagate a later prediction into an invented history:
-        // omit the past calls only when the first prediction precedes them.
+        // A vehicle that reaches its first predicted call before the calls the
+        // feed left out were scheduled has passed them, or will, at unknown
+        // times. Omit them instead of inventing a history; a trip delay or an
+        // earlier explicit update describes them, so neither is repaired.
         if !output.is_empty()
+            && update.is_some()
             && !no_data
             && used == 1
             && !trip_delay
-            && let (Some((epoch, boundary)), Some(predicted)) = (boundary, predicted)
-            && predicted >= 0
-            && predicted < epoch
-            && first_arrival < boundary
-            && (first_arrival < output.last().unwrap().departure
-                || (arrival_delay.is_none() && call.departure < call.arrival))
-            && output.iter().all(|c| c.departure < boundary)
+            && call.arrival < output.last().unwrap().departure
         {
             omitted = output.len();
             output.clear();
+        }
+        // Calls the feed leaves out after an update carry its delay. When that
+        // runs past the next prediction, as at a stop the vehicle no longer
+        // serves, their times are unknown as well: they leave the trip like
+        // skipped calls instead of rejecting it.
+        if update.is_some() && !no_data {
+            while reported.is_some_and(|n| output.len() > n)
+                && call.arrival < output.last().unwrap().departure
+            {
+                output.pop();
+            }
         }
         // There is no incoming ride at the first call. A departure-only early
         // prediction must not conflict with an arrival kept from the schedule.
@@ -783,6 +872,9 @@ fn predict(
             call.arrival = call.arrival.min(call.departure);
         }
         output.push(call);
+        if update.is_some() {
+            reported = Some(output.len());
+        }
     }
     // Contradictory observations must not introduce backwards ride segments.
     let mut previous = -1.;
@@ -886,31 +978,6 @@ fn record_fresh(snapshot: &Value, update: &Value, now: f64) -> bool {
         now,
     ) && update.get("timestamp").is_none_or(|v| fresh(v, now))
 }
-/// The update's source clock in POSIX and service seconds, once both its feed
-/// and record clocks have passed `now`.
-fn source_boundary(
-    snapshot: &Value,
-    update: &Value,
-    now: f64,
-    service_seconds: &dyn Fn(i64) -> Option<f64>,
-) -> Option<(i64, f64)> {
-    let epoch = past_boundary(snapshot, update, now)?;
-    service_seconds(epoch)
-        .filter(|n| (0. ..=MAXIMUM_TIME).contains(n))
-        .map(|service| (epoch, service))
-}
-fn past_boundary(snapshot: &Value, update: &Value, now: f64) -> Option<i64> {
-    let feed = update
-        .get("sourceFeedTimestamp")
-        .unwrap_or(&snapshot["feedTimestamp"])
-        .as_i64()?;
-    let record = update
-        .get("timestamp")
-        .map(Value::as_i64)
-        .unwrap_or(Some(feed))?;
-    (feed >= 0 && record >= 0 && feed as f64 <= now && record as f64 <= now)
-        .then_some(feed.min(record))
-}
 /// Identity of the fields consumed by routing and its realtime diagnostics.
 /// Poll timestamps, freshness summaries and vehicle positions are presentation
 /// data: changing them must not rebuild an otherwise identical timetable.
@@ -942,10 +1009,7 @@ pub(crate) fn validity(snapshot: &Value, now: f64) -> Vec<u8> {
         .map_or(&[][..], Vec::as_slice);
     let mut reading = Vec::with_capacity(updates.len());
     for update in updates {
-        reading.push(
-            u8::from(record_fresh(snapshot, update, now))
-                | (u8::from(past_boundary(snapshot, update, now).is_some()) << 1),
-        );
+        reading.push(u8::from(record_fresh(snapshot, update, now)));
     }
     if let Some(alerts) = alert_validity(snapshot, now) {
         reading.extend(alerts.into_iter().map(|fresh| 4 | u8::from(fresh)));
@@ -1017,15 +1081,15 @@ pub(crate) fn inert_diagnostics(stale: u64, snapshot: &Value) -> Value {
 
 /// The earliest moment after `now` at which [`validity`] of `snapshot` can
 /// change, or None when it never changes again. A record turns fresh 60
-/// seconds before its clock, passes its boundary at its clock and turns
-/// stale at the first instant after 180 seconds past it.
+/// seconds before its clock and turns stale at the first instant after 180
+/// seconds past it.
 pub(crate) fn next_validity_change(snapshot: &Value, now: f64) -> Option<f64> {
     let mut next = f64::INFINITY;
     let mut clock = |value: &Value| {
         let Some(t) = value.as_f64().filter(|t| *t > 0. && t.fract() == 0.) else {
             return;
         };
-        for instant in [t - 60., t, (t + 180.).next_up()] {
+        for instant in [t - 60., (t + 180.).next_up()] {
             if instant > now {
                 next = next.min(instant);
             }
