@@ -63,8 +63,56 @@ fn clean(v: &mut Value) {
     }
     match v {
         Value::Number(n) if n.as_u64() == Some(u32::MAX as u64) => *v = Value::Null,
-        Value::Array(a) => a.iter_mut().for_each(clean),
+        // Each value is cleaned on its own, so a long array of journeys or
+        // rows is cleaned in parallel with the same result.
+        Value::Array(a) => match shared_work(a) {
+            Some(per_item) => clean_parallel(a, per_item),
+            None => a.iter_mut().for_each(clean),
+        },
         Value::Object(o) => o.values_mut().for_each(clean),
+        _ => (),
+    }
+}
+fn clean_parallel(items: &mut [Value], per_item: usize) {
+    if items.len() < 2 || items.len() * per_item <= SHARED_NODES {
+        items.iter_mut().for_each(clean);
+        return;
+    }
+    let (left, right) = items.split_at_mut(items.len() / 2);
+    crate::join_endpoint_access(
+        || clean_parallel(left, per_item),
+        || clean_parallel(right, per_item),
+    );
+}
+
+/// JSON nodes one endpoint-pool task cleans or serializes, roughly 100 KB of
+/// output. Smaller work stays on the calling thread.
+pub(crate) const SHARED_NODES: usize = 1 << 14;
+
+/// Estimated JSON nodes per element when an array carries enough work to share
+/// across the endpoint pool, such as a matrix row of journeys, else `None`.
+/// One sampled object or array stands for every element. The estimate decides
+/// only where work runs, never what it produces.
+pub(crate) fn shared_work(items: &[Value]) -> Option<usize> {
+    if items.len() < 2 {
+        return None;
+    }
+    let sample = items
+        .iter()
+        .find(|item| item.is_object() || item.is_array())?;
+    let mut left = 2 * SHARED_NODES;
+    count_nodes(sample, &mut left);
+    let per_item = 2 * SHARED_NODES - left;
+    (per_item.saturating_mul(items.len()) >= 2 * SHARED_NODES).then_some(per_item)
+}
+fn count_nodes(value: &Value, left: &mut usize) {
+    if *left == 0 {
+        return;
+    }
+    *left -= 1;
+    match value {
+        Value::Array(items) => items.iter().for_each(|item| count_nodes(item, left)),
+        Value::Object(fields) => fields.values().for_each(|item| count_nodes(item, left)),
         _ => (),
     }
 }
@@ -1775,6 +1823,46 @@ mod tests {
                 .get("alternatives")
                 .is_none()
         );
+    }
+    #[test]
+    fn parallel_clean_matches_cleaning_each_value() {
+        let cell = |i: usize, points: usize| {
+            json!({"durationSeconds":i as f64,"distance":i as f64 + 0.25,"trip":4294967295u64,
+                "legs":[{"coordinates":vec![[1.0, 2.5]; points],"seconds":[60.0, 61.5]}],"n":i})
+        };
+        let mut shared = 0;
+        for points in [0, 100] {
+            for n in [2_usize, 127, 128, 129, 1000, 4097] {
+                let items: Vec<Value> = (0..n)
+                    .map(|i| {
+                        if i.is_multiple_of(5) {
+                            Value::Null
+                        } else {
+                            cell(i, points)
+                        }
+                    })
+                    .collect();
+                shared += usize::from(shared_work(&items).is_some());
+                let mut expected = items.clone();
+                for item in &mut expected {
+                    clean(item);
+                }
+                let mut actual = json!({"journeys":[items.clone()],"rows":items});
+                clean(&mut actual);
+                assert_eq!(
+                    actual,
+                    json!({"journeys":[expected.clone()],"rows":expected})
+                );
+                assert_eq!(actual["rows"][1]["durationSeconds"].as_u64(), Some(1));
+                assert_eq!(
+                    actual["rows"][1]["legs"][0]["seconds"][0].as_u64(),
+                    Some(60)
+                );
+            }
+        }
+        assert!(shared >= 4);
+        // A route's coordinate pairs stay on the calling thread.
+        assert_eq!(shared_work(&vec![json!([-71.05, 42.36]); 5000]), None);
     }
     #[test]
     fn clean_journey_and_opt_in_trace() {

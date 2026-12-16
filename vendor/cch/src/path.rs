@@ -20,6 +20,7 @@ use crate::bundle::{CchView, INVALID_ID, MetricView};
 
 /// Direction selector for shortcut unpacking. `Fwd` uses forward
 /// (up-direction) customized weights; `Bwd` uses backward weights.
+#[derive(Clone, Copy)]
 enum Dir {
     Fwd,
     Bwd,
@@ -40,9 +41,11 @@ fn find_up_arc(cch: &CchView, tail: u32, head: u32) -> Option<u32> {
     offset.map(|index| from + index as u32)
 }
 
-/// Recursively unpack CCH arc (`x` → `y`) with id `xy`, emitting the ORIGINAL
-/// dense node ids of the path's interior + head into `out` in source→target
-/// order. `order[v]` maps a rank-space (CCH) node id back to its dense id.
+/// One half of a shortcut: its direction, lower node, upper node and up-arc.
+type Half = (Dir, u32, u32, u32);
+
+/// The two halves CCH arc (`x` → `y`) with id `xy` unpacks into, in travel
+/// order, or `None` if it is an original arc.
 ///
 /// The arc is a shortcut iff there is a lower-triangle witness `z` (common
 /// down-neighbour of x and y) whose two half-arc weights sum to the arc's
@@ -52,19 +55,16 @@ fn find_up_arc(cch: &CchView, tail: u32, head: u32) -> Option<u32> {
 /// The algorithm uses single-character names for rank-space nodes (`x`, `y`,
 /// `z`) and arc cursor positions (`a`, `b`) which are conventional in CCH
 /// literature; the `many_single_char_names` lint does not apply here.
-// The 8-argument signature keeps the shortcut-unpacking state explicit.
-#[allow(clippy::too_many_arguments)]
+#[inline]
 #[allow(clippy::many_single_char_names)] // x,y,z,a,b conventional in CCH literature
-fn unpack_arc(
+fn witness(
     cch: &CchView,
     metric: &MetricView,
-    order: &[u32],
-    dir: &Dir,
+    dir: Dir,
     x: u32,
     y: u32,
     xy: u32,
-    out: &mut Vec<u32>,
-) {
+) -> Option<[Half; 2]> {
     // Merge-join over the down-neighbour lists of x and y to find common
     // lower neighbours (the lower triangle of arc x→y).
     let (mut a, ae) = (
@@ -96,9 +96,7 @@ fn unpack_arc(
                             == metric.backward[bottom_arc as usize]
                                 .saturating_add(metric.forward[mid_arc as usize])
                         {
-                            unpack_arc(cch, metric, order, &Dir::Bwd, z, x, bottom_arc, out);
-                            unpack_arc(cch, metric, order, &Dir::Fwd, z, y, mid_arc, out);
-                            return;
+                            return Some([(Dir::Bwd, z, x, bottom_arc), (Dir::Fwd, z, y, mid_arc)]);
                         }
                     }
                     Dir::Bwd => {
@@ -108,9 +106,7 @@ fn unpack_arc(
                             == metric.forward[bottom_arc as usize]
                                 .saturating_add(metric.backward[mid_arc as usize])
                         {
-                            unpack_arc(cch, metric, order, &Dir::Bwd, z, y, mid_arc, out);
-                            unpack_arc(cch, metric, order, &Dir::Fwd, z, x, bottom_arc, out);
-                            return;
+                            return Some([(Dir::Bwd, z, y, mid_arc), (Dir::Fwd, z, x, bottom_arc)]);
                         }
                     }
                 }
@@ -119,10 +115,117 @@ fn unpack_arc(
             }
         }
     }
+    None
+}
+
+/// Recursively unpack CCH arc (`x` → `y`) with id `xy`, emitting the ORIGINAL
+/// dense node ids of the path's interior + head into `out` in source→target
+/// order. `order[v]` maps a rank-space (CCH) node id back to its dense id.
+// The 8-argument signature keeps the shortcut-unpacking state explicit.
+#[allow(clippy::too_many_arguments)]
+fn unpack_arc(
+    cch: &CchView,
+    metric: &MetricView,
+    order: &[u32],
+    dir: Dir,
+    x: u32,
+    y: u32,
+    xy: u32,
+    out: &mut Vec<u32>,
+) {
+    if let Some(halves) = witness(cch, metric, dir, x, y, xy) {
+        for (half, lower, upper, arc) in halves {
+            unpack_arc(cch, metric, order, half, lower, upper, arc, out);
+        }
+        return;
+    }
     // No witness: this is an original arc. Emit the head/tail per direction.
     match dir {
         Dir::Fwd => out.push(order[x as usize]),
         Dir::Bwd => out.push(order[y as usize]),
+    }
+}
+
+/// The nodes one arc unpacks into: the first and last it emits, how many it
+/// emits, and the cost of every consecutive pair among them.
+#[derive(Clone, Copy)]
+struct Run<C> {
+    first: u32,
+    last: u32,
+    nodes: usize,
+    cost: C,
+}
+
+/// Prices shortest paths pair by pair without building their node lists.
+///
+/// Each arc's run is priced once and remembered, so paths that share a
+/// shortcut price its interior once. A path's pairs are priced in shortcut
+/// order, not travel order, so `join` must be exactly associative and
+/// commutative (sums of integers, for example). Runs depend on the metric:
+/// use one `PathFold` per metric.
+pub struct PathFold<C> {
+    runs: std::collections::HashMap<u64, Run<C>>,
+    zero: C,
+    join: fn(C, C) -> C,
+}
+
+impl<C: Copy> PathFold<C> {
+    /// An empty fold whose path costs start at `zero` and add with `join`.
+    #[must_use]
+    pub fn new(zero: C, join: fn(C, C) -> C) -> Self {
+        Self { runs: std::collections::HashMap::new(), zero, join }
+    }
+
+    /// The run arc (`x` → `y`) with id `xy` unpacks into, as [`unpack_arc`]
+    /// emits it, priced by `pair` for each consecutive node pair.
+    #[allow(clippy::too_many_arguments)]
+    fn arc<E>(
+        &mut self,
+        cch: &CchView,
+        metric: &MetricView,
+        order: &[u32],
+        (dir, x, y, xy): Half,
+        pair: &mut impl FnMut(u32, u32) -> Result<C, E>,
+    ) -> Result<Run<C>, E> {
+        let key = (u64::from(xy) << 1) | u64::from(matches!(dir, Dir::Bwd));
+        if let Some(run) = self.runs.get(&key) {
+            return Ok(*run);
+        }
+        let run = if let Some([first, second]) = witness(cch, metric, dir, x, y, xy) {
+            let first = self.arc(cch, metric, order, first, pair)?;
+            let second = self.arc(cch, metric, order, second, pair)?;
+            let link = pair(first.last, second.first)?;
+            Run {
+                first: first.first,
+                last: second.last,
+                nodes: first.nodes + second.nodes,
+                cost: (self.join)((self.join)(first.cost, link), second.cost),
+            }
+        } else {
+            let node = match dir {
+                Dir::Fwd => order[x as usize],
+                Dir::Bwd => order[y as usize],
+            };
+            Run { first: node, last: node, nodes: 1, cost: self.zero }
+        };
+        self.runs.insert(key, run);
+        Ok(run)
+    }
+
+    /// Appends `run` to a path priced so far as (`cost`, `nodes`, last node).
+    fn append<E>(
+        &self,
+        path: &mut (C, usize, Option<u32>),
+        run: Run<C>,
+        pair: &mut impl FnMut(u32, u32) -> Result<C, E>,
+    ) -> Result<(), E> {
+        if let Some(last) = path.2 {
+            path.0 = (self.join)(path.0, pair(last, run.first)?);
+        }
+        path.0 = (self.join)(path.0, run.cost);
+        path.1 += run.nodes;
+        path.2 = Some(run.last);
+        Ok(())
     }
 }
 
@@ -231,7 +334,7 @@ impl<'a> PathQuery<'a> {
         if targets.is_empty() {
             return Vec::new();
         }
-        self.state.prepare_source(self.cch, metric, source);
+        self.state.prepare_source(self.cch, metric, source, limit);
         targets
             .iter()
             .map(|&target| {
@@ -239,6 +342,27 @@ impl<'a> PathQuery<'a> {
                     .path_from_prepared_source(self.cch, metric, source, target, limit)
             })
             .collect()
+    }
+
+    /// Price the shortest path from `source` to each target with `fold`,
+    /// sharing the forward sweep, without building the node lists: `pair`
+    /// prices each consecutive node pair of the path [`Self::path`] returns.
+    /// Each result is the path's cost and node count, or `None` if the target
+    /// is unreachable. An error from `pair` ends the call.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error `pair` returns.
+    pub fn fold_paths_from<C: Copy, E>(
+        &mut self,
+        metric: &MetricView,
+        source: u32,
+        targets: &[u32],
+        fold: &mut PathFold<C>,
+        mut pair: impl FnMut(u32, u32) -> Result<C, E>,
+    ) -> Result<Vec<Option<(C, usize)>>, E> {
+        self.state
+            .fold_paths_from(self.cch, metric, source, targets, fold, &mut pair)
     }
 
     /// Row-major `sources × targets` distances, [`INF_WEIGHT`] when
@@ -296,6 +420,29 @@ impl OwnedPathQuery {
             .path(&self.structure.view(), metric, source, target)
     }
 
+    /// Folded path costs; see [`PathQuery::fold_paths_from`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error `pair` returns.
+    pub fn fold_paths_from<C: Copy, E>(
+        &mut self,
+        metric: &MetricView,
+        source: u32,
+        targets: &[u32],
+        fold: &mut PathFold<C>,
+        mut pair: impl FnMut(u32, u32) -> Result<C, E>,
+    ) -> Result<Vec<Option<(C, usize)>>, E> {
+        self.state.fold_paths_from(
+            &self.structure.view(),
+            metric,
+            source,
+            targets,
+            fold,
+            &mut pair,
+        )
+    }
+
     /// Row-major distances; see [`PathQuery::distance_matrix`].
     #[must_use]
     pub fn distance_matrix(
@@ -326,6 +473,9 @@ struct PathQueryState {
     /// Reconstruction scratch holding the forward elim-path `[meeting, .., s]`.
     /// Reused across queries; capacity grows monotonically.
     up_path: Vec<u32>,
+    /// Inclusive distance limit of the prepared forward sweep: labels above it
+    /// were never written, so a target query may not ask for more.
+    prepared_limit: u32,
 }
 
 impl PathQueryState {
@@ -377,6 +527,7 @@ impl PathQueryState {
             bwd_dist: PagedVec::new(n, 0),
             bwd_pred: PagedVec::new(n, 0),
             up_path: Vec::new(),
+            prepared_limit: INF_WEIGHT,
         }
     }
 
@@ -403,7 +554,7 @@ impl PathQueryState {
         if source == target {
             return Some(vec![source]);
         }
-        self.prepare_source(cch, metric, source);
+        self.prepare_source(cch, metric, source, INF_WEIGHT);
         self.path_from_prepared_source(cch, metric, source, target, INF_WEIGHT)
     }
 
@@ -523,8 +674,9 @@ impl PathQueryState {
     }
 
     #[allow(clippy::many_single_char_names)]
-    fn prepare_source(&mut self, cch: &CchView<'_>, metric: &MetricView, source: u32) {
+    fn prepare_source(&mut self, cch: &CchView<'_>, metric: &MetricView, source: u32, limit: u32) {
         self.trim_scratch();
+        self.prepared_limit = limit;
         // Preserve the immutable order but release pages from earlier origins.
         self.fwd_dist.recycle(0);
         self.fwd_pred.recycle(INVALID_ID);
@@ -541,12 +693,21 @@ impl PathQueryState {
 
         // Forward sweep from s (up-arcs, forward weights). Relax along the
         // elimination-tree ancestor chain of s, recording predecessors.
-        // Mirrors routingkit's `run()`.
+        // Mirrors routingkit's `run()`, except that a label above the limit
+        // is never written: no path within the limit passes through it, and
+        // it is never the first offer of a smaller label, so every label and
+        // predecessor within the limit is the full sweep's. One comparison
+        // against the smaller of the label and `ceiling`, at most INF_WEIGHT,
+        // keeps the loop's single branch. Up-arcs point to ancestors, so once
+        // no label lies above `x` the rest of the chain is unreached and the
+        // sweep ends.
+        let ceiling = limit.min(INF_WEIGHT - 1) + 1;
         self.fwd_dist[s as usize] = INF_WEIGHT;
         self.fwd_pred[s as usize] = INVALID_ID;
         {
             let fwd_dist = &mut self.fwd_dist;
             let fwd_pred = &mut self.fwd_pred;
+            let mut highest = s;
             let mut x = s;
             loop {
                 let dx = fwd_dist[x as usize] ^ INF_WEIGHT;
@@ -559,11 +720,15 @@ impl PathQueryState {
                         let y = yv as usize;
                         let cand = dx.saturating_add(w);
                         let slot = &mut fwd_dist[y];
-                        if cand < (*slot ^ INF_WEIGHT) {
+                        if cand < (*slot ^ INF_WEIGHT).min(ceiling) {
                             *slot = cand ^ INF_WEIGHT;
                             fwd_pred[y] = x;
+                            highest = highest.max(yv);
                         }
                     }
+                }
+                if highest <= x {
+                    break;
                 }
                 let parent = elim[x as usize];
                 if parent == INVALID_ID {
@@ -574,18 +739,19 @@ impl PathQueryState {
         }
     }
 
-    #[allow(clippy::too_many_lines, clippy::many_single_char_names)]
-    fn path_from_prepared_source(
+    /// The meeting node (rank space) of the shortest path from the prepared
+    /// source to `target` within `limit`, or `None` beyond it. The caller
+    /// handles a self-pair.
+    #[allow(clippy::many_single_char_names)]
+    #[inline]
+    fn meet_prepared(
         &mut self,
         cch: &CchView<'_>,
         metric: &MetricView,
-        source: u32,
         target: u32,
         limit: u32,
-    ) -> Option<Vec<u32>> {
-        if source == target {
-            return Some(vec![source]);
-        }
+    ) -> Option<u32> {
+        debug_assert!(limit <= self.prepared_limit, "target limit exceeds the prepared sweep");
         // Forward scratch is shared by every target of this prepared source.
         self.bwd_dist.recycle(0);
         self.bwd_pred.recycle(INVALID_ID);
@@ -600,6 +766,14 @@ impl PathQueryState {
         // meeting node with a STRICT `<` test. This reproduces routingkit's
         // tie-break (first equal-cost ancestor wins) so node paths are
         // byte-identical to `get_node_path`.
+        //
+        // As forward, labels above the limit are never written. Neither is
+        // one at or above the best meeting found so far: a meeting below the
+        // final one costs more than it, so such a label is never the first
+        // offer of a label on the final path, and a meeting through it could
+        // not win the strict test. Once no label lies above `x`, no later
+        // ancestor can meet or relax, and the sweep ends.
+        let bound = limit.min(INF_WEIGHT - 1);
         self.bwd_dist[t as usize] = INF_WEIGHT;
         self.bwd_pred[t as usize] = INVALID_ID;
         let mut meeting = INVALID_ID;
@@ -607,10 +781,14 @@ impl PathQueryState {
         {
             let bwd_dist = &mut self.bwd_dist;
             let bwd_pred = &mut self.bwd_pred;
+            let mut highest = t;
             let mut x = t;
             loop {
                 let dx = bwd_dist[x as usize] ^ INF_WEIGHT;
-                if dx != INF_WEIGHT {
+                // Labels below `ceiling` are within the limit and below the
+                // best meeting so far; it is at most INF_WEIGHT.
+                let ceiling = bound.min(best.saturating_sub(1)) + 1;
+                if dx < ceiling {
                     let from = up_first_out[x as usize] as usize;
                     let to = up_first_out[x as usize + 1] as usize;
                     let heads = &up_head[from..to];
@@ -619,9 +797,10 @@ impl PathQueryState {
                         let y = yv as usize;
                         let cand = dx.saturating_add(w);
                         let slot = &mut bwd_dist[y];
-                        if cand < (*slot ^ INF_WEIGHT) {
+                        if cand < (*slot ^ INF_WEIGHT).min(ceiling) {
                             *slot = cand ^ INF_WEIGHT;
                             bwd_pred[y] = x;
+                            highest = highest.max(yv);
                         }
                     }
                 }
@@ -640,6 +819,9 @@ impl PathQueryState {
                         }
                     }
                 }
+                if highest <= x {
+                    break;
+                }
                 let parent = elim[x as usize];
                 if parent == INVALID_ID {
                     break;
@@ -651,28 +833,45 @@ impl PathQueryState {
         if meeting == INVALID_ID || best == INF_WEIGHT || best > limit {
             return None;
         }
+        Some(meeting)
+    }
 
-        let mut out: Vec<u32> = Vec::new();
-        let order = &self.order;
+    /// Fills `up_path` with the forward chain `[meeting, pred(meeting), .., s]`.
+    fn forward_chain(&mut self, meeting: u32) {
+        self.up_path.clear();
+        self.up_path.push(meeting);
+        let mut x = meeting;
+        while self.fwd_pred[x as usize] != INVALID_ID {
+            x = self.fwd_pred[x as usize];
+            self.up_path.push(x);
+        }
+    }
+
+    fn path_from_prepared_source(
+        &mut self,
+        cch: &CchView<'_>,
+        metric: &MetricView,
+        source: u32,
+        target: u32,
+        limit: u32,
+    ) -> Option<Vec<u32>> {
+        if source == target {
+            return Some(vec![source]);
+        }
+        let meeting = self.meet_prepared(cch, metric, target, limit)?;
 
         // Forward half: chain source → meeting via fwd_pred (rank space).
         // up_path = [meeting, pred(meeting), ..., s]; unpack from top down so we
         // emit interior heads in source→target order.
-        self.up_path.clear();
-        self.up_path.push(meeting);
-        {
-            let mut x = meeting;
-            while self.fwd_pred[x as usize] != INVALID_ID {
-                x = self.fwd_pred[x as usize];
-                self.up_path.push(x);
-            }
-        }
+        self.forward_chain(meeting);
+        let mut out: Vec<u32> = Vec::new();
+        let order = &self.order;
         // up_path is [meeting, ..., s]; iterate i from high (near s) down to 1.
         for i in (1..self.up_path.len()).rev() {
             let tail = self.up_path[i]; // closer to s
             let head = self.up_path[i - 1]; // closer to meeting
             let arc = find_up_arc(cch, tail, head).expect("forward up-arc on elim path");
-            unpack_arc(cch, metric, order, &Dir::Fwd, tail, head, arc, &mut out);
+            unpack_arc(cch, metric, order, Dir::Fwd, tail, head, arc, &mut out);
         }
 
         // Backward half: meeting → target via bwd_pred. Each step y = pred(x) is
@@ -682,7 +881,7 @@ impl PathQueryState {
             let mut y = self.bwd_pred[x as usize];
             while y != INVALID_ID {
                 let arc = find_up_arc(cch, y, x).expect("backward up-arc on elim path");
-                unpack_arc(cch, metric, order, &Dir::Bwd, y, x, arc, &mut out);
+                unpack_arc(cch, metric, order, Dir::Bwd, y, x, arc, &mut out);
                 x = y;
                 y = self.bwd_pred[y as usize];
             }
@@ -691,6 +890,68 @@ impl PathQueryState {
         }
 
         Some(out)
+    }
+
+    /// The cost and node count of the path [`Self::path_from_prepared_source`]
+    /// returns, priced by `fold` without building it.
+    fn fold_from_prepared_source<C: Copy, E>(
+        &mut self,
+        cch: &CchView<'_>,
+        metric: &MetricView,
+        (source, target): (u32, u32),
+        fold: &mut PathFold<C>,
+        pair: &mut impl FnMut(u32, u32) -> Result<C, E>,
+    ) -> Result<Option<(C, usize)>, E> {
+        if source == target {
+            return Ok(Some((fold.zero, 1)));
+        }
+        let Some(meeting) = self.meet_prepared(cch, metric, target, INF_WEIGHT) else {
+            return Ok(None);
+        };
+        self.forward_chain(meeting);
+        let order = &self.order;
+        let mut path = (fold.zero, 0, None);
+        for i in (1..self.up_path.len()).rev() {
+            let (tail, head) = (self.up_path[i], self.up_path[i - 1]);
+            let arc = find_up_arc(cch, tail, head).expect("forward up-arc on elim path");
+            let run = fold.arc(cch, metric, order, (Dir::Fwd, tail, head, arc), pair)?;
+            fold.append(&mut path, run, pair)?;
+        }
+        let mut x = meeting;
+        let mut y = self.bwd_pred[x as usize];
+        while y != INVALID_ID {
+            let arc = find_up_arc(cch, y, x).expect("backward up-arc on elim path");
+            let run = fold.arc(cch, metric, order, (Dir::Bwd, y, x, arc), pair)?;
+            fold.append(&mut path, run, pair)?;
+            x = y;
+            y = self.bwd_pred[y as usize];
+        }
+        let target = order[x as usize];
+        let last = Run { first: target, last: target, nodes: 1, cost: fold.zero };
+        fold.append(&mut path, last, pair)?;
+        Ok(Some((path.0, path.1)))
+    }
+
+    /// Prepares `source` once and folds the path to each target.
+    fn fold_paths_from<C: Copy, E>(
+        &mut self,
+        cch: &CchView<'_>,
+        metric: &MetricView,
+        source: u32,
+        targets: &[u32],
+        fold: &mut PathFold<C>,
+        pair: &mut impl FnMut(u32, u32) -> Result<C, E>,
+    ) -> Result<Vec<Option<(C, usize)>>, E> {
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.prepare_source(cch, metric, source, INF_WEIGHT);
+        targets
+            .iter()
+            .map(|&target| {
+                self.fold_from_prepared_source(cch, metric, (source, target), fold, pair)
+            })
+            .collect()
     }
 }
 
@@ -849,7 +1110,7 @@ pub fn node_path(cch: &CchView, metric: &MetricView, source: u32, target: u32) -
         let tail = up_path[i]; // closer to s
         let head = up_path[i - 1]; // closer to meeting
         let arc = find_up_arc(cch, tail, head).expect("forward up-arc on elim path");
-        unpack_arc(cch, metric, &order, &Dir::Fwd, tail, head, arc, &mut out);
+        unpack_arc(cch, metric, &order, Dir::Fwd, tail, head, arc, &mut out);
     }
 
     // Backward half: meeting → target via bwd_pred. Each step y = pred(x) is
@@ -859,7 +1120,7 @@ pub fn node_path(cch: &CchView, metric: &MetricView, source: u32, target: u32) -
         let mut y = bwd_pred[x as usize];
         while y != INVALID_ID {
             let arc = find_up_arc(cch, y, x).expect("backward up-arc on elim path");
-            unpack_arc(cch, metric, &order, &Dir::Bwd, y, x, arc, &mut out);
+            unpack_arc(cch, metric, &order, Dir::Bwd, y, x, arc, &mut out);
             x = y;
             y = bwd_pred[y as usize];
         }
@@ -1113,6 +1374,195 @@ mod tests {
             }
         }
         assert_eq!(q.paths_from(&mv, 0, &targets), all);
+    }
+
+    /// Bounded sweeps against the full one-shot sweep of `node_path` on random
+    /// graphs with zero weights, parallel arcs and many equal-cost paths: each
+    /// path within the limit is the same node sequence, and none beyond it.
+    #[test]
+    fn bounded_sweeps_match_full_sweeps_on_random_graphs() {
+        use crate::query::distance_matrix;
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = |bound: u32| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            u32::try_from(state % u64::from(bound)).expect("below a u32 bound")
+        };
+        let (mut compared, mut bounded_out, mut found) = (0usize, 0usize, 0usize);
+        for _ in 0..20 {
+            let n = 8 + next(50);
+            let mut arcs: Vec<(u32, u32, u32)> = Vec::new();
+            for v in 0..n {
+                for _ in 0..=next(3) {
+                    let head = if next(4) == 0 { next(n) } else { (v + 1 + next(4)).min(n - 1) };
+                    if head != v {
+                        arcs.push((v, head, next(5)));
+                    }
+                }
+            }
+            arcs.sort_unstable();
+            let mut first_out = vec![0u32; n as usize + 1];
+            for &(tail, _, _) in &arcs {
+                first_out[tail as usize + 1] += 1;
+            }
+            for v in 0..n as usize {
+                first_out[v + 1] += first_out[v];
+            }
+            let graph = crate::graph::Graph {
+                first_out,
+                head: arcs.iter().map(|a| a.1).collect(),
+                weight: arcs.iter().map(|a| a.2).collect(),
+            };
+            let mut order: Vec<u32> = (0..n).collect();
+            for i in (1..order.len()).rev() {
+                order.swap(i, next(u32::try_from(i).unwrap() + 1) as usize);
+            }
+            let cch = crate::Cch::build(&graph, &order);
+            let metric = cch.customize(&graph.weight);
+            let (cv, mv) = (cch.view(), metric.view());
+            let mut q = PathQuery::new(&cv);
+            for source in 0..n {
+                let targets: Vec<u32> = (0..n).collect();
+                let distances = distance_matrix(&cv, &mv, &[source], &targets);
+                let full: Vec<_> =
+                    targets.iter().map(|&t| node_path(&cv, &mv, source, t)).collect();
+                let reachable: Vec<u32> =
+                    distances.iter().copied().filter(|&d| d != INF_WEIGHT).collect();
+                let mut limits = vec![0, 1, INF_WEIGHT, u32::MAX, next(12)];
+                for _ in 0..6 {
+                    let d = reachable[next(u32::try_from(reachable.len()).unwrap()) as usize];
+                    limits.extend([d, d.saturating_sub(1), d + 1]);
+                }
+                for limit in limits {
+                    let bounded = q.paths_from_with_limit(&mv, source, &targets, limit);
+                    for (i, path) in bounded.into_iter().enumerate() {
+                        let expected = if distances[i] <= limit && distances[i] != INF_WEIGHT {
+                            full[i].clone()
+                        } else {
+                            None
+                        };
+                        assert_eq!(path, expected, "source {source} target {i} limit {limit}");
+                        compared += 1;
+                        if expected.is_some() {
+                            found += 1;
+                        } else if full[i].is_some() {
+                            bounded_out += 1;
+                        }
+                    }
+                }
+                for &t in &targets {
+                    assert_eq!(q.path(&mv, source, t), full[t as usize]);
+                }
+            }
+        }
+        assert!(
+            compared > 100_000 && found > 20_000 && bounded_out > 20_000,
+            "{compared} {found} {bounded_out}"
+        );
+    }
+
+    /// Folded costs equal summing the pairs of each returned node path, with
+    /// one fold reused across sources, and a failing pair fails exactly the
+    /// calls whose paths contain it.
+    #[test]
+    fn folded_paths_match_node_paths_on_random_graphs() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |bound: u32| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            u32::try_from(state % u64::from(bound)).expect("below a u32 bound")
+        };
+        // Distinct per ordered pair, so a misplaced or missing pair changes the sum.
+        let price = |u: u32, v: u32| {
+            (u64::from(u) << 32 | u64::from(v)).wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        let (mut paths, mut failing, mut shared) = (0usize, 0usize, 0usize);
+        for _ in 0..40 {
+            let n = 8 + next(60);
+            let mut arcs: Vec<(u32, u32, u32)> = Vec::new();
+            for v in 0..n {
+                for _ in 0..=next(3) {
+                    let head = if next(4) == 0 { next(n) } else { (v + 1 + next(4)).min(n - 1) };
+                    if head != v {
+                        arcs.push((v, head, next(5)));
+                    }
+                }
+            }
+            arcs.sort_unstable();
+            let mut first_out = vec![0u32; n as usize + 1];
+            for &(tail, _, _) in &arcs {
+                first_out[tail as usize + 1] += 1;
+            }
+            for v in 0..n as usize {
+                first_out[v + 1] += first_out[v];
+            }
+            let graph = crate::graph::Graph {
+                first_out,
+                head: arcs.iter().map(|a| a.1).collect(),
+                weight: arcs.iter().map(|a| a.2).collect(),
+            };
+            let mut order: Vec<u32> = (0..n).collect();
+            for i in (1..order.len()).rev() {
+                order.swap(i, next(u32::try_from(i).unwrap() + 1) as usize);
+            }
+            let cch = crate::Cch::build(&graph, &order);
+            let metric = cch.customize(&graph.weight);
+            let (cv, mv) = (cch.view(), metric.view());
+            let mut q = PathQuery::new(&cv);
+            let mut owned = OwnedPathQuery::new(crate::Cch::build(&graph, &order));
+            let mut fold = PathFold::new(0u64, u64::wrapping_add);
+            let mut owned_fold = PathFold::new(0u64, u64::wrapping_add);
+            let targets: Vec<u32> = (0..n).collect();
+            for source in 0..n {
+                let expected: Vec<Option<(u64, usize)>> = targets
+                    .iter()
+                    .map(|&t| {
+                        q.path(&mv, source, t).map(|nodes| {
+                            let cost = nodes
+                                .windows(2)
+                                .fold(0u64, |sum, w| sum.wrapping_add(price(w[0], w[1])));
+                            (cost, nodes.len())
+                        })
+                    })
+                    .collect();
+                let priced = |u, v| Ok::<_, ()>(price(u, v));
+                let runs_before = fold.runs.len();
+                assert_eq!(
+                    q.fold_paths_from(&mv, source, &targets, &mut fold, priced),
+                    Ok(expected.clone())
+                );
+                if runs_before > 0 {
+                    shared += 1;
+                }
+                assert_eq!(
+                    owned.fold_paths_from(&mv, source, &targets, &mut owned_fold, priced),
+                    Ok(expected.clone())
+                );
+                paths += expected.iter().flatten().count();
+                // Fail one pair drawn from a path to this source's targets.
+                let Some(nodes) = (0..n)
+                    .map(|t| q.path(&mv, source, (t + next(n)) % n))
+                    .find_map(|path| path.filter(|nodes| nodes.len() >= 2))
+                else {
+                    continue;
+                };
+                let at = next(u32::try_from(nodes.len() - 1).unwrap()) as usize;
+                let bad = (nodes[at], nodes[at + 1]);
+                let uses_bad = targets.iter().any(|&t| {
+                    q.path(&mv, source, t)
+                        .is_some_and(|p| p.windows(2).any(|w| (w[0], w[1]) == bad))
+                });
+                let mut fresh = PathFold::new(0u64, u64::wrapping_add);
+                let result = q.fold_paths_from(&mv, source, &targets, &mut fresh, |u, v| {
+                    if (u, v) == bad { Err((u, v)) } else { Ok(price(u, v)) }
+                });
+                assert_eq!(result.is_err(), uses_bad, "source {source} pair {bad:?}");
+                failing += usize::from(result.is_err());
+            }
+        }
+        assert!(paths > 10_000 && failing > 200 && shared > 1_000, "{paths} {failing} {shared}");
     }
 
     /// Parity over assorted pairs: `PathQuery::path` == `node_path` (free fn).

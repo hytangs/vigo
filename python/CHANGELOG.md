@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.3 — 2026-12-15
+
+VIGO Python 1.0.3 bundles Engine 1.0.3. The Python API stays the same.
+The engine routes Cities whose feeds declare different timezones and changes vehicles where they meet instead of riding past a transfer and back.
+
 ## 1.0.2 — 2026-12-14
 
 VIGO Python 1.0.2 bundles Engine 1.0.2. The Python API stays the same.

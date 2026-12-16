@@ -4,6 +4,7 @@
 pub mod jsval;
 pub mod realtime;
 pub mod store;
+pub mod timezone;
 pub mod zip;
 
 pub use store::{
@@ -11,6 +12,7 @@ pub use store::{
     build_static_topology_sidecar, build_store, compact_runtime_store, ensure_stop_access_roles,
     inspect_static_topology_sidecar, merge_stores,
 };
+pub use timezone::canonical_timezone;
 
 /// A compiler failure with the message users see.
 #[derive(Debug, Clone)]

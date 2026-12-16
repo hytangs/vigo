@@ -38,6 +38,7 @@ mod traffic_poll;
 mod transport;
 mod walking;
 mod window;
+mod zones;
 pub use city::City;
 pub use transport::main;
 

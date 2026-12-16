@@ -1,10 +1,10 @@
-# VIGO 1.0.2 guide
+# VIGO 1.0.3 guide
 
 The source of the [VIGO guide](guide.html), one offline page that also contains the [engine reference](guides/rust-standalone.md), the [public results reference](reference/results.md), [how VIGO computes answers](reference/methodology.md), [VIGO Python](../python/docs/guide.md) and the [developer guide](developer.md). `docs/navigation.json` arranges the chapters into pages. Edit a chapter, then run `npm run docs:build`.
 
 ## Build a network. Answer a transport question.
 
-VIGO 1.0.2 turns GTFS timetables and OpenStreetMap streets into a reusable City, then answers three questions about it: how to make a journey, how long every trip takes, and how far people can get. It runs on your own machine, explains each answer, and never needs an internet connection to route.
+VIGO 1.0.3 turns GTFS timetables and OpenStreetMap streets into a reusable City, then answers three questions about it: how to make a journey, how long every trip takes, and how far people can get. It runs on your own machine, explains each answer, and never needs an internet connection to route.
 
 ### Start here
 
@@ -57,7 +57,7 @@ Every answer carries its evidence. A Route Result says whether each walk follows
 
 ### Get help
 
-Search this guide with `/`. Check [Troubleshooting](#troubleshooting) and [Known limits](#known-limits) first. Report reproducible problems on [GitHub issues](https://github.com/hytangs/vigo/issues), following [Report a reproducible issue](#report-a-reproducible-issue), and report vulnerabilities through the [security policy](../SECURITY.md). Release history is in the [release notes](releases/1.0.2.md) and the [changelog](../CHANGELOG.md).
+Search this guide with `/`. Check [Troubleshooting](#troubleshooting) and [Known limits](#known-limits) first. Report reproducible problems on [GitHub issues](https://github.com/hytangs/vigo/issues), following [Report a reproducible issue](#report-a-reproducible-issue), and report vulnerabilities through the [security policy](../SECURITY.md). Release history is in the [release notes](releases/1.0.3.md) and the [changelog](../CHANGELOG.md).
 
 ## Install VIGO
 
@@ -331,7 +331,7 @@ VIGO rejects an unsupported combination before computing. It never silently drop
 | Matrix | Travel time between sets of origins and destinations | A single origin is a one-row Matrix; journeys are optional |
 | Reach | Where the network can take you within stated time limits | As reached streets, areas or contours |
 
-Depart-at minimizes arrival time, then boardings, then walking. Arrive-by maximizes departure time; among journeys leaving at that time and arriving by the deadline, it minimizes boardings, walking and actual arrival.
+Depart-at minimizes arrival time, then boardings, then walking. Arrive-by maximizes departure time; among journeys leaving at that time and arriving by the deadline, it minimizes boardings, walking and actual arrival. A journey then keeps its vehicles and clocks but can change where the rider moves between them: when the onward vehicle comes back through a stop the first one already served, the rider changes there instead of riding out and back, provided the walk between the platforms takes less time than the ride it removes.
 
 Reach is not accessibility. An accessibility measure also needs opportunities, such as jobs, people, schools or clinics, and a stated way to combine them.
 
@@ -361,6 +361,8 @@ A Result is the immutable answer to one Query: status, values, warnings, the Cit
 ### Time
 
 Service dates use the City's timetable timezone. A GTFS event at `25:10` belongs to the service date it was published on, even though it happens after midnight. Request clocks may exceed 24 hours, so always give the exact service date with the clock. Realtime observation timestamps are a separate clock, used only to admit or reject predictions.
+
+When feeds declare different timezones, the City's clock is the zone with the most service, recorded as its `timezone`. Each feed keeps its own service days, and every date places them on that clock with both zones' daylight-saving rules, so transfers between the feeds stay exact. Request and Result times read the City clock. A link such as `US/Eastern` and its zone `America/New_York` count as one timezone.
 
 VIGO keeps four durations separate: Build, Open, Compute and End-to-end. Reusing an open process saves opening work; it never reuses an answer.
 
@@ -419,7 +421,7 @@ A scope names a **source feed**, not a route. The combined City namespaces stops
 Before combining feeds:
 
 - Use compatible service dates: a trip runs only on days its own calendar activates.
-- Keep all agencies in one timezone. A City with several agency timezones cannot route.
+- Give every agency in one feed the same timezone, as GTFS requires. A feed whose agencies declare different timezones cannot route; separate feeds in different timezones can.
 - Avoid importing two editions of one agency's timetable unless you mean to.
 - Keep declared transfers and check street coverage between the feeds. Nearby stops alone do not prove a usable connection.
 
@@ -1233,7 +1235,7 @@ Run the engine as the HTTP service. It opens a prepared City or scenario collect
 From the repository root with Docker installed:
 
 ```sh
-docker build -f deploy/Dockerfile -t vigo:1.0.2 .
+docker build -f deploy/Dockerfile -t vigo:1.0.3 .
 ```
 
 The image contains the engine with this guide embedded, license notices and a Debian glibc runtime, and runs as UID/GID 65532. Its compiler matches `rust-toolchain.toml`; City data, JavaScript dependencies, desktop bundles and build caches are excluded. Check the image before using it:
@@ -1241,7 +1243,7 @@ The image contains the engine with this guide embedded, license notices and a De
 ```sh
 npm ci
 npm run build:cli-runtime
-npm run check:deployment -- --image vigo:1.0.2
+npm run check:deployment -- --image vigo:1.0.3
 ```
 
 The check builds public synthetic inputs and exercises the real Compose service: a read-only City, authentication, Route, Matrix, Reach, scenario switching, readiness, restart and resource limits, and it confirms that queries never change City files. CI runs it on Linux x64 and ARM64. The small fixture is not a metropolitan memory or latency result: measure your own City and requests before choosing production limits.
@@ -1251,7 +1253,7 @@ The check builds public synthetic inputs and exercises the real Compose service:
 Make the City directory readable by UID 65532, and keep every referenced directory inside the mounted City or collection.
 
 ```sh
-export VIGO_IMAGE=vigo:1.0.2
+export VIGO_IMAGE=vigo:1.0.3
 export VIGO_CITY=/absolute/path/to/prepared-city
 # Set VIGO_API_TOKEN through your shell or deployment secret store (16+ characters).
 docker compose -f deploy/compose.yml up -d --wait
@@ -1352,7 +1354,7 @@ vigo info --city ./city-next
 vigo route --city ./city-next --request route.json
 ```
 
-The runtime checks timetable, transfer, street, access and index formats separately, so the outer `vigo.city.v1` manifest is not enough, and editing a format marker cannot migrate contents. Some fixes, such as improved station or wheelchair preparation, apply only to Cities built after them; the [release notes](releases/1.0.2.md) say when to rebuild.
+The runtime checks timetable, transfer, street, access and index formats separately, so the outer `vigo.city.v1` manifest is not enough, and editing a format marker cannot migrate contents. Some fixes, such as improved station or wheelchair preparation, apply only to Cities built after them; the [release notes](releases/1.0.3.md) say when to rebuild.
 
 ### Validate, switch and recover
 

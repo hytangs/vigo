@@ -51,7 +51,7 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::Hasher;
 use std::io::{BufWriter, Write};
 use std::mem::{align_of, size_of};
 use std::path::{Path, PathBuf};
@@ -91,9 +91,9 @@ impl Hasher for IntegerHasher {
     }
 }
 
-type IntegerHashSet<T> = HashSet<T, BuildHasherDefault<IntegerHasher>>;
-
 mod coordinate_matrix;
+mod street_attach;
+use street_attach::SnapWorkspace;
 mod route_materialization;
 pub use route_materialization::{ShapeGeometry, ShapeGeometrySource, stable_key_suffix};
 // Addon exports defined in crate-private modules.
@@ -765,13 +765,29 @@ impl DynamicCchQuery {
             self.bucket_generations = vec![0; target_count];
             self.bucket_touched.clear();
         }
+        // Labels start at the sources and move only along up arcs, which
+        // point to elimination-tree ancestors, so every label lies on an
+        // accepted source's ancestor chain. The chains are swept in ascending
+        // rank, a topological order, and the sweep ends once no label lies
+        // at or above the next node: the rest of every chain is unreached.
+        // A few sources merge their chains lazily from one cursor each;
+        // many sources collect and sort the chain union instead.
         let elimination_tree_parent = cch.elimination_tree_parent;
+        let lazy = sources.len() <= 8;
+        let mut highest = 0;
         for &(source, initial_distance) in sources {
             if initial_distance > maximum_distance {
                 continue;
             }
             let ranked_source = cch.rank[source as usize];
             self.offer_distance_from(ranked_source, initial_distance, source, generation);
+            highest = highest.max(ranked_source);
+            if lazy {
+                if !self.forward_nodes.contains(&ranked_source) {
+                    self.forward_nodes.push(ranked_source);
+                }
+                continue;
+            }
             let mut node = ranked_source;
             while node != u32::MAX {
                 if self.source_generations[node as usize] != generation {
@@ -783,10 +799,34 @@ impl DynamicCchQuery {
                 node = elimination_tree_parent[node as usize];
             }
         }
-        self.forward_nodes.sort_unstable();
+        if !lazy {
+            self.forward_nodes.sort_unstable();
+        }
         let bucket_entries = buckets.entries();
-        for offset in 0..self.forward_nodes.len() {
-            let node = self.forward_nodes[offset];
+        let mut offset = 0;
+        loop {
+            let node = if lazy {
+                let Some(&node) = self.forward_nodes.iter().min() else {
+                    break;
+                };
+                if node > highest {
+                    break;
+                }
+                self.forward_nodes.retain(|&cursor| cursor != node);
+                let parent = elimination_tree_parent[node as usize];
+                if parent != u32::MAX && !self.forward_nodes.contains(&parent) {
+                    self.forward_nodes.push(parent);
+                }
+                node
+            } else {
+                match self.forward_nodes.get(offset) {
+                    Some(&node) if node <= highest => {
+                        offset += 1;
+                        node
+                    }
+                    _ => break,
+                }
+            };
             let distance = self.distance(node, generation);
             if distance == cch::INF_WEIGHT || distance > maximum_distance {
                 continue;
@@ -801,24 +841,18 @@ impl DynamicCchQuery {
                 let remaining = maximum_distance - distance;
                 for (offset, &weight) in forward_weights[edge_start..edge_end].iter().enumerate() {
                     if weight <= remaining {
-                        self.offer_distance_from(
-                            cch.up_head[edge_start + offset],
-                            distance + weight,
-                            source,
-                            generation,
-                        );
+                        let head = cch.up_head[edge_start + offset];
+                        highest = highest.max(head);
+                        self.offer_distance_from(head, distance + weight, source, generation);
                     }
                 }
             } else {
                 for (offset, &weight) in forward_weights[edge_start..edge_end].iter().enumerate() {
                     let candidate = distance.saturating_add(weight).min(cch::INF_WEIGHT);
                     if candidate <= maximum_distance {
-                        self.offer_distance_from(
-                            cch.up_head[edge_start + offset],
-                            candidate,
-                            source,
-                            generation,
-                        );
+                        let head = cch.up_head[edge_start + offset];
+                        highest = highest.max(head);
+                        self.offer_distance_from(head, candidate, source, generation);
                     }
                 }
             }
@@ -2847,23 +2881,6 @@ fn temporary_access_profile_path(snapshot_path: &Path) -> PathBuf {
     PathBuf::from(value)
 }
 
-#[derive(Default)]
-struct SnapWorkspace {
-    evaluated_from_nodes: IntegerHashSet<u32>,
-    candidate_nodes: Vec<Snap>,
-    projected_edges: Vec<ReciprocalEdgeSnap>,
-}
-
-impl SnapWorkspace {
-    fn begin(&mut self, expected_nodes: usize) {
-        self.evaluated_from_nodes.clear();
-        if self.evaluated_from_nodes.capacity() < expected_nodes {
-            self.evaluated_from_nodes
-                .reserve(expected_nodes - self.evaluated_from_nodes.capacity());
-        }
-    }
-}
-
 #[cfg_attr(feature = "node", napi)]
 pub struct CoordinateKernel {
     street_cch_load: Option<StreetCchLoadResult>,
@@ -3092,20 +3109,22 @@ impl CoordinateKernel {
         }
         if let Some(profile) = &self.profile {
             let components = self.snapshot.i32_array("componentByNode")?;
-            let (connected, _) = street_attachment_in_components(
+            // A nearest attachment on the public network settles it; only
+            // otherwise is a public attachment searched for.
+            if snaps.iter().all(|s| {
+                !profile
+                    .public_components
+                    .contains(&components[s.node as usize])
+            }) && street_attachment_in_components(
                 &self.snapshot,
                 reciprocal,
                 &mut SnapWorkspace::default(),
                 longitude,
                 latitude,
                 Some(&profile.public_components),
-            )?;
-            if connected.is_empty()
-                && snaps.iter().all(|s| {
-                    !profile
-                        .public_components
-                        .contains(&components[s.node as usize])
-                })
+            )?
+            .0
+            .is_empty()
             {
                 return Ok("disconnected_street_attachment".into());
             }
@@ -4906,124 +4925,72 @@ impl CoordinateKernel {
 
     #[cfg_attr(feature = "node", napi)]
     pub fn route_path(&mut self, input: StreetPathInput) -> napi::Result<StreetPathResult> {
-        if !input.maximum_distance_m.is_finite() || input.maximum_distance_m <= 0.0 {
-            return Err(Error::from_reason(
-                "maximumDistanceM must be a positive finite number.",
-            ));
+        let parts = StreetPathParts {
+            snapshot: &self.snapshot,
+            terminal_access: self.terminal_access.as_deref(),
+            profile: self.profile.as_ref(),
+        };
+        let (query, metric) = match self.street_cch.as_mut() {
+            Some(index) => {
+                index.prepare_path_query();
+                let StreetCchIndex {
+                    path_query, metric, ..
+                } = index;
+                (path_query.as_mut(), Some(metric.view()))
+            }
+            None => (None, None),
+        };
+        street_route_path(parts, query.zip(metric.as_ref()), &input)
+    }
+
+    /// `route_path` for each input, searched in parallel on the endpoint pool,
+    /// each worker with its own query scratch. An input whose search fails is
+    /// `None`; its caller searches it again to report the error in order.
+    #[cfg(feature = "standalone")]
+    pub(crate) fn route_paths(
+        &mut self,
+        inputs: &[StreetPathInput],
+    ) -> Vec<Option<StreetPathResult>> {
+        let Some(index) = self.street_cch.as_mut() else {
+            return inputs.iter().map(|_| None).collect();
+        };
+        index.prepare_path_query();
+        let order = index
+            .path_query
+            .as_ref()
+            .expect("street CCH path query was prepared")
+            .order();
+        let view = index.structure.view();
+        let metric = index.metric.view();
+        let parts = StreetPathParts {
+            snapshot: &self.snapshot,
+            terminal_access: self.terminal_access.as_deref(),
+            profile: self.profile.as_ref(),
+        };
+        fn search(
+            parts: StreetPathParts<'_>,
+            view: &cch::CchView<'_>,
+            order: &cch::ValidatedOrder,
+            metric: &cch::MetricView<'_>,
+            inputs: &[StreetPathInput],
+        ) -> Vec<Option<StreetPathResult>> {
+            const PATHS_PER_TASK: usize = 16;
+            if inputs.len() <= PATHS_PER_TASK {
+                let mut query = cch::PathQuery::with_order(view, order);
+                return inputs
+                    .iter()
+                    .map(|input| street_route_path(parts, Some((&mut query, metric)), input).ok())
+                    .collect();
+            }
+            let (left, right) = inputs.split_at(inputs.len() / 2);
+            let (mut left, right) = join_endpoint_access(
+                || search(parts, view, order, metric, left),
+                || search(parts, view, order, metric, right),
+            );
+            left.extend(right);
+            left
         }
-        let started = Instant::now();
-        // Generic point-to-point paths retain anonymous-coordinate semantics.
-        // Public-anchor identity belongs to route_endpoints; applying it here
-        // would silently reinterpret internal linked-station path requests.
-        let origins = snaps_for_coordinate(
-            &self.snapshot,
-            self.snapshot.reciprocal_edge_flags(),
-            input.origin_lon,
-            input.origin_lat,
-        )?;
-        let destinations = snaps_for_coordinate(
-            &self.snapshot,
-            self.snapshot.reciprocal_edge_flags(),
-            input.destination_lon,
-            input.destination_lat,
-        )?;
-        let (origins, origin_access) = terminal_endpoint_snaps(
-            &self.snapshot,
-            self.terminal_access.as_deref(),
-            self.profile.as_ref(),
-            origins,
-            input.origin_lon,
-            input.origin_lat,
-            input.maximum_distance_m,
-            false,
-        )?;
-        let (destinations, destination_access) = terminal_endpoint_snaps(
-            &self.snapshot,
-            self.terminal_access.as_deref(),
-            self.profile.as_ref(),
-            destinations,
-            input.destination_lon,
-            input.destination_lat,
-            input.maximum_distance_m,
-            true,
-        )?;
-        let index = self.street_cch.as_mut().ok_or_else(|| {
-            Error::from_reason("Rust pedestrian point routing requires a loaded current CCH index.")
-        })?;
-        let path = run_cch_point_path(
-            &self.snapshot,
-            index,
-            &origins,
-            &destinations,
-            input.maximum_distance_m,
-        )?;
-        let path = if origin_access.is_none() && destination_access.is_none() {
-            edge_attachment::choose(
-                path,
-                edge_attachment::path(
-                    &self.snapshot,
-                    &origins,
-                    &destinations,
-                    [
-                        [input.origin_lon, input.origin_lat],
-                        [input.destination_lon, input.destination_lat],
-                    ],
-                    input.maximum_distance_m,
-                )?,
-            )
-        } else {
-            path
-        };
-        let path = finish_terminal_point_path(
-            path,
-            origin_access.as_deref(),
-            destination_access.as_deref(),
-            input.maximum_distance_m,
-        );
-        // A terminal frontier charges travel to the public boundary. Staying
-        // at the identical attached coordinate requires none of that travel.
-        // Use the original attachments, as Matrix does for coordinate identity.
-        let path = if input.origin_lon == input.destination_lon
-            && input.origin_lat == input.destination_lat
-            && (origin_access.is_some() || destination_access.is_some())
-        {
-            edge_attachment::choose(
-                path,
-                edge_attachment::path(
-                    &self.snapshot,
-                    origin_access
-                        .as_ref()
-                        .map_or(origins.as_slice(), |a| a.original_snaps.as_slice()),
-                    destination_access
-                        .as_ref()
-                        .map_or(destinations.as_slice(), |a| a.original_snaps.as_slice()),
-                    [
-                        [input.origin_lon, input.origin_lat],
-                        [input.destination_lon, input.destination_lat],
-                    ],
-                    input.maximum_distance_m,
-                )?,
-            )
-        } else {
-            path
-        };
-        let mut result = street_path_result(
-            &self.snapshot,
-            self.terminal_access.as_deref(),
-            path,
-            input.maximum_points,
-            started,
-        )?;
-        edge_attachment::include_path_endpoints(
-            &self.snapshot,
-            &mut result,
-            [&origins, &destinations],
-            [
-                [input.origin_lon, input.origin_lat],
-                [input.destination_lon, input.destination_lat],
-            ],
-        )?;
-        Ok(result)
+        search(parts, &view, &order, &metric, inputs)
     }
 
     #[cfg_attr(feature = "node", napi)]
@@ -5883,175 +5850,6 @@ fn maximum_spatial_tile_len(snapshot: &Snapshot, maximum_distance_m: f64) -> nap
     Ok(maximum)
 }
 
-fn nodes_in_radius(
-    snapshot: &Snapshot,
-    longitude: f64,
-    latitude: f64,
-    maximum_distance_m: f64,
-    mut candidates: Vec<Snap>,
-) -> napi::Result<Vec<Snap>> {
-    let node_lats = snapshot.f64_array("nodeLats")?;
-    let node_lons = snapshot.f64_array("nodeLons")?;
-    let spatial_offsets = snapshot.u32_array("spatialOffsets")?;
-    let maximum_distance_km = maximum_distance_m / 1000.0;
-    let latitude_delta = maximum_distance_km / 110.574;
-    let longitude_delta =
-        maximum_distance_km / (111.32 * latitude.to_radians().cos().abs()).max(1.0);
-    let minimum_row = ((latitude - latitude_delta - snapshot.header.spatial_min_lat)
-        / snapshot.header.spatial_cell_degrees)
-        .floor()
-        .max(0.0) as usize;
-    let maximum_row = ((latitude + latitude_delta - snapshot.header.spatial_min_lat)
-        / snapshot.header.spatial_cell_degrees)
-        .floor()
-        .min(snapshot.header.spatial_rows.saturating_sub(1) as f64)
-        .max(-1.0) as isize;
-    let minimum_column = ((longitude - longitude_delta - snapshot.header.spatial_min_lon)
-        / snapshot.header.spatial_cell_degrees)
-        .floor()
-        .max(0.0) as usize;
-    let maximum_column = ((longitude + longitude_delta - snapshot.header.spatial_min_lon)
-        / snapshot.header.spatial_cell_degrees)
-        .floor()
-        .min(snapshot.header.spatial_columns.saturating_sub(1) as f64)
-        .max(-1.0) as isize;
-    if maximum_row < minimum_row as isize || maximum_column < minimum_column as isize {
-        candidates.clear();
-        return Ok(candidates);
-    }
-    let latitude_limit_radians = (latitude.to_radians().abs()
-        + maximum_distance_m / EARTH_RADIUS_M)
-        .min(std::f64::consts::FRAC_PI_2);
-    let longitude_lower_bound_scale = latitude_limit_radians.cos().max(0.0);
-    let earth_radius_squared_m = EARTH_RADIUS_M * EARTH_RADIUS_M;
-    let maximum_distance_squared_m = maximum_distance_m * maximum_distance_m;
-    candidates.clear();
-    for row in minimum_row..=maximum_row as usize {
-        for column in minimum_column..=maximum_column as usize {
-            let cell = row * snapshot.header.spatial_columns + column;
-            let start = spatial_offsets[cell] as usize;
-            let end = spatial_offsets[cell + 1] as usize;
-            for node in start..end {
-                let node_latitude = node_lats[node];
-                let node_longitude = node_lons[node];
-                if node_latitude < latitude - latitude_delta
-                    || node_latitude > latitude + latitude_delta
-                    || node_longitude < longitude - longitude_delta
-                    || node_longitude > longitude + longitude_delta
-                {
-                    continue;
-                }
-                // This scaled equirectangular metric is a lower bound on the
-                // spherical distance throughout the bounded latitude band.
-                // Reject the square's corner nodes before paying for the full
-                // haversine while preserving the exact snap frontier.
-                let latitude_radians = (node_latitude - latitude).to_radians();
-                let longitude_radians = (node_longitude - longitude).to_radians().abs();
-                let wrapped_longitude_radians = if longitude_radians > std::f64::consts::PI {
-                    std::f64::consts::TAU - longitude_radians
-                } else {
-                    longitude_radians
-                };
-                let scaled_longitude_radians =
-                    longitude_lower_bound_scale * wrapped_longitude_radians;
-                let lower_bound_squared_m = earth_radius_squared_m
-                    * (latitude_radians * latitude_radians
-                        + scaled_longitude_radians * scaled_longitude_radians);
-                if lower_bound_squared_m > maximum_distance_squared_m {
-                    continue;
-                }
-                let distance_m =
-                    haversine_m([longitude, latitude], [node_longitude, node_latitude]);
-                if distance_m <= maximum_distance_m {
-                    candidates.push(Snap {
-                        node: node as u32,
-                        distance_m,
-                    });
-                }
-            }
-        }
-    }
-    candidates.sort_by(|left, right| {
-        left.distance_m
-            .total_cmp(&right.distance_m)
-            .then_with(|| left.node.cmp(&right.node))
-    });
-    Ok(candidates)
-}
-
-fn reciprocal_edge_snaps(
-    snapshot: &Snapshot,
-    reciprocal_edge_flags: &[u8],
-    ordered_nodes: &[Snap],
-    coordinate: [f64; 2],
-    evaluated_from_nodes: &mut IntegerHashSet<u32>,
-    mut snaps: Vec<ReciprocalEdgeSnap>,
-) -> napi::Result<Vec<ReciprocalEdgeSnap>> {
-    let [longitude, latitude] = coordinate;
-    let offsets = snapshot.u32_array("edgeOffsets")?;
-    let targets = snapshot.u32_array("edgeTargets")?;
-    let distances = snapshot.f64_array("edgeDistances")?;
-    let lats = snapshot.f64_array("nodeLats")?;
-    let lons = snapshot.f64_array("nodeLons")?;
-    let longitude_scale = 111.32 * latitude.to_radians().cos();
-    snaps.clear();
-    for candidate in ordered_nodes {
-        let left = candidate.node;
-        for edge in offsets[left as usize] as usize..offsets[left as usize + 1] as usize {
-            let right = targets[edge];
-            // Preserve the established closest-endpoint orientation. Once
-            // the other endpoint has been visited, this reciprocal edge was
-            // evaluated.
-            if evaluated_from_nodes.contains(&right) {
-                continue;
-            }
-            if reciprocal_edge_flags[edge] == 0 {
-                continue;
-            }
-            let left_x = (lons[left as usize] - longitude) * longitude_scale;
-            let left_y = (lats[left as usize] - latitude) * 110.574;
-            let right_x = (lons[right as usize] - longitude) * longitude_scale;
-            let right_y = (lats[right as usize] - latitude) * 110.574;
-            let edge_x = right_x - left_x;
-            let edge_y = right_y - left_y;
-            let edge_length_squared = edge_x * edge_x + edge_y * edge_y;
-            if edge_length_squared <= 0.0 {
-                continue;
-            }
-            let projection = -(left_x * edge_x + left_y * edge_y) / edge_length_squared;
-            if !(0.0..=1.0).contains(&projection) {
-                continue;
-            }
-            let projection_x = left_x + projection * edge_x;
-            let projection_y = left_y + projection * edge_y;
-            let projection_distance_m =
-                (projection_x * projection_x + projection_y * projection_y).sqrt() * 1000.0;
-            if projection_distance_m > SNAP_RADIUS_M {
-                continue;
-            }
-            // The edge is discoverable through its nearby endpoint. Its
-            // other endpoint may be farther away: attachment distance is to
-            // the projected point, and travel along the edge is charged below.
-            let edge_distance_m = distances[edge];
-            snaps.push(ReciprocalEdgeSnap {
-                left: Snap {
-                    node: left,
-                    distance_m: projection_distance_m + projection * edge_distance_m,
-                },
-                right: Snap {
-                    node: right,
-                    distance_m: projection_distance_m + (1.0 - projection) * edge_distance_m,
-                },
-                projection_distance_m,
-                edge_index: edge,
-                fraction: projection,
-            });
-        }
-        evaluated_from_nodes.insert(left);
-    }
-    Ok(snaps)
-}
-
 fn snaps_for_coordinate(
     snapshot: &Snapshot,
     reciprocal_edge_flags: &[u8],
@@ -6114,91 +5912,15 @@ fn street_attachment_in_components(
             "Coordinate longitude and latitude must be finite.",
         ));
     }
-    let mut ordered = nodes_in_radius(
-        snapshot,
+    let layout = street_attach::StreetLayout::of(snapshot, reciprocal_edge_flags)?;
+    Ok(street_attach::attach(
+        &layout,
+        |add| snapshot.for_each_long_edge(longitude, latitude, add),
+        workspace,
         longitude,
         latitude,
-        RECOVERY_SNAP_RADIUS_M,
-        std::mem::take(&mut workspace.candidate_nodes),
-    )?;
-    let component_ids = snapshot.i32_array("componentByNode")?;
-    let eligible = |node: u32| components.is_none_or(|c| c.contains(&component_ids[node as usize]));
-    // Recovery is bounded by the edge snap radius, not the more permissive
-    // vertex-search radius. Remote vertices are still used to discover edges.
-    let nearest = ordered
-        .iter()
-        .find(|s| eligible(s.node) && (components.is_none() || s.distance_m <= SNAP_RADIUS_M))
-        .copied();
-    let lons = snapshot.f64_array("nodeLons")?;
-    let lats = snapshot.f64_array("nodeLats")?;
-    snapshot.for_each_long_edge(longitude, latitude, |nodes| {
-        for node in nodes {
-            ordered.push(Snap {
-                node,
-                distance_m: haversine_m(
-                    [longitude, latitude],
-                    [lons[node as usize], lats[node as usize]],
-                ),
-            });
-        }
-    });
-    ordered.sort_by(|a, b| {
-        a.distance_m
-            .total_cmp(&b.distance_m)
-            .then_with(|| a.node.cmp(&b.node))
-    });
-    ordered.dedup_by_key(|snap| snap.node);
-    workspace.begin(ordered.len());
-    let projected = reciprocal_edge_snaps(
-        snapshot,
-        reciprocal_edge_flags,
-        &ordered,
-        [longitude, latitude],
-        &mut workspace.evaluated_from_nodes,
-        std::mem::take(&mut workspace.projected_edges),
-    )?;
-    let edge = projected
-        .iter()
-        .filter(|edge| eligible(edge.left.node) && eligible(edge.right.node))
-        .min_by(|left, right| {
-            left.projection_distance_m
-                .total_cmp(&right.projection_distance_m)
-                .then_with(|| {
-                    (
-                        left.left.node.min(left.right.node),
-                        left.left.node.max(left.right.node),
-                    )
-                        .cmp(&(
-                            right.left.node.min(right.right.node),
-                            right.left.node.max(right.right.node),
-                        ))
-                })
-        });
-    let projection = edge
-        .filter(|edge| nearest.is_none_or(|n| edge.projection_distance_m < n.distance_m))
-        .copied();
-    let mut selected = match (projection, nearest) {
-        (Some(edge), nearest)
-            if nearest.is_none_or(|n| edge.projection_distance_m < n.distance_m) =>
-        {
-            vec![edge.left, edge.right]
-        }
-        (_, Some(nearest)) => vec![nearest],
-        _ => Vec::new(),
-    };
-    // Every physical coordinate has one fixed street attachment, including
-    // transit stops. Multiple nearby components cannot be joined through a
-    // stop connector that ordinary walking cannot traverse.
-    // The nearest vertex wins an exact tie with a projected reciprocal edge.
-    selected.sort_by(|left, right| {
-        left.distance_m
-            .total_cmp(&right.distance_m)
-            .then_with(|| left.node.cmp(&right.node))
-    });
-    selected.dedup_by_key(|snap| snap.node);
-    workspace.candidate_nodes = ordered;
-    workspace.projected_edges = projected;
-    Ok((selected, projection))
+        components,
+    ))
 }
 
 struct FrontierTargets {
@@ -7597,9 +7319,146 @@ fn run_cch_coordinate_distance_matrix(
     ))
 }
 
+/// The read-only parts of a coordinate kernel that a street path search reads.
+#[derive(Clone, Copy)]
+struct StreetPathParts<'a> {
+    snapshot: &'a Snapshot,
+    terminal_access: Option<&'a TerminalAccessGraph>,
+    profile: Option<&'a AccessProfile>,
+}
+
+/// `CoordinateKernel::route_path` with the given street CCH query scratch,
+/// which leaves no trace in the answer: any scratch gives the same path.
+fn street_route_path(
+    parts: StreetPathParts<'_>,
+    query: Option<(&mut cch::PathQuery<'_>, &cch::MetricView<'_>)>,
+    input: &StreetPathInput,
+) -> napi::Result<StreetPathResult> {
+    if !input.maximum_distance_m.is_finite() || input.maximum_distance_m <= 0.0 {
+        return Err(Error::from_reason(
+            "maximumDistanceM must be a positive finite number.",
+        ));
+    }
+    let started = Instant::now();
+    // Generic point-to-point paths retain anonymous-coordinate semantics.
+    // Public-anchor identity belongs to route_endpoints; applying it here
+    // would silently reinterpret internal linked-station path requests.
+    let origins = snaps_for_coordinate(
+        parts.snapshot,
+        parts.snapshot.reciprocal_edge_flags(),
+        input.origin_lon,
+        input.origin_lat,
+    )?;
+    let destinations = snaps_for_coordinate(
+        parts.snapshot,
+        parts.snapshot.reciprocal_edge_flags(),
+        input.destination_lon,
+        input.destination_lat,
+    )?;
+    let (origins, origin_access) = terminal_endpoint_snaps(
+        parts.snapshot,
+        parts.terminal_access,
+        parts.profile,
+        origins,
+        input.origin_lon,
+        input.origin_lat,
+        input.maximum_distance_m,
+        false,
+    )?;
+    let (destinations, destination_access) = terminal_endpoint_snaps(
+        parts.snapshot,
+        parts.terminal_access,
+        parts.profile,
+        destinations,
+        input.destination_lon,
+        input.destination_lat,
+        input.maximum_distance_m,
+        true,
+    )?;
+    let (query, metric) = query.ok_or_else(|| {
+        Error::from_reason("Rust pedestrian point routing requires a loaded current CCH index.")
+    })?;
+    let path = run_cch_point_path(
+        parts.snapshot,
+        query,
+        metric,
+        &origins,
+        &destinations,
+        input.maximum_distance_m,
+    )?;
+    let path = if origin_access.is_none() && destination_access.is_none() {
+        edge_attachment::choose(
+            path,
+            edge_attachment::path(
+                parts.snapshot,
+                &origins,
+                &destinations,
+                [
+                    [input.origin_lon, input.origin_lat],
+                    [input.destination_lon, input.destination_lat],
+                ],
+                input.maximum_distance_m,
+            )?,
+        )
+    } else {
+        path
+    };
+    let path = finish_terminal_point_path(
+        path,
+        origin_access.as_deref(),
+        destination_access.as_deref(),
+        input.maximum_distance_m,
+    );
+    // A terminal frontier charges travel to the public boundary. Staying
+    // at the identical attached coordinate requires none of that travel.
+    // Use the original attachments, as Matrix does for coordinate identity.
+    let path = if input.origin_lon == input.destination_lon
+        && input.origin_lat == input.destination_lat
+        && (origin_access.is_some() || destination_access.is_some())
+    {
+        edge_attachment::choose(
+            path,
+            edge_attachment::path(
+                parts.snapshot,
+                origin_access
+                    .as_ref()
+                    .map_or(origins.as_slice(), |a| a.original_snaps.as_slice()),
+                destination_access
+                    .as_ref()
+                    .map_or(destinations.as_slice(), |a| a.original_snaps.as_slice()),
+                [
+                    [input.origin_lon, input.origin_lat],
+                    [input.destination_lon, input.destination_lat],
+                ],
+                input.maximum_distance_m,
+            )?,
+        )
+    } else {
+        path
+    };
+    let mut result = street_path_result(
+        parts.snapshot,
+        parts.terminal_access,
+        path,
+        input.maximum_points,
+        started,
+    )?;
+    edge_attachment::include_path_endpoints(
+        parts.snapshot,
+        &mut result,
+        [&origins, &destinations],
+        [
+            [input.origin_lon, input.origin_lat],
+            [input.destination_lon, input.destination_lat],
+        ],
+    )?;
+    Ok(result)
+}
+
 fn run_cch_point_path(
     snapshot: &Snapshot,
-    index: &mut StreetCchIndex,
+    query: &mut cch::PathQuery<'_>,
+    metric: &cch::MetricView<'_>,
     origins: &[Snap],
     destinations: &[Snap],
     maximum_distance_m: f64,
@@ -7607,12 +7466,6 @@ fn run_cch_point_path(
     if origins.is_empty() || destinations.is_empty() {
         return Ok(None);
     }
-    index.prepare_path_query();
-    let metric = index.metric.view();
-    let query = index
-        .path_query
-        .as_mut()
-        .expect("street CCH path query was prepared");
     let mut best: Option<PointPath> = None;
     let targets: Vec<_> = destinations.iter().map(|snap| snap.node).collect();
     for origin in origins {
@@ -7621,7 +7474,7 @@ fn run_cch_point_path(
         // out, and still decide near-boundary paths using raw metres below.
         let budget = best.as_ref().map_or(maximum_distance_m, |p| p.distance_m);
         let limit = cch_distance_units(budget).saturating_add(snapshot.header.node_count as u32);
-        let paths = query.paths_from_with_limit(&metric, origin.node, &targets, limit);
+        let paths = query.paths_from_with_limit(metric, origin.node, &targets, limit);
         for (destination, nodes) in destinations.iter().zip(paths) {
             let Some(nodes) = nodes else {
                 continue;

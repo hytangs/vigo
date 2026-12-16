@@ -560,7 +560,8 @@ fn import_into(
         Some(entry) => {
             let timezones = &mut feed.agency_timezones;
             let table = state.reader.stream(entry, None, &mut |row| {
-                let zone = trimmed(row.get("agency_timezone"));
+                // Links and their zones are one clock: `US/Eastern` is `America/New_York`.
+                let zone = crate::canonical_timezone(trimmed(row.get("agency_timezone")));
                 if !zone.is_empty() && !timezones.iter().any(|z| z == zone) {
                     timezones.push(zone.to_owned());
                 }
@@ -1300,9 +1301,11 @@ fn import_into(
         quarantined,
         "Trips requiring time corrections greater than 600 seconds are excluded in full. Source times are preserved; no partial trip is routed.",
     );
+    // Feeds in different zones share a City clock; agencies of one feed
+    // cannot, because GTFS gives every agency in a feed one timezone.
     let extra_zones = 0f64.max(feed.agency_timezones.len() as f64 - 1.0);
     if extra_zones > 0.0 {
-        blocking.push(feature("multiple_agency_timezones", extra_zones, None, "A single routing store cannot yet resolve service-day coordinates across multiple agency timezones."));
+        blocking.push(feature("multiple_agency_timezones", extra_zones, None, "Agencies in this feed declare different timezones, but GTFS requires one agency_timezone per feed. Split the feed by timezone; separate feeds in different timezones are supported."));
     }
     inv.set(
         "exactFrequencyExpandedTripCount",
@@ -1515,7 +1518,7 @@ fn import_into(
         .set("routeServiceCatalogVersion", ROUTE_SERVICE_CATALOG_VERSION)
         .set("routeServiceCatalogBuiltAt", iso_now())
         .set("serviceModel", "exact-date")
-        .set("agencyTimezones", agency_timezones)
+        .set("agencyTimezones", agency_timezones.clone())
         .set("featureInventory", feed.inventory.0.clone())
         .set("blockingRoutingFeatures", Js::Array(blocking))
         .set("routingLimitations", Js::Array(limitations))
@@ -1529,6 +1532,10 @@ fn import_into(
                 .with("radialCandidateCount", candidate_count)
                 .with("inferredTransferCount", 0),
         );
+    // The service clock's zone, when the feed has exactly one.
+    if let [zone] = agency_timezones.as_slice() {
+        metadata.set("timezone", zone.clone());
+    }
     remove_file(stage_path);
     let profiles = Js::Array(std::mem::take(&mut state.profiles));
     if is_shared {

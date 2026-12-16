@@ -1,4 +1,4 @@
-# VIGO 1.0.2 developer guide
+# VIGO 1.0.3 developer guide
 
 The developer chapters of the [VIGO guide](guide.html): how VIGO is built, how to measure it, and how to check that it routes correctly. Edit a chapter, then run `npm run docs:build`.
 
@@ -698,7 +698,7 @@ recovery use the same configuration directory.
 
 This matrix is the public boundary of what VIGO's routing uses from GTFS. "Imported" alone is not support: the routing column says whether a feature changes which journeys are feasible. Every import records a feature inventory.
 
-Pickup and drop-off permissions are compiled per connection: a forbidden boarding is absent from the departure index, a forbidden alighting cannot end a ride, and a passenger already aboard stays on through either kind of restricted stop. Transfers are prepared into one stop-level transfer graph before the scan; see [How VIGO computes answers](reference/methodology.md#transfers). When a feed uses features VIGO does not support, the rest is routed as a `supported_scheduled_core`, with the exclusions attached to every Result. Only multiple agency timezones block a whole feed.
+Pickup and drop-off permissions are compiled per connection: a forbidden boarding is absent from the departure index, a forbidden alighting cannot end a ride, and a passenger already aboard stays on through either kind of restricted stop. Transfers are prepared into one stop-level transfer graph before the scan; see [How VIGO computes answers](reference/methodology.md#transfers). When a feed uses features VIGO does not support, the rest is routed as a `supported_scheduled_core`, with the exclusions attached to every Result. Only agencies of one feed declaring different timezones block a whole feed.
 
 | GTFS feature or case | Import | Routing behavior | Classification |
 |---|---|---|---|
@@ -711,7 +711,9 @@ Pickup and drop-off permissions are compiled per connection: a forbidden boardin
 | Trips extending across more than one midnight | Parsed | Same coordinate model; default horizon may exclude them and the public CLI clock is bounded. | Bounded; caller must set a sufficient horizon and service-day coordinate. |
 | Invalid minute or second fields | Rejected | Values such as `08:60:00` or `08:00:60` do not normalize silently. | Rejected malformed input. |
 | Agency timezone, one timezone | Inventoried | Native service epochs use local noon minus twelve elapsed hours; realtime instants use the same timezone. | Calendar, overnight and DST regression checks cover the native APIs. |
-| Multiple agency timezones in one store | Inventoried | Exact routing is blocked. | Unsupported and visible. |
+| Links of one zone (`US/Eastern`, `America/New_York`) | Yes | Resolved to the canonical IANA zone before comparison: one timezone. | Supported. |
+| Feeds in different timezones | Yes | The City clock is the zone with the most connections (ties by name), recorded as `timezone`; each source store records its own. Activating a date places each feed's service days on the City clock by the difference of the two service-day starts on that day, so the shift follows both zones' DST rules. Flex windows and fare timeframes use the same per-feed days. | Supported; limitation `multiple_agency_timezones` (Request and Result times, and bicycle time restrictions, read the City clock). |
+| Agencies of one feed in different timezones | Inventoried | Exact routing is blocked: GTFS requires one `agency_timezone` per feed. | Unsupported and visible. |
 | `frequencies.txt`, `exact_times=1` | Yes, bounded | The template trip is expanded into deterministic fixed departures for each declared frequency window. Generated instances retain route, service, permissions, and shape identity. | Supported for bounded deterministic windows. |
 | `frequencies.txt`, `exact_times=0` | Yes | The template departs at each window's start and then every headway, before the exclusive `end_time`, as ordinary trips. | Supported as scheduled estimates; limitation `frequency_based_service`. |
 | Overlapping or mixed frequency windows | Rejected | Import requires nonoverlapping windows and a single `exact_times` value per trip. | Invalid feed rejected before publication. |
@@ -807,13 +809,14 @@ new trip identity construction and are not supported by this replacement path.
 
 ### Semantic coverage written to store metadata
 
-`blockingRoutingFeatures` has one code for otherwise importable GTFS: `multiple_agency_timezones`. A City with it cannot route.
+`blockingRoutingFeatures` has one code for otherwise importable GTFS: `multiple_agency_timezones`, when agencies of one feed declare different canonical zones. A City with it cannot route. Cities written before link resolution may carry it for a link and its zone; readers resolve the links and route those.
 
 Nonblocking `routingLimitations` keep the City routable in `supported_scheduled_core` mode. Each records a count and a detail, and an `exactness` of `approximate` or `unsupported`:
 
 | Code | Meaning |
 | --- | --- |
 | `frequency_based_service` | `exact_times=0` templates, routed as departures every headway from each window's start |
+| `multiple_agency_timezones` | Feeds in different timezones share the City clock; Request and Result times and bicycle time restrictions read it |
 | `repaired_trip_times` | Backward times repaired by delaying events at most 600 seconds |
 | `backward_trip_times` | Trips needing larger corrections, excluded whole |
 | `on_demand_boarding_or_alighting`, `driver_coordinated_stops`, `restricted_boarding_or_alighting`, `continuous_pickup_or_drop_off` | Pickup and drop-off types that need booking, coordination or Flex |
@@ -837,7 +840,7 @@ prove that the trip remains connected, illegal boarding and alighting events
 are rejected, and through-riding remains legal in the resident kernel, shared
 matrix path, and merged stores. Quarantined transfer fixtures must prove that
 the unsupported row is absent from the generic graph.
-Multiple-timezone fixtures must still prove a feed-wide blocked result.
+Multiple-timezone fixtures must prove that one feed with agencies in different zones is blocked, that links of one zone are not, and that a transfer between feeds in different zones is exact on dates when their offsets differ.
 Rebuild an older SQLite store before using it for a published result.
 
 ## Reproduce a service workload

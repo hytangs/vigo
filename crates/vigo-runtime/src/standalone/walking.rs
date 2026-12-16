@@ -1,9 +1,11 @@
 //! Materialize the selected access witness, not a new walk to a platform.
 use super::query::{Candidates, Options, Point};
 use super::{City, Result};
-use crate::{CoordinateKernel, MaterializePathInput, StreetPathInput, TimetableMatrixLeg};
+use crate::{
+    CoordinateKernel, MaterializePathInput, StreetPathInput, StreetPathResult, TimetableMatrixLeg,
+};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use vigo_route::geo::haversine_m;
 
 /// An endpoint walk whose access stop the endpoint evidence does not list:
@@ -47,6 +49,37 @@ fn station_link_coordinates(endpoints: [[f64; 2]; 2], station: &[[f64; 2]]) -> V
         }
     }
     path
+}
+
+/// Where a walk leg's coordinate street path comes from.
+pub(crate) enum WalkPaths<'a> {
+    /// Search the path when the leg needs one.
+    Search,
+    /// Search nothing: record the path search the leg needs and stop there.
+    Collect(&'a mut Vec<StreetPathInput>),
+    /// Paths this request searched ahead, by exact input. Others are searched.
+    Ahead(&'a HashMap<[u64; 6], StreetPathResult>),
+}
+
+/// A street path search's exact input. Every field is named, so a new input
+/// field cannot be left out of the key.
+pub(crate) fn street_path_key(input: &StreetPathInput) -> [u64; 6] {
+    let StreetPathInput {
+        origin_lon,
+        origin_lat,
+        destination_lon,
+        destination_lat,
+        maximum_distance_m,
+        maximum_points,
+    } = input;
+    [
+        origin_lon.to_bits(),
+        origin_lat.to_bits(),
+        destination_lon.to_bits(),
+        destination_lat.to_bits(),
+        maximum_distance_m.to_bits(),
+        u64::from(*maximum_points),
+    ]
 }
 
 // Endpoint frontiers belong to one coordinate query. Point queries retain both
@@ -135,7 +168,9 @@ impl City {
         access: [&Candidates; 2],
         opt: &Options,
         geometry: bool,
+        mut paths: WalkPaths<'_>,
     ) -> Result<Value> {
+        let collect = matches!(paths, WalkPaths::Collect(_));
         let t = self.timetable.as_ref().ok_or("Timetable not active")?;
         let ids = [leg.from_stop, leg.to_stop].map(|i| i.map(|i| t.stop_ids[i as usize].clone()));
         let mut coordinates = [endpoints[0].coordinate, endpoints[1].coordinate];
@@ -177,6 +212,9 @@ impl City {
                 .as_ref()
                 .is_some_and(|view| view.stops.contains_key(target))
             {
+                if collect {
+                    return Ok(value);
+                }
                 let [from, to] = [coordinates[0], coordinates[1]];
                 let path = self.street.route_path(StreetPathInput {
                     origin_lon: from[0],
@@ -355,6 +393,11 @@ impl City {
         }
         if geometry && !source_only && duration > 0. {
             let selected = match selected_path {
+                // The kernel still holds this endpoint's search: no new one.
+                Some(input) if collect && input.query_token == self.street.query_token => {
+                    return Ok(value);
+                }
+                Some(_) if collect => None,
                 Some(input) => selected_street_path(&mut self.street, input)?,
                 None => None,
             };
@@ -376,6 +419,9 @@ impl City {
                     // A bounded stop-to-stop search finds that witness without
                     // a metropolitan CCH query; only a miss falls back to it.
                     let transfer = if role.is_none() {
+                        if collect {
+                            return Ok(value);
+                        }
                         Some(
                             self.street
                                 .route_stop_transfer_path_reusing(input(), !opt.disable_cache)?,
@@ -384,9 +430,18 @@ impl City {
                     } else {
                         None
                     };
-                    let path = match transfer {
-                        Some(path) => path,
-                        None => self
+                    let ahead = match &mut paths {
+                        WalkPaths::Collect(inputs) if transfer.is_none() => {
+                            inputs.push(input());
+                            return Ok(value);
+                        }
+                        WalkPaths::Ahead(ahead) => ahead.get(&street_path_key(&input())),
+                        _ => None,
+                    };
+                    let path = match (transfer, ahead) {
+                        (Some(path), _) => path,
+                        (None, Some(path)) => path.clone(),
+                        (None, None) => self
                             .street
                             .route_path_reusing(input(), !opt.disable_cache)?,
                     };

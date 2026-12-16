@@ -511,13 +511,7 @@ impl City {
     /// (DST-aware, as the scheduled timetable places them) and ISO weekday.
     /// Days without an unambiguous local origin are skipped.
     fn planned_service_days(&self, date: NaiveDate) -> Vec<ServiceDay> {
-        let zone: Option<chrono_tz::Tz> = self.metadata["agencyTimezones"]
-            .as_array()
-            .and_then(|a| a.first())
-            .and_then(Value::as_str)
-            .unwrap_or("UTC")
-            .parse()
-            .ok();
+        let zone = self.zones.clock().ok();
         let epoch = |day: NaiveDate| zone.and_then(|z| super::calendar::service_epoch(z, day).ok());
         let origin = epoch(date);
         PLANNED_DAY_DELTAS

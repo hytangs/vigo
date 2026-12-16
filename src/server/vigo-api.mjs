@@ -1592,6 +1592,12 @@ async function removeCitySource(projectId, body = {}) {
     if (body.kind === 'gtfs' && retainedPaths.has(sourcePath)) {
       throw Object.assign(new Error('This timetable is shared by another feed. Import separate GTFS files before deleting this source.'), { statusCode: 409 })
     }
+    // The remaining feeds are recombined below; a built timetable among them
+    // would be dropped, so refuse before anything moves.
+    if (body.kind === 'gtfs') assertBuiltTimetableAlone(projectId, remaining)
+    // Deleting the built timetable, or the streets its transfers were built
+    // on, changes the store network.json describes.
+    const changesBuiltStore = body.kind === 'osm' || Boolean(builtTimetableFeed(projectId, [feed]))
     agency.invalidate(projectId)
     streetPreparationManager.invalidate(streetStoreFile(projectId))
     const storePaths = new Set([projectRoutingStoreFile(projectId, project), ...project.feeds.map((entry) => feedRoutingStoreFile(projectId, entry))])
@@ -1638,7 +1644,11 @@ async function removeCitySource(projectId, body = {}) {
           : matchesFeed(record) || record.kind === 'national-gtfs-merge'
         const removeArtifact = (record) => body.kind === 'gtfs' && (record.sourceFeedIds ?? []).includes(feed.id)
         for (const [directory, predicate] of [['jobs', removeJob], ['artifacts', removeArtifact]]) {
-          const entries = await fs.readdir(path.join(metaRoot, directory))
+          // Cities prepared outside Studio may have no job or artifact records yet.
+          const entries = await fs.readdir(path.join(metaRoot, directory)).catch((error) => {
+            if (error.code === 'ENOENT') return []
+            throw error
+          })
           for (const name of entries) {
             if (!name.endsWith('.json')) continue
             const recordPath = path.join(metaRoot, directory, name)
@@ -1667,6 +1677,7 @@ async function removeCitySource(projectId, body = {}) {
           artifacts: (original.artifacts ?? []).filter((record) => !removeArtifact(record)),
         })
         committed = true
+        if (changesBuiltStore) await retireBuiltCityManifest(projectId)
         for (const [jobId, job] of nationalImportJobs) if (job.projectId === projectId && removeJob(job)) nationalImportJobs.delete(jobId)
         await fs.rm(quarantine, { recursive: true, force: true })
         invalidateProjectRuntimeCaches(projectId)
@@ -1719,6 +1730,55 @@ async function removeFeedArtifactRecords(projectId, feedIds) {
 
 function projectRoutingStorePath(projectId) {
   return path.join(projectMetaDir(projectId), 'routing', 'project.sqlite')
+}
+
+// A City prepared from raw GTFS in one build keeps its whole timetable in
+// project.sqlite, which is also the store of its only feed. Studio combines
+// feed stores into project.sqlite and never reads that file as an input, so
+// combining any other feed with this one would rebuild the City without it.
+function builtTimetableFeed(projectId, feeds) {
+  const projectStore = path.resolve(projectRoutingStorePath(projectId))
+  return (feeds ?? []).find((feed) => (
+    feed?.routingStore?.status === 'ready'
+    && path.resolve(feedRoutingStoreFile(projectId, feed)) === projectStore
+  ))
+}
+
+function builtTimetableConflict(feed) {
+  const sources = String(feed.fileName ?? '').split(', ')
+    .map((source) => source.slice(source.indexOf(':') + 1).trim())
+    .filter(Boolean)
+  const name = `“${feed.name ?? feed.id}”`
+  return Object.assign(new Error(
+    `The timetable ${name} was prepared as one combined file, so Studio cannot combine other GTFS feeds with it without losing it. `
+    + `Import ${sources.length ? sources.join(', ') : 'its source GTFS'} as separate feeds, then delete ${name}; or rebuild the City with every source.`,
+  ), { statusCode: 409, code: 'built_timetable_not_combinable' })
+}
+
+// Refuse before anything changes: an import, merge or deletion that would
+// leave the built timetable beside other ready feeds must not start.
+function assertBuiltTimetableAlone(projectId, feeds) {
+  const built = builtTimetableFeed(projectId, feeds)
+  if (built && feeds.some((feed) => feed !== built && feed?.routingStore?.status === 'ready')) {
+    throw builtTimetableConflict(built)
+  }
+  return built
+}
+
+// network.json describes the City exactly as its build sealed it, including
+// the access profile prepared for that project.sqlite. Once Studio replaces or
+// removes that store, readers that trust the manifest (the runtime, the CLI and
+// Python) would open the new store with the old build's identity. Keep it for
+// provenance under a name no reader opens.
+async function retireBuiltCityManifest(projectId) {
+  const metaRoot = projectMetaDir(projectId)
+  try {
+    await fs.rename(path.join(metaRoot, 'network.json'), path.join(metaRoot, 'network.built.json'))
+    return true
+  } catch (error) {
+    if (error.code === 'ENOENT') return false
+    throw error
+  }
 }
 
 function projectRoutingInputsFingerprint(inputs) {
@@ -1863,6 +1923,11 @@ async function buildProjectRoutingStore(projectId, { job, requestedServiceDate, 
   if (!job?.projectId) throw new Error('A project routing merge requires a persisted job.')
   const projectFile = path.join(projectMetaDir(projectId), 'project.json')
   const project = await readJson(projectFile)
+  // A built timetable alone is already the City's store; beside other feeds it
+  // cannot be combined (the import, merge and deletion paths refuse earlier).
+  if (assertBuiltTimetableAlone(projectId, project.feeds)) {
+    return { reused: true, routingStore: project.routingStore, sourceStores: [] }
+  }
   const inputs = await readyProjectRoutingInputs(projectId, project)
   const sourceFingerprint = projectRoutingInputsFingerprint(inputs)
 
@@ -1873,6 +1938,8 @@ async function buildProjectRoutingStore(projectId, { job, requestedServiceDate, 
       sourceStores: inputs,
     }
   }
+  // Every branch below replaces project.sqlite or stops using it.
+  await retireBuiltCityManifest(projectId)
 
   if (inputs.length === 0) {
     await enqueueProjectWrite(projectId, async () => {
@@ -2344,6 +2411,10 @@ async function startNationalGtfsImport(projectId, body) {
     throw error
   }
   const project = await readProjectMetadata(projectId)
+  // Adding a feed would combine it with a built timetable; replacing the whole
+  // schedule retires that timetable deliberately.
+  const builtTimetable = body?.replaceProjectSchedule === true ? null : builtTimetableFeed(projectId, project.feeds)
+  if (builtTimetable) throw builtTimetableConflict(builtTimetable)
   reserveNationalImportProject(projectId, 'gtfs')
   const streetStorePath = (
     project.osmStreetIndex?.status === 'ready'
@@ -2545,6 +2616,7 @@ async function startNationalGtfsImport(projectId, body) {
 async function startNationalGtfsMerge(projectId, body = {}, options = {}) {
   const projectFile = path.join(projectMetaDir(projectId), 'project.json')
   const project = await readJson(projectFile)
+  assertBuiltTimetableAlone(projectId, project.feeds)
   const inputs = await readyProjectRoutingInputs(projectId, project)
   if (inputs.length < 2) {
     const error = new Error('At least two ready GTFS feeds are required before building a combined routing store.')
@@ -3160,7 +3232,9 @@ function nationalRequestServiceContext(body, defaultContext = currentNationalRou
 
 function resolveStoreDepartNow(storePath, body) {
   if (body?.departNow === undefined || body.departNow === false) return body
-  return resolveDepartNowRequest(body, readNationalGtfsStoreMetadata(storePath).agencyTimezones)
+  const metadata = readNationalGtfsStoreMetadata(storePath)
+  // A City whose feeds keep several zones departs on its recorded clock.
+  return resolveDepartNowRequest(body, metadata.timezone ? [metadata.timezone] : metadata.agencyTimezones)
 }
 
 async function runNationalRoute(projectId, body, signal) {
