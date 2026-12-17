@@ -1,6 +1,8 @@
 # Version history
 
-## Unreleased
+## 1.0.4 — 2026-12-17
+
+[Release notes](docs/releases/1.0.4.md) · API 1.0 · City format 1 · Result schema 1
 
 - Realtime routing applies predictions that it used to reject whole, so more trips run on their predicted times instead of their schedule:
   - A prediction for the platform or track a vehicle actually uses, a sibling of the scheduled stop, now names the scheduled call. Before, a stop that disagreed with the sequence rejected the whole trip.

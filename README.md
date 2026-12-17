@@ -143,11 +143,11 @@ One searchable, offline guide, [`docs/guide.html`](docs/guide.html): the page th
 - [Public route planner](docs/guides/public-routing.md): serve routing-only access to prepared Cities through a restricted gateway.
 - [Developer resources](docs/developer.md#developer-resources): architecture, performance measurement and routing accuracy.
 
-## VIGO 1.0.3
+## VIGO 1.0.4
 
-VIGO 1.0.3 routes Cities whose feeds declare different timezones, changes vehicles where they meet instead of riding past a transfer and back, and computes matrices and Reach faster with the same answers. The engine, compiler, Studio and Python package are built and released together from one commit. API 1.0, City format 1 and Result schema 1 keep their meanings, and published Cities open without rebuilding.
+VIGO 1.0.4 applies more realtime predictions and routes the trips feeds add, returns walks from walking Matrices, and answers Studio journeys faster with the same responses. The engine, compiler, Studio and Python package are built and released together from one commit. API 1.0, City format 1 and Result schema 1 keep their meanings, and published Cities open without rebuilding.
 
-[Release notes](docs/releases/1.0.3.md) · [Changelog](CHANGELOG.md) · [Prepared-data contract](docs/reference/city-format.md)
+[Release notes](docs/releases/1.0.4.md) · [Changelog](CHANGELOG.md) · [Prepared-data contract](docs/reference/city-format.md)
 
 ## Contribute
 
