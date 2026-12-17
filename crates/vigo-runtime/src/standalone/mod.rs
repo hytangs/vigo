@@ -136,7 +136,7 @@ pub fn capabilities() -> Value {
         "scenarioCollections":{"format":"vigo.scenarios.v1","selector":"scenarioId","sharedStreets":true,"boundedResidency":true},"wheelchair":{"supported":true,"requiresCityProfile":"wheelchair-strict-v1","unknownData":"exclude","modes":["transit","walk"],"dataMode":"scheduled"},"cityFormat":"vigo.city.v1","routingStoreFormat":"vigo.routing.store.v4", "requestSchema":"vigo.standalone.query.v1",
         "flex":{"commands":["route","matrix"],"optIn":true,"directOnly":false,"transitTransfers":true,"continuousStopping":true,"wheelchair":true,"conditionalBooking":true,"confirmsAvailability":false,"maximumMatrixCells":4096},
         "route":{"journeyPolicies":["alternatives-v1"],"realtime":true,"transferControls":true,"waypoints":true,"departureWindows":true,"arrivalWindows":true,"alternatives":{"coverage":"sampled","maximum":5},"requestedAlternatives":{"maximum":9,"rankings":["pareto","ranked"],"timePreferences":["depart_at"]},"transitShapes":true,"fareAnnotations":true},
-        "matrix":{"journeys":true,"journeyGeometry":true,"traffic":true,"realtimeTransit":true},
+        "matrix":{"journeys":true,"journeyGeometry":true,"journeyModes":["transit","walk"],"traffic":true,"realtimeTransit":true},
         "monteCarlo":{"commands":["route","matrix","reach"],"method":"frequency-phase-v1","scheduledOnly":true,"plannedServices":true,"phasing":true,"maximumDraws":10000,"maximumObservationBytes":67108864,"accessibility":true},
         "reach":{"modes":["transit","walk","drive","bike"],"timePreferences":["depart_at","arrive_by"],"raster":true,"geojson":true,"streets":true,"realtimeTransit":true,"scenarios":["frequency","explicit-scheduled-trips","compiled-overlay"]},
         "compare":{"kinds":["reach"]},

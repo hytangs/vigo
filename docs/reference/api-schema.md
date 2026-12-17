@@ -1659,6 +1659,7 @@ Conditional GTFS service supported by this executable. Absent on older runtimes.
 | Field | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
 | `journeyGeometry` | boolean | Yes |  |  |
+| `journeyModes` | array of string |  |  | Modes whose Matrix answers `includeJourneys`. Runtimes that omit it return journeys for transit only. |
 | `journeys` | boolean | Yes |  |  |
 | `realtimeTransit` | boolean | Yes |  |  |
 | `traffic` | boolean | Yes |  |  |

@@ -468,11 +468,13 @@ Supply `origins` and `destinations`, each at least one point. Rows follow origin
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `includeJourneys` | `false` | Transit only. Adds `journeys[row][column]`, with `null` for unreachable pairs |
+| `includeJourneys` | `false` | Transit or walk. Adds `journeys[row][column]`, with `null` for unreachable pairs |
 | `includeGeometry` | `false` | Requires journeys. Adds leg geometry |
 | `journeyFormat` | `full` | `compact` returns the same trips, stops, boarding sequences, clocks and totals without display metadata or walking evidence. Requires journeys; excludes geometry |
 
 When a direct walk wins a transit cell, its journey has one timed walking leg. Large journey matrices with geometry can reach the response limit; split them. Output detail never changes the search.
+
+A walking Matrix journey is the walk a Route between the same points returns, with the distance and duration of its Matrix cell. With `includeGeometry`, its line is the street path that distance measures. Every origin shares each destination's street search, so one Matrix per destination draws many walking paths far faster than separate Routes. Runtimes that list `walk` in `capabilities.matrix.journeyModes` accept it; earlier runtimes return journeys for transit only.
 
 ### Repeated endpoints
 
@@ -1158,7 +1160,8 @@ Clocks are in seconds. For A → B with an **08:40** deadline, the cell is **40 
 | `includeGeometry: true` | Lines and provenance on transit legs |
 | `journeyFormat: "compact"` | Timed trip and stop witnesses without display metadata |
 | A direct walk wins | A `mode: "walk"` journey with one timed leg |
-| Walk, Drive or Bike matrix | `distancesMeters` and durations; no journeys |
+| Walk, `includeJourneys: true` | One walking leg per reachable cell; its street line with `includeGeometry` |
+| Drive or Bike matrix, or Walk without journeys | `distancesMeters` and durations; no journeys |
 
 Journey cells have the [Route journey fields](#journey-clocks-and-totals) but no `status`, `mode` or dispatch metadata. `diagnostics.times` is the native flat array of clocks in seconds, at offset `row * destinationCount + column`; it is not the duration matrix, especially where a direct walk replaced transit. Use the `timetable.matrix` native operation for raw native journeys.
 
@@ -1503,7 +1506,7 @@ Every variable the engine reads. Command-line flags override the matching variab
 | `VIGO_CITY` | — | Default City or collection path; `--city` overrides it |
 | `PORT` | 8080 | Default port for `serve` and `health`; `--port` overrides it |
 | `VIGO_API_TOKEN` | — | Bearer token for `/v1` endpoints; required, at least 16 characters, for a non-loopback bind |
-| `VIGO_PREPARE` | `all` | Modes a single-City `stream` or `serve` worker prepares in the background when it opens: `all`, `none`, or a comma-separated list of `transit`, `walk`, `drive` and `bike`. Transit activates today's timetable in the City's timezone; walk loads the pedestrian hierarchy while no request is waiting; drive and bike open their networks. A request waits only for the part it needs. Collections prepare on first use |
+| `VIGO_PREPARE` | `all` | Modes a single-City `stream` or `serve` worker prepares in the background when it opens: `all`, `none`, or a comma-separated list of `transit`, `walk`, `drive` and `bike`. Transit activates today's timetable in the City's timezone; walk loads the pedestrian hierarchy while no request is waiting; drive and bike open their networks. A request waits only for the part it needs, but preparation shares the CPU, so a worker that serves one mode, such as bulk walking paths, should name only that mode. Collections prepare on first use |
 | `RAYON_NUM_THREADS` | Available CPUs | Threads used inside one query |
 | `VIGO_MAX_RESIDENT_SCENARIOS` | Collection's `maximumResidentScenarios` | 1–16 collection members kept loaded |
 | `VIGO_RESIDENT_HEAP_BYTES` | min(1 GiB, memory ÷ 3) | Retained-heap budget for a collection's resident members; not a process memory limit |

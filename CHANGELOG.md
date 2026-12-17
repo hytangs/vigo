@@ -1,5 +1,10 @@
 # Version history
 
+## Unreleased
+
+- A walking Matrix returns journeys. With `includeJourneys`, each reachable cell holds the walk a Route between the same points returns, with the cell's distance and duration; with `includeGeometry` as well, its line is the street path that distance measures. Each destination's street search is prepared once, and every origin then needs one short search and one path, on several threads, so drawing many walks to each destination takes a fraction of the time of a Route per pair. `capabilities.matrix.journeyModes` lists `walk`.
+- Walking Matrices place their origins and destinations on the street network on several threads.
+
 ## 1.0.3 — 2026-12-15
 
 [Release notes](docs/releases/1.0.3.md) · API 1.0 · City format 1 · Result schema 1

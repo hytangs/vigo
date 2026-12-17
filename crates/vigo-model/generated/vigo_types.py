@@ -418,6 +418,9 @@ MatrixCapabilities = TypedDict(
     "MatrixCapabilities",
     {
         "journeyGeometry": bool,
+        # Modes whose Matrix answers `includeJourneys`. Runtimes that omit it
+        # return journeys for transit only.
+        "journeyModes": NotRequired[list[str]],
         "journeys": bool,
         "realtimeTransit": bool,
         "traffic": bool,
