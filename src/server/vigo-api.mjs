@@ -6,9 +6,9 @@ import { routingResultStatus } from './gtfs/route-results.mjs'
 import { cityCaseFeedIds, assertCaseRouteSources } from './gtfs/source-selection.mjs'
 import packageJson from '../../package.json' with { type: 'json' }
 import { NationalRouteWorkerPool, makeAbortError, maxNationalRouteWorkerStores } from './runtime/route-worker-pool.mjs'
-import { NativeCityUnavailableError, NativeQueryError, NativeRuntime, nativeLayout } from './runtime/native-runtime.mjs'
+import { NativeCityUnavailableError, NativeQueryError, NativeRuntime, PresentedRoute, nativeLayout } from './runtime/native-runtime.mjs'
 import { createRetiredRouting } from './runtime/retired-routing.mjs'
-import { nativeRouteRequest, onServiceDate, studioBlockedResponse, studioRouteResponse } from './studio-route-plans.mjs'
+import { nativeRouteRequest, onServiceDate, presentedStudioBody, studioBlockedResponse, studioPresentation, studioRouteResponse } from './studio-route-plans.mjs'
 import { nativePreliminaryRequest, nativeReachRangeRequest, nativeSurface, plannedService, studioReachRange } from './studio-reach-ranges.mjs'
 import { nativeStoreContext } from './native-store-context.mjs'
 
@@ -3278,6 +3278,12 @@ async function runNationalRoute(projectId, body, signal) {
   const context = nativeStoreContext(selection.storePath, selection.streetPath)
   const request = nativeRouteRequest(pointed, { sourceScopes: selection.sourceScopes, wheelchair: selection.wheelchair,
     scenario: planned ? await nativeRouteScenario(selection, pointed) : undefined })
+  // The runtime presents a plain scheduled Result itself; depart-now, live,
+  // wheelchair, scenario and waypoint Results are presented here.
+  if (body.departNow !== true && !body.wheelchair && !selection.wheelchair && !planned
+    && !pointed.waypoints?.length && pointed.routingDataMode !== 'realtime') {
+    request.studio = studioPresentation(pointed, context)
+  }
   if (testRouteBarrier && existsSync(testRouteBarrier)) {
     await fs.writeFile(`${testRouteBarrier}.reached`, '')
     while (existsSync(testRouteBarrier)) await new Promise(resolve => setTimeout(resolve, 10))
@@ -3292,6 +3298,7 @@ async function runNationalRoute(projectId, body, signal) {
     }
     throw error
   }
+  if (trace instanceof PresentedRoute) return trace
   // Depart now resolves its own service date; otherwise the requested day stays.
   if (body.departNow === true) {
     return studioRouteResponse(trace, trace.serviceDate ? { ...pointed, serviceDate: trace.serviceDate } : pointed, context)
@@ -4003,7 +4010,12 @@ function jobFailure(error) {
 
 function sendJson(response, statusCode, value) {
   if (response.destroyed || response.writableEnded) return false
-  const serialized = JSON.stringify(value)
+  return sendJsonText(response, statusCode, JSON.stringify(value))
+}
+
+/** JSON already serialized, such as a Route body the runtime presented. */
+function sendJsonText(response, statusCode, serialized) {
+  if (response.destroyed || response.writableEnded) return false
   response.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
   })
@@ -4575,6 +4587,10 @@ async function route(request, response) {
         const body = await readBody(request)
         const result = await runNationalRoute(projectId, body, signal)
         if (signal.aborted) throw makeAbortError()
+        if (result instanceof PresentedRoute) {
+          sendJsonText(response, 200, presentedStudioBody(result))
+          return
+        }
         const decorate = plan => decorateRoutingPlan(body.wheelchair
           ? { ...plan, diagnostics: { ...plan.diagnostics, accessibility: studioWheelchairAccessibility(projectMetaDir(projectId)) } } : plan)
         sendJson(response, 200, { ...result, choices: result.choices.map(decorate) })

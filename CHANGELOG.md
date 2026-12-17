@@ -9,6 +9,7 @@
 - Journey windows with ranked alternatives certify the requested minute once. The window's own search of that minute already certifies its journey, and the ranked search reads only that journey's arrival and boarding count, which a second certification always found again.
 - A journey window whose journey arrives near the end of the search horizon searches its remaining minutes together, on the calling thread and the endpoint threads. Each minute is searched with its own workspace over the same timetable, and the window takes the results in minute order, so every answer is unchanged.
 - Exact boarding rounds skip work that cannot change their result. A stop's labels are passed over when none is ready to board a vehicle in time or walks less than the rider already aboard. Each stop's reverse deadline corridor resumes its exit events where the previous round ended.
+- Studio's scheduled route responses are now written by the `vigo` executable. Studio sends its presentation settings with the route request, and the runtime returns Studio's response body. Studio forwards that body without parsing the full Result or serializing the plans again, and the bytes are the same as before. Studio still measures the distance of each snapped endpoint connector itself, so those values keep JavaScript's rounding. Depart-now, live, wheelchair, scenario, waypoint and earlier-arrival requests, and arrive-by deadlines that search the previous service day, are presented by Studio as before.
 
 ## 1.0.3 — 2026-12-15
 

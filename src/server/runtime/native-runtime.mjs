@@ -149,6 +149,37 @@ export class NativeCityUnavailableError extends Error {
   }
 }
 
+/**
+ * A Route answer the runtime presented as Studio's response: `body` is the
+ * JSON Studio sends, except that each coordinate snap's distance is a
+ * placeholder, a NUL-delimited index into `connectors`, for Studio to measure.
+ */
+export class PresentedRoute {
+  constructor(body, connectors) {
+    this.body = body
+    this.connectors = connectors
+  }
+}
+
+// A presented answer starts as no Result does: a short header, then the body,
+// which is taken by its length rather than parsed.
+const presentedPrefix = Buffer.from('{"presented":"vigo.studio.route.v1",')
+const presentedBody = Buffer.from(',"body":')
+
+function presentedRoute(line) {
+  const at = line.indexOf(presentedBody)
+  if (at < 0 || line[line.length - 1] !== 0x7d) return null
+  let header
+  try {
+    header = JSON.parse(`${line.subarray(0, at).toString('utf8')}}`)
+  } catch {
+    return null
+  }
+  const body = line.subarray(at + presentedBody.length, line.length - 1)
+  if (body.length !== header.bytes || !Array.isArray(header.connectors)) return null
+  return new PresentedRoute(body, header.connectors)
+}
+
 const overloaded = scope => new NativeQueryError(
   `The VIGO runtime has too much work waiting${scope}. Retry shortly.`, 'VIGO_NATIVE_OVERLOADED', 503, { retryable: true })
 const beingUpdated = () => new NativeCityUnavailableError('The City is being updated. Retry shortly.', { retryable: true })
@@ -281,8 +312,13 @@ class StreamProcess {
   settle(text) {
     let response
     try {
-      response = JSON.parse(text.toString('utf8'))
+      response = text.length > presentedPrefix.length && text.subarray(0, presentedPrefix.length).equals(presentedPrefix)
+        ? presentedRoute(text) ?? undefined
+        : JSON.parse(text.toString('utf8'))
     } catch {
+      response = undefined
+    }
+    if (response === undefined) {
       this.stop(new NativeCityUnavailableError('The VIGO runtime returned malformed output.'))
       return
     }
@@ -292,7 +328,9 @@ class StreamProcess {
     this.lastUsed = Date.now()
     if (!job) return
     let outcome
-    if (response?.status === 'error') {
+    if (response instanceof PresentedRoute) {
+      outcome = { value: response }
+    } else if (response?.status === 'error') {
       const message = String(response.error?.message ?? 'The VIGO runtime rejected the request.')
       outcome = { error: new NativeQueryError(message, String(response.error?.code ?? 'invalid_request')) }
     } else if (!response?.trace || typeof response.trace !== 'object') {

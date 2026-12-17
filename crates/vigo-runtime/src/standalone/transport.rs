@@ -439,6 +439,9 @@ fn run() -> Result<()> {
                     }
                     let kind = q["kind"].as_str().unwrap_or("").to_owned();
                     let id = q.get("id").cloned();
+                    // Studio's presentation inputs ride along; the query
+                    // never sees them, so its fingerprint stays the same.
+                    let studio = q.as_object_mut().and_then(|fields| fields.remove("studio"));
                     let mut result = apply_flags(&mut q, &options)
                         .and_then(|()| {
                             if stream_output == "detailed" {
@@ -448,11 +451,22 @@ fn run() -> Result<()> {
                             }
                         })
                         .unwrap_or_else(error);
+                    city.retain_realtime_snapshot(&mut q);
+                    crate::defer_drop(q);
+                    if command == "stream"
+                        && stream_output == "detailed"
+                        && let Some(Value::String(inputs)) = &studio
+                        && result["status"] == "ok"
+                        && let Some(presented) = super::studio::present(&result["trace"], inputs)
+                    {
+                        write_presented(&mut stdout, &presented, id.as_ref(), sequence)?;
+                        outstanding.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                        crate::defer_drop(result);
+                        continue;
+                    }
                     if let Some(id) = id {
                         result["id"] = id;
                     }
-                    city.retain_realtime_snapshot(&mut q);
-                    crate::defer_drop(q);
                     result
                 }
                 Err(e) => error(e),
@@ -490,6 +504,32 @@ fn run() -> Result<()> {
 /// reaches the pipe through the serializer, so its write error is returned as
 /// the underlying `io::Error`: a reader that went away is a broken pipe, which
 /// ends the stream quietly, not an unavailable City.
+/// A Route answer as Studio's server sends it on: a header, then Studio's
+/// body, `bytes` long, which the server forwards without parsing. The header
+/// starts as no Result does, so the server tells the two apart by prefix.
+fn write_presented(
+    out: &mut impl Write,
+    presented: &super::studio::Presented,
+    id: Option<&Value>,
+    sequence: u64,
+) -> io::Result<()> {
+    write!(
+        out,
+        "{{\"presented\":\"vigo.studio.route.v1\",\"sequence\":{sequence},"
+    )?;
+    if let Some(id) = id {
+        out.write_all(b"\"id\":")?;
+        write_compact(out, id)?;
+        out.write_all(b",")?;
+    }
+    out.write_all(b"\"connectors\":")?;
+    serde_json::to_writer(&mut *out, &presented.connectors).map_err(io::Error::from)?;
+    write!(out, ",\"bytes\":{},\"body\":", presented.body.len())?;
+    out.write_all(&presented.body)?;
+    out.write_all(b"}\n")?;
+    out.flush()
+}
+
 fn write_json(out: &mut impl Write, value: &Value, pretty: bool) -> io::Result<()> {
     if pretty {
         serde_json::to_writer_pretty(&mut *out, value).map_err(io::Error::from)?;

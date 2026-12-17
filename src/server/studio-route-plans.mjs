@@ -697,6 +697,39 @@ export function studioRouteResponse(trace, body, context = {}) {
   }
 }
 
+/**
+ * The inputs with which the runtime presents a Route Result itself, byte for
+ * byte as `studioRouteResponse` and `JSON.stringify` would: sent as the
+ * request's `studio` text. Only Results presented the same way for every
+ * caller are eligible; the runtime answers any other as before.
+ */
+export function studioPresentation(body, context) {
+  return JSON.stringify({ body, context, walkingPolicy: nationalRoutingAccessPolicy,
+    directWalkLimitKm: directWalkEndToEndLimitKm(body), horizonMinutes: routingHorizonMinutes(body) })
+}
+
+/**
+ * The response body of a presented Route answer, with each coordinate snap's
+ * distance measured here: the runtime's trigonometry does not round as
+ * JavaScript's does.
+ */
+export function presentedStudioBody({ body, connectors }) {
+  if (!connectors.length) return body
+  const parts = []
+  let start = 0
+  for (let open = body.indexOf(0); open >= 0; open = body.indexOf(0, start)) {
+    const close = body.indexOf(0, open + 1)
+    const connector = connectors[Number(body.subarray(open + 1, close).toString('latin1'))]
+    if (close < 0 || !connector) throw new Error('Invalid presented Route connector')
+    const [fromLongitude, fromLatitude, toLongitude, toLatitude] = connector
+    parts.push(body.subarray(start, open),
+      Buffer.from(JSON.stringify(haversineKm([fromLongitude, fromLatitude], [toLongitude, toLatitude]))))
+    start = close + 1
+  }
+  parts.push(body.subarray(start))
+  return Buffer.concat(parts)
+}
+
 /** Studio's response when the runtime rejects a coverage-gated date. */
 export function studioBlockedResponse(body, context, failure) {
   const plan = blockedPlan({}, {}, body, context, failure)

@@ -32,6 +32,7 @@ mod realtime_poll;
 mod scenario;
 mod scenario_route;
 mod shared_legs;
+mod studio;
 mod timetable_cache;
 mod traffic;
 mod traffic_poll;
