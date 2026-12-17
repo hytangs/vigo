@@ -1061,9 +1061,22 @@ impl City {
             let origin = self.point(&q["origin"])?;
             let destination = self.point(&q["destination"])?;
             let opt = Options::parse(q)?;
+            // A street walk is never shorter than the straight line between
+            // the endpoints (less a margin for edge lengths measured another
+            // way). When every choice beats that bound and the first is
+            // selected, the walk cannot change the result: skip its search.
+            let bound = vigo_route::geo::haversine_km(origin.coordinate, destination.coordinate)
+                / opt.walk_speed.unwrap_or(self.speed)
+                * 60.
+                * 0.99;
+            let settled = result["choices"].as_array().is_none_or(|plans| {
+                result["selectedChoice"].as_u64() == Some(0)
+                    && plans.iter().all(|plan| useful_against_walk(plan, bound))
+            });
             let mut walkq = q.clone();
             walkq["allowLongWalk"] = json!(true);
-            if let Ok(walk) = self.street_route(&walkq, &origin, &destination, &opt, "walk")
+            if !settled
+                && let Ok(walk) = self.street_route(&walkq, &origin, &destination, &opt, "walk")
                 && walk["status"] == "ready"
                 && let Some(duration) = walk["durationMinutes"].as_f64()
                 && let Some(plans) = result["choices"].as_array_mut()

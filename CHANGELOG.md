@@ -1,5 +1,12 @@
 # Version history
 
+## Unreleased
+
+- Studio journeys answer faster, and every response is unchanged. Studio reads a routing or street store's metadata again only after the store file or its write-ahead log changes, instead of opening the store on every route request.
+- Journey windows skip the walking path they search only to drop transit choices no better than walking. A walk is never shorter than the straight line between the endpoints, so when every choice already beats that bound, the walk cannot remove one.
+- Shared-service substitutions compare each candidate vehicle's ride line directly instead of building its whole journey first. Linked through trips are still built in full, as their rides split into physical parts.
+- The `vigo` executable allocates memory with mimalloc, which builds and frees the many small values of a response faster than the platform allocators.
+
 ## 1.0.3 — 2026-12-15
 
 [Release notes](docs/releases/1.0.3.md) · API 1.0 · City format 1 · Result schema 1

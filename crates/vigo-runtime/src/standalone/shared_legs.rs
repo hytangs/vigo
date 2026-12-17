@@ -1,7 +1,7 @@
 use super::walking::MissingAccessWitness;
 use super::{
     City, Result,
-    materialize::MatrixMaterializationCache,
+    materialize::{MatrixMaterializationCache, route_details},
     query::{Candidates, Options, Point},
 };
 use crate::{
@@ -202,6 +202,73 @@ fn coordinates(leg: &Value) -> Vec<f64> {
 }
 
 impl City {
+    /// Whether a source path proves a one-ride `segment`'s line, and that
+    /// line's coordinates, exactly as `materialize` would display them,
+    /// without building the rest of the journey. A linked trip expands into
+    /// its physical parts there, so it is still materialized.
+    fn segment_line(
+        &mut self,
+        segment: &TimetableMatrixJourney,
+        endpoints: [&Point; 2],
+        opt: &Options,
+        access: [&Candidates; 2],
+        cache: &mut MatrixMaterializationCache,
+    ) -> Result<(bool, Vec<f64>)> {
+        let t = self.timetable.as_ref().ok_or("Timetable not active")?;
+        let single = match segment.legs.as_slice() {
+            [leg] => leg
+                .trip
+                .filter(|trip| t.links.get(trip).is_none())
+                .map(|trip| (leg, trip)),
+            _ => None,
+        };
+        let Some((leg, trip)) = single.filter(|_| !self.omit_leg_lines) else {
+            let value = self.materialize(segment, endpoints, true, opt, access, Some(cache))?;
+            let leg = &value["legs"][0];
+            return Ok((proven_path(leg), coordinates(leg)));
+        };
+        // The lookups a materialized ride makes, with the same failures.
+        for stop in [leg.from_stop, leg.to_stop].into_iter().flatten() {
+            if let Some(id) = t.stop_ids.get(stop as usize) {
+                self.stop(id)?;
+            }
+        }
+        route_details(
+            &self.db,
+            &mut self.route_metadata,
+            &t.route_ids[trip as usize],
+        )?;
+        let board = leg.board_sequence.ok_or("Missing board sequence")?;
+        let alight = leg.alight_sequence.ok_or("Missing alight sequence")?;
+        let (ride_trip, ride_board, ride_alight, span) =
+            match (t.links.through(trip, board), t.links.through(trip, alight)) {
+                (Some((run, board, span)), Some((_, alight, _))) => {
+                    (run, board, alight, Some(span))
+                }
+                _ => (trip, board, alight, None),
+            };
+        let (calls, first, last) =
+            t.kernel
+                .ride_leg_calls(ride_trip, ride_board, ride_alight, span)?;
+        let trip_coordinates: Vec<_> = calls
+            .iter()
+            .map(|c| {
+                self.stop(&t.stop_ids[c.stop as usize])
+                    .map(|s| [s.lon, s.lat])
+            })
+            .collect::<Result<_>>()?;
+        let trip_id = t.trip_ids[trip as usize].clone();
+        let (line, _, source) = self.ride_line(&trip_id, &trip_coordinates, first, last)?;
+        // JSON keeps finite numbers only; a non-finite one reads back as null.
+        let line = line
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|v| v.is_finite())
+            .collect();
+        Ok((proven_path(&json!({"geometrySource": source})), line))
+    }
+
     pub(super) fn timetable_identity(&self) -> Option<(String, Option<u32>)> {
         self.timetable
             .as_ref()
@@ -388,12 +455,9 @@ impl City {
                 segment.ride_seconds = candidate.arrival - candidate.departure;
                 segment.walking_seconds = 0.;
                 segment.waiting_seconds = 0.;
-                let segment_value =
-                    self.materialize(&segment, endpoints, true, opt, access, Some(&mut cache))?;
-                let replaced = &segment_value["legs"][0];
-                if !proven_path(replaced)
-                    || !shared_leg_paths_match(coordinates(displayed), coordinates(replaced))
-                {
+                let (proven, line) =
+                    self.segment_line(&segment, endpoints, opt, access, &mut cache)?;
+                if !proven || !shared_leg_paths_match(coordinates(displayed), line) {
                     continue;
                 }
                 departures.push(candidate.departure);
