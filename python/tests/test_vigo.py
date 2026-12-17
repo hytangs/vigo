@@ -681,6 +681,27 @@ class VigoPythonTest(unittest.TestCase):
                         city.run(query)
             self.assertFalse(city.supports(vigo.Route("A", "B", waypoints=["C"], max_transfers=1)).supported)
 
+    def test_matrix_journey_modes_follow_runtime_capabilities(self) -> None:
+        walk = vigo.Matrix([(-77.05, 38.9)], [(-77.03, 38.91)], mode="walk",
+                           include_journeys=True, include_geometry=True)
+        drive = vigo.Matrix([(-77.05, 38.9)], [(-77.03, 38.91)], mode="drive", include_journeys=True)
+        transit = vigo.Matrix(["A"], ["B"], include_journeys=True)
+        with vigo.open(self.city_path, runtime=self.command) as city:
+            # A runtime that lists no journey modes answers transit journeys only.
+            self.assertTrue(city.supports(transit).supported)
+            self.assertEqual(city.supports(walk).reason, "matrix_journeys")
+            with self.assertRaises(vigo.UnsupportedQuery):
+                city.run(walk)
+            matrix = next(entry for entry in city.runtime.capabilities["queries"] if entry["id"] == "matrix")
+            with patch.dict(matrix, {"journeyModes": ["transit", "walk"]}):
+                self.assertTrue(city.supports(walk).supported)
+                self.assertTrue(city.supports(transit).supported)
+                self.assertEqual(city.supports(drive).reason, "matrix_journeys")
+            with patch.dict(matrix, {"journeyModes": ["walk"]}):
+                self.assertEqual(city.supports(transit).reason, "matrix_journeys")
+            with patch.dict(matrix, {"journeyModes": ["transit", "walk"], "journeys": False}):
+                self.assertEqual(city.supports(walk).reason, "matrix_journeys")
+
     def test_missing_capabilities_reject_unsupported_queries(self) -> None:
         with (
             vigo.open(self.city_path, runtime=self.command) as city,
