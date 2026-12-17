@@ -266,29 +266,39 @@ try {
     }
     try {
       // Uploads that never finish keep their data slots.
-      const held = []
-      for (let n = 0; n < 4; n++) {
+      const hold = async () => {
         const socket = net.connect(port, '127.0.0.1')
         const state = { reply: '', closed: false }
-        held.push(state)
         socket.on('error', error => { state.error = error.code ?? error.message })
         socket.setEncoding('utf8').on('data', data => { state.reply += data })
         socket.on('close', () => { state.closed = true })
         holders.push(socket)
         await once(socket, 'connect')
         socket.write(prefix + 'Content-Length: 1000\r\n\r\n{')
+        return state
       }
+      const held = []
+      for (let n = 0; n < 4; n++) held.push(await hold())
       // A holder owns its slot once the server has parsed its headers, not
       // when its socket connects. Until then a probe may win a slot, so the
-      // probe is a malformed body: admitted, it fails at once with 400.
+      // probe is a malformed body: admitted, it fails at once with 400. A
+      // probe holding the last slot gets a holder refused, and that holder
+      // is replaced.
       const started = Date.now()
       const saturatedBy = started + 3000
       const holding = () => JSON.stringify(held.map(state => ({ ...state, reply: state.reply.slice(0, 120) })))
+      let replaced = 0
       for (let probes = 1; ; probes++) {
+        for (let n = 0; n < held.length; n++) {
+          if (held[n].closed) {
+            held[n] = await hold()
+            replaced++
+          }
+        }
         const reply = await raw(prefix + 'Content-Length: 1\r\n\r\n{')
         if (/^HTTP\/1\.1 503 /.test(reply) && reply.includes('Connection capacity reached')) break
         assert(/^HTTP\/1\.1 400 /.test(reply), `An admitted malformed probe must fail fast: ${reply.slice(0, 200)}`)
-        assert(Date.now() < saturatedBy, `Data requests must be bounded by --max-connections: ${probes} probes admitted over ${Date.now() - started} ms; holders ${holding()}`)
+        assert(Date.now() < saturatedBy, `Data requests must be bounded by --max-connections: ${probes} probes admitted over ${Date.now() - started} ms, ${replaced} holders replaced; holders ${holding()}`)
       }
       const refused = await raw(prefix + `Content-Length: ${body.length}\r\n\r\n${body}`)
       assert(/^HTTP\/1\.1 503 /.test(refused) && refused.includes('Connection capacity reached'), `Data requests must be bounded by --max-connections: ${refused.slice(0, 200)}`)
