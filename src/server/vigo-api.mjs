@@ -699,12 +699,26 @@ async function readJson(filePath) {
   return JSON.parse(await fs.readFile(filePath, 'utf8'))
 }
 
+// Windows refuses to replace a file while another handle has it open, such as
+// a status read of the same job or a virus scan; such handles close within
+// moments, so the replacement is retried briefly.
+async function replaceFile(from, to) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fs.rename(from, to)
+    } catch (error) {
+      if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code) || attempt === 20) throw error
+      await new Promise(resolve => setTimeout(resolve, 10 * attempt))
+    }
+  }
+}
+
 async function writeJsonAtomic(filePath, value, options = {}) {
   await fs.mkdir(path.dirname(filePath), { recursive: true })
   const tempPath = `${filePath}.${process.pid}.${Date.now()}.${makeId('tmp')}`
   try {
     await fs.writeFile(tempPath, `${options.pretty === false ? JSON.stringify(value) : JSON.stringify(value, null, 2)}\n`)
-    await fs.rename(tempPath, filePath)
+    await replaceFile(tempPath, filePath)
   } catch (error) {
     await fs.rm(tempPath, { force: true }).catch(() => {})
     throw error
