@@ -2,7 +2,8 @@
 //! compiles a new view from the retained schedule arrays, so every later
 //! snapshot reuses the same resident source. Predictions replace the calls of
 //! their trips and cancellations remove trips; [`alerts`] closes service.
-//! Views keep the original trip indices and so share the schedule's names.
+//! Views keep the original trip indices and so share the schedule's names;
+//! trips a feed adds follow them, with names of their own.
 pub(crate) mod alerts;
 
 use chrono::NaiveDate;
@@ -163,6 +164,11 @@ pub(crate) struct Input<'a> {
     /// search runs on the preceding date, yet its updates still describe the
     /// requested one.
     pub start_date: Option<&'a str>,
+    /// Each stop's parent station index, or `u32::MAX`; empty when unknown.
+    /// A reported platform of the scheduled call's station names that call.
+    pub stations: &'a [u32],
+    /// The City's route identifiers. An added trip names exactly one.
+    pub routes: &'a [&'a str],
 }
 
 /// What became of one trip update.
@@ -177,17 +183,25 @@ pub(crate) enum Outcome {
     /// Another fresh update names the same trip.
     Duplicate,
     Invalid,
-    /// A valid record of a relationship routing does not model, such as ADDED.
+    /// A valid record of a relationship routing does not model, such as
+    /// DUPLICATED.
     Unsupported,
     Canceled {
         trip: u32,
     },
-    /// Predictions replace the trip's calls; `omitted` past calls had unknown
-    /// actual times before an early first prediction.
+    /// Predictions replace the trip's calls; `omitted` unreported calls
+    /// before an earlier-running first prediction have unknown times.
     Applied {
         trip: u32,
         omitted: u32,
     },
+    /// A trip absent from the schedule, routed on its reported calls. `trip`
+    /// numbers it after the schedule's trips.
+    Added {
+        trip: u32,
+    },
+    /// A record marked `nonRevenue`: a vehicle that carries no passengers.
+    NonRevenue,
 }
 
 /// One snapshot compiled against one schedule. Callers that prepare their own
@@ -211,10 +225,34 @@ pub(crate) struct Counts {
     pub duplicate: u64,
     pub invalid: u64,
     pub unsupported: u64,
+    pub added: u64,
+    pub non_revenue: u64,
     pub past_prefix_trips: u64,
     pub omitted_past_prefix_stops: u64,
 }
 impl Counts {
+    /// A Result's `meta.realtime` for these outcomes of `snapshot`.
+    pub(crate) fn diagnostics(&self, snapshot: &Value) -> Value {
+        let applied = self.applied + self.canceled + self.added;
+        // Non-revenue records are left out by design, not rejected.
+        let rejected = self.feed_updates - applied - self.non_revenue;
+        let status = if applied > 0 {
+            if rejected > 0 { "partial" } else { "applied" }
+        } else if self.stale > 0 {
+            "stale_fallback"
+        } else {
+            "no_matches"
+        };
+        // Relationships that routing does not model are reported as invalid.
+        json!({"mode":"full-snapshot","feedTripUpdates":self.feed_updates,"appliedTrips":self.applied,
+            "addedTrips":self.added,"nonRevenueTrips":self.non_revenue,"canceledTrips":self.canceled,
+            "staleTrips":self.stale,"unmatchedTrips":self.unmatched,
+            "invalidTrips":self.invalid + self.unsupported,"duplicateTrips":self.duplicate,
+            "dateMismatches":self.date_mismatches,"pastPrefixTrips":self.past_prefix_trips,
+            "omittedPastPrefixStops":self.omitted_past_prefix_stops,"status":status,
+            "coverage":{"appliedUpdates":applied,"rejectedUpdates":rejected,
+                "complete":rejected == 0 && snapshot["failedFeeds"].as_u64().unwrap_or(0) == 0}})
+    }
     pub(crate) fn of(outcomes: &[Outcome]) -> Self {
         let mut counts = Counts {
             feed_updates: outcomes.len() as u64,
@@ -229,6 +267,8 @@ impl Counts {
                 Outcome::Invalid => counts.invalid += 1,
                 Outcome::Unsupported => counts.unsupported += 1,
                 Outcome::Canceled { .. } => counts.canceled += 1,
+                Outcome::Added { .. } => counts.added += 1,
+                Outcome::NonRevenue => counts.non_revenue += 1,
                 Outcome::Applied { omitted, .. } => {
                     counts.applied += 1;
                     if omitted > 0 {
@@ -249,6 +289,14 @@ enum Rejection {
     Unsupported,
 }
 use Rejection::{Invalid, Unsupported};
+impl From<Rejection> for Outcome {
+    fn from(rejection: Rejection) -> Self {
+        match rejection {
+            Invalid => Outcome::Invalid,
+            Unsupported => Outcome::Unsupported,
+        }
+    }
+}
 
 /// Packed native event times are 20-bit service seconds.
 const MAXIMUM_TIME: f64 = 1_048_575.;
@@ -281,6 +329,42 @@ pub(crate) struct ResolvedUpdates {
     pub(crate) outcomes: Vec<Outcome>,
     canceled: Vec<u8>,
     replacements: Vec<RealtimeTripInput>,
+    /// Added trips in view order, and their trip, route, direction and
+    /// service date names.
+    added: Vec<RealtimeTripInput>,
+    added_names: Vec<[String; 4]>,
+}
+
+fn relationship(update: &Value) -> Option<&Value> {
+    update.get("scheduleRelationship").or_else(|| {
+        update
+            .get("trip")
+            .and_then(|v| v.get("scheduleRelationship"))
+    })
+}
+/// ADDED, or NEW, which supersedes it: an extra trip absent from the schedule.
+fn is_added(update: &Value) -> bool {
+    relationship(update).is_some_and(|v| v == "ADDED" || v == "NEW" || v == 1 || v == 8)
+}
+pub(crate) fn trip_id(update: &Value) -> Option<&str> {
+    update["tripId"]
+        .as_str()
+        .or_else(|| update["trip"]["tripId"].as_str())
+}
+fn scope_of(id: &str) -> Option<&str> {
+    id.rsplit_once('\u{1f}').map(|(scope, _)| scope)
+}
+/// The only item, or None for none or several.
+fn only<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
+    let first = items.next()?;
+    items.next().is_none().then_some(first)
+}
+
+/// Where a fresh update on the view's service days points.
+enum Target {
+    Trip(usize),
+    /// An added trip, by its supplied identity.
+    Added(String),
 }
 
 pub(crate) fn resolve_updates(
@@ -299,13 +383,14 @@ pub(crate) fn resolve_updates(
     let origin = clock.zone.and_then(|zone| service_epoch(zone, date).ok());
     let service_seconds = |epoch: i64| origin.map(|origin| (epoch - origin) as f64);
     let trips = names.trip_index();
+    let stations = Stations::new(input.stations, &names.stop_ids);
     let mut canceled = vec![0; names.trip_ids.len()];
     let mut replacements = vec![];
+    let mut added = vec![];
+    let mut added_names = vec![];
     let resolve = |update: &Value| -> Option<usize> {
-        let id = update["tripId"]
-            .as_str()
-            .or_else(|| update["trip"]["tripId"].as_str())?;
-        let mut matches = trips.matches(&names.trip_ids, id).filter(|&i| {
+        let id = trip_id(update)?;
+        only(trips.matches(&names.trip_ids, id).filter(|&i| {
             let instance_date = names
                 .trip_service_dates
                 .get(i)
@@ -319,18 +404,20 @@ pub(crate) fn resolve_updates(
             }) && update["sourceScope"]
                 .as_str()
                 .is_none_or(|scope| names.trip_ids[i].split('\u{1f}').next() == Some(scope))
-        });
-        let first = matches.next()?;
-        matches.next().is_none().then_some(first)
+        }))
     };
     // Resolve each fresh ID and service day once. Count all identities
     // before applying anything, so duplicate rejection is order independent.
     let mut identities = HashMap::new();
+    let mut added_identities = HashMap::new();
     let resolved: Vec<_> = updates
         .iter()
         .map(|update| {
             if !record_fresh(snapshot, update, now) {
                 return Err(Outcome::Stale);
+            }
+            if update["nonRevenue"] == true {
+                return Err(Outcome::NonRevenue);
             }
             if !date_matches(update, &date, start_date)
                 && !trips
@@ -340,15 +427,87 @@ pub(crate) fn resolve_updates(
             {
                 return Err(Outcome::DateMismatch);
             }
+            // An added trip needs an identity of its own. One the schedule
+            // uses would run a scheduled trip again, which is unsupported.
+            if let Some(id) = trip_id(update).filter(|id| {
+                is_added(update)
+                    && !id.is_empty()
+                    && trips.matches(&names.trip_ids, id).next().is_none()
+            }) {
+                let key = format!(
+                    "{}\u{1f}{}\u{1f}{}",
+                    update["sourceScope"]
+                        .as_str()
+                        .or(scope_of(id))
+                        .unwrap_or(""),
+                    local_id(id),
+                    supplied_start(update)
+                        .and_then(Value::as_str)
+                        .map_or_else(|| date.format("%Y%m%d").to_string(), |s| s.replace('-', ""))
+                );
+                *added_identities.entry(key.clone()).or_insert(0) += 1;
+                return Ok(Target::Added(key));
+            }
             let trip = resolve(update).ok_or(Outcome::Unmatched)?;
             *identities.entry(trip).or_insert(0) += 1;
-            Ok(trip)
+            Ok(Target::Trip(trip))
         })
         .collect();
     let mut total = 0;
-    let outcome = |(update, resolved): (&Value, std::result::Result<usize, Outcome>)| -> Outcome {
+    let outcome = |(update, resolved): (&Value, std::result::Result<Target, Outcome>)| -> Outcome {
         let trip = match resolved {
-            Ok(trip) => trip,
+            Ok(Target::Trip(trip)) => trip,
+            Ok(Target::Added(key)) => {
+                if added_identities[&key] > 1 {
+                    return Outcome::Duplicate;
+                }
+                let route = update["routeId"]
+                    .as_str()
+                    .or_else(|| update["trip"]["routeId"].as_str());
+                let added_trip = route
+                    .and_then(|route| {
+                        only(input.routes.iter().copied().filter(|r| {
+                            same_id(route, r)
+                                && update["sourceScope"]
+                                    .as_str()
+                                    .is_none_or(|scope| scope_of(r) == Some(scope))
+                        }))
+                    })
+                    .ok_or(Invalid)
+                    .and_then(|route| {
+                        let scope = scope_of(route);
+                        let id = trip_id(update).unwrap_or_default();
+                        if id.contains('\u{1f}') && scope_of(id) != scope {
+                            return Err(Invalid);
+                        }
+                        let calls =
+                            added_calls(&stations, update, &service_seconds, &mut total, scope)?;
+                        let direction = match update.get("directionId") {
+                            None | Some(Value::Null) => String::new(),
+                            Some(Value::String(s)) => s.clone(),
+                            Some(other) => other.to_string(),
+                        };
+                        let day = supplied_start(update)
+                            .and_then(Value::as_str)
+                            .and_then(|s| {
+                                NaiveDate::parse_from_str(&s.replace('-', ""), "%Y%m%d").ok()
+                            })
+                            .unwrap_or(date);
+                        let local = local_id(id);
+                        let name =
+                            scope.map_or_else(|| local.to_owned(), |s| format!("{s}\u{1f}{local}"));
+                        Ok((calls, [name, route.to_owned(), direction, day.to_string()]))
+                    });
+                return match added_trip {
+                    Ok((stops, trip_names)) => {
+                        let trip = (names.trip_ids.len() + added.len()) as u32;
+                        added.push(RealtimeTripInput { trip, stops });
+                        added_names.push(trip_names);
+                        Outcome::Added { trip }
+                    }
+                    Err(rejection) => rejection.into(),
+                };
+            }
             Err(reason) => return reason,
         };
         if headways.iter().any(|id| id == &names.trip_ids[trip]) {
@@ -373,11 +532,7 @@ pub(crate) fn resolve_updates(
         {
             return Outcome::Invalid;
         }
-        let relationship = update.get("scheduleRelationship").or_else(|| {
-            update
-                .get("trip")
-                .and_then(|v| v.get("scheduleRelationship"))
-        });
+        let relationship = relationship(update);
         if relationship.is_some_and(|v| v == "CANCELED" || v == "DELETED" || v == 3 || v == 7) {
             canceled[trip] = 1;
             return Outcome::Canceled { trip: trip as u32 };
@@ -386,25 +541,22 @@ pub(crate) fn resolve_updates(
         if !replacement && relationship.is_some_and(|v| v != "SCHEDULED" && v != 0) {
             return Outcome::Unsupported;
         }
-        let boundary = source_boundary(snapshot, update, now, &service_seconds);
         let predicted = if replacement {
             replacement_calls(
-                &names.stop_ids,
+                &stations,
                 update,
                 &service_seconds,
                 &mut total,
-                names.trip_ids[trip]
-                    .rsplit_once('\u{1f}')
-                    .map(|(scope, _)| scope),
+                scope_of(&names.trip_ids[trip]),
             )
         } else {
             scheduled_calls(schedule, trip).and_then(|calls| {
                 predict(
                     calls,
                     &names.stop_ids,
+                    &stations,
                     update,
                     &service_seconds,
-                    boundary,
                     &mut total,
                 )
             })
@@ -420,8 +572,7 @@ pub(crate) fn resolve_updates(
                     omitted: omitted as u32,
                 }
             }
-            Err(Unsupported) => Outcome::Unsupported,
-            Err(Invalid) => Outcome::Invalid,
+            Err(rejection) => rejection.into(),
         }
     };
     let outcomes: Vec<_> = updates.iter().zip(resolved).map(outcome).collect();
@@ -429,6 +580,8 @@ pub(crate) fn resolve_updates(
         canceled,
         replacements,
         outcomes,
+        added,
+        added_names,
     })
 }
 
@@ -441,7 +594,11 @@ impl ResolvedUpdates {
         use sha2::Digest;
         hash.update((self.canceled.len() as u64).to_le_bytes());
         hash.update(&self.canceled);
-        for trip in &self.replacements {
+        for name in self.added_names.iter().flatten() {
+            hash.update((name.len() as u64).to_le_bytes());
+            hash.update(name.as_bytes());
+        }
+        for trip in self.replacements.iter().chain(&self.added) {
             hash.update(trip.trip.to_le_bytes());
             hash.update((trip.stops.len() as u64).to_le_bytes());
             for call in &trip.stops {
@@ -469,9 +626,31 @@ impl ResolvedUpdates {
             trip_start: schedule.trip_start,
             canceled: &self.canceled,
             replacements: &self.replacements,
+            added: &self.added,
             // Alerts may still close boardings; callers index the final view.
             index_departures: false,
         })?)
+    }
+
+    /// The names of the compiled view: the schedule's, then added trips'.
+    pub(crate) fn names(&self, schedule: &TimetableNames) -> TimetableNames {
+        if self.added_names.is_empty() {
+            return schedule.clone();
+        }
+        let column = |names: &[String], field: usize| -> Arc<[String]> {
+            names
+                .iter()
+                .cloned()
+                .chain(self.added_names.iter().map(|n| n[field].clone()))
+                .collect()
+        };
+        TimetableNames::new(
+            schedule.stop_ids.clone(),
+            column(&schedule.trip_ids, 0),
+            column(&schedule.route_ids, 1),
+            column(&schedule.direction_ids, 2),
+            column(&schedule.trip_service_dates, 3),
+        )
     }
 }
 
@@ -525,7 +704,7 @@ fn scheduled_calls(
 /// old calls. Require absolute clocks and known, unambiguous City stops. This
 /// also prevents an incomplete replacement from silently retaining old service.
 fn replacement_calls(
-    stop_ids: &[String],
+    stations: &Stations,
     update: &Value,
     service_seconds: &dyn Fn(i64) -> Option<f64>,
     total: &mut usize,
@@ -536,26 +715,7 @@ fn replacement_calls(
     if rows.len() < 2 || rows.len() > 32768 || *total > 500_000 {
         return Err(Invalid);
     }
-    let mut stops: HashMap<&str, Option<u32>> = HashMap::with_capacity(stop_ids.len());
-    for (index, name) in stop_ids.iter().enumerate() {
-        if scope.is_some_and(|scope| name.rsplit_once('\u{1f}').map(|(s, _)| s) != Some(scope)) {
-            continue;
-        }
-        for key in [
-            Some(name.as_str()),
-            name.contains('\u{1f}').then(|| local_id(name)),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            stops
-                .entry(key)
-                .and_modify(|value| *value = None)
-                .or_insert(Some(index as u32));
-        }
-    }
     let mut calls = Vec::with_capacity(rows.len());
-    let mut previous = -1.;
     let mut sequence = None;
     for row in rows {
         if row
@@ -565,7 +725,7 @@ fn replacement_calls(
             return Err(Unsupported);
         }
         let id = row["stopId"].as_str().ok_or(Invalid)?;
-        let stop = stops.get(id).copied().flatten().ok_or(Invalid)?;
+        let stop = stations.stop(id, scope).ok_or(Invalid)?;
         let seq = row["stopSequence"]
             .as_u64()
             .filter(|n| *n <= u32::MAX as u64)
@@ -574,67 +734,203 @@ fn replacement_calls(
             return Err(Invalid);
         }
         sequence = Some(seq);
-        let clock = |key: &str| -> std::result::Result<Option<f64>, Rejection> {
-            row.get(key)
-                .map(|event| service_seconds(event["time"].as_i64().ok_or(Invalid)?).ok_or(Invalid))
-                .transpose()
-        };
-        let arrival = clock("arrival")?.ok_or(Invalid)?;
-        let departure = clock("departure")?.ok_or(Invalid)?;
-        let properties = &row["stopTimeProperties"];
-        if properties
-            .get("assignedStopId")
-            .is_some_and(|v| v.as_str() != Some(id))
-        {
-            return Err(Invalid);
-        }
-        let permitted = |key: &str| -> std::result::Result<bool, Rejection> {
-            match properties.get(key) {
-                None => Ok(true),
-                Some(value) => match value.as_u64() {
-                    // Fixed flag stops require signaling the driver, not booking.
-                    Some(0 | 3) => Ok(true),
-                    Some(1 | 2) => Ok(false),
-                    _ => Err(Invalid),
-                },
-            }
-        };
-        if !arrival.is_finite()
-            || !departure.is_finite()
-            || arrival < previous
-            || arrival < 0.
-            || departure < arrival
-            || departure > MAXIMUM_TIME
-            || arrival.fract() != 0.
-            || departure.fract() != 0.
-        {
-            return Err(Invalid);
-        }
-        previous = departure;
-        calls.push(RealtimeCallInput {
-            stop,
-            arrival,
-            departure,
-            sequence: seq as f64,
-            can_board: permitted("pickupType")?,
-            can_alight: permitted("dropOffType")?,
-        });
+        let arrival = event_time(row, "arrival", service_seconds)?.ok_or(Invalid)?;
+        let departure = event_time(row, "departure", service_seconds)?.ok_or(Invalid)?;
+        push_reported(&mut calls, row, id, stop, seq, arrival, departure)?;
     }
     Ok((calls, 0))
 }
 
+/// A reported call's absolute `arrival` or `departure` in service seconds.
+fn event_time(
+    row: &Value,
+    key: &str,
+    service_seconds: &dyn Fn(i64) -> Option<f64>,
+) -> std::result::Result<Option<f64>, Rejection> {
+    row.get(key)
+        .map(|event| service_seconds(event["time"].as_i64().ok_or(Invalid)?).ok_or(Invalid))
+        .transpose()
+}
+
+/// Appends a call a feed reported in full: its stop, reported as `id`, and
+/// its clock, which follows the calls before it and fits a packed event time.
+fn push_reported(
+    calls: &mut Vec<RealtimeCallInput>,
+    row: &Value,
+    id: &str,
+    stop: u32,
+    sequence: u64,
+    arrival: f64,
+    departure: f64,
+) -> std::result::Result<(), Rejection> {
+    let properties = &row["stopTimeProperties"];
+    if properties
+        .get("assignedStopId")
+        .is_some_and(|v| v.as_str() != Some(id))
+        || !arrival.is_finite()
+        || !departure.is_finite()
+        || calls.last().is_some_and(|last| arrival < last.departure)
+        || arrival < 0.
+        || departure < arrival
+        || departure > MAXIMUM_TIME
+        || arrival.fract() != 0.
+        || departure.fract() != 0.
+    {
+        return Err(Invalid);
+    }
+    calls.push(RealtimeCallInput {
+        stop,
+        arrival,
+        departure,
+        sequence: sequence as f64,
+        can_board: permitted(properties, "pickupType")?,
+        can_alight: permitted(properties, "dropOffType")?,
+    });
+    Ok(())
+}
+
+/// Whether a stop time property allows boarding or alighting.
+fn permitted(properties: &Value, key: &str) -> std::result::Result<bool, Rejection> {
+    match properties.get(key) {
+        None => Ok(true),
+        Some(value) => match value.as_u64() {
+            // Fixed flag stops require signaling the driver, not booking.
+            Some(0 | 3) => Ok(true),
+            Some(1 | 2) => Ok(false),
+            _ => Err(Invalid),
+        },
+    }
+}
+
+/// An added trip has no schedule: each call names a City stop and its clock,
+/// as for a replacement. A call reporting only its arrival or departure
+/// keeps that one time; skipped and unpredicted calls are left out, so the
+/// trip serves the rest at their reported times. Sequences are all given or
+/// all absent, which numbers the calls in feed order. A trip with one call
+/// left, as at its last stop, has nothing to ride but is not invalid.
+fn added_calls(
+    stations: &Stations,
+    update: &Value,
+    service_seconds: &dyn Fn(i64) -> Option<f64>,
+    total: &mut usize,
+    scope: Option<&str>,
+) -> std::result::Result<Vec<RealtimeCallInput>, Rejection> {
+    let rows = update["stopTimeUpdates"].as_array().ok_or(Invalid)?;
+    *total += rows.len();
+    if rows.len() > 32768 || *total > 500_000 {
+        return Err(Invalid);
+    }
+    let numbered = rows
+        .iter()
+        .filter(|r| r.get("stopSequence").is_some())
+        .count();
+    if numbered != 0 && numbered != rows.len() {
+        return Err(Invalid);
+    }
+    let mut calls: Vec<RealtimeCallInput> = Vec::with_capacity(rows.len());
+    let mut last_sequence = None;
+    for (index, row) in rows.iter().enumerate() {
+        let sequence = match row.get("stopSequence") {
+            Some(value) => value
+                .as_u64()
+                .filter(|n| *n <= u64::from(u32::MAX))
+                .ok_or(Invalid)?,
+            None => index as u64 + 1,
+        };
+        if last_sequence.is_some_and(|last| sequence <= last) {
+            return Err(Invalid);
+        }
+        last_sequence = Some(sequence);
+        let state = row.get("scheduleRelationship");
+        if state.is_some_and(|v| v == "SKIPPED" || v == "NO_DATA" || v == 1 || v == 2) {
+            continue;
+        }
+        if state.is_some_and(|v| v != "SCHEDULED" && v != 0) {
+            return Err(Unsupported);
+        }
+        let id = row["stopId"].as_str().ok_or(Invalid)?;
+        let stop = stations.stop(id, scope).ok_or(Invalid)?;
+        let (arrival, departure) = match (
+            event_time(row, "arrival", service_seconds)?,
+            event_time(row, "departure", service_seconds)?,
+        ) {
+            (Some(arrival), Some(departure)) => (arrival, departure),
+            (Some(time), None) | (None, Some(time)) => (time, time),
+            (None, None) => return Err(Invalid),
+        };
+        push_reported(&mut calls, row, id, stop, sequence, arrival, departure)?;
+    }
+    if calls.is_empty() {
+        return Err(Invalid);
+    }
+    Ok(calls)
+}
+
+/// Parent stations of a City's stops. Feeds commonly report the platform or
+/// track a vehicle actually uses, a sibling of the scheduled stop.
+pub(crate) struct Stations<'a> {
+    parents: &'a [u32],
+    stop_ids: &'a [String],
+    // Built on the first reconciliation; most snapshots need none.
+    index: OnceLock<HashMap<&'a str, Vec<u32>>>,
+}
+impl<'a> Stations<'a> {
+    pub(crate) fn new(parents: &'a [u32], stop_ids: &'a [String]) -> Self {
+        Self {
+            parents,
+            stop_ids,
+            index: OnceLock::new(),
+        }
+    }
+    fn parent(&self, stop: u32) -> Option<u32> {
+        self.parents
+            .get(stop as usize)
+            .copied()
+            .filter(|&p| p != u32::MAX)
+    }
+    /// The City stops a reported identifier names, as [`same_id`] matches.
+    fn named(&self, id: &str) -> &[u32] {
+        let index = self.index.get_or_init(|| {
+            let mut index: HashMap<&str, Vec<u32>> = HashMap::new();
+            for (i, name) in self.stop_ids.iter().enumerate() {
+                index.entry(name).or_default().push(i as u32);
+                if name.contains('\u{1f}') {
+                    index.entry(local_id(name)).or_default().push(i as u32);
+                }
+            }
+            index
+        });
+        index.get(id).map_or(&[], Vec::as_slice)
+    }
+    /// The one stop of the feed `scope` that `id` names.
+    fn stop(&self, id: &str, scope: Option<&str>) -> Option<u32> {
+        only(self.named(id).iter().copied().filter(|&stop| {
+            scope.is_none_or(|scope| scope_of(&self.stop_ids[stop as usize]) == Some(scope))
+        }))
+    }
+    /// Whether the reported stop `id` is the station of the scheduled stop or
+    /// another of its platforms. Identifiers match as [`same_id`] does.
+    fn shared(&self, id: &str, scheduled: u32) -> bool {
+        let Some(station) = self.parent(scheduled) else {
+            return false;
+        };
+        self.named(id)
+            .iter()
+            .any(|&stop| stop == station || self.parent(stop) == Some(station))
+    }
+}
+
 /// Applies one trip update to its scheduled calls. Arrival and departure stay
 /// distinct; a delay propagates forward until a new prediction or NO_DATA.
-/// `boundary` is the update's source clock as POSIX and service seconds, once
-/// both feed and record clocks have passed: an early first prediction may then
-/// drop the omitted calls before it, which have unknown actual times. Returns
-/// the predicted calls and how many past calls were omitted.
+/// A feed may leave out the calls a vehicle has already passed. When the
+/// first prediction is earlier than those unreported calls, they have unknown
+/// times and are omitted. Returns the predicted calls and how many were.
 fn predict(
     mut calls: Vec<RealtimeCallInput>,
     stop_ids: &[String],
+    stations: &Stations,
     update: &Value,
     service_seconds: &dyn Fn(i64) -> Option<f64>,
-    boundary: Option<(i64, f64)>,
     total: &mut usize,
 ) -> std::result::Result<(Vec<RealtimeCallInput>, usize), Rejection> {
     let stop_updates = match update.get("stopTimeUpdates") {
@@ -649,15 +945,23 @@ fn predict(
     // call on a loop; a stop alone must not be ambiguous.
     let mut matched = HashMap::new();
     let mut last_sequence = None;
+    // Calls bound by reconciling a disagreeing stop and sequence must still
+    // follow the feed's order.
+    let (mut reconciled, mut ordered, mut last_index) = (false, true, None);
     for u in stop_updates {
         if u.get("scheduleRelationship").is_some_and(|v| {
             v != "SCHEDULED" && v != "SKIPPED" && v != "NO_DATA" && v != 0 && v != 1 && v != 2
         }) {
             return Err(Unsupported);
         }
+        // GTFS stop sequences are native 32-bit values.
         let sequence = u
             .get("stopSequence")
-            .map(|v| v.as_u64().ok_or(Invalid))
+            .map(|v| {
+                v.as_u64()
+                    .filter(|&n| n <= u64::from(u32::MAX))
+                    .ok_or(Invalid)
+            })
             .transpose()?;
         if let Some(n) = sequence {
             if last_sequence.is_some_and(|last| last >= n) {
@@ -677,19 +981,48 @@ fn predict(
             .map(|(i, _)| i)
             .collect();
         // The terminal's inferred sequence yields to a later one that the
-        // feed reports for the same stop.
+        // feed reports for the same stop, or another platform of its station.
         if indexes.is_empty()
             && sequence.is_some_and(|n| n as f64 > calls[calls.len() - 2].sequence)
-            && u["stopId"].is_string()
-            && stop_matches(calls.last().unwrap())
+            && let Some(id) = u["stopId"].as_str()
         {
             let i = calls.len() - 1;
-            calls[i].sequence = sequence.unwrap() as f64;
-            indexes.push(i);
+            let exact = stop_matches(&calls[i]);
+            if exact || stations.shared(id, calls[i].stop) {
+                calls[i].sequence = sequence.unwrap() as f64;
+                indexes.push(i);
+                reconciled |= !exact;
+            }
+        }
+        // A sequence and stop that disagree still name one call when the stop
+        // is another platform of the call at that sequence, or when the trip
+        // has no such sequence and the stop occurs once.
+        if indexes.is_empty()
+            && let (Some(n), Some(id)) = (sequence, u["stopId"].as_str())
+        {
+            let at_sequence: Vec<_> = (0..calls.len())
+                .filter(|&i| calls[i].sequence == n as f64)
+                .collect();
+            indexes = if at_sequence.is_empty() {
+                (0..calls.len())
+                    .filter(|&i| same_id(id, &stop_ids[calls[i].stop as usize]))
+                    .collect()
+            } else {
+                at_sequence
+                    .into_iter()
+                    .filter(|&i| stations.shared(id, calls[i].stop))
+                    .collect()
+            };
+            reconciled |= !indexes.is_empty();
         }
         if indexes.len() != 1 || matched.insert(indexes[0], u).is_some() {
             return Err(Invalid);
         }
+        ordered &= last_index.is_none_or(|last| last < indexes[0]);
+        last_index = Some(indexes[0]);
+    }
+    if reconciled && !ordered {
+        return Err(Invalid);
     }
     let mut delay = update
         .get("delaySeconds")
@@ -697,6 +1030,8 @@ fn predict(
         .transpose()?;
     let trip_delay = update.get("delaySeconds").is_some();
     let mut output: Vec<RealtimeCallInput> = vec![];
+    // How many output calls precede the calls left out since the last update.
+    let mut reported = None;
     let mut used = 0;
     let mut omitted = 0;
     for (i, mut call) in calls.into_iter().enumerate() {
@@ -736,6 +1071,11 @@ fn predict(
             delay = departure_delay;
         }
         call.departure += delay.unwrap_or(0.);
+        // An observed departure bounds an arrival inferred from an earlier
+        // delay: a vehicle making up time cannot leave before it arrives.
+        if arrival_delay.is_none() && departure_delay.is_some() {
+            call.arrival = call.arrival.min(call.departure);
+        }
         // A skipped call is not a routing vertex. Its event may still update
         // the propagated delay; connecting the remaining calls preserves
         // through travel without inventing a passing time.
@@ -746,36 +1086,33 @@ fn predict(
             {
                 return Err(Invalid);
             }
+            reported = Some(output.len());
             continue;
         }
-        let predicted = update
-            .and_then(|u| {
-                u["arrival"]
-                    .get("time")
-                    .or_else(|| u["departure"].get("time"))
-            })
-            .and_then(Value::as_i64);
-        let first_arrival = if arrival_delay.is_none() {
-            call.arrival.min(call.departure)
-        } else {
-            call.arrival
-        };
-        // Never back-propagate a later prediction into an invented history:
-        // omit the past calls only when the first prediction precedes them.
+        // A vehicle that reaches its first predicted call before the calls the
+        // feed left out were scheduled has passed them, or will, at unknown
+        // times. Omit them instead of inventing a history; a trip delay or an
+        // earlier explicit update describes them, so neither is repaired.
         if !output.is_empty()
+            && update.is_some()
             && !no_data
             && used == 1
             && !trip_delay
-            && let (Some((epoch, boundary)), Some(predicted)) = (boundary, predicted)
-            && predicted >= 0
-            && predicted < epoch
-            && first_arrival < boundary
-            && (first_arrival < output.last().unwrap().departure
-                || (arrival_delay.is_none() && call.departure < call.arrival))
-            && output.iter().all(|c| c.departure < boundary)
+            && call.arrival < output.last().unwrap().departure
         {
             omitted = output.len();
             output.clear();
+        }
+        // Calls the feed leaves out after an update carry its delay. When that
+        // runs past the next prediction, as at a stop the vehicle no longer
+        // serves, their times are unknown as well: they leave the trip like
+        // skipped calls instead of rejecting it.
+        if update.is_some() && !no_data {
+            while reported.is_some_and(|n| output.len() > n)
+                && call.arrival < output.last().unwrap().departure
+            {
+                output.pop();
+            }
         }
         // There is no incoming ride at the first call. A departure-only early
         // prediction must not conflict with an arrival kept from the schedule.
@@ -783,6 +1120,9 @@ fn predict(
             call.arrival = call.arrival.min(call.departure);
         }
         output.push(call);
+        if update.is_some() {
+            reported = Some(output.len());
+        }
     }
     // Contradictory observations must not introduce backwards ride segments.
     let mut previous = -1.;
@@ -886,31 +1226,6 @@ fn record_fresh(snapshot: &Value, update: &Value, now: f64) -> bool {
         now,
     ) && update.get("timestamp").is_none_or(|v| fresh(v, now))
 }
-/// The update's source clock in POSIX and service seconds, once both its feed
-/// and record clocks have passed `now`.
-fn source_boundary(
-    snapshot: &Value,
-    update: &Value,
-    now: f64,
-    service_seconds: &dyn Fn(i64) -> Option<f64>,
-) -> Option<(i64, f64)> {
-    let epoch = past_boundary(snapshot, update, now)?;
-    service_seconds(epoch)
-        .filter(|n| (0. ..=MAXIMUM_TIME).contains(n))
-        .map(|service| (epoch, service))
-}
-fn past_boundary(snapshot: &Value, update: &Value, now: f64) -> Option<i64> {
-    let feed = update
-        .get("sourceFeedTimestamp")
-        .unwrap_or(&snapshot["feedTimestamp"])
-        .as_i64()?;
-    let record = update
-        .get("timestamp")
-        .map(Value::as_i64)
-        .unwrap_or(Some(feed))?;
-    (feed >= 0 && record >= 0 && feed as f64 <= now && record as f64 <= now)
-        .then_some(feed.min(record))
-}
 /// Identity of the fields consumed by routing and its realtime diagnostics.
 /// Poll timestamps, freshness summaries and vehicle positions are presentation
 /// data: changing them must not rebuild an otherwise identical timetable.
@@ -942,10 +1257,7 @@ pub(crate) fn validity(snapshot: &Value, now: f64) -> Vec<u8> {
         .map_or(&[][..], Vec::as_slice);
     let mut reading = Vec::with_capacity(updates.len());
     for update in updates {
-        reading.push(
-            u8::from(record_fresh(snapshot, update, now))
-                | (u8::from(past_boundary(snapshot, update, now).is_some()) << 1),
-        );
+        reading.push(u8::from(record_fresh(snapshot, update, now)));
     }
     if let Some(alerts) = alert_validity(snapshot, now) {
         reading.extend(alerts.into_iter().map(|fresh| 4 | u8::from(fresh)));
@@ -1006,26 +1318,27 @@ pub(crate) fn inert(snapshot: &Value, now: f64) -> Option<u64> {
 
 /// The realtime diagnostics of an [`inert`] snapshot of `stale` updates.
 pub(crate) fn inert_diagnostics(stale: u64, snapshot: &Value) -> Value {
-    json!({"mode":"full-snapshot","feedTripUpdates":stale,"appliedTrips":0,
-        "canceledTrips":0,"staleTrips":stale,"unmatchedTrips":0,"invalidTrips":0,
-        "duplicateTrips":0,"dateMismatches":0,"pastPrefixTrips":0,"omittedPastPrefixStops":0,
-        "status":if stale > 0 { "stale_fallback" } else { "no_matches" },
-        "coverage":{"appliedUpdates":0,"rejectedUpdates":stale,
-            "complete":stale == 0 && snapshot["failedFeeds"].as_u64().unwrap_or(0) == 0},
-        "view":"scheduled"})
+    let mut diagnostics = Counts {
+        feed_updates: stale,
+        stale,
+        ..Counts::default()
+    }
+    .diagnostics(snapshot);
+    diagnostics["view"] = json!("scheduled");
+    diagnostics
 }
 
 /// The earliest moment after `now` at which [`validity`] of `snapshot` can
 /// change, or None when it never changes again. A record turns fresh 60
-/// seconds before its clock, passes its boundary at its clock and turns
-/// stale at the first instant after 180 seconds past it.
+/// seconds before its clock and turns stale at the first instant after 180
+/// seconds past it.
 pub(crate) fn next_validity_change(snapshot: &Value, now: f64) -> Option<f64> {
     let mut next = f64::INFINITY;
     let mut clock = |value: &Value| {
         let Some(t) = value.as_f64().filter(|t| *t > 0. && t.fract() == 0.) else {
             return;
         };
-        for instant in [t - 60., t, (t + 180.).next_up()] {
+        for instant in [t - 60., (t + 180.).next_up()] {
             if instant > now {
                 next = next.min(instant);
             }

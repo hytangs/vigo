@@ -1,5 +1,16 @@
 # Version history
 
+## Unreleased
+
+- Realtime routing applies predictions that it used to reject whole, so more trips run on their predicted times instead of their schedule:
+  - A prediction for the platform or track a vehicle actually uses, a sibling of the scheduled stop, now names the scheduled call. Before, a stop that disagreed with the sequence rejected the whole trip.
+  - A prediction whose stop sequence the trip does not have, as when a feed numbers a first stop 1 where the schedule starts higher, now names the trip's one call at that stop. Calls named either way must still follow the feed's order.
+  - An early-running trip's unreported calls before its first prediction are omitted whether or not their scheduled times have passed. The vehicle is already beyond them, and keeping the schedule there would let a rider board a vehicle that has gone. Before, the trip was rejected until those times passed and was routed on its schedule.
+  - A stop the feed leaves out between two predictions, such as a closed station the timetable still lists, no longer rejects the trip when the next prediction comes before the delay carried into it. The stop leaves that trip like a skipped call.
+  - A call predicted only by its departure arrives no later than it leaves, so a vehicle recovering a delay at a stop no longer rejects the trip.
+- Realtime routing runs trips that a feed adds to the schedule. A trip declared `ADDED` or `NEW` under a trip ID of its own rides on its reported calls when it names one route of its feed and known stops with increasing sequences and absolute times. Before, every added trip was counted unmatched or unsupported, so journeys could not use extra service. `meta.realtime.addedTrips` counts them, and their legs report `quality.schedule: "realtime"`.
+- Feeds have no field for a vehicle that carries no passengers, so an added deadhead could otherwise be offered as a ride. A trip update with `nonRevenue: true` is left out of routing and counted in `meta.realtime.nonRevenueTrips`, not rejected. `vigo serve --realtime-poll` marks the trips whose IDs begin with a source's `nonRevenueTripIdPrefixes`. In Studio, enter the prefixes under **Non-revenue trip IDs start with** for each live feed; the **MBTA · Boston** quick setup fills in MBTA's.
+
 ## 1.0.3 — 2026-12-15
 
 [Release notes](docs/releases/1.0.3.md) · API 1.0 · City format 1 · Result schema 1

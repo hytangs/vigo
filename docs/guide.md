@@ -774,8 +774,9 @@ Transit Route can use GTFS-Realtime Trip Updates and Service Alerts, and in the 
 1. Open **City → Data sources → GTFS-RT live feeds**, or feed settings in **Network**.
 2. Paste an endpoint URL and choose what it contains. A combined endpoint may contain several entity types.
 3. In a City with several timetables, select the endpoint's **Timetable**.
-4. Choose **Add feed** for each endpoint, then **Connect live**.
-5. Expand **Feed status** for individual failures and freshness.
+4. If the agency gives trips that carry no passengers, such as deadheads, a trip ID prefix of their own, enter it under **Non-revenue trip IDs start with**. Separate several prefixes with commas. Journeys never ride those trips. The **MBTA · Boston** quick setup fills in `NONREV-`.
+5. Choose **Add feed** for each endpoint, then **Connect live**.
+6. Expand **Feed status** for individual failures and freshness.
 
 | Data | What VIGO uses it for |
 | --- | --- |
@@ -799,15 +800,19 @@ Keep source timestamps intact. Rewriting them to look current changes the input 
 
 A request compiles the complete snapshot into a separate realtime timetable. Nothing is selected by endpoint or truncated: an oversized snapshot is rejected whole. Each valid matched update replaces its scheduled trip; canceled and deleted trips lose their rides; unreported trips keep scheduled times. Depart-at, arrive-by, transfer caps and windows all search this timetable. A query fixes its observation clock once, and the compiled view is cached until the input or its freshness changes.
 
-A trip delay propagates forward until a stop-specific prediction replaces it, and a prediction never moves earlier calls. An absolute time takes precedence over a delay; arrival and departure stay separate. `NO_DATA` resets the delay, and `SKIPPED` removes boarding and alighting at that call. Repeated stops need an unambiguous sequence.
+A trip delay propagates forward until a stop-specific prediction replaces it, and a prediction never moves earlier calls. An absolute time takes precedence over a delay; arrival and departure stay separate, except that a call predicted only by its departure arrives no later than it leaves. `NO_DATA` resets the delay, and `SKIPPED` removes boarding and alighting at that call. Repeated stops need an unambiguous sequence.
 
 ### Admission and coverage
 
 An update must identify an active trip on the selected service day and feed. Ambiguous, contradictory, invalid, unsupported and stale records are excluded and counted. Feed and record timestamps are checked separately: at most 180 seconds old and at most 60 seconds ahead of the captured clock.
 
-An unreported scheduled prefix can conflict with the first prediction of an early-running trip. VIGO removes that prefix only when all its departures and the first prediction are before the observation time, and reports `pastPrefixTrips` and `omittedPastPrefixStops`. It does not reconstruct past events.
+Feeds often report the platform or track a vehicle actually uses. A prediction whose stop disagrees with its sequence still names the call at that sequence when the stop is a platform of the same station, and names the trip's one call at that stop when the trip has no such sequence. Calls named this way must follow the feed's order.
 
-Added, duplicated and unscheduled trips are unsupported for routing, although Studio can [display added service](#added-service). Vehicle Positions and alert text never create predictions. VIGO does not compare the GTFS-Realtime `feed_version` with the static feed's, so connect the matching timetable edition yourself.
+Feeds also leave out the calls a vehicle has passed. When an early-running trip's first prediction comes before those unreported calls were scheduled, the vehicle has passed them, or will, at times no one reported. VIGO omits them instead of inventing times, and reports `pastPrefixTrips` and `omittedPastPrefixStops`. A trip delay or an earlier stop update describes those calls, so such a trip stays invalid. Likewise, a call left out between two predictions carries the earlier one's delay; when the later prediction comes before that, as at a stop the vehicle no longer serves, the call leaves the trip like a skipped one.
+
+Feeds also add trips the schedule lacks, declared `ADDED` or `NEW` under a trip ID of their own. VIGO routes such a trip on its reported calls when it names one route of its feed and known stops with increasing sequences and absolute times, and counts it in `addedTrips`. Its legs report `quality.schedule: "realtime"` and have no headsign or service ID. An added trip that reuses a scheduled trip's ID is unsupported, as are duplicated and unscheduled trips.
+
+Feeds have no field for a vehicle that carries no passengers, so a record marked `nonRevenue: true` is left out and counted in `nonRevenueTrips`, not rejected. Studio and the server's poller mark trips whose IDs begin with a source's non-revenue prefixes: see [Connect live feeds in Studio](#connect-live-feeds-in-studio) and [`nonRevenueTripIdPrefixes`](guides/rust-standalone.md#automatic-gtfs-rt-polling). Vehicle Positions and alert text never create predictions. VIGO does not compare the GTFS-Realtime `feed_version` with the static feed's, so connect the matching timetable edition yourself.
 
 ### Read the realtime status
 
@@ -830,7 +835,7 @@ Start in **Network**: check the observation time and reporting coverage, then ch
 
 ### Verification
 
-The runtime's Rust tests (`crates/vigo-runtime/src/realtime/tests.rs`) cover delay propagation through dwell, skipped and no-data calls, early predictions that omit a past prefix, trip replacement and the classification of every update in feed order. `npm run check:standalone` runs `test/check-realtime-polling.mjs` and `test/check-realtime-alerts.mjs`, which poll real protobuf feeds through `vigo serve` and check snapshot publication, inline snapshots overriding the server's feeds, failed and malformed reads, and Service Alerts, and `npm run check:gtfs` checks the decoder and journey quality with live updates. These checks establish that the algorithm applies predictions correctly in the tested cases, not that predictions are accurate.
+The runtime's Rust tests (`crates/vigo-runtime/src/realtime/tests.rs`) cover delay propagation through dwell, skipped and no-data calls, early predictions that omit an unreported prefix, left-out calls a later prediction overtakes, reported platforms, trip replacement and the classification of every update in feed order. `npm run check:standalone` runs `test/check-realtime-polling.mjs` and `test/check-realtime-alerts.mjs`, which poll real protobuf feeds through `vigo serve` and check snapshot publication, inline snapshots overriding the server's feeds, failed and malformed reads, and Service Alerts, and `npm run check:gtfs` checks the decoder and journey quality with live updates. These checks establish that the algorithm applies predictions correctly in the tested cases, not that predictions are accurate.
 
 ## Streets and traffic
 
@@ -1220,7 +1225,7 @@ Spacing is schematic: it shows stop order, not distance or headway. The **↔** 
 
 #### Added service
 
-Trips declared `ADDED` or `NEW` in GTFS-Realtime appear in the line view and **Trip times** even when absent from the static timetable. Their reported stops supply placement and timing; scheduled times and delays are unavailable. Added-service display does not make a trip available to journey routing.
+Trips declared `ADDED` or `NEW` in GTFS-Realtime appear in the line view and **Trip times** even when absent from the static timetable. Their reported stops supply placement and timing; scheduled times and delays are unavailable. Journey routing admits added trips by the stricter rules in [Admission and coverage](#admission-and-coverage).
 
 ### Evidence limits
 
@@ -1412,7 +1417,7 @@ VIGO models the City revision and query it is given. It does not certify real-wo
 ### Realtime
 
 - Realtime transit needs explicit realtime selection and a snapshot, supplied or polled. It applies to Route in every runtime and to transit Matrix and Reach only in the engine. Vehicle Positions never change routing. In the engine, a fresh `NO_SERVICE` [Service Alert](guides/rust-standalone.md#service-alerts) closes what it selects; other alerts are reported on legs.
-- Only `FULL_DATASET` feeds are decoded. Added, duplicated and unscheduled trips are unsupported for routing.
+- Only `FULL_DATASET` feeds are decoded. Added trips are routed only on their reported calls; duplicated and unscheduled trips are unsupported for routing. Non-revenue trips are recognized only when marked.
 - Feed and record timestamps must be at most 180 seconds old and 60 seconds ahead. Missing timestamps do not establish freshness.
 
 ### City reuse and platforms

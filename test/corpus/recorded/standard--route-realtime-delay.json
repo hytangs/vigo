@@ -235,6 +235,7 @@
       "engineVersion": "1.0.0-rc.3",
       "queryFingerprint": "0000000000000000000000000000000000000000000000000000000000000000",
       "realtime": {
+        "addedTrips": 0,
         "appliedTrips": 1,
         "canceledTrips": 0,
         "coverage": {
@@ -247,6 +248,7 @@
         "feedTripUpdates": 1,
         "invalidTrips": 0,
         "mode": "full-snapshot",
+        "nonRevenueTrips": 0,
         "observedAt": 1784113200,
         "omittedPastPrefixStops": 0,
         "pastPrefixTrips": 0,

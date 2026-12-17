@@ -374,27 +374,6 @@ fn schedule_fingerprint(
     Ok(hash.finalize().into())
 }
 
-/// The Result's `meta.realtime` for one overlay.
-fn realtime_diagnostics(outcomes: &[realtime::Outcome], snapshot: &Value) -> Value {
-    let c = realtime::Counts::of(outcomes);
-    let applied = c.applied + c.canceled;
-    let rejected = c.feed_updates - applied;
-    let status = if applied > 0 {
-        if rejected > 0 { "partial" } else { "applied" }
-    } else if c.stale > 0 {
-        "stale_fallback"
-    } else {
-        "no_matches"
-    };
-    // Relationships that routing does not model are reported as invalid.
-    json!({"mode":"full-snapshot","feedTripUpdates":c.feed_updates,"appliedTrips":c.applied,
-        "canceledTrips":c.canceled,"staleTrips":c.stale,"unmatchedTrips":c.unmatched,
-        "invalidTrips":c.invalid + c.unsupported,"duplicateTrips":c.duplicate,
-        "dateMismatches":c.date_mismatches,"pastPrefixTrips":c.past_prefix_trips,
-        "omittedPastPrefixStops":c.omitted_past_prefix_stops,"status":status,
-        "coverage":{"appliedUpdates":applied,"rejectedUpdates":rejected,
-            "complete":rejected == 0 && snapshot["failedFeeds"].as_u64().unwrap_or(0) == 0}})
-}
 pub(crate) struct Drive {
     pub automatic_traffic: Option<std::sync::Arc<vigo_traffic::Snapshot>>,
     pub kernel: DriveKernel,
@@ -1648,9 +1627,14 @@ impl City {
             };
             source_read_ms = source_started.elapsed().as_secs_f64() * 1000.;
             let overlay_started = std::time::Instant::now();
+            let stations = self.transfers_for(&base.names.stop_ids);
+            let route_types = self.route_types()?;
+            let routes: Vec<&str> = route_types.keys().map(String::as_str).collect();
             let input = realtime::Input {
                 snapshot: snapshot.ok_or("Realtime view requires a snapshot")?,
                 start_date: start_date.as_deref(),
+                stations: &stations.parents,
+                routes: &routes,
             };
             let clock = realtime_clock(input.snapshot, request, &self.metadata, self.zones.name())?;
             let headways: Vec<String> = self
@@ -1660,7 +1644,8 @@ impl City {
                 .collect::<std::result::Result<_, _>>()?;
             let changes =
                 realtime::resolve_updates(&base.schedule(), &input, clock, now, &headways)?;
-            let mut diagnostics = realtime_diagnostics(&changes.outcomes, input.snapshot);
+            let mut diagnostics =
+                realtime::Counts::of(&changes.outcomes).diagnostics(input.snapshot);
             diagnostics["observedAt"] = json!(now.floor() as i64);
             if let Some(live) = live.filter(|_| request.get("realtimeSnapshot").is_none()) {
                 diagnostics["snapshot"] = json!({"source":"server","id":live.id,"generation":live.generation,
@@ -1700,6 +1685,7 @@ impl City {
             self.retire_timetable();
             self.timetable_preparations += 1;
             let mut compiled = changes.compile(&base.schedule())?;
+            let names = changes.names(&base.names);
             realtime_overlay_ms = overlay_started.elapsed().as_secs_f64() * 1000.;
             // A replacement may introduce calls absent from the scheduled trip.
             // Reapply the prepared accessibility profile to those new calls.
@@ -1722,15 +1708,14 @@ impl City {
 
             let alerts_started = std::time::Instant::now();
             if input.snapshot.get("alerts").is_some() {
-                let parents = &self.transfers_for(&base.names.stop_ids).parents;
                 alerts = realtime::apply_alerts(
                     &mut compiled,
-                    &base.names,
+                    &names,
                     input.snapshot,
                     clock,
                     now,
-                    parents,
-                    self.route_types()?,
+                    &stations.parents,
+                    Arc::clone(&route_types),
                     &mut diagnostics,
                 )?
                 .map(Arc::new);
@@ -1738,7 +1723,7 @@ impl City {
             realtime_alerts_ms = alerts_started.elapsed().as_secs_f64() * 1000.;
             realtime_trips = compiled.realtime_trip_indices.to_vec().into();
             let arrays = realtime_arrays(compiled, base.arrays.stop_count);
-            (arrays, base.names.clone(), diagnostics)
+            (arrays, names, diagnostics)
         } else {
             let read = self.read_schedule(services, instances, coverage_end)?;
             let ScheduleSource { arrays, names, .. } = ScheduleSource::new(String::new(), read);

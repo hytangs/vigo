@@ -68,15 +68,25 @@ fn resolve_with(
     stops: &[&str],
     update: Value,
 ) -> Resolved {
+    resolve_in(rows, sequences, stops, &[], update)
+}
+// As `resolve_with`, with each stop's parent station or `u32::MAX`.
+fn resolve_in(
+    rows: &[(u32, f64, f64)],
+    sequences: &[f64],
+    stops: &[&str],
+    parents: &[u32],
+    update: Value,
+) -> Resolved {
     let stops: Vec<_> = stops.iter().map(|s| s.to_string()).collect();
     // Service seconds here equal epoch seconds, so expected values are explicit.
     let clock = |epoch: i64| Some(epoch as f64);
     resolved(predict(
         calls(rows, sequences),
         &stops,
+        &Stations::new(parents, &stops),
         &update,
         &clock,
-        None,
         &mut 0,
     ))
 }
@@ -87,6 +97,15 @@ fn resolve(stop_time_updates: Value, delay: Option<Value>) -> Resolved {
     }
     resolve_with(&ROWS, &SEQUENCES, &ABCD, update)
 }
+/// The realtime input of `snapshot` with no start date, stations or routes.
+fn input_of(snapshot: &Value) -> Input<'_> {
+    Input {
+        snapshot,
+        start_date: None,
+        stations: &[],
+        routes: &[],
+    }
+}
 fn minutes(result: Resolved) -> Vec<[f64; 2]> {
     let (calls, _) = result.expect("ready");
     calls
@@ -94,8 +113,14 @@ fn minutes(result: Resolved) -> Vec<[f64; 2]> {
         .map(|c| [c.arrival / 60., c.departure / 60.])
         .collect()
 }
-fn stops(result: Resolved) -> Vec<u32> {
-    result.expect("ready").0.iter().map(|c| c.stop).collect()
+fn stops(result: &Resolved) -> Vec<u32> {
+    result
+        .as_ref()
+        .expect("ready")
+        .0
+        .iter()
+        .map(|c| c.stop)
+        .collect()
 }
 
 #[test]
@@ -199,7 +224,7 @@ fn no_data_and_skipped_calls() {
         minutes(skipped()),
         [[602., 602.], [627., 627.], [637., 637.]]
     );
-    assert_eq!(stops(skipped()), [0, 2, 3]);
+    assert_eq!(stops(&skipped()), [0, 2, 3]);
     assert_eq!(
         minutes(resolve(
             json!([{"stopSequence":20,"scheduleRelationship":"SKIPPED"},{"stopSequence":30,"arrival":{"time":605 * 60},"departure":{"time":605 * 60}}]),
@@ -231,8 +256,8 @@ fn no_data_and_skipped_calls() {
                 .collect(),
         )
     };
-    assert_eq!(stops(resolve(skip(&SEQUENCES), None)), [] as [u32; 0]);
-    assert_eq!(stops(resolve(skip(&SEQUENCES[1..]), None)), [0]);
+    assert_eq!(stops(&resolve(skip(&SEQUENCES), None)), [] as [u32; 0]);
+    assert_eq!(stops(&resolve(skip(&SEQUENCES[1..]), None)), [0]);
 }
 
 #[test]
@@ -261,7 +286,6 @@ fn predictions_bind_to_exactly_one_actual_call() {
         json!([{"stopSequence":20,"stopId":"C","departure":{"delay":60}}]),
         json!([{"stopSequence":20},{"stopSequence":20}]),
         json!([{"stopSequence":20,"arrival":{"delay":600},"departure":{"delay":0}}]),
-        json!([{"stopSequence":20,"arrival":{"delay":-1200},"departure":{"delay":-1200}}]),
         json!([{"stopSequence":999,"departure":{"delay":60}}]),
         json!([{"stopId":"unknown","departure":{"delay":60}}]),
         // Two forms of the same call must not silently override one another.
@@ -400,9 +424,9 @@ fn malformed_records_and_native_bounds_reject_the_trip() {
             resolved(predict(
                 calls(&ROWS, &SEQUENCES),
                 &stops,
+                &Stations::new(&[], &stops),
                 &update,
                 &clock,
-                None,
                 &mut 0
             )),
             Err(Invalid)
@@ -426,32 +450,30 @@ fn malformed_records_and_native_bounds_reject_the_trip() {
         resolved(predict(
             calls(&ROWS, &SEQUENCES),
             &stops,
+            &Stations::new(&[], &stops),
             &two,
             &clock,
-            None,
             &mut total
         )),
         Err(Invalid)
     );
 }
 
-// An early first prediction can follow omitted scheduled calls. Only that
-// unusable past prefix is excluded; omitted calls get no invented times.
+// An early first prediction can follow omitted scheduled calls. The vehicle
+// has passed them, or will, at unknown times; they get no invented times.
 const SERVICE_EPOCH: i64 = 1_789_444_800; // 2026-09-15T04:00:00Z
 fn epoch_at(minutes: i64) -> i64 {
     SERVICE_EPOCH + minutes * 60
 }
-fn suffix(update: Value, feed: Option<i64>, now: f64) -> Resolved {
-    let snapshot = feed.map_or(json!({}), |feed| json!({"feedTimestamp":feed}));
+fn suffix(update: Value) -> Resolved {
     let clock = |epoch: i64| Some((epoch - SERVICE_EPOCH) as f64);
-    let boundary = source_boundary(&snapshot, &update, now, &clock);
     let stops: Vec<_> = ABCD.iter().map(|s| s.to_string()).collect();
     resolved(predict(
         calls(&ROWS, &SEQUENCES),
         &stops,
+        &Stations::new(&[], &stops),
         &update,
         &clock,
-        boundary,
         &mut 0,
     ))
 }
@@ -462,17 +484,11 @@ fn early() -> Value {
 }
 
 #[test]
-fn an_early_first_prediction_omits_only_a_past_prefix() {
-    let now = epoch_at(620) as f64;
-    let trimmed = suffix(early(), Some(epoch_at(620)), now);
+fn an_early_first_prediction_omits_the_unreported_prefix() {
+    let trimmed = suffix(early());
     assert_eq!(trimmed.as_ref().unwrap().1, 2);
-    assert_eq!(stops(suffix(early(), Some(epoch_at(620)), now)), [2, 3]);
+    assert_eq!(stops(&suffix(early())), [2, 3]);
     assert_eq!(minutes(trimmed), [[605., 607.], [620., 620.]]);
-    // An unchanged snapshot keeps the same suffix as the query clock advances.
-    assert_eq!(
-        suffix(early(), Some(epoch_at(620)), epoch_at(650) as f64),
-        suffix(early(), Some(epoch_at(620)), now)
-    );
     let with = |change: Value| {
         let mut update = early();
         for (key, value) in change.as_object().unwrap() {
@@ -480,77 +496,49 @@ fn an_early_first_prediction_omits_only_a_past_prefix() {
         }
         update
     };
-    for (update, feed, now, reason) in [
-        (early(), None, now, "a source clock is required"),
-        (
-            early(),
-            Some(epoch_at(620)),
-            epoch_at(619) as f64,
-            "a future feed clock cannot authorize omission",
-        ),
-        (
-            with(json!({"timestamp":epoch_at(621)})),
-            Some(epoch_at(620)),
-            now,
-            "nor a future record clock",
-        ),
-        (
-            with(json!({"timestamp":epoch_at(614)})),
-            Some(epoch_at(620)),
-            now,
-            "the record clock must also pass every prefix departure",
-        ),
-        (
-            early(),
-            Some(epoch_at(615)),
-            now,
-            "a departure at the boundary is not past",
-        ),
-        (
-            early(),
-            Some(epoch_at(614)),
-            now,
-            "a future scheduled prefix cannot be removed",
-        ),
+    // Omission depends on the predictions, not on any clock: a vehicle that
+    // will reach its first prediction before the prefix was scheduled has
+    // left that prefix behind, even while the schedule still lies ahead.
+    for change in [
+        json!({"timestamp":Value::Null}),
+        json!({"timestamp":epoch_at(590)}),
+    ] {
+        assert_eq!(suffix(with(change)), suffix(early()));
+    }
+    let delay_only = suffix(with(
+        json!({"stopTimeUpdates":[{"stopSequence":30,"arrival":{"delay":-1200},"departure":{"delay":-1080}}]}),
+    ));
+    assert_eq!(delay_only.as_ref().unwrap().1, 2);
+    assert_eq!(minutes(delay_only), [[605., 607.], [617., 617.]]);
+    // A first prediction that does not precede the prefix omits nothing.
+    let late = suffix(with(
+        json!({"stopTimeUpdates":[{"stopSequence":30,"arrival":{"time":epoch_at(615)}}]}),
+    ));
+    assert_eq!(late.as_ref().unwrap().1, 0);
+    assert_eq!(stops(&late), [0, 1, 2, 3]);
+    for (update, reason) in [
         (
             with(json!({"delaySeconds":0})),
-            Some(epoch_at(620)),
-            now,
             "a trip delay describes the prefix",
-        ),
-        (
-            with(
-                json!({"stopTimeUpdates":[{"stopSequence":30,"arrival":{"delay":-1200},"departure":{"delay":-1080}}]}),
-            ),
-            Some(epoch_at(620)),
-            now,
-            "a delay alone cannot establish that the first prediction is past",
         ),
         (
             with(
                 json!({"stopTimeUpdates":[early()["stopTimeUpdates"][0], {"stopSequence":40,"arrival":{"time":epoch_at(604)},"departure":{"time":epoch_at(604)}}]}),
             ),
-            Some(epoch_at(620)),
-            now,
             "a second contradiction remains invalid",
         ),
         (
             with(
                 json!({"stopTimeUpdates":[{"stopSequence":30,"arrival":{"time":epoch_at(607)},"departure":{"time":epoch_at(605)}}]}),
             ),
-            Some(epoch_at(620)),
-            now,
             "contradictory arrival and departure stay invalid after trimming",
         ),
     ] {
-        assert_eq!(suffix(update, feed, now), Err(Invalid), "{reason}");
+        assert_eq!(suffix(update), Err(Invalid), "{reason}");
     }
     // Never discard an earlier explicit stop update to repair a conflict.
-    for previous in [
-        json!({"stopSequence":20,"arrival":{"time":epoch_at(610)},"departure":{"time":epoch_at(615)}}),
-        json!({"stopSequence":10,"scheduleRelationship":"NO_DATA"}),
-        json!({"stopSequence":10,"scheduleRelationship":"SKIPPED"}),
-    ] {
+    // After a NO_DATA or skipped call, only the calls left out since then are.
+    let after = |previous: Value| {
         let mut updates = vec![previous];
         updates.extend(
             early()["stopTimeUpdates"]
@@ -559,22 +547,180 @@ fn an_early_first_prediction_omits_only_a_past_prefix() {
                 .iter()
                 .cloned(),
         );
-        assert_eq!(
-            suffix(
-                with(json!({"stopTimeUpdates":updates})),
-                Some(epoch_at(620)),
-                now
-            ),
-            Err(Invalid)
-        );
-    }
-    let departure_only = suffix(
-        with(json!({"stopTimeUpdates":[{"stopSequence":30,"departure":{"time":epoch_at(607)}}]})),
-        Some(epoch_at(620)),
-        now,
+        suffix(with(json!({"stopTimeUpdates":updates})))
+    };
+    assert_eq!(
+        after(
+            json!({"stopSequence":20,"arrival":{"time":epoch_at(610)},"departure":{"time":epoch_at(615)}})
+        ),
+        Err(Invalid)
     );
+    let no_data = after(json!({"stopSequence":10,"scheduleRelationship":"NO_DATA"}));
+    assert_eq!(no_data.as_ref().unwrap().1, 0);
+    assert_eq!(stops(&no_data), [0, 2, 3]);
+    assert_eq!(minutes(no_data), [[600., 600.], [605., 607.], [620., 620.]]);
+    let skipped = after(json!({"stopSequence":10,"scheduleRelationship":"SKIPPED"}));
+    assert_eq!(skipped.as_ref().unwrap().1, 0);
+    assert_eq!(minutes(skipped), [[605., 607.], [620., 620.]]);
+    let departure_only = suffix(with(
+        json!({"stopTimeUpdates":[{"stopSequence":30,"departure":{"time":epoch_at(607)}}]}),
+    ));
     assert_eq!(departure_only.as_ref().unwrap().1, 2);
     assert_eq!(minutes(departure_only), [[607., 607.], [617., 617.]]);
+}
+
+#[test]
+fn an_observed_departure_bounds_an_inferred_arrival() {
+    // A vehicle ten minutes late at A recovers its dwell at B: the arrival
+    // propagated from A cannot follow the departure the feed reports at B.
+    let recovered = resolve(
+        json!([{"stopSequence":10,"departure":{"delay":600}},{"stopSequence":20,"departure":{"delay":0}}]),
+        None,
+    );
+    assert_eq!(
+        minutes(recovered),
+        [[600., 610.], [615., 615.], [625., 625.], [635., 635.]]
+    );
+    // An arrival the feed reports is never moved.
+    assert_eq!(
+        resolve(
+            json!([{"stopSequence":20,"arrival":{"delay":600},"departure":{"delay":0}}]),
+            None
+        ),
+        Err(Invalid)
+    );
+    // Nor does the bound repair a departure before the previous call's.
+    assert_eq!(
+        resolve(
+            json!([{"stopSequence":10,"departure":{"delay":600}},{"stopSequence":20,"departure":{"delay":-1200}}]),
+            None
+        ),
+        Err(Invalid)
+    );
+}
+
+#[test]
+fn a_prediction_that_overtakes_left_out_calls_omits_them() {
+    // Ten minutes late at A, the vehicle reaches C before the time the delay
+    // gives B, a call the feed leaves out: B's time is unknown.
+    let late = json!({"stopSequence":10,"departure":{"delay":600}});
+    let overtaken = resolve(
+        json!([late, {"stopSequence":30,"arrival":{"delay":-180}}]),
+        None,
+    );
+    assert_eq!(overtaken.as_ref().unwrap().1, 0);
+    assert_eq!(stops(&overtaken), [0, 2, 3]);
+    assert_eq!(
+        minutes(overtaken),
+        [[600., 610.], [622., 622.], [632., 632.]]
+    );
+    // A prediction after B's carried time keeps B.
+    assert_eq!(
+        stops(&resolve(
+            json!([late, {"stopSequence":30,"arrival":{"delay":60}}]),
+            None
+        )),
+        [0, 1, 2, 3]
+    );
+    // A call with its own prediction is never removed.
+    assert_eq!(
+        resolve(
+            json!([late, {"stopSequence":20,"arrival":{"delay":600}}, {"stopSequence":30,"arrival":{"delay":-180}}]),
+            None
+        ),
+        Err(Invalid)
+    );
+}
+
+#[test]
+fn a_reported_platform_names_the_call_of_its_station() {
+    // Stops A..D, station "place-c" of C, and its platforms "C-01" and
+    // "C-02". "X-01" is another station's platform.
+    const STOPS: [&str; 8] = ["A", "B", "C", "D", "place-c", "C-01", "C-02", "X-01"];
+    const NONE: u32 = u32::MAX;
+    const PARENTS: [u32; 8] = [NONE, NONE, 4, NONE, NONE, 4, 4, NONE];
+    let at = |sequence: u32, stop: &str| {
+        resolve_in(
+            &ROWS,
+            &SEQUENCES,
+            &STOPS,
+            &PARENTS,
+            json!({"stopTimeUpdates":[{"stopSequence":sequence,"stopId":stop,"arrival":{"delay":60}}]}),
+        )
+    };
+    for stop in ["C", "C-01", "C-02", "place-c"] {
+        assert_eq!(
+            minutes(at(30, stop)),
+            [[600., 600.], [610., 615.], [626., 626.], [636., 636.]],
+            "{stop}"
+        );
+    }
+    for (sequence, stop) in [(30, "X-01"), (20, "C-01"), (30, "D"), (30, "E")] {
+        assert_eq!(at(sequence, stop), Err(Invalid), "{sequence} {stop}");
+    }
+    // The terminal's inferred sequence also yields to another platform.
+    assert_eq!(
+        resolve_in(
+            &[ROWS[0], ROWS[1], (2, 625., 625.)],
+            &[10., 20., 21.],
+            &STOPS,
+            &PARENTS,
+            json!({"stopTimeUpdates":[{"stopSequence":30,"stopId":"C-02","arrival":{"delay":60}}]}),
+        )
+        .unwrap()
+        .0
+        .last()
+        .map(|c| (c.stop, c.sequence, c.arrival)),
+        Some((2, 30., 626. * 60.))
+    );
+    // Without station data a disagreeing platform stays unmatched.
+    assert_eq!(
+        resolve_with(
+            &ROWS,
+            &SEQUENCES,
+            &STOPS,
+            json!({"stopTimeUpdates":[{"stopSequence":30,"stopId":"C-01"}]})
+        ),
+        Err(Invalid)
+    );
+}
+
+#[test]
+fn a_sequence_the_trip_lacks_binds_its_one_stop() {
+    // A feed numbers a trip's first call from 1 while the schedule starts
+    // at 440, then reports the schedule's own sequences.
+    let sequences = [440., 450., 460., 470.];
+    let update = json!({"stopTimeUpdates":[
+        {"stopSequence":1,"stopId":"A","departure":{"delay":120}},
+        {"stopSequence":450,"stopId":"B","arrival":{"delay":120}}]});
+    assert_eq!(
+        minutes(resolve_with(&ROWS, &sequences, &ABCD, update)),
+        [[600., 602.], [612., 617.], [627., 627.], [637., 637.]]
+    );
+    // A stop that occurs twice, or not at all, names no call.
+    let looped = [ROWS[0], ROWS[1], ROWS[2], (0, 635., 635.)];
+    for (rows, stop) in [(&looped, "A"), (&ROWS, "E")] {
+        assert_eq!(
+            resolve_with(
+                rows,
+                &sequences,
+                &ABCD,
+                json!({"stopTimeUpdates":[{"stopSequence":1,"stopId":stop}]})
+            ),
+            Err(Invalid),
+            "{stop}"
+        );
+    }
+    // A call bound this way must still follow the feed's order.
+    assert_eq!(
+        resolve_with(
+            &ROWS,
+            &SEQUENCES,
+            &ABCD,
+            json!({"stopTimeUpdates":[{"stopSequence":1,"stopId":"C"},{"stopSequence":20,"stopId":"B"}]})
+        ),
+        Err(Invalid)
+    );
 }
 
 #[test]
@@ -628,9 +774,9 @@ fn retained_boston_predictions_keep_their_past_uncertainty() {
                 "stopSequence":sequence,"stopId":stop,
                 "arrival":{"time":arrival,"uncertainty":uncertainty},"departure":{"time":departure,"uncertainty":uncertainty}})).collect::<Vec<_>>()});
         let clock = |epoch: i64| Some((epoch - SERVICE_EPOCH) as f64);
-        let boundary = source_boundary(&json!({}), &update, 1_789_518_986., &clock);
+        let stations = Stations::new(&[], &stop_ids);
         let (calls, omitted) =
-            predict(calls, &stop_ids, &update, &clock, boundary, &mut 0).unwrap();
+            predict(calls, &stop_ids, &stations, &update, &clock, &mut 0).unwrap();
         assert_eq!(omitted, 1);
         assert_eq!(
             calls
@@ -692,7 +838,7 @@ impl Columns {
 }
 
 #[test]
-fn omitted_past_calls_follow_source_clock_and_remove_prefix_boarding() {
+fn omitted_calls_remove_prefix_boarding() {
     let names = names(&["A", "B", "C", "D", "E"], 1);
     let columns = Columns::new([
         vec![34800, 35400, 36000, 36600],
@@ -714,18 +860,15 @@ fn omitted_past_calls_follow_source_clock_and_remove_prefix_boarding() {
     let updates: Vec<_> = [(3, 589), (4, 602), (5, 610)].iter().map(|(seq, minute)| json!({"stopSequence":seq,"arrival":{"time":midnight+minute*60},"departure":{"time":midnight+minute*60}})).collect();
     let snapshot =
         json!({"feedTimestamp":feed,"tripUpdates":[{"tripId":"T0","stopTimeUpdates":updates}]});
-    let input = Input {
-        snapshot: &snapshot,
-        start_date: None,
-    };
+    let input = input_of(&snapshot);
     let clock = Clock {
         date: NaiveDate::from_ymd_opt(2026, 9, 15).unwrap(),
         zone: Some(chrono_tz::UTC),
     };
+    // The prefix is omitted before and after its scheduled departures pass.
     let before = apply(&schedule, &input, clock, (feed - 1) as f64).unwrap();
-    assert_eq!(before.outcomes, [Outcome::Invalid]);
-    assert_eq!(before.view.from_stop.as_ref(), &[0, 1, 2, 3]);
     let after = apply(&schedule, &input, clock, (feed + 1) as f64).unwrap();
+    assert_eq!(before.outcomes, after.outcomes);
     assert_eq!(
         after.outcomes,
         [Outcome::Applied {
@@ -744,12 +887,8 @@ fn omitted_past_calls_follow_source_clock_and_remove_prefix_boarding() {
     // Views never edit the resident schedule they were derived from.
     assert_eq!(columns.from, [0, 1, 2, 3]);
     assert_eq!(columns.departure, [34800, 35400, 36000, 36600]);
-    assert_ne!(
-        validity(&snapshot, (feed - 1) as f64),
-        validity(&snapshot, (feed + 1) as f64)
-    );
     assert_eq!(
-        validity(&snapshot, (feed + 1) as f64),
+        validity(&snapshot, (feed - 1) as f64),
         validity(&snapshot, (feed + 30) as f64)
     );
 }
@@ -768,7 +907,7 @@ fn outcomes_classify_every_update_in_feed_order() {
         vec![0, 2, 4, 5],
     ]);
     let schedule = columns.schedule(&names);
-    let feed = 1_789_444_800_i64;
+    let feed = SERVICE_EPOCH;
     let now = feed as f64;
     let snapshot = json!({"feedTimestamp":feed,"tripUpdates":[
         {"tripId":"T0","delaySeconds":60},
@@ -783,10 +922,7 @@ fn outcomes_classify_every_update_in_feed_order() {
         date: NaiveDate::from_ymd_opt(2026, 9, 15).unwrap(),
         zone: None,
     };
-    let input = Input {
-        snapshot: &snapshot,
-        start_date: None,
-    };
+    let input = input_of(&snapshot);
     let overlay = apply(&schedule, &input, clock, now).unwrap();
     assert_eq!(
         overlay.outcomes,
@@ -822,10 +958,7 @@ fn outcomes_classify_every_update_in_feed_order() {
     assert_eq!(overlay.view.departure_seconds.as_ref(), &[160, 220, 120]);
     assert_eq!(overlay.view.realtime_trip_indices.as_ref(), &[0]);
     let unique = json!({"feedTimestamp":feed,"tripUpdates":[{"tripId":"T2","scheduleRelationship":"ADDED"},{"tripId":"T1","directionId":1}]});
-    let input = Input {
-        snapshot: &unique,
-        start_date: None,
-    };
+    let input = input_of(&unique);
     assert_eq!(
         apply(&schedule, &input, clock, now).unwrap().outcomes,
         [Outcome::Unsupported, Outcome::Invalid]
@@ -853,8 +986,20 @@ fn replacement_uses_new_sequence_and_requires_complete_absolute_clocks() {
       {"stopId":"B","stopSequence":5,"arrival":{"time":200},"departure":{"time":210}},
       {"stopId":"A","stopSequence":8,"arrival":{"time":300},"departure":{"time":300}}
     ]});
-    let convert = |n| Some(n as f64);
-    let (calls, _) = replacement_calls(&names, &update, &convert, &mut 0, None).unwrap();
+    fn replace(
+        stop_ids: &[String],
+        update: &Value,
+        scope: Option<&str>,
+    ) -> std::result::Result<(Vec<RealtimeCallInput>, usize), Rejection> {
+        replacement_calls(
+            &Stations::new(&[], stop_ids),
+            update,
+            &|n| Some(n as f64),
+            &mut 0,
+            scope,
+        )
+    }
+    let (calls, _) = replace(&names, &update, None).unwrap();
     assert_eq!(
         calls.iter().map(|c| c.stop).collect::<Vec<_>>(),
         vec![2, 1, 0]
@@ -866,39 +1011,39 @@ fn replacement_uses_new_sequence_and_requires_complete_absolute_clocks() {
             .as_object_mut()
             .unwrap()
             .remove(field);
-        assert!(replacement_calls(&names, &broken, &convert, &mut 0, None).is_err());
+        assert!(replace(&names, &broken, None).is_err());
     }
     let mut restricted = update.clone();
     restricted["stopTimeUpdates"][1]["stopTimeProperties"] =
         json!({"pickupType":1,"dropOffType":2});
-    let (restricted, _) = replacement_calls(&names, &restricted, &convert, &mut 0, None).unwrap();
+    let (restricted, _) = replace(&names, &restricted, None).unwrap();
     assert!(!restricted[1].can_board && !restricted[1].can_alight);
     let mut flag_stop = update.clone();
     flag_stop["stopTimeUpdates"][1]["stopTimeProperties"] = json!({"pickupType":3,"dropOffType":3});
-    let (flag_stop, _) = replacement_calls(&names, &flag_stop, &convert, &mut 0, None).unwrap();
+    let (flag_stop, _) = replace(&names, &flag_stop, None).unwrap();
     assert!(flag_stop[1].can_board && flag_stop[1].can_alight);
     let mut backwards = update.clone();
     backwards["stopTimeUpdates"][1]["arrival"]["time"] = json!(99);
-    assert!(replacement_calls(&names, &backwards, &convert, &mut 0, None).is_err());
+    assert!(replace(&names, &backwards, None).is_err());
     let ambiguous = vec![
         "feed1\u{1f}A".into(),
         "feed2\u{1f}A".into(),
         "B".into(),
         "C".into(),
     ];
-    assert!(replacement_calls(&ambiguous, &update, &convert, &mut 0, None).is_err());
+    assert!(replace(&ambiguous, &update, None).is_err());
     let scoped = vec![
         "feed1\u{1f}A".into(),
         "feed2\u{1f}A".into(),
         "feed1\u{1f}B".into(),
         "feed1\u{1f}C".into(),
     ];
-    let (calls, _) = replacement_calls(&scoped, &update, &convert, &mut 0, Some("feed1")).unwrap();
+    let (calls, _) = replace(&scoped, &update, Some("feed1")).unwrap();
     assert_eq!(
         calls.iter().map(|c| c.stop).collect::<Vec<_>>(),
         vec![3, 2, 0]
     );
-    assert!(replacement_calls(&scoped, &update, &convert, &mut 0, Some("feed2")).is_err());
+    assert!(replace(&scoped, &update, Some("feed2")).is_err());
 }
 
 #[test]
@@ -924,10 +1069,7 @@ fn replacement_overlay_does_not_retain_the_original_stop_sequence() {
         }]});
         let overlay = apply(
             &columns.schedule(&names),
-            &Input {
-                snapshot: &snapshot,
-                start_date: None,
-            },
+            &input_of(&snapshot),
             Clock {
                 date,
                 zone: Some(chrono_tz::UTC),
@@ -962,7 +1104,7 @@ fn vehicle_prediction_does_not_retime_an_entire_headway_template() {
         vec![0, 1],
     ]);
     let schedule = columns.schedule(&names);
-    let feed = 1_789_444_800_i64;
+    let feed = SERVICE_EPOCH;
     let clock = Clock {
         date: NaiveDate::from_ymd_opt(2026, 9, 15).unwrap(),
         zone: None,
@@ -972,10 +1114,7 @@ fn vehicle_prediction_does_not_retime_an_entire_headway_template() {
         json!({"tripId":"T0","scheduleRelationship":"CANCELED"}),
     ] {
         let snapshot = json!({"feedTimestamp":feed,"tripUpdates":[update]});
-        let input = Input {
-            snapshot: &snapshot,
-            start_date: None,
-        };
+        let input = input_of(&snapshot);
         let overlay =
             apply_with_headways(&schedule, &input, clock, feed as f64, &["T0".into()]).unwrap();
         assert_eq!(overlay.outcomes, vec![Outcome::Unsupported]);
@@ -1043,17 +1182,14 @@ fn a_supplied_direction_is_ignored_when_the_timetable_has_none() {
         vec![0, 2],
     ]);
     let schedule = columns.schedule(&names);
-    let feed = 1_789_444_800_i64;
+    let feed = SERVICE_EPOCH;
     let clock = Clock {
         date: NaiveDate::from_ymd_opt(2026, 9, 15).unwrap(),
         zone: None,
     };
     let snapshot = json!({"feedTimestamp":feed,"tripUpdates":[
         {"tripId":"T0","directionId":1,"delaySeconds":60}]});
-    let input = Input {
-        snapshot: &snapshot,
-        start_date: None,
-    };
+    let input = input_of(&snapshot);
     assert_eq!(
         apply(&schedule, &input, clock, feed as f64)
             .unwrap()
@@ -1106,4 +1242,204 @@ fn validity_holds_until_its_next_change() {
     // Every record is stale for good after its last change.
     assert_eq!(validity(&snapshot, now), validity(&snapshot, now + 10_000.));
     assert!(changes > 3);
+}
+
+#[test]
+fn added_trips_follow_the_schedule_with_names_of_their_own() {
+    let names = names(&["A", "B", "C"], 1);
+    let columns = Columns::new([
+        vec![36000, 36600],
+        vec![36300, 36900],
+        vec![0, 1],
+        vec![1, 2],
+        vec![1, 2],
+        vec![0, 0],
+        vec![0, 2],
+    ]);
+    let schedule = columns.schedule(&names);
+    let date = NaiveDate::from_ymd_opt(2026, 9, 15).unwrap();
+    let midnight = date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+    let feed = midnight + 36000;
+    let at = |minute: i64| json!({"time": midnight + minute * 60});
+    // A feed's first call often reports only its departure, its last only
+    // its arrival; a NEW trip without sequences is numbered in feed order.
+    let x1 = json!({"tripId":"X1","scheduleRelationship":"ADDED","routeId":"R","directionId":1,
+        "startDate":"20260915","stopTimeUpdates":[
+        {"stopId":"A","stopSequence":1,"departure":at(610)},
+        {"stopId":"B","stopSequence":10,"arrival":at(615),"departure":at(616)},
+        {"stopId":"C","stopSequence":20,"arrival":at(621)}]});
+    let x2 = json!({"trip":{"tripId":"X2","scheduleRelationship":"NEW"},"routeId":"S","stopTimeUpdates":[
+        {"stopId":"C","departure":at(620)},
+        {"stopId":"B","scheduleRelationship":"SKIPPED"},
+        {"stopId":"A","arrival":at(630),"stopTimeProperties":{"dropOffType":1}}]});
+    let added = |id: &str, route: &str, stops: [&str; 2]| {
+        json!({"tripId":id,"scheduleRelationship":"ADDED","routeId":route,"stopTimeUpdates":[
+            {"stopId":stops[0],"departure":at(640)},{"stopId":stops[1],"arrival":at(650)}]})
+    };
+    let snapshot = json!({"feedTimestamp":feed,"tripUpdates":[
+        x1,
+        x2,
+        // A scheduled trip's identity cannot be added again.
+        added("T0", "R", ["A", "C"]),
+        added("X3", "elsewhere", ["A", "C"]),
+        added("X4", "R", ["A", "Z"]),
+        added("X5", "R", ["A", "C"]),
+        added("X5", "R", ["B", "C"]),
+        // A trip at its last stop has nothing to ride; one without calls is
+        // not described at all.
+        json!({"tripId":"X6","scheduleRelationship":"ADDED","routeId":"R",
+            "stopTimeUpdates":[{"stopId":"C","arrival":at(640)}]}),
+        json!({"tripId":"X7","scheduleRelationship":"ADDED","routeId":"R",
+            "stopTimeUpdates":[{"stopId":"A","scheduleRelationship":"SKIPPED"}]}),
+    ]});
+    let input = Input {
+        routes: &["R", "S"],
+        ..input_of(&snapshot)
+    };
+    let clock = Clock {
+        date,
+        zone: Some(chrono_tz::UTC),
+    };
+    let changes = resolve_updates(&schedule, &input, clock, feed as f64, &[]).unwrap();
+    assert_eq!(
+        changes.outcomes,
+        [
+            Outcome::Added { trip: 1 },
+            Outcome::Added { trip: 2 },
+            Outcome::Unsupported,
+            Outcome::Invalid,
+            Outcome::Invalid,
+            Outcome::Duplicate,
+            Outcome::Duplicate,
+            Outcome::Added { trip: 3 },
+            Outcome::Invalid,
+        ]
+    );
+    assert_eq!(Counts::of(&changes.outcomes).added, 3);
+    let view = changes.compile(&schedule).unwrap();
+    assert_eq!(view.trip_start.as_ref(), &[0, 2, 4, 5, 5]);
+    assert_eq!(view.realtime_trip_indices.as_ref(), &[1, 2, 3]);
+    assert_eq!(&view.from_stop.as_ref()[2..], &[0, 1, 2]);
+    assert_eq!(
+        &view.departure_seconds.as_ref()[2..],
+        &[36600, 36960, 37200]
+    );
+    assert_eq!(&view.arrival_seconds.as_ref()[2..], &[36900, 37260, 37800]);
+    assert_eq!(&view.sequence.as_ref()[2..], &[1, 10, 1]);
+    assert_eq!(&view.can_alight.as_ref()[2..], &[1, 1, 0]);
+    let named = changes.names(&names);
+    let column = |c: &Arc<[String]>| c.to_vec();
+    assert_eq!(column(&named.trip_ids), ["T0", "X1", "X2", "X6"]);
+    assert_eq!(column(&named.route_ids), ["R", "R", "S", "R"]);
+    assert_eq!(column(&named.direction_ids), ["0", "1", "", ""]);
+    assert_eq!(
+        column(&named.trip_service_dates),
+        ["", "2026-09-15", "2026-09-15", "2026-09-15"]
+    );
+    // The scheduled tables are untouched.
+    assert_eq!(names.trip_ids.len(), 1);
+}
+
+#[test]
+fn added_trips_need_one_route_of_their_feed() {
+    let names = names(&["a\u{1f}A", "a\u{1f}B", "b\u{1f}A"], 1);
+    let columns = Columns::new([
+        vec![36000],
+        vec![36300],
+        vec![0],
+        vec![1],
+        vec![1],
+        vec![0],
+        vec![0, 1],
+    ]);
+    let schedule = columns.schedule(&names);
+    let date = NaiveDate::from_ymd_opt(2026, 9, 15).unwrap();
+    let midnight = date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+    let feed = midnight + 36000;
+    let trip = |scope: Option<&str>, route: &str| {
+        let mut update = json!({"tripId":"X","scheduleRelationship":1,"routeId":route,"stopTimeUpdates":[
+            {"stopId":"A","departure":{"time":midnight + 36600}},
+            {"stopId":"B","arrival":{"time":midnight + 36900}}]});
+        if let Some(scope) = scope {
+            update["sourceScope"] = json!(scope);
+        }
+        update
+    };
+    let routes = ["a\u{1f}R", "b\u{1f}R"];
+    let outcome = |update: Value| {
+        let snapshot = json!({"feedTimestamp":feed,"tripUpdates":[update]});
+        let input = Input {
+            routes: &routes,
+            ..input_of(&snapshot)
+        };
+        let clock = Clock {
+            date,
+            zone: Some(chrono_tz::UTC),
+        };
+        let changes = resolve_updates(&schedule, &input, clock, feed as f64, &[]).unwrap();
+        let names = changes.names(&names);
+        (
+            changes.outcomes[0],
+            names.trip_ids.get(1).cloned(),
+            names.route_ids.get(1).cloned(),
+        )
+    };
+    // Unscoped, the route is ambiguous between the two feeds.
+    assert_eq!(outcome(trip(None, "R")).0, Outcome::Invalid);
+    assert_eq!(
+        outcome(trip(Some("a"), "R")),
+        (
+            Outcome::Added { trip: 1 },
+            Some("a\u{1f}X".into()),
+            Some("a\u{1f}R".into())
+        )
+    );
+    // A scoped route selects its feed; feed b has no stop B.
+    assert_eq!(
+        outcome(trip(None, "a\u{1f}R")).0,
+        Outcome::Added { trip: 1 }
+    );
+    assert_eq!(outcome(trip(Some("b"), "R")).0, Outcome::Invalid);
+}
+
+#[test]
+fn non_revenue_records_are_left_out() {
+    let names = names(&["A", "B"], 1);
+    let columns = Columns::new([
+        vec![100],
+        vec![150],
+        vec![0],
+        vec![1],
+        vec![1],
+        vec![0],
+        vec![0, 1],
+    ]);
+    let schedule = columns.schedule(&names);
+    let feed = 1_789_444_800_i64;
+    let snapshot = json!({"feedTimestamp":feed,"tripUpdates":[
+        {"tripId":"T0","delaySeconds":60,"nonRevenue":true},
+        {"tripId":"Y","scheduleRelationship":"ADDED","routeId":"R","nonRevenue":true},
+        {"tripId":"T0","delaySeconds":60,"nonRevenue":false},
+    ]});
+    let input = Input {
+        routes: &["R"],
+        ..input_of(&snapshot)
+    };
+    let clock = Clock {
+        date: NaiveDate::from_ymd_opt(2026, 9, 15).unwrap(),
+        zone: None,
+    };
+    let overlay = apply(&schedule, &input, clock, feed as f64).unwrap();
+    assert_eq!(
+        overlay.outcomes,
+        [
+            Outcome::NonRevenue,
+            Outcome::NonRevenue,
+            Outcome::Applied {
+                trip: 0,
+                omitted: 0
+            }
+        ]
+    );
+    assert_eq!(Counts::of(&overlay.outcomes).non_revenue, 2);
 }

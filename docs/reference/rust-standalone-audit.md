@@ -25,7 +25,7 @@ The release workflow builds the engine, the compiler, Studio and the Python whee
 - **Independent algorithms.** Separate graph and timetable implementations, which never supply production answers, check walking and driving shortest paths, earliest arrival and latest departure, every stop pair at each boarding boundary, transfer rules and forbidden transfers. See [Checking routing accuracy](../developer.md#checking-routing-accuracy).
 - **Inputs and outputs.** Conflicting clocks, malformed fields, unknown or irrelevant options, invalid grids, unsafe index members and oversized inputs are rejected. Saved output replaces its target atomically.
 - **HTTP lifecycle.** Bounded connections, headers, bodies, queue and responses; read deadlines that small chunks cannot extend; slow bodies outside the worker; deadlines that stop and replace the worker, even when its input pipe is full; recovery after an idle crash. POSIX stop and crash injection is skipped on Windows.
-- **Realtime.** Freshness, trip identity, duplicates, cancellations, skipped calls, `NO_DATA`, invalid predictions, expiry, past-prefix removal and alerts, each with its diagnostics.
+- **Realtime.** Freshness, trip identity, duplicates, cancellations, skipped calls, `NO_DATA`, invalid predictions, expiry, reported platforms, unreported-prefix removal and alerts, each with its diagnostics.
 - **Traffic.** Cache identity follows the actual edge weights, even when a caller reuses its snapshot key.
 - **Documentation.** Every request on the [engine reference](../guides/rust-standalone.md) runs against the engine; response excerpts, flags, request fields and environment variables are checked against the executable and its source.
 

@@ -825,17 +825,20 @@ In real use, keep the provider's timestamps. Rewriting them to look current chan
 
 | Trip update field | Meaning |
 | --- | --- |
-| `tripId` | Exact, or unambiguous scoped or local, static trip ID; nested `trip.tripId` is also accepted |
+| `tripId` | Exact, or unambiguous scoped or local, static trip ID; nested `trip.tripId` is also accepted. An added trip's own ID |
 | `sourceScope` | The feed scope the record belongs to in a multi-feed City; omit it in a single-feed City |
 | `startDate` | Optional service date check (`YYYYMMDD` or `YYYY-MM-DD`) |
-| `routeId`, `directionId` | Optional identity checks |
+| `routeId`, `directionId` | Optional identity checks; an added trip's route and direction |
 | `delaySeconds` | Trip delay, propagated forward |
-| `scheduleRelationship` | `SCHEDULED`, `CANCELED`, `DELETED` or `REPLACEMENT` |
+| `scheduleRelationship` | `SCHEDULED`, `CANCELED`, `DELETED`, `REPLACEMENT`, `ADDED` or `NEW` |
+| `nonRevenue` | `true` leaves the record out: the vehicle carries no passengers |
 | `stopTimeUpdates` | Predictions for individual calls |
 
-A stop time update names its call by `stopSequence` or an unambiguous `stopId`; when both are present they must agree, and loops need the sequence. `arrival` and `departure` are separate objects with an integer `delay` or an absolute `time` in seconds. Absolute times need `realtimeSnapshot.timezone` when the City has more than one timezone. `SKIPPED` removes a call; `NO_DATA` resets the propagated delay. A `REPLACEMENT` must give every call with an existing stop, an increasing sequence and absolute times.
+A stop time update names its call by `stopSequence` or an unambiguous `stopId`, and loops need the sequence. When both are present and disagree, the update names the call at that sequence if `stopId` is a platform of the same station, or the trip's one call at that stop if the trip has no such sequence; calls named this way must follow the feed's order. `arrival` and `departure` are separate objects with an integer `delay` or an absolute `time` in seconds. Absolute times need `realtimeSnapshot.timezone` when the City has more than one timezone. `SKIPPED` removes a call; `NO_DATA` resets the propagated delay. An unreported call is removed the same way when the next prediction comes before the delay carried into it, as are unreported calls before a first prediction that comes before their schedule. A `REPLACEMENT` must give every call with an existing stop, an increasing sequence and absolute times.
 
-Invalid, duplicate, stale, ambiguous and unmatched records keep scheduled service and are counted. A malformed snapshot fails the request. `meta.realtime` reports coverage and the counts of applied, canceled, stale, invalid, duplicate and unmatched records; [Realtime transit](../guide.md#realtime-transit) explains how to read them. A transit leg on an updated trip reports `quality.schedule: "realtime"`.
+An `ADDED` or `NEW` trip runs on its reported calls when its `tripId` is not a scheduled trip's and `routeId` names exactly one route of its feed. Each call needs an unambiguous `stopId` and an absolute `time`; a call with only an arrival or a departure uses it for both. Sequences are all given and increasing, or all absent to number the calls in order. `SKIPPED` and `NO_DATA` calls are left out. A trip with one call left, as at its last stop, is admitted with nothing to ride. One trip ID added twice on a service day is a duplicate. An added trip that reuses a scheduled trip ID is unsupported.
+
+Invalid, duplicate, stale, ambiguous and unmatched records keep scheduled service and are counted. A malformed snapshot fails the request. `meta.realtime` reports coverage and the counts of applied, added, canceled, stale, invalid, duplicate, unmatched and non-revenue records; [Realtime transit](../guide.md#realtime-transit) explains how to read them. A transit leg on an updated trip reports `quality.schedule: "realtime"`.
 
 ### Service Alerts
 
@@ -885,6 +888,7 @@ vigo serve --city ./city --realtime-poll ./realtime.json
 | `sources[].kind` | `feed` (default: Trip Updates and Alerts), `tripUpdates` or `alerts`. Vehicle Positions are never polled |
 | `sources[].sourceScope` | The static feed the source describes, in a multi-feed City |
 | `sources[].headers` | Up to eight request headers, such as an API key. Status output never shows URLs, queries or headers |
+| `sources[].nonRevenueTripIdPrefixes` | Up to 16 trip ID prefixes the source gives vehicles that carry no passengers, such as deadheads. Their updates are marked `nonRevenue` |
 | `intervalSeconds` | 5–3600 |
 | `timeoutSeconds` | 1–60 per request |
 
@@ -894,7 +898,7 @@ Set `routingDataMode: "realtime"` and omit `realtimeSnapshot` to route on the se
 
 One background producer downloads, decodes and merges the sources; routing never waits for a download. While idle, the worker installs each publication and derives the realtime view of the last live query, so the next one normally finds it ready. A failed source keeps its last good records without extending their validity: they still expire after 180 seconds, and `coverage.complete` becomes false. Failures back off exponentially, up to one hour. `GET /v1/realtime` reports status (`fresh`, `stale_fallback` or `unavailable_fallback`), generation, snapshot ID, counts, attempts, failures, the next attempt and each source's state.
 
-Polling serves a single City, not a scenario collection. DIFFERENTIAL feeds, deleted entities, added trips and trip modifications are not applied.
+Polling serves a single City, not a scenario collection. DIFFERENTIAL feeds, deleted entities and trip modifications are not applied.
 
 ### Drive traffic
 

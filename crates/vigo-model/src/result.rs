@@ -177,6 +177,13 @@ pub struct RealtimeReport {
     pub coverage: RealtimeCoverage,
     pub feed_trip_updates: u64,
     pub applied_trips: u64,
+    /// Trips absent from the schedule that the feed adds, routed on their
+    /// reported calls.
+    #[serde(default)]
+    pub added_trips: u64,
+    /// Records marked `nonRevenue`, left out of routing.
+    #[serde(default)]
+    pub non_revenue_trips: u64,
     pub canceled_trips: u64,
     pub stale_trips: u64,
     pub unmatched_trips: u64,

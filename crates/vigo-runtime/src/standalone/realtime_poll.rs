@@ -46,6 +46,10 @@ struct Source {
     /// Request headers such as an API key. They are never echoed.
     #[serde(default)]
     headers: BTreeMap<String, String>,
+    /// Trip ID prefixes the source gives vehicles that carry no passengers.
+    /// Feeds have no field for them; their updates are marked `nonRevenue`.
+    #[serde(default)]
+    non_revenue_trip_id_prefixes: Vec<String>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -115,6 +119,14 @@ impl Settings {
                 })
             {
                 return fail("GTFS-RT headers must be at most 8 valid name/value pairs");
+            }
+            if source.non_revenue_trip_id_prefixes.len() > 16
+                || source
+                    .non_revenue_trip_id_prefixes
+                    .iter()
+                    .any(|p| p.is_empty() || p.len() > 160 || p.chars().any(char::is_control))
+            {
+                return fail("GTFS-RT nonRevenueTripIdPrefixes must be at most 16 valid prefixes");
             }
         }
         Ok(s)
@@ -219,7 +231,18 @@ impl Status {
                 }
                 record
             };
-            trip_updates.extend(state.trip_updates.iter().map(stamp));
+            trip_updates.extend(state.trip_updates.iter().map(|update| {
+                let mut record = stamp(update);
+                if crate::realtime::trip_id(update).is_some_and(|id| {
+                    source
+                        .non_revenue_trip_id_prefixes
+                        .iter()
+                        .any(|prefix| id.starts_with(prefix.as_str()))
+                }) {
+                    record["nonRevenue"] = json!(true);
+                }
+                record
+            }));
             alerts.extend(state.alerts.iter().map(stamp));
             feeds.push(
                 json!({"index":index,"kind":source.kind,"sourceScope":source.source_scope,
@@ -500,9 +523,41 @@ mod tests {
             r#"{"sources":[{"url":"https://example.test/a.pb","headers":{"x-key":"a\r\nInjected: 1"}}]}"#,
             r#"{"sources":[{"url":"https://example.test/a.pb"}],"intervalSeconds":1}"#,
             r#"{"sources":[{"url":"https://example.test/a.pb","extra":true}]}"#,
+            r#"{"sources":[{"url":"https://example.test/a.pb","nonRevenueTripIdPrefixes":[""]}]}"#,
         ] {
             assert!(settings(bad).is_err(), "{bad}");
         }
+    }
+    #[test]
+    fn configured_prefixes_mark_non_revenue_trips() {
+        let settings = settings(
+            r#"{"sources":[{"url":"https://example.test/a.pb","nonRevenueTripIdPrefixes":["YARD-"]}]}"#,
+        )
+        .unwrap();
+        let mut status = Status {
+            publication: None,
+            generation: 0,
+            sources: vec![SourceState {
+                trip_updates: vec![
+                    json!({"tripId":"YARD-1","scheduleRelationship":"ADDED"}),
+                    json!({"trip":{"tripId":"YARD-2"}}),
+                    json!({"tripId":"T-YARD-3"}),
+                ],
+                last_success: Some(1),
+                ..SourceState::default()
+            }],
+            attempts: 0,
+            failures: 0,
+            last_attempt: None,
+            next_attempt: None,
+            poll_ms: None,
+        };
+        status.publish(&settings).unwrap();
+        let snapshot = &status.publication.unwrap().snapshot;
+        let marked: Vec<_> = (0..3)
+            .map(|i| snapshot["tripUpdates"][i]["nonRevenue"] == true)
+            .collect();
+        assert_eq!(marked, [true, true, false]);
     }
     #[test]
     fn publication_changes_only_with_content_and_keeps_failed_sources() {
