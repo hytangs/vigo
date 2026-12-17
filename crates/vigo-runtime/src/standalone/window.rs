@@ -1835,10 +1835,9 @@ impl City {
                 cache.unpark(&mut refined);
                 let delta = depart(&plan.value) - depart(&refined);
                 move_start(&mut refined, delta);
-                plan.value
-                    .as_object_mut()
-                    .unwrap()
-                    .extend(refined.as_object().unwrap().clone());
+                if let Value::Object(fields) = refined {
+                    plan.value.as_object_mut().unwrap().extend(fields);
+                }
             }
             if shared_legs
                 && plan.value["mode"] == "transit"

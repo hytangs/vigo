@@ -307,11 +307,15 @@ fn run() -> Result<()> {
     }
     if command == "stream" || command == "_worker" {
         let modes = prepare_on_open()?;
-        city.prepare_in_background(
-            &modes,
-            &city_path,
-            options.get("routing-store").map(String::as_str),
-        )?;
+        let store = options.get("routing-store").map(String::as_str);
+        // The bicycle and driving networks would compete with a first request
+        // for cores. They start once that request is answered or the stream
+        // is idle, as streets do.
+        let (now, later): (Vec<_>, Vec<_>) = modes
+            .iter()
+            .partition(|mode| !["bike", "drive"].contains(mode));
+        city.prepare_in_background(&now, &city_path, store)?;
+        let mut deferred = (!later.is_empty()).then_some(later);
         // Streets load on this thread, so only while no request is waiting.
         let mut streets_pending = modes.iter().any(|mode| ["transit", "walk"].contains(mode));
         let stream_output = options
@@ -349,6 +353,9 @@ fn run() -> Result<()> {
                 match received.recv_timeout(std::time::Duration::from_millis(20)) {
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         streets_pending = false;
+                        if let Some(modes) = deferred.take() {
+                            city.prepare_in_background(&modes, &city_path, store)?;
+                        }
                         city.prepare_streets();
                         continue;
                     }
@@ -362,6 +369,9 @@ fn run() -> Result<()> {
             let next = if let Some(line) = pending_line.take() {
                 Some(line)
             } else {
+                if let Some(modes) = deferred.take() {
+                    city.prepare_in_background(&modes, &city_path, store)?;
+                }
                 // While no request waits, derive the last realtime view again
                 // when its snapshot's freshness changes, or warm a newly
                 // installed one.
