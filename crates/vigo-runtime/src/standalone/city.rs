@@ -1724,14 +1724,13 @@ impl City {
 
             let alerts_started = std::time::Instant::now();
             if input.snapshot.get("alerts").is_some() {
-                let parents = &self.transfers_for(&base.names.stop_ids).parents;
                 alerts = realtime::apply_alerts(
                     &mut compiled,
                     &base.names,
                     input.snapshot,
                     clock,
                     now,
-                    parents,
+                    &stations.parents,
                     self.route_types()?,
                     &mut diagnostics,
                 )?

@@ -104,10 +104,7 @@ fn minutes(result: Resolved) -> Vec<[f64; 2]> {
         .map(|c| [c.arrival / 60., c.departure / 60.])
         .collect()
 }
-fn stops(result: Resolved) -> Vec<u32> {
-    result.expect("ready").0.iter().map(|c| c.stop).collect()
-}
-fn stops_of(result: &Resolved) -> Vec<u32> {
+fn stops(result: &Resolved) -> Vec<u32> {
     result
         .as_ref()
         .expect("ready")
@@ -218,7 +215,7 @@ fn no_data_and_skipped_calls() {
         minutes(skipped()),
         [[602., 602.], [627., 627.], [637., 637.]]
     );
-    assert_eq!(stops(skipped()), [0, 2, 3]);
+    assert_eq!(stops(&skipped()), [0, 2, 3]);
     assert_eq!(
         minutes(resolve(
             json!([{"stopSequence":20,"scheduleRelationship":"SKIPPED"},{"stopSequence":30,"arrival":{"time":605 * 60},"departure":{"time":605 * 60}}]),
@@ -250,8 +247,8 @@ fn no_data_and_skipped_calls() {
                 .collect(),
         )
     };
-    assert_eq!(stops(resolve(skip(&SEQUENCES), None)), [] as [u32; 0]);
-    assert_eq!(stops(resolve(skip(&SEQUENCES[1..]), None)), [0]);
+    assert_eq!(stops(&resolve(skip(&SEQUENCES), None)), [] as [u32; 0]);
+    assert_eq!(stops(&resolve(skip(&SEQUENCES[1..]), None)), [0]);
 }
 
 #[test]
@@ -481,7 +478,7 @@ fn early() -> Value {
 fn an_early_first_prediction_omits_the_unreported_prefix() {
     let trimmed = suffix(early());
     assert_eq!(trimmed.as_ref().unwrap().1, 2);
-    assert_eq!(stops(suffix(early())), [2, 3]);
+    assert_eq!(stops(&suffix(early())), [2, 3]);
     assert_eq!(minutes(trimmed), [[605., 607.], [620., 620.]]);
     let with = |change: Value| {
         let mut update = early();
@@ -509,7 +506,7 @@ fn an_early_first_prediction_omits_the_unreported_prefix() {
         json!({"stopTimeUpdates":[{"stopSequence":30,"arrival":{"time":epoch_at(615)}}]}),
     ));
     assert_eq!(late.as_ref().unwrap().1, 0);
-    assert_eq!(stops(late), [0, 1, 2, 3]);
+    assert_eq!(stops(&late), [0, 1, 2, 3]);
     for (update, reason) in [
         (
             with(json!({"delaySeconds":0})),
@@ -551,7 +548,7 @@ fn an_early_first_prediction_omits_the_unreported_prefix() {
     );
     let no_data = after(json!({"stopSequence":10,"scheduleRelationship":"NO_DATA"}));
     assert_eq!(no_data.as_ref().unwrap().1, 0);
-    assert_eq!(stops_of(&no_data), [0, 2, 3]);
+    assert_eq!(stops(&no_data), [0, 2, 3]);
     assert_eq!(minutes(no_data), [[600., 600.], [605., 607.], [620., 620.]]);
     let skipped = after(json!({"stopSequence":10,"scheduleRelationship":"SKIPPED"}));
     assert_eq!(skipped.as_ref().unwrap().1, 0);
@@ -603,14 +600,14 @@ fn a_prediction_that_overtakes_left_out_calls_omits_them() {
         None,
     );
     assert_eq!(overtaken.as_ref().unwrap().1, 0);
-    assert_eq!(stops_of(&overtaken), [0, 2, 3]);
+    assert_eq!(stops(&overtaken), [0, 2, 3]);
     assert_eq!(
         minutes(overtaken),
         [[600., 610.], [622., 622.], [632., 632.]]
     );
     // A prediction after B's carried time keeps B.
     assert_eq!(
-        stops(resolve(
+        stops(&resolve(
             json!([late, {"stopSequence":30,"arrival":{"delay":60}}]),
             None
         )),
@@ -905,7 +902,7 @@ fn outcomes_classify_every_update_in_feed_order() {
         vec![0, 2, 4, 5],
     ]);
     let schedule = columns.schedule(&names);
-    let feed = 1_789_444_800_i64;
+    let feed = SERVICE_EPOCH;
     let now = feed as f64;
     let snapshot = json!({"feedTimestamp":feed,"tripUpdates":[
         {"tripId":"T0","delaySeconds":60},
@@ -1102,7 +1099,7 @@ fn vehicle_prediction_does_not_retime_an_entire_headway_template() {
         vec![0, 1],
     ]);
     let schedule = columns.schedule(&names);
-    let feed = 1_789_444_800_i64;
+    let feed = SERVICE_EPOCH;
     let clock = Clock {
         date: NaiveDate::from_ymd_opt(2026, 9, 15).unwrap(),
         zone: None,
@@ -1184,7 +1181,7 @@ fn a_supplied_direction_is_ignored_when_the_timetable_has_none() {
         vec![0, 2],
     ]);
     let schedule = columns.schedule(&names);
-    let feed = 1_789_444_800_i64;
+    let feed = SERVICE_EPOCH;
     let clock = Clock {
         date: NaiveDate::from_ymd_opt(2026, 9, 15).unwrap(),
         zone: None,

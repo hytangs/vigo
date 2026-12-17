@@ -739,11 +739,11 @@ fn predict(
             && let Some(id) = u["stopId"].as_str()
         {
             let i = calls.len() - 1;
-            let platform = stations.shared(id, calls[i].stop);
-            if stop_matches(&calls[i]) || platform {
+            let exact = stop_matches(&calls[i]);
+            if exact || stations.shared(id, calls[i].stop) {
                 calls[i].sequence = sequence.unwrap() as f64;
                 indexes.push(i);
-                reconciled |= platform && !stop_matches(&calls[i]);
+                reconciled |= !exact;
             }
         }
         // A sequence and stop that disagree still name one call when the stop
