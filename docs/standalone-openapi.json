@@ -2268,6 +2268,13 @@
           "journeyGeometry": {
             "type": "boolean"
           },
+          "journeyModes": {
+            "description": "Modes whose Matrix answers `includeJourneys`. Runtimes that omit it\nreturn journeys for transit only.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "journeys": {
             "type": "boolean"
           },

@@ -268,6 +268,27 @@ where
     }
 }
 
+/// `map` of each item, in order, with the items split in halves across the
+/// endpoint pool. Each item should carry enough work to be worth a task.
+fn map_on_endpoint_pool<Item: Sync, Output: Send>(
+    items: &[Item],
+    map: impl Fn(&Item) -> Output + Sync,
+) -> Vec<Output> {
+    fn split<Item: Sync, Output: Send>(
+        items: &[Item],
+        map: &(impl Fn(&Item) -> Output + Sync),
+    ) -> Vec<Output> {
+        if items.len() <= 1 {
+            return items.iter().map(map).collect();
+        }
+        let (left, right) = items.split_at(items.len() / 2);
+        let (mut left, right) = join_endpoint_access(|| split(left, map), || split(right, map));
+        left.extend(right);
+        left
+    }
+    split(items, &map)
+}
+
 #[cfg(test)]
 mod cch_bundle_safety_tests;
 #[cfg(test)]
