@@ -5,25 +5,21 @@ import { statSync } from 'node:fs'
 // instead of failing with "database is locked".
 export const readerBusyTimeoutMs = 5_000
 
+function sqliteFileStatSignature(filePath) {
+  const stats = statSync(filePath, { bigint: true, throwIfNoEntry: false })
+  if (!stats) return ''
+  return `${stats.dev}:${stats.ino}:${stats.size}:${stats.mtimeNs}`
+}
+
+/** The store and its WAL as they stand: a write changes their size or time. */
+export function sqliteStoreStatSignature(storePath) {
+  return `${sqliteFileStatSignature(storePath)}|${sqliteFileStatSignature(`${storePath}-wal`)}`
+}
+
 // Opening a large store costs about a millisecond, so per-request readers of
 // its small metadata table remember the result for the file as it stands.
-// A write changes the store's or its WAL's size or modification time.
 const fileReads = new Map()
 const maximumFileReads = 64
-
-function fileIdentity(filePath) {
-  const identity = []
-  for (const file of [filePath, `${filePath}-wal`]) {
-    try {
-      const stat = statSync(file, { bigint: true })
-      identity.push(stat.dev, stat.ino, stat.size, stat.mtimeNs)
-    } catch (error) {
-      if (error?.code !== 'ENOENT') return ''
-      identity.push('absent')
-    }
-  }
-  return identity.join(':')
-}
 
 /**
  * Returns `read()` for `filePath`, reusing the last result while the file and
@@ -35,8 +31,12 @@ function fileIdentity(filePath) {
  * @returns {T}
  */
 export function readUnchangedFile(kind, filePath, read) {
-  const identity = fileIdentity(filePath)
-  if (!identity) return read()
+  let identity
+  try {
+    identity = sqliteStoreStatSignature(filePath)
+  } catch {
+    return read()
+  }
   const key = `${kind}\0${filePath}`
   const kept = fileReads.get(key)
   if (kept?.identity === identity) return structuredClone(kept.value)

@@ -645,6 +645,18 @@ impl City {
         }
     }
 
+    /// Each stop as `[longitude, latitude]`.
+    pub(super) fn stop_coordinates(
+        &self,
+        stop_ids: &[String],
+        stops: impl IntoIterator<Item = u32>,
+    ) -> Result<Vec<[f64; 2]>> {
+        stops
+            .into_iter()
+            .map(|stop| self.stop(&stop_ids[stop as usize]).map(|s| [s.lon, s.lat]))
+            .collect()
+    }
+
     /// The line a ride draws from call `first` to call `last` of its trip:
     /// the trip's GTFS shape where its calls align with it, else the stop
     /// sequence. Returns the line, its length when known, and its source.
@@ -805,15 +817,7 @@ impl City {
                 v["tripShortName"] = details["shortName"].clone();
                 let board = leg.board_sequence.ok_or("Missing board sequence")?;
                 let alight = leg.alight_sequence.ok_or("Missing alight sequence")?;
-                // A linked trip rides only inside its through run. Read its calls
-                // there, then keep the trip's own span for stops and shapes.
-                let (ride_trip, ride_board, ride_alight, span) =
-                    match (t.links.through(trip, board), t.links.through(trip, alight)) {
-                        (Some((run, board, span)), Some((_, alight, _))) => {
-                            (run, board, alight, Some(span))
-                        }
-                        _ => (trip, board, alight, None),
-                    };
+                let (ride_trip, ride_board, ride_alight, span) = t.links.ride(trip, board, alight);
                 let (calls, first, last) =
                     t.kernel
                         .ride_leg_calls(ride_trip, ride_board, ride_alight, span)?;
@@ -855,13 +859,8 @@ impl City {
                 }).collect::<Result<Vec<Value>>>()?);
                 }
                 if geometry {
-                    let trip_coordinates: Vec<_> = calls
-                        .iter()
-                        .map(|c| {
-                            self.stop(&t.stop_ids[c.stop as usize])
-                                .map(|s| [s.lon, s.lat])
-                        })
-                        .collect::<Result<_>>()?;
+                    let trip_coordinates =
+                        self.stop_coordinates(&t.stop_ids, calls.iter().map(|c| c.stop))?;
                     let trip_id = trip_id.clone();
                     let (selected, distance, source) =
                         self.ride_line(&trip_id, &trip_coordinates, first, last)?;

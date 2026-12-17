@@ -98,6 +98,21 @@ impl Links {
     /// The through run carrying a linked physical trip, with a call of that
     /// trip (`sequence`, possibly an x.5 bridge) and the trip's whole span,
     /// all in the run's own sequence numbering.
+    /// Where a ride from `board` to `alight` on `trip` reads its calls: a
+    /// linked trip rides only inside its through run, so the run, the ride's
+    /// sequences there and the trip's own span; any other trip as it is.
+    pub(crate) fn ride(
+        &self,
+        trip: u32,
+        board: f64,
+        alight: f64,
+    ) -> (u32, f64, f64, Option<[f64; 2]>) {
+        match (self.through(trip, board), self.through(trip, alight)) {
+            (Some((run, board, span)), Some((_, alight, _))) => (run, board, alight, Some(span)),
+            _ => (trip, board, alight, None),
+        }
+    }
+
     pub(crate) fn through(&self, trip: u32, sequence: f64) -> Option<(u32, f64, [f64; 2])> {
         let &(run, index) = self.physical.get(&trip)?;
         let part = &self.runs[&run][index];

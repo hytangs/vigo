@@ -8,19 +8,28 @@
 //! again. A Result outside what this module reproduces is answered as before,
 //! and the server presents it.
 //!
+//! The port follows the server's functions one by one; keep the two in step.
+//! `test/check-studio-presentation.mjs` compares their bytes, and fails once
+//! the server's file differs from the one ported here:
+//! `src/server/studio-route-plans.mjs` at SHA-256 ac7152eb3da333e6d25aae092b297b33d254764270eb22072828733aae5b975a.
+//!
 //! Studio measures a coordinate snap's straight hop with JavaScript's
 //! trigonometry, which Rust's does not match bit for bit. The body holds a
 //! placeholder for each such distance and the answer lists the hop's
 //! endpoints, for the server to measure and write in.
 
 use serde::Deserialize;
+use serde_json::Value;
 use serde_json::value::RawValue;
-use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Write as _;
+use vigo_format::js::{number_string, write_number};
+use vigo_gtfs::jsval::{array_index, to_number, trim as js_trim};
+
+use crate::decimal_rounding::to_fixed;
 
 /// A presented response: Studio's body, with a placeholder for the distance of
 /// each coordinate snap in `connectors` (origin and attachment, longitude
@@ -44,7 +53,7 @@ pub(crate) fn present(trace: &Value, inputs: &str) -> Option<Presented> {
         connectors: RefCell::default(),
     };
     let response = studio.response(trace)?;
-    let mut body = Vec::with_capacity(64 << 10);
+    let mut body = Vec::with_capacity(256 << 10);
     write_object(&mut body, &response);
     Some(Presented {
         body,
@@ -96,14 +105,15 @@ impl<'a> Fields<'a> {
             _ => fallback,
         }
     }
-    /// A primitive nested field as the server would write it; objects are not
-    /// echoed, since their key order is lost.
-    fn primitive<'s>(&'s self, value: Option<&'s Value>) -> Option<J<'s>> {
-        match value {
-            None => Some(J::Undef),
-            Some(Value::Array(_) | Value::Object(_)) => None,
-            Some(value) => Some(J::Raw(value)),
-        }
+}
+
+/// A primitive nested input as the server would write it; objects are not
+/// echoed, since their key order is lost.
+fn primitive(value: Option<&Value>) -> Option<J<'_>> {
+    match value {
+        None => Some(J::Undef),
+        Some(Value::Array(_) | Value::Object(_)) => None,
+        Some(value) => Some(J::Raw(value)),
     }
 }
 
@@ -155,21 +165,39 @@ impl<'s> Obj<'s> {
         match value {
             None | Some(Value::Null | Value::Bool(_) | Value::Number(_)) => Some(()),
             Some(Value::Object(map)) => {
-                for (key, item) in js_entries(map) {
-                    self.set(key, J::Raw(item));
-                }
+                js_order(
+                    map.iter().map(|(key, item)| (key.as_str(), item)),
+                    |key, item| self.set(key, J::Raw(item)),
+                );
                 Some(())
             }
             Some(_) => None,
         }
     }
+    /// `...(from.key ? { key: from.key } : {})` for each key.
+    fn copy_truthy(&mut self, from: Option<&'s Value>, keys: &[&'s str]) {
+        for &key in keys {
+            if let Some(value) = at(from, key).filter(|value| truthy(Some(value))) {
+                self.set(key, J::Raw(value));
+            }
+        }
+    }
+    /// `...(from.key != null ? { key: from.key } : {})` for each key.
+    fn copy_present(&mut self, from: Option<&'s Value>, keys: &[&'s str]) {
+        for &key in keys {
+            if let Some(value) = nullish(at(from, key)) {
+                self.set(key, J::Raw(value));
+            }
+        }
+    }
 }
 
+/// An object literal; its keys are distinct.
 macro_rules! obj {
     ($($key:literal : $value:expr),* $(,)?) => {{
-        let mut object = Obj::default();
-        $(object.set($key, $value);)*
-        object
+        let entries = vec![$(($key, $value)),*];
+        debug_assert!(entries.iter().enumerate().all(|(i, (key, _))| entries[..i].iter().all(|(k, _)| k != key)));
+        Obj(entries)
     }};
 }
 
@@ -196,7 +224,7 @@ impl<'s> J<'s> {
         match self {
             J::Undef | J::Null => false,
             J::Bool(b) => *b,
-            J::Num(x) => *x != 0.0 && !x.is_nan(),
+            J::Num(x) => truthy_number(*x),
             J::Str(s) => !s.is_empty(),
             J::Raw(value) => truthy(Some(value)),
             J::Arr(_) | J::Obj(_) | J::Text(_) | J::Connector(_) => true,
@@ -264,8 +292,8 @@ impl Studio<'_> {
             .get("timePreference")
             .is_some_and(|p| p == "arrive")
     }
-    fn point(&self, key: &str) -> Option<&Value> {
-        self.body.get(key)
+    fn time_preference(&self) -> J<'static> {
+        J::s(if self.arrive() { "arrive" } else { "depart" })
     }
 
     /// `studioRouteResponse(onServiceDate(trace, …))`, with each plan decorated.
@@ -282,8 +310,10 @@ impl Studio<'_> {
         if truthy(executed) && truthy(requested) && !strict_eq(executed, requested) {
             return None;
         }
-        // Arrival windows, live data, waypoints, depart-now and wheelchair
-        // decoration are presented by the server.
+        // The server presents arrival windows, live data, waypoints,
+        // depart-now and wheelchair Results. It sends no inputs for those it
+        // can tell from the request (`studioPresentation`); they are checked
+        // again here.
         if earlier_arrivals(trace)
             || at(trace_ref, "dataMode").is_some_and(|m| m == "realtime")
             || self
@@ -309,23 +339,9 @@ impl Studio<'_> {
                 plans.push(plan);
             }
         }
-        // Each plan already reports its routing status and its schema, so
-        // the server's decoration leaves it as it is.
-        for plan in &plans {
-            let J::Obj(diagnostics) = plan.get("diagnostics") else {
-                return None;
-            };
-            if diagnostics.get("routingStatus").is_nullish()
-                || !diagnostics
-                    .get("routingStatusSchemaVersion")
-                    .is("vigo.routing.status.v1")
-            {
-                return None;
-            }
-        }
-        let index = number(Some(
-            nullish(at(trace_ref, "selectedChoice")).unwrap_or(&*ZERO),
-        ))?;
+        // Every plan reports its routing status and that status's schema
+        // (`resultDiagnostics`), so `decorateRoutingPlan` leaves it as it is.
+        let index = number_or(at(trace_ref, "selectedChoice"), 0.)?;
         // `choices[index] ?? choices[0]`.
         let selected = if index.fract() == 0. && index >= 0. && index < plans.len() as f64 {
             index as usize
@@ -339,9 +355,7 @@ impl Studio<'_> {
             "choices": J::Arr(plans.into_iter().map(J::Obj).collect()),
             "selectedPlanId": selected_id,
         };
-        if truthy(at(trace_ref, "earliestTransit")) {
-            response.set("earliestTransit", J::raw(at(trace_ref, "earliestTransit")));
-        }
+        response.copy_truthy(trace_ref, &["earliestTransit"]);
         Some(response)
     }
 
@@ -371,7 +385,6 @@ impl Studio<'_> {
     /// `realtimeRouting` is not presented here; `resultDiagnostics`.
     fn result_diagnostics<'s>(&'s self, trace: &'s Value) -> Option<Obj<'s>> {
         let trace_ref = Some(trace);
-        let arrive = self.arrive();
         let service_date = J::raw(at(trace_ref, "serviceDate"))
             .or(self.body.echo("serviceDate"))
             .or(J::Null);
@@ -383,26 +396,19 @@ impl Studio<'_> {
             "serviceDateFallbackApplied": J::Bool(false),
             "walkingNetwork": J::s("osm"),
         };
-        if truthy(at(trace_ref, "walkingAccessPermission")) {
-            out.set(
-                "walkingAccessPermission",
-                J::raw(at(trace_ref, "walkingAccessPermission")),
-            );
-        }
+        out.copy_truthy(trace_ref, &["walkingAccessPermission"]);
         out.set("walkingSpeedKph", J::Num(WALKING_SPEED_KPH));
         out.set("routingDataMode", J::s("scheduled"));
         out.set(
             "routingDataProvenance",
-            J::Obj(self.provenance(trace, service_date, arrive)?),
+            J::Obj(self.provenance(trace, service_date)?),
         );
         out.set(
             "dataSemantics",
             self.context
                 .echo_or("dataSemantics", J::Obj(Obj::default())),
         );
-        let total = number(Some(
-            nullish(at(at(trace_ref, "timing"), "totalMs")).unwrap_or(&*ZERO),
-        ))?;
+        let total = number_or(at(at(trace_ref, "timing"), "totalMs"), 0.)?;
         let mut stats = obj! { "queryMs": J::Num(fixed_number(total, 3)) };
         if let Some(Value::Number(ns)) = at(at(at(trace_ref, "diagnostics"), "native"), "queryNs")
             && let Some(ns) = ns.as_f64()
@@ -419,12 +425,7 @@ impl Studio<'_> {
     }
 
     /// `provenance` for a scheduled request.
-    fn provenance<'s>(
-        &'s self,
-        trace: &'s Value,
-        service_date: J<'s>,
-        arrive: bool,
-    ) -> Option<Obj<'s>> {
+    fn provenance<'s>(&'s self, trace: &'s Value, service_date: J<'s>) -> Option<Obj<'s>> {
         let trace_ref = Some(trace);
         let body = &self.body;
         let bike = self.mode_is("bike");
@@ -437,8 +438,8 @@ impl Studio<'_> {
             search.set(
                 "bike",
                 J::Obj(obj! {
-                    "profile": body.primitive(nullish(at(options, "profile")))?.or(J::s("balanced")),
-                    "speedKph": body.primitive(nullish(at(options, "speedKph")))?.or(J::Num(18.)),
+                    "profile": primitive(at(options, "profile"))?.or(J::s("balanced")),
+                    "speedKph": primitive(at(options, "speedKph"))?.or(J::Num(18.)),
                 }),
             );
         }
@@ -469,11 +470,9 @@ impl Studio<'_> {
         let semantics = self.context.get("dataSemantics");
         search.set(
             "transferSemanticsVersion",
-            self.context
-                .primitive(nullish(at(semantics, "transferSemanticsVersion")))?
-                .or(J::Null),
+            primitive(at(semantics, "transferSemanticsVersion"))?.or(J::Null),
         );
-        let requested_time = if arrive {
+        let requested_time = if self.arrive() {
             body.echo("arriveMinutes").or(body.echo("departMinutes"))
         } else {
             body.echo("departMinutes")
@@ -485,15 +484,15 @@ impl Studio<'_> {
             "staticTimetableIdentity": self.context.echo_or("staticTimetableIdentity", J::Null),
             "streetIdentity": self.context.echo_or("streetIdentity", J::Null),
             "serviceDate": service_date,
-            "timeZone": self.context.echo_or("timeZone", J::raw(nullish(at(trace_ref, "timeZone"))).or(J::s("UTC"))),
+            "timeZone": self.context.echo_or("timeZone", J::raw(at(trace_ref, "timeZone")).or(J::s("UTC"))),
             "serviceDay": body.echo("serviceDay"),
-            "timePreference": J::s(if arrive { "arrive" } else { "depart" }),
+            "timePreference": self.time_preference(),
             "requestedTimeMinutes": requested_time,
             "walkingPolicy": J::Text(self.policy_text),
             "searchParameters": J::Obj(search),
             "realtimeApplied": J::Bool(false),
-            "cityRevision": J::raw(nullish(at(trace_ref, "cityRevision"))).or(J::Null),
-            "reproducibilityKey": J::raw(nullish(at(trace_ref, "queryFingerprint"))).or(J::Null),
+            "cityRevision": J::raw(at(trace_ref, "cityRevision")).or(J::Null),
+            "reproducibilityKey": J::raw(at(trace_ref, "queryFingerprint")).or(J::Null),
         })
     }
 
@@ -511,19 +510,11 @@ impl Studio<'_> {
                 }),
             );
         }
-        for key in ["windowSample", "choiceSupport"] {
-            if truthy(at(plan, key)) {
-                out.set(key, J::raw(at(plan, key)));
-            }
-        }
+        out.copy_truthy(plan, &["windowSample", "choiceSupport"]);
         if let Some(choice) = at(plan, "selectedTimeChoice") {
             out.set("selectedTimeChoice", J::Raw(choice));
         }
-        for key in ["returnedStationCycle", "expandedWalkingLimitKm"] {
-            if truthy(at(plan, key)) {
-                out.set(key, J::raw(at(plan, key)));
-            }
-        }
+        out.copy_truthy(plan, &["returnedStationCycle", "expandedWalkingLimitKm"]);
         out
     }
 
@@ -534,9 +525,9 @@ impl Studio<'_> {
         let departure_minutes = number(field("departureMinutes"))?;
         let arrival_minutes = number(field("arrivalMinutes"))?;
         let end_name = |end: &str, point: &str, stop: &str, last: bool| {
-            J::raw(nullish(at(field(end), "name")))
+            J::raw(at(field(end), "name"))
                 .or(if last {
-                    J::raw(at(self.point(point), "label"))
+                    J::raw(at(self.body.get(point), "label"))
                 } else {
                     J::raw(field(stop))
                 })
@@ -560,11 +551,9 @@ impl Studio<'_> {
             "endMinutes": J::Num(minutes(arrival_minutes)),
             "durationMinutes": J::Num(minutes(arrival_minutes - departure_minutes)),
             "distanceKm": J::Num(distance),
-            "coordinates": J::raw(nullish(field("coordinates"))).or(J::Arr(vec![])),
+            "coordinates": J::raw(field("coordinates")).or(J::Arr(vec![])),
         };
-        if truthy(field("geometrySource")) {
-            shared.set("geometrySource", J::raw(field("geometrySource")));
-        }
+        shared.copy_truthy(leg_ref, &["geometrySource"]);
         if let Some(Value::Number(n)) = field("orderedSegmentIndex")
             && n.as_f64().is_some_and(|i| i.fract() == 0.)
         {
@@ -584,28 +573,23 @@ impl Studio<'_> {
                 "travelMode": J::s("walk"),
                 "walkSource": J::s(walk_source(leg, index, count)),
             };
-            for key in ["fromStopId", "toStopId"] {
-                if truthy(field(key)) {
-                    out.set(key, J::raw(field(key)));
-                }
-            }
+            out.copy_truthy(leg_ref, &["fromStopId", "toStopId"]);
             out.spread(shared);
             out.set("stopCount", J::Num(0.));
-            for key in [
-                "transferSource",
-                "streetPathVerified",
-                "streetSegmentVerified",
-                "stationAccessStatus",
-                "stationAccessStopIds",
-                "stationPathSources",
-                "accessCost",
-                "stationGeometryStatus",
-                "stationDistanceStatus",
-            ] {
-                if let Some(value) = nullish(field(key)) {
-                    out.set(key, J::Raw(value));
-                }
-            }
+            out.copy_present(
+                leg_ref,
+                &[
+                    "transferSource",
+                    "streetPathVerified",
+                    "streetSegmentVerified",
+                    "stationAccessStatus",
+                    "stationAccessStopIds",
+                    "stationPathSources",
+                    "accessCost",
+                    "stationGeometryStatus",
+                    "stationDistanceStatus",
+                ],
+            );
             let connector = at(field("endpointConnector"), "coordinates");
             // A string of two characters would pass the server's length test.
             if connector.is_some_and(Value::is_string) {
@@ -671,11 +655,7 @@ impl Studio<'_> {
             "fromStopId": J::raw(field("fromStopId")),
             "toStopId": J::raw(field("toStopId")),
         };
-        for key in ["fromStationGroupId", "toStationGroupId"] {
-            if truthy(field(key)) {
-                out.set(key, J::raw(field(key)));
-            }
-        }
+        out.copy_truthy(leg_ref, &["fromStationGroupId", "toStationGroupId"]);
         out.set("route", J::raw(field("route")));
         out.set("serviceId", J::raw(field("serviceId")));
         out.set("serviceDate", J::raw(field("serviceDate")));
@@ -699,20 +679,15 @@ impl Studio<'_> {
         out.set("tripId", J::raw(field("tripId")));
         out.set("directionId", J::raw(nullish(field("directionId"))));
         out.set("headsign", J::raw(nullish(field("headsign"))));
-        if truthy(flex) {
-            out.set("flexEstimate", J::raw(flex));
-        }
-        if let Some(seconds) = nullish(field("inSeatSeconds")) {
-            out.set("inSeatSeconds", J::Raw(seconds));
-        }
+        out.copy_truthy(leg_ref, &["flexEstimate"]);
+        out.copy_present(leg_ref, &["inSeatSeconds"]);
         out.spread(shared);
         out.set("stopIds", J::raw(field("stopIds")));
         out.set("stopCount", J::raw(field("stopCount")));
-        for key in ["intermediateStops", "shapeId", "bridgedUntimedGapCount"] {
-            if truthy(field(key)) {
-                out.set(key, J::raw(field(key)));
-            }
-        }
+        out.copy_truthy(
+            leg_ref,
+            &["intermediateStops", "shapeId", "bridgedUntimedGapCount"],
+        );
         if equal_time > 0 {
             out.set("sourceEqualTimeConnectionCount", J::Num(equal_time as f64));
         }
@@ -735,11 +710,7 @@ impl Studio<'_> {
         if truthy(field("realtimeTrip")) {
             out.set("realtimeTrip", J::Bool(true));
         }
-        for key in ["alerts", "fare"] {
-            if truthy(field(key)) {
-                out.set(key, J::raw(field(key)));
-            }
-        }
+        out.copy_truthy(leg_ref, &["alerts", "fare"]);
         Some(out)
     }
 
@@ -756,8 +727,6 @@ impl Studio<'_> {
             .into_iter()
             .find(|mode| raw_mode.is_some_and(|m| m == *mode))
             .unwrap_or("walk");
-        let arrive = self.arrive();
-        let time_preference = if arrive { "arrive" } else { "depart" };
         let departure = number(at(raw_ref, "departureMinutes"))?;
         let arrival = number(at(raw_ref, "arrivalMinutes"))?;
         let (depart_minutes, arrive_minutes) = (minutes(departure), minutes(arrival));
@@ -783,8 +752,8 @@ impl Studio<'_> {
         };
         let walk_minutes = duration_of(&["walk"]);
         let drive_minutes = duration_of(&["drive", "bike"]);
-        let destination = self.point("destination");
-        let to_name = J::raw(nullish(at(destination, "label")))
+        let destination = self.body.get("destination");
+        let to_name = J::raw(at(destination, "label"))
             .or(J::s("Destination"))
             .string()?;
         let street_mode = MODES.iter().any(|m| self.mode_is(m));
@@ -830,7 +799,7 @@ impl Studio<'_> {
         };
         let payload = obj! {
             "serviceDate": self.body.echo_or("serviceDate", J::s("")),
-            "timePreference": J::s(time_preference),
+            "timePreference": self.time_preference(),
             "departMinutes": J::Num(depart_minutes),
             "arriveMinutes": J::Num(arrive_minutes),
             "origin": self.body.echo("origin"),
@@ -856,9 +825,7 @@ impl Studio<'_> {
         diagnostics.set(
             "searchProfile",
             if mode == "bike" {
-                self.body
-                    .primitive(nullish(at(self.body.get("bike"), "profile")))?
-                    .or(J::s("balanced"))
+                primitive(at(self.body.get("bike"), "profile"))?.or(J::s("balanced"))
             } else {
                 J::s("fastest")
             },
@@ -903,9 +870,7 @@ impl Studio<'_> {
                     "free-flow"
                 }),
             );
-            if truthy(traffic) {
-                diagnostics.set("traffic", J::raw(traffic));
-            }
+            diagnostics.copy_truthy(at(raw_ref, "diagnostics"), &["traffic"]);
         }
         let wait = if mode == "bike" {
             js_max(0., minutes(duration_minutes - walk_minutes - drive_minutes))
@@ -916,11 +881,11 @@ impl Studio<'_> {
             "id": J::Str(id.into()),
             "status": J::s("ready"),
             "travelMode": mode_value,
-            "timePreference": J::s(time_preference),
+            "timePreference": self.time_preference(),
             "maxWalkKm": max_walk,
             "scheduleMode": J::s("none"),
-            "choiceLabel": J::raw(nullish(at(raw_ref, "choiceLabel"))).or(J::Str(label.into())),
-            "recommended": J::raw(nullish(at(raw_ref, "recommended"))).or(J::Bool(true)),
+            "choiceLabel": J::raw(at(raw_ref, "choiceLabel")).or(J::Str(label.into())),
+            "recommended": J::raw(at(raw_ref, "recommended")).or(J::Bool(true)),
             "title": J::Str(title.into()),
             "detail": J::Str(detail.into()),
             "departMinutes": J::Num(depart_minutes),
@@ -1006,7 +971,7 @@ impl Studio<'_> {
             }
         } else if rides.iter().any(|leg| leg.get("realtimeTrip").truthy()) {
             "realtime-adjusted"
-        } else if bridged != 0. && !bridged.is_nan() {
+        } else if truthy_number(bridged) {
             "interpolated-stop-time-gap"
         } else {
             "exact"
@@ -1040,8 +1005,8 @@ impl Studio<'_> {
             })
             .collect();
         let payload = obj! {
-            "serviceDate": J::raw(nullish(at(Some(trace), "serviceDate"))).or(self.body.echo("serviceDate")),
-            "timePreference": J::s(if arrive { "arrive" } else { "depart" }),
+            "serviceDate": J::raw(at(Some(trace), "serviceDate")).or(self.body.echo("serviceDate")),
+            "timePreference": self.time_preference(),
             "departMinutes": J::Num(departure),
             "arriveMinutes": J::Num(arrive_minutes),
             "origin": self.body.echo("origin"),
@@ -1078,11 +1043,11 @@ impl Studio<'_> {
         }
         diagnostics.set(
             "scannedDepartures",
-            J::raw(nullish(at(native, "scannedDepartures"))).or(J::Num(0.)),
+            J::raw(at(native, "scannedDepartures")).or(J::Num(0.)),
         );
         diagnostics.set(
             "relaxedStops",
-            J::raw(nullish(at(native, "relaxedStops"))).or(J::Num(0.)),
+            J::raw(at(native, "relaxedStops")).or(J::Num(0.)),
         );
         diagnostics.spread(self.result_diagnostics(trace)?);
         diagnostics.spread(self.window_diagnostics(trace, raw_ref));
@@ -1091,7 +1056,7 @@ impl Studio<'_> {
             "timingPrecision",
             J::s(if conditional {
                 "estimated"
-            } else if bridged != 0. && !bridged.is_nan() {
+            } else if truthy_number(bridged) {
                 "degraded"
             } else if equal_time_rides > 0 {
                 "source-equal-time"
@@ -1146,11 +1111,11 @@ impl Studio<'_> {
             "id": J::Str(id.into()),
             "status": J::s("ready"),
             "travelMode": J::s("transit"),
-            "timePreference": J::s(if arrive { "arrive" } else { "depart" }),
-            "maxWalkKm": J::raw(nullish(at(raw_ref, "expandedWalkingLimitKm"))).or(self.body.echo("maxWalkKm")),
+            "timePreference": self.time_preference(),
+            "maxWalkKm": J::raw(at(raw_ref, "expandedWalkingLimitKm")).or(self.body.echo("maxWalkKm")),
             "scheduleMode": J::s(schedule_mode),
-            "choiceLabel": J::raw(nullish(at(raw_ref, "choiceLabel"))).or(J::s(label)),
-            "recommended": J::raw(nullish(at(raw_ref, "recommended"))).or(J::Bool(!substitute)),
+            "choiceLabel": J::raw(at(raw_ref, "choiceLabel")).or(J::s(label)),
+            "recommended": J::raw(at(raw_ref, "recommended")).or(J::Bool(!substitute)),
             "title": if title.is_empty() { J::s("Transit") } else { J::Str(title.into()) },
             "detail": J::Str(detail.into()),
             "departMinutes": J::Num(departure),
@@ -1207,14 +1172,11 @@ impl Studio<'_> {
                 }
                 _ => J::s("none_within_probe"),
             };
-            let selected = number(Some(
-                nullish(self.body.get("maxWalkKm")).unwrap_or(&*DEFAULT_WALK_KM),
-            ))?;
-            let probe = number(Some(
-                nullish(at(access, "probeWalkMeters"))
-                    .or(nullish(at(access, "maximumWalkMeters")))
-                    .unwrap_or(&*ZERO),
-            ))?;
+            let selected = number_or(self.body.get("maxWalkKm"), 1.2)?;
+            let probe = number_or(
+                nullish(at(access, "probeWalkMeters")).or(at(access, "maximumWalkMeters")),
+                0.,
+            )?;
             let mut hint = obj! {
                 "role": J::s(role),
                 "status": status,
@@ -1231,13 +1193,10 @@ impl Studio<'_> {
                     J::Num(js_min(5., (meters / 100.).ceil() / 10.)),
                 );
             }
-            let nearest = at(access, "nearestStop");
-            if truthy(nearest) {
-                hint.set("nearestStop", J::raw(nearest));
-            }
+            hint.copy_truthy(access, &["nearestStop"]);
             hint.set(
                 "strategy",
-                J::s(if truthy(nearest) {
+                J::s(if truthy(at(access, "nearestStop")) {
                     "stop-index-plus-street-frontier"
                 } else {
                     "osm-street-frontier-probe"
@@ -1295,21 +1254,17 @@ impl Studio<'_> {
         let arrive = self.arrive();
         let body = &self.body;
         let depart_minutes = if arrive {
-            let deadline = number(Some(
-                nullish(body.get("arriveMinutes"))
-                    .or(nullish(body.get("departMinutes")))
-                    .unwrap_or(&*ZERO),
-            ))?;
-            let horizon = number(Some(
-                nullish(body.get("horizonMinutes")).unwrap_or(&*DEFAULT_HORIZON),
-            ))?;
+            let deadline = number_or(
+                nullish(body.get("arriveMinutes")).or(body.get("departMinutes")),
+                0.,
+            )?;
+            let horizon = number_or(body.get("horizonMinutes"), 480.)?;
             js_max(0., deadline - horizon)
         } else {
-            number(Some(
-                nullish(at(raw, "departureMinutes"))
-                    .or(nullish(body.get("departMinutes")))
-                    .unwrap_or(&*ZERO),
-            ))?
+            number_or(
+                nullish(at(raw, "departureMinutes")).or(body.get("departMinutes")),
+                0.,
+            )?
         };
         let category = match code {
             "no_path" => "routing",
@@ -1355,9 +1310,8 @@ impl Studio<'_> {
                 "message": J::s(detail),
             }),
         );
-        let traffic = at(at(raw, "diagnostics"), "traffic");
-        if self.mode_is("drive") && truthy(traffic) {
-            diagnostics.set("traffic", J::raw(traffic));
+        if self.mode_is("drive") {
+            diagnostics.copy_truthy(at(raw, "diagnostics"), &["traffic"]);
         }
         if !availability.is_empty() {
             diagnostics.set(
@@ -1369,7 +1323,7 @@ impl Studio<'_> {
             "id": J::Str(id.into()),
             "status": J::s("blocked"),
             "travelMode": travel_mode,
-            "timePreference": J::s(if arrive { "arrive" } else { "depart" }),
+            "timePreference": self.time_preference(),
             "maxWalkKm": body.echo("maxWalkKm"),
             "choiceLabel": J::s(if arrive { "No arrive-by itinerary" } else { "No exact itinerary" }),
             "recommended": J::Bool(true),
@@ -1423,11 +1377,10 @@ impl Studio<'_> {
         let max_walk = if drive {
             J::Num(0.)
         } else {
-            J::Num(number(Some(
-                nullish(body.get("maxStreetKm"))
-                    .or(nullish(body.get("maxWalkKm")))
-                    .unwrap_or(&*DEFAULT_STREET_KM),
-            ))?)
+            J::Num(number_or(
+                nullish(body.get("maxStreetKm")).or(body.get("maxWalkKm")),
+                50.,
+            )?)
         };
         let mut diagnostics = self.result_diagnostics(trace)?;
         diagnostics.set("scannedDepartures", J::Num(0.));
@@ -1444,15 +1397,14 @@ impl Studio<'_> {
         );
         diagnostics.set("routingStatus", J::s("blocked"));
         diagnostics.set("failureCode", failure_code);
-        let traffic = at(at(raw, "diagnostics"), "traffic");
-        if drive && truthy(traffic) {
-            diagnostics.set("traffic", J::raw(traffic));
+        if drive {
+            diagnostics.copy_truthy(at(raw, "diagnostics"), &["traffic"]);
         }
         Some(obj! {
             "id": J::Str(format!("street-{mode}-blocked").into()),
             "status": J::s("blocked"),
             "travelMode": J::s(mode),
-            "timePreference": J::s(if self.arrive() { "arrive" } else { "depart" }),
+            "timePreference": self.time_preference(),
             "maxWalkKm": max_walk,
             "origin": body.echo("origin"),
             "destination": body.echo("destination"),
@@ -1470,15 +1422,6 @@ impl Studio<'_> {
         })
     }
 }
-
-static ZERO: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| serde_json::json!(0));
-
-static DEFAULT_WALK_KM: std::sync::LazyLock<Value> =
-    std::sync::LazyLock::new(|| serde_json::json!(1.2));
-static DEFAULT_HORIZON: std::sync::LazyLock<Value> =
-    std::sync::LazyLock::new(|| serde_json::json!(480));
-static DEFAULT_STREET_KM: std::sync::LazyLock<Value> =
-    std::sync::LazyLock::new(|| serde_json::json!(50));
 
 fn earlier_arrivals(trace: &Value) -> bool {
     at(at(Some(trace), "window"), "direction").is_some_and(|d| d == "earlier_arrival_deadlines")
@@ -1590,7 +1533,7 @@ fn timing_detail(
         }
         _ => {}
     }
-    if bridged != 0. && !bridged.is_nan() {
+    if truthy_number(bridged) {
         return format!(
             "{rounded} min / interpolated stop-time gap / degraded timing precision{station}"
         );
@@ -1622,10 +1565,14 @@ fn truthy(value: Option<&Value>) -> bool {
     match value {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|x| x != 0. && !x.is_nan()),
+        Some(Value::Number(n)) => n.as_f64().is_some_and(truthy_number),
         Some(Value::String(s)) => !s.is_empty(),
         Some(_) => true,
     }
+}
+
+fn truthy_number(x: f64) -> bool {
+    x != 0. && !x.is_nan()
 }
 
 /// `a === b` for values of the Result; distinct objects are never equal.
@@ -1648,21 +1595,16 @@ fn number(value: Option<&Value>) -> Option<f64> {
         Some(Value::Null) => Some(0.),
         Some(Value::Bool(b)) => Some(f64::from(u8::from(*b))),
         Some(Value::Number(n)) => n.as_f64(),
-        Some(Value::String(s)) => {
-            let s = js_trim(s);
-            if s.is_empty() {
-                Some(0.)
-            } else if s
-                .bytes()
-                .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'+' | b'e' | b'E'))
-                && s.bytes().any(|b| b.is_ascii_digit())
-            {
-                Some(s.parse().unwrap_or(f64::NAN))
-            } else {
-                None
-            }
-        }
+        Some(Value::String(s)) => Some(to_number(s)),
         Some(_) => None,
+    }
+}
+
+/// `Number(value ?? fallback)`.
+fn number_or(value: Option<&Value>, fallback: f64) -> Option<f64> {
+    match nullish(value) {
+        None => Some(fallback),
+        value => number(value),
     }
 }
 
@@ -1675,15 +1617,6 @@ fn value_string(value: &Value) -> Option<String> {
         Value::String(s) => Some(s.clone()),
         _ => None,
     }
-}
-
-/// `String.prototype.trim`.
-fn js_trim(text: &str) -> &str {
-    let space = |c: char| {
-        matches!(c, '\u{9}'..='\u{d}' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
-            | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}')
-    };
-    text.trim_matches(space)
 }
 
 fn js_max(a: f64, b: f64) -> f64 {
@@ -1720,73 +1653,12 @@ fn fixed_number(value: f64, digits: usize) -> f64 {
     to_fixed(value, digits).parse().unwrap_or(f64::NAN)
 }
 
-/// `Number.prototype.toFixed`: the exact value rounded to `digits`
-/// decimals, an exact half rounded away from zero.
-fn to_fixed(x: f64, digits: usize) -> String {
-    if x.is_nan() {
-        return "NaN".into();
-    }
-    if x.abs() >= 1e21 {
-        return number_string(x);
-    }
-    let x = if x == 0. { 0. } else { x };
-    match half_rounded_up(x.abs(), digits) {
-        Some(scaled) => {
-            let mut text = scaled.to_string();
-            if text.len() <= digits {
-                text = format!("{}{text}", "0".repeat(digits + 1 - text.len()));
-            }
-            if digits > 0 {
-                text.insert(text.len() - digits, '.');
-            }
-            if x < 0. {
-                text.insert(0, '-');
-            }
-            text
-        }
-        None => format!("{x:.digits$}"),
-    }
-}
-
-/// The magnitude `a × 10^digits` rounded up, when it lies exactly halfway
-/// between two integers: there Rust rounds to even and JavaScript up.
-fn half_rounded_up(a: f64, digits: usize) -> Option<u128> {
-    let bits = a.to_bits();
-    let exponent = ((bits >> 52) & 0x7ff) as i32;
-    let fraction = u128::from(bits & ((1 << 52) - 1));
-    let (mantissa, power) = if exponent == 0 {
-        (fraction, -1074)
-    } else {
-        (fraction | (1 << 52), exponent - 1075)
-    };
-    if power >= 0 || -power > 120 {
-        return None;
-    }
-    let shift = (-power) as u32;
-    let scaled = mantissa * 10u128.pow(digits as u32);
-    let remainder = scaled & ((1u128 << shift) - 1);
-    (remainder == 1u128 << (shift - 1)).then_some((scaled >> shift) + 1)
-}
-
-/// `String(number)`.
-fn number_string(x: f64) -> String {
-    if x.is_nan() {
-        return "NaN".into();
-    }
-    if x.is_infinite() {
-        return if x > 0. { "Infinity" } else { "-Infinity" }.into();
-    }
-    let mut out = Vec::with_capacity(24);
-    write_number(&mut out, x);
-    String::from_utf8(out).unwrap()
-}
-
 /// The planned journey's identity: `prefix-` and the base-36 first eight
 /// bytes of the SHA-256 of the payload's sorted-key JSON.
 fn plan_id(prefix: &str, payload: &Obj) -> Option<String> {
-    let mut text = String::new();
+    let mut text = Vec::with_capacity(1 << 10);
     stable_object(&mut text, payload)?;
-    let digest = Sha256::digest(text.as_bytes());
+    let digest = Sha256::digest(&text);
     let mut value = u64::from_be_bytes(digest[..8].try_into().unwrap());
     let mut digits = vec![];
     loop {
@@ -1801,89 +1673,77 @@ fn plan_id(prefix: &str, payload: &Obj) -> Option<String> {
 }
 
 /// Studio's `stableJson`: sorted keys, and `undefined` written as such.
-fn stable(out: &mut String, value: &J) -> Option<()> {
+fn stable(out: &mut Vec<u8>, value: &J) -> Option<()> {
     match value {
-        J::Undef => out.push_str("undefined"),
+        J::Undef => out.extend_from_slice(b"undefined"),
         J::Obj(object) => stable_object(out, object)?,
         J::Arr(items) => {
-            out.push('[');
+            out.push(b'[');
             for (index, item) in items.iter().enumerate() {
                 if index > 0 {
-                    out.push(',');
+                    out.push(b',');
                 }
                 // `join` writes an undefined element as nothing.
                 if !matches!(item, J::Undef) {
                     stable(out, item)?;
                 }
             }
-            out.push(']');
+            out.push(b']');
         }
         J::Raw(value) => stable_value(out, value),
         J::Text(text) => stable_value(out, &serde_json::from_str(text).ok()?),
         J::Connector(_) => return None,
-        primitive => {
-            let mut bytes = vec![];
-            write_j(&mut bytes, primitive);
-            out.push_str(std::str::from_utf8(&bytes).ok()?);
-        }
+        primitive => write_j(out, primitive),
     }
     Some(())
 }
 
-fn stable_object(out: &mut String, object: &Obj) -> Option<()> {
+fn stable_object(out: &mut Vec<u8>, object: &Obj) -> Option<()> {
     let mut entries: Vec<&(&str, J)> = object.0.iter().collect();
     entries.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
-    out.push('{');
+    out.push(b'{');
     for (index, (key, value)) in entries.into_iter().enumerate() {
         if index > 0 {
-            out.push(',');
+            out.push(b',');
         }
-        out.push_str(&serde_json::to_string(key).ok()?);
-        out.push(':');
+        write_key(out, key);
         stable(out, value)?;
     }
-    out.push('}');
+    out.push(b'}');
     Some(())
 }
 
-fn stable_value(out: &mut String, value: &Value) {
+fn stable_value(out: &mut Vec<u8>, value: &Value) {
     match value {
         Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-            out.push('{');
-            for (index, key) in keys.into_iter().enumerate() {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+            out.push(b'{');
+            for (index, (key, item)) in entries.into_iter().enumerate() {
                 if index > 0 {
-                    out.push(',');
+                    out.push(b',');
                 }
-                out.push_str(&serde_json::to_string(key).unwrap());
-                out.push(':');
-                stable_value(out, &map[key]);
+                write_key(out, key);
+                stable_value(out, item);
             }
-            out.push('}');
+            out.push(b'}');
         }
         Value::Array(items) => {
-            out.push('[');
+            out.push(b'[');
             for (index, item) in items.iter().enumerate() {
                 if index > 0 {
-                    out.push(',');
+                    out.push(b',');
                 }
                 stable_value(out, item);
             }
-            out.push(']');
+            out.push(b']');
         }
-        scalar => {
-            let mut bytes = vec![];
-            write_value(&mut bytes, scalar);
-            out.push_str(std::str::from_utf8(&bytes).unwrap());
-        }
+        scalar => write_value(out, scalar),
     }
 }
 
 // ---------------------------------------------------------------------------
 // `JSON.stringify`.
-
-const SAFE_INTEGER: f64 = 9_007_199_254_740_992.;
 
 fn write_j(out: &mut Vec<u8>, value: &J) {
     match value {
@@ -1915,40 +1775,20 @@ fn write_j(out: &mut Vec<u8>, value: &J) {
 fn write_object(out: &mut Vec<u8>, object: &Obj) {
     out.push(b'{');
     let mut first = true;
-    let mut write = |out: &mut Vec<u8>, key: &str, value: &J| {
-        if matches!(value, J::Undef) {
-            return;
-        }
-        if !first {
-            out.push(b',');
-        }
-        first = false;
-        serde_json::to_writer(&mut *out, key).unwrap();
-        out.push(b':');
-        write_j(out, value);
-    };
-    if object.0.iter().any(|(key, _)| array_index(key).is_some()) {
-        let mut indices: Vec<_> = object
-            .0
-            .iter()
-            .filter_map(|(k, v)| Some((array_index(k)?, *k, v)))
-            .collect();
-        indices.sort_by_key(|(index, _, _)| *index);
-        for (_, key, value) in indices {
-            write(out, key, value);
-        }
-        for (key, value) in object
-            .0
-            .iter()
-            .filter(|(key, _)| array_index(key).is_none())
-        {
-            write(out, key, value);
-        }
-    } else {
-        for (key, value) in &object.0 {
-            write(out, key, value);
-        }
-    }
+    js_order(
+        object.0.iter().map(|(key, value)| (*key, value)),
+        |key, value| {
+            if matches!(value, J::Undef) {
+                return;
+            }
+            if !first {
+                out.push(b',');
+            }
+            first = false;
+            write_key(out, key);
+            write_j(out, value);
+        },
+    );
     out.push(b'}');
 }
 
@@ -1957,11 +1797,7 @@ fn write_value(out: &mut Vec<u8>, value: &Value) {
     match value {
         Value::Null => out.extend_from_slice(b"null"),
         Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
-        Value::Number(n) => match (n.as_i64(), n.as_u64()) {
-            (Some(i), _) if (i as f64).abs() < SAFE_INTEGER => write!(out, "{i}").unwrap(),
-            (_, Some(u)) if (u as f64) < SAFE_INTEGER => write!(out, "{u}").unwrap(),
-            _ => write_number(out, n.as_f64().unwrap_or(f64::NAN)),
-        },
+        Value::Number(n) => write_number(out, n.as_f64().unwrap_or(f64::NAN)),
         Value::String(s) => serde_json::to_writer(&mut *out, s).unwrap(),
         Value::Array(items) => {
             out.push(b'[');
@@ -1975,117 +1811,49 @@ fn write_value(out: &mut Vec<u8>, value: &Value) {
         }
         Value::Object(map) => {
             out.push(b'{');
-            for (index, (key, item)) in js_entries(map).enumerate() {
-                if index > 0 {
-                    out.push(b',');
-                }
-                serde_json::to_writer(&mut *out, key).unwrap();
-                out.push(b':');
-                write_value(out, item);
-            }
+            let mut first = true;
+            js_order(
+                map.iter().map(|(key, item)| (key.as_str(), item)),
+                |key, item| {
+                    if !first {
+                        out.push(b',');
+                    }
+                    first = false;
+                    write_key(out, key);
+                    write_value(out, item);
+                },
+            );
             out.push(b'}');
         }
     }
 }
 
-/// An object's own keys in JavaScript's order: array indices ascending,
-/// then the rest as written.
-fn js_entries(map: &Map<String, Value>) -> Box<dyn Iterator<Item = (&str, &Value)> + '_> {
-    if map.keys().all(|key| array_index(key).is_none()) {
-        return Box::new(map.iter().map(|(k, v)| (k.as_str(), v)));
+/// `"key":`.
+fn write_key(out: &mut Vec<u8>, key: &str) {
+    serde_json::to_writer(&mut *out, key).unwrap();
+    out.push(b':');
+}
+
+/// Visits an object's entries in JavaScript's order: array indices ascending,
+/// then the other keys as inserted.
+fn js_order<'k, V>(
+    entries: impl Iterator<Item = (&'k str, V)> + Clone,
+    mut each: impl FnMut(&'k str, V),
+) {
+    if entries.clone().all(|(key, _)| array_index(key).is_none()) {
+        entries.for_each(|(key, value)| each(key, value));
+        return;
     }
-    let mut indices: Vec<_> = map
-        .iter()
-        .filter_map(|(k, v)| Some((array_index(k)?, k.as_str(), v)))
+    let mut indices: Vec<_> = entries
+        .clone()
+        .filter_map(|(key, value)| Some((array_index(key)?, key, value)))
         .collect();
     indices.sort_by_key(|(index, _, _)| *index);
-    Box::new(
-        indices.into_iter().map(|(_, k, v)| (k, v)).chain(
-            map.iter()
-                .filter(|(k, _)| array_index(k).is_none())
-                .map(|(k, v)| (k.as_str(), v)),
-        ),
-    )
-}
-
-/// The key's value as an array index: a canonical integer below 2^32 − 1.
-fn array_index(key: &str) -> Option<u32> {
-    let bytes = key.as_bytes();
-    if bytes.is_empty() || bytes.len() > 10 || !bytes.iter().all(u8::is_ascii_digit) {
-        return None;
+    for (_, key, value) in indices {
+        each(key, value);
     }
-    if bytes.len() > 1 && bytes[0] == b'0' {
-        return None;
-    }
-    key.parse::<u64>()
-        .ok()
-        .filter(|&n| n < u64::from(u32::MAX))
-        .map(|n| n as u32)
-}
-
-/// `JSON.stringify(number)`: `null` unless finite, otherwise the shortest
-/// round-trip digits in JavaScript's notation.
-fn write_number(out: &mut Vec<u8>, x: f64) {
-    if !x.is_finite() {
-        out.extend_from_slice(b"null");
-        return;
-    }
-    if x == 0. {
-        out.push(b'0');
-        return;
-    }
-    if x.fract() == 0. && x.abs() < SAFE_INTEGER {
-        write!(out, "{}", x as i64).unwrap();
-        return;
-    }
-    let start = out.len();
-    serde_json::to_writer(&mut *out, &x).unwrap();
-    let written = &out[start..];
-    // JavaScript writes a magnitude from 10^-6 below 10^21 positionally.
-    if x.abs() >= 1e-6 && x.abs() < 1e21 && !written.contains(&b'e') && !written.ends_with(b".0") {
-        return;
-    }
-    let text = String::from_utf8(written.to_vec()).unwrap();
-    out.truncate(start);
-    let negative = text.starts_with('-');
-    let text = text.trim_start_matches('-');
-    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
-        Some((m, e)) => (m, e.parse::<i32>().unwrap()),
-        None => (text, 0),
-    };
-    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    let mut digits: Vec<u8> = whole.bytes().chain(fraction.bytes()).collect();
-    let mut point = whole.len() as i32 + exponent;
-    let leading = digits.iter().take_while(|&&d| d == b'0').count();
-    digits.drain(..leading);
-    point -= leading as i32;
-    while digits.last() == Some(&b'0') {
-        digits.pop();
-    }
-    let k = digits.len() as i32;
-    let n = point;
-    if negative {
-        out.push(b'-');
-    }
-    if k <= n && n <= 21 {
-        out.extend_from_slice(&digits);
-        out.extend(std::iter::repeat_n(b'0', (n - k) as usize));
-    } else if 0 < n && n <= 21 {
-        out.extend_from_slice(&digits[..n as usize]);
-        out.push(b'.');
-        out.extend_from_slice(&digits[n as usize..]);
-    } else if -6 < n && n <= 0 {
-        out.extend_from_slice(b"0.");
-        out.extend(std::iter::repeat_n(b'0', (-n) as usize));
-        out.extend_from_slice(&digits);
-    } else {
-        out.push(digits[0]);
-        if k > 1 {
-            out.push(b'.');
-            out.extend_from_slice(&digits[1..]);
-        }
-        let e = n - 1;
-        write!(out, "e{}{}", if e >= 0 { '+' } else { '-' }, e.abs()).unwrap();
+    for (key, value) in entries.filter(|(key, _)| array_index(key).is_none()) {
+        each(key, value);
     }
 }
 
@@ -2093,41 +1861,10 @@ fn write_number(out: &mut Vec<u8>, x: f64) {
 mod tests {
     use super::*;
 
-    fn js(x: f64) -> String {
-        number_string(x)
-    }
-
     #[test]
-    fn numbers_read_as_javascript_writes_them() {
-        for (x, text) in [
-            (5., "5"),
-            (-0., "0"),
-            (0.1 + 0.2, "0.30000000000000004"),
-            (1e21, "1e+21"),
-            (1e20, "100000000000000000000"),
-            (123_456_789_012_345_680_000., "123456789012345680000"),
-            (1e-6, "0.000001"),
-            (1e-7, "1e-7"),
-            (1.5e-7, "1.5e-7"),
-            (-71.0589123, "-71.0589123"),
-            (2f64.powi(60), "1152921504606847000"),
-            (1.7976931348623157e308, "1.7976931348623157e+308"),
-            (5e-324, "5e-324"),
-        ] {
-            assert_eq!(js(x), text, "{x:e}");
-        }
-    }
-
-    #[test]
-    fn to_fixed_rounds_exact_halves_away_from_zero() {
-        assert_eq!(to_fixed(0.0625, 3), "0.063");
-        assert_eq!(to_fixed(-0.0625, 3), "-0.063");
-        assert_eq!(to_fixed(0.1875, 3), "0.188");
-        assert_eq!(to_fixed(1.005, 2), "1.00");
-        assert_eq!(to_fixed(2.5, 0), "3");
-        assert_eq!(to_fixed(-0., 3), "0.000");
-        assert_eq!(to_fixed(-0.0001, 3), "-0.000");
-        assert_eq!(to_fixed(480.0166666, 3), "480.017");
+    fn minutes_round_as_to_fixed_then_number() {
+        assert_eq!(minutes(480.0166666), 480.017);
+        assert_eq!(minutes(0.0625), 0.063);
         assert!(minutes(f64::NAN).is_nan());
     }
 
@@ -2153,9 +1890,9 @@ mod tests {
     fn plan_ids_hash_sorted_json() {
         let payload =
             obj! { "b": J::Num(1.5), "a": J::Undef, "c": J::Arr(vec![J::s("x"), J::Undef]) };
-        let mut text = String::new();
+        let mut text = vec![];
         stable_object(&mut text, &payload).unwrap();
-        assert_eq!(text, r#"{"a":undefined,"b":1.5,"c":["x",]}"#);
+        assert_eq!(text, br#"{"a":undefined,"b":1.5,"c":["x",]}"#);
         assert!(plan_id("p", &payload).unwrap().starts_with("p-"));
     }
 }

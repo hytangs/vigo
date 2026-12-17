@@ -98,8 +98,9 @@ type Sample = (TimetableMatrixJourney, bool, Vec<TimetableMatrixJourney>);
 /// A window sample searched ahead of the window's sequential pass, with the
 /// frontier-collection setting it searched with and the one it left.
 struct Prefetched {
-    collect: [bool; 2],
-    sample: std::result::Result<Option<Sample>, String>,
+    collect_before: bool,
+    collect_after: bool,
+    sample: Result<Option<Sample>>,
 }
 
 /// Simplify a sample's journey and frontier, which only reads the timetable.
@@ -966,12 +967,7 @@ impl City {
             while let Some(&minute) =
                 minutes.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
             {
-                let at = Options {
-                    time: minute * 60.,
-                    start: minute * 60.,
-                    end: minute * 60. + horizon,
-                    ..*opt
-                };
+                let at = opt.at_minute(minute, horizon);
                 let input = Self::matrix_input(
                     std::slice::from_ref(&ends.a),
                     std::slice::from_ref(&ends.b),
@@ -979,18 +975,19 @@ impl City {
                     true,
                 );
                 let mut after = collect;
-                let sample = point::window_sample(&mut kernel, &input, &mut after, None)
-                    .and_then(|sample| {
+                let sample = point::window_sample(&mut kernel, &input, &mut after, None).and_then(
+                    |sample| {
                         sample
                             .map(|(best, frontier)| settle_sample(t, &input, best, frontier))
                             .transpose()
-                    })
-                    .map_err(|error| error.to_string());
+                    },
+                );
                 let mut found = found.lock().unwrap_or_else(|e| e.into_inner());
                 found.insert(
                     minute.to_bits(),
                     Prefetched {
-                        collect: [collect, after],
+                        collect_before: collect,
+                        collect_after: after,
                         sample,
                     },
                 );
@@ -1096,12 +1093,7 @@ impl City {
             };
             let key = format!("{t}:{}", serde_json::to_string(&journey.legs)?);
             if !found.contains_key(&key) {
-                let at = Options {
-                    time: t * 60.,
-                    start: t * 60.,
-                    end: t * 60. + horizon,
-                    ..*opt
-                };
+                let at = opt.at_minute(*t, horizon);
                 let shorter = match walk_the_rest(journey, &egress) {
                     // Materialization proves the wider endpoint evidence covers
                     // the whole journey; otherwise the choice stays as it was.
@@ -1161,24 +1153,26 @@ impl City {
                 result["selectedChoice"].as_u64() == Some(0)
                     && plans.iter().all(|plan| useful_against_walk(plan, bound))
             });
-            let mut walkq = q.clone();
-            walkq["allowLongWalk"] = json!(true);
-            if !settled
-                && let Ok(walk) = self.street_route(&walkq, &origin, &destination, &opt, "walk")
-                && walk["status"] == "ready"
-                && let Some(duration) = walk["durationMinutes"].as_f64()
-                && let Some(plans) = result["choices"].as_array_mut()
-            {
-                let selected = plans.first().cloned();
-                plans.retain(|p| useful_against_walk(p, duration));
-                // Preserve a useful primary when no optional choices survived;
-                // the ordinary walking limit still governs walk-only results.
-                if plans.is_empty()
-                    && let Some(selected) = selected
+            if !settled {
+                let mut walkq = q.clone();
+                walkq["allowLongWalk"] = json!(true);
+                if let Ok(walk) = self.street_route(&walkq, &origin, &destination, &opt, "walk")
+                    && walk["status"] == "ready"
+                    && let Some(duration) = walk["durationMinutes"].as_f64()
+                    && let Some(plans) = result["choices"].as_array_mut()
                 {
-                    plans.push(selected);
+                    let selected = plans.first().cloned();
+                    plans.retain(|p| useful_against_walk(p, duration));
+                    // Preserve a useful primary when no optional choices
+                    // survived; the ordinary walking limit still governs
+                    // walk-only results.
+                    if plans.is_empty()
+                        && let Some(selected) = selected
+                    {
+                        plans.push(selected);
+                    }
+                    result["selectedChoice"] = json!(0);
                 }
-                result["selectedChoice"] = json!(0);
             }
         }
         Ok(result)
@@ -1482,12 +1476,7 @@ impl City {
         let mut index = 0;
         while index < samples.len() {
             let t = samples[index];
-            let at = Options {
-                time: t * 60.,
-                start: t * 60.,
-                end: t * 60. + horizon,
-                ..opt
-            };
+            let at = opt.at_minute(t, horizon);
             let mut scalar = None;
             let retain = (index == 0
                 && ranked_request.is_some()
@@ -1496,18 +1485,15 @@ impl City {
                 && at.start == opt.start
                 && at.end == opt.end)
                 .then_some(&mut scalar);
-            let sample =
-                match prefetched.remove(&t.to_bits()) {
-                    // A sample searched ahead with the same collection setting
-                    // is the one this pass would search now.
-                    Some(ahead) if retain.is_none() && ahead.collect[0] == collect_frontier => {
-                        collect_frontier = ahead.collect[1];
-                        ahead.sample.map_err(
-                            |error| -> Box<dyn std::error::Error + Send + Sync> { error.into() },
-                        )?
-                    }
-                    _ => self.window_sample(&ends, &at, &mut collect_frontier, retain)?,
-                };
+            let sample = match prefetched.remove(&t.to_bits()) {
+                // A sample searched ahead with the same collection setting
+                // is the one this pass would search now.
+                Some(ahead) if retain.is_none() && ahead.collect_before == collect_frontier => {
+                    collect_frontier = ahead.collect_after;
+                    ahead.sample?
+                }
+                _ => self.window_sample(&ends, &at, &mut collect_frontier, retain)?,
+            };
             let (journey, frontier) = match sample {
                 Some((journey, detours, frontier)) => {
                     if detours {
@@ -1805,12 +1791,7 @@ impl City {
         let mut deferred = vec![];
         for mut plan in choices {
             if let (Some(role), Some((journey, t))) = (plan.deferred, plan.source.as_ref()) {
-                let at = Options {
-                    time: *t * 60.,
-                    start: *t * 60.,
-                    end: *t * 60. + horizon,
-                    ..opt
-                };
+                let at = opt.at_minute(*t, horizon);
                 let mut full = self.window_journey(
                     &ends,
                     journey,
@@ -1838,12 +1819,7 @@ impl City {
                     .kernel
                     .improve_interchanges(journey)
             {
-                let at = Options {
-                    time: *t * 60.,
-                    start: *t * 60.,
-                    end: *t * 60. + horizon,
-                    ..opt
-                };
+                let at = opt.at_minute(*t, horizon);
                 let access = match (&wide_access, plan.wide) {
                     (Some([a, b]), true) => [a, b],
                     _ => [&ends.a, &ends.b],
@@ -1868,12 +1844,7 @@ impl City {
                 && plan.value["mode"] == "transit"
                 && let Some((journey, t)) = plan.source.take()
             {
-                let at = Options {
-                    time: t * 60.,
-                    start: t * 60.,
-                    end: t * 60. + horizon,
-                    ..opt
-                };
+                let at = opt.at_minute(t, horizon);
                 let wide = plan.wide && wide_access.is_some();
                 if let Some(base) = base {
                     plan.value[DEFERRED_SHARED_LEGS] = json!(base + deferred.len());

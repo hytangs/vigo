@@ -168,15 +168,10 @@ const presentedBody = Buffer.from(',"body":')
 
 function presentedRoute(line) {
   const at = line.indexOf(presentedBody)
-  if (at < 0 || line[line.length - 1] !== 0x7d) return null
-  let header
-  try {
-    header = JSON.parse(`${line.subarray(0, at).toString('utf8')}}`)
-  } catch {
-    return null
-  }
+  if (at < 0 || line[line.length - 1] !== 0x7d) throw new Error('Malformed presented Route')
+  const header = JSON.parse(`${line.subarray(0, at).toString('utf8')}}`)
   const body = line.subarray(at + presentedBody.length, line.length - 1)
-  if (body.length !== header.bytes || !Array.isArray(header.connectors)) return null
+  if (body.length !== header.bytes || !Array.isArray(header.connectors)) throw new Error('Malformed presented Route')
   return new PresentedRoute(body, header.connectors)
 }
 
@@ -312,13 +307,10 @@ class StreamProcess {
   settle(text) {
     let response
     try {
-      response = text.length > presentedPrefix.length && text.subarray(0, presentedPrefix.length).equals(presentedPrefix)
-        ? presentedRoute(text) ?? undefined
+      response = text.subarray(0, presentedPrefix.length).equals(presentedPrefix)
+        ? presentedRoute(text)
         : JSON.parse(text.toString('utf8'))
     } catch {
-      response = undefined
-    }
-    if (response === undefined) {
       this.stop(new NativeCityUnavailableError('The VIGO runtime returned malformed output.'))
       return
     }

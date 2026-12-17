@@ -203,13 +203,7 @@ impl TimetableKernel {
             reverse_transfer_edges: Arc::new(reverse_transfer_edges),
             exit_event_offset: Arc::new(exit_event_offset),
             exit_events: Arc::new(exit_events),
-            query: match query {
-                Some(mut query) => {
-                    query.rebind(stop_count, run_count, trip_count);
-                    query
-                }
-                None => TimetableQueryWorkspace::new(stop_count, run_count, trip_count),
-            },
+            query: TimetableQueryWorkspace::for_schedule(query, stop_count, run_count, trip_count),
         })
     }
 }

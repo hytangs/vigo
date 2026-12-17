@@ -500,10 +500,7 @@ fn run() -> Result<()> {
     std::mem::forget(city);
     Ok(())
 }
-/// Writes one JSON value and a newline. A response larger than the buffer
-/// reaches the pipe through the serializer, so its write error is returned as
-/// the underlying `io::Error`: a reader that went away is a broken pipe, which
-/// ends the stream quietly, not an unavailable City.
+
 /// A Route answer as Studio's server sends it on: a header, then Studio's
 /// body, `bytes` long, which the server forwards without parsing. The header
 /// starts as no Result does, so the server tells the two apart by prefix.
@@ -530,6 +527,10 @@ fn write_presented(
     out.flush()
 }
 
+/// Writes one JSON value and a newline. A response larger than the buffer
+/// reaches the pipe through the serializer, so its write error is returned as
+/// the underlying `io::Error`: a reader that went away is a broken pipe, which
+/// ends the stream quietly, not an unavailable City.
 fn write_json(out: &mut impl Write, value: &Value, pretty: bool) -> io::Result<()> {
     if pretty {
         serde_json::to_writer_pretty(&mut *out, value).map_err(io::Error::from)?;

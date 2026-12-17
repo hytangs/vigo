@@ -2,13 +2,12 @@ import { sendTimetableSource, vtfsOrigin } from './vtfs-handoff.mjs'
 import { searchStudioAddresses } from './studio-address-search.mjs'
 import { studioWheelchairAccessibility, studioWheelchairAvailability, studioWheelchairSelection } from './studio-wheelchair.mjs'
 import { buildStudioWheelchair, wheelchairBuildSources } from './studio-wheelchair-build.mjs'
-import { routingResultStatus } from './gtfs/route-results.mjs'
 import { cityCaseFeedIds, assertCaseRouteSources } from './gtfs/source-selection.mjs'
 import packageJson from '../../package.json' with { type: 'json' }
 import { NationalRouteWorkerPool, makeAbortError, maxNationalRouteWorkerStores } from './runtime/route-worker-pool.mjs'
 import { NativeCityUnavailableError, NativeQueryError, NativeRuntime, PresentedRoute, nativeLayout } from './runtime/native-runtime.mjs'
 import { createRetiredRouting } from './runtime/retired-routing.mjs'
-import { nativeRouteRequest, onServiceDate, presentedStudioBody, studioBlockedResponse, studioPresentation, studioRouteResponse } from './studio-route-plans.mjs'
+import { decorateRoutingPlan, nativeRouteRequest, onServiceDate, presentedStudioBody, studioBlockedResponse, studioPresentation, studioRouteResponse } from './studio-route-plans.mjs'
 import { nativePreliminaryRequest, nativeReachRangeRequest, nativeSurface, plannedService, studioReachRange } from './studio-reach-ranges.mjs'
 import { nativeStoreContext } from './native-store-context.mjs'
 
@@ -3278,12 +3277,8 @@ async function runNationalRoute(projectId, body, signal) {
   const context = nativeStoreContext(selection.storePath, selection.streetPath)
   const request = nativeRouteRequest(pointed, { sourceScopes: selection.sourceScopes, wheelchair: selection.wheelchair,
     scenario: planned ? await nativeRouteScenario(selection, pointed) : undefined })
-  // The runtime presents a plain scheduled Result itself; depart-now, live,
-  // wheelchair, scenario and waypoint Results are presented here.
-  if (body.departNow !== true && !body.wheelchair && !selection.wheelchair && !planned
-    && !pointed.waypoints?.length && pointed.routingDataMode !== 'realtime') {
-    request.studio = studioPresentation(pointed, context)
-  }
+  // The runtime presents a plain scheduled Result itself.
+  request.studio = studioPresentation(pointed, context, { wheelchair: selection.wheelchair, scenario: Boolean(planned) })
   if (testRouteBarrier && existsSync(testRouteBarrier)) {
     await fs.writeFile(`${testRouteBarrier}.reached`, '')
     while (existsSync(testRouteBarrier)) await new Promise(resolve => setTimeout(resolve, 10))
@@ -4046,19 +4041,6 @@ function apiErrorPayload(error) {
       ...(routingStatus === 'stale'
         ? { remediation: 'Rebuild the affected OSM/GTFS preparation artifact, then retry routing.' }
         : {}),
-    },
-  }
-}
-
-function decorateRoutingPlan(plan) {
-  if (!plan || typeof plan !== 'object') return plan
-  const diagnostics = plan.diagnostics ?? {}
-  return {
-    ...plan,
-    diagnostics: {
-      ...diagnostics,
-      routingStatus: diagnostics.routingStatus ?? routingResultStatus(plan),
-      routingStatusSchemaVersion: routingStatusSchemaVersion,
     },
   }
 }

@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     TimetableMatrixJourney,
-    shared_legs::{proven_path, shared_leg_paths_match},
+    shared_legs::{canonical_path, proven_path, proven_source},
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -240,23 +240,11 @@ impl City {
         )?;
         let board = leg.board_sequence.ok_or("Missing board sequence")?;
         let alight = leg.alight_sequence.ok_or("Missing alight sequence")?;
-        let (ride_trip, ride_board, ride_alight, span) =
-            match (t.links.through(trip, board), t.links.through(trip, alight)) {
-                (Some((run, board, span)), Some((_, alight, _))) => {
-                    (run, board, alight, Some(span))
-                }
-                _ => (trip, board, alight, None),
-            };
+        let (ride_trip, ride_board, ride_alight, span) = t.links.ride(trip, board, alight);
         let (calls, first, last) =
             t.kernel
                 .ride_leg_calls(ride_trip, ride_board, ride_alight, span)?;
-        let trip_coordinates: Vec<_> = calls
-            .iter()
-            .map(|c| {
-                self.stop(&t.stop_ids[c.stop as usize])
-                    .map(|s| [s.lon, s.lat])
-            })
-            .collect::<Result<_>>()?;
+        let trip_coordinates = self.stop_coordinates(&t.stop_ids, calls.iter().map(|c| c.stop))?;
         let trip_id = t.trip_ids[trip as usize].clone();
         let (line, _, source) = self.ride_line(&trip_id, &trip_coordinates, first, last)?;
         // JSON keeps finite numbers only; a non-finite one reads back as null.
@@ -266,7 +254,7 @@ impl City {
             .copied()
             .filter(|v| v.is_finite())
             .collect();
-        Ok((proven_path(&json!({"geometrySource": source})), line))
+        Ok((proven_source(source), line))
     }
 
     pub(super) fn timetable_identity(&self) -> Option<(String, Option<u32>)> {
@@ -387,6 +375,7 @@ impl City {
             if !proven_path(displayed) {
                 continue;
             }
+            let displayed_path = canonical_path(&coordinates(displayed));
             let following_end = next_index.unwrap_or(journey.legs.len());
             let walk: f64 = journey.legs[index + 1..following_end]
                 .iter()
@@ -457,7 +446,7 @@ impl City {
                 segment.waiting_seconds = 0.;
                 let (proven, line) =
                     self.segment_line(&segment, endpoints, opt, access, &mut cache)?;
-                if !proven || !shared_leg_paths_match(coordinates(displayed), line) {
+                if !proven || displayed_path.is_none() || canonical_path(&line) != displayed_path {
                     continue;
                 }
                 departures.push(candidate.departure);

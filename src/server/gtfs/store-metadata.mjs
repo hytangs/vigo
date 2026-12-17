@@ -5,7 +5,7 @@ import path from 'node:path'
 import { performance as nodePerformance } from 'node:perf_hooks'
 import { DatabaseSync } from 'node:sqlite'
 import { stableJson } from '../routing-plan-identity.mjs'
-import { readUnchangedFile, readerBusyTimeoutMs } from '../sqlite-readers.mjs'
+import { readUnchangedFile, readerBusyTimeoutMs, sqliteStoreStatSignature } from '../sqlite-readers.mjs'
 
 // v4 retains source trip headsigns and names. City containers and preparation
 // policies are versioned separately from the application release.
@@ -298,16 +298,6 @@ export function staticTopologySourceMatches(
 
 export function staticTopologySourceStorageIdentity(storePath) {
   return sqliteStoreStatSignature(storePath)
-}
-
-function sqliteFileStatSignature(filePath) {
-  const stats = fs.statSync(filePath, { bigint: true, throwIfNoEntry: false })
-  if (!stats) return ''
-  return `${stats.dev}:${stats.ino}:${stats.size}:${stats.mtimeNs}`
-}
-
-export function sqliteStoreStatSignature(storePath) {
-  return `${sqliteFileStatSignature(storePath)}|${sqliteFileStatSignature(`${storePath}-wal`)}`
 }
 
 function sqliteFileGeneration(filePath, headerBytes) {

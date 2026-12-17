@@ -3514,6 +3514,18 @@ impl TimetableQueryWorkspace {
         }
     }
 }
+impl TimetableQueryWorkspace {
+    /// `query` rebound to a schedule of these dimensions, or a new workspace.
+    fn for_schedule(query: Option<Self>, stops: usize, runs: usize, trips: usize) -> Self {
+        match query {
+            Some(mut query) => {
+                query.rebind(stops, runs, trips);
+                query
+            }
+            None => Self::new(stops, runs, trips),
+        }
+    }
+}
 impl Default for TimetableQueryWorkspace {
     fn default() -> Self {
         Self::new(0, 0, 0)
@@ -3524,21 +3536,25 @@ impl TimetableKernel {
     /// stays as it is.
     pub fn share_source_columns(&mut self, pool: &mut TimetableBlockPool) -> bool {
         let mut changed = false;
-        changed |=
-            Arc::get_mut(&mut self.departure_seconds).is_some_and(|column| pool.share_u32(column));
-        changed |=
-            Arc::get_mut(&mut self.arrival_seconds).is_some_and(|column| pool.share_u32(column));
-        changed |= Arc::get_mut(&mut self.from_stop).is_some_and(|column| pool.share_u32(column));
-        changed |= Arc::get_mut(&mut self.to_stop).is_some_and(|column| pool.share_u32(column));
-        changed |= Arc::get_mut(&mut self.sequence).is_some_and(|column| pool.share_u32(column));
-        changed |=
-            Arc::get_mut(&mut self.segment_trip).is_some_and(|column| pool.share_u32(column));
-        changed |= Arc::get_mut(&mut self.segment_run).is_some_and(|column| pool.share_u32(column));
-        changed |= Arc::get_mut(&mut self.trip_start).is_some_and(|column| pool.share_u32(column));
-        changed |=
-            Arc::get_mut(&mut self.continuity_break).is_some_and(|column| pool.share_u8(column));
-        changed |= Arc::get_mut(&mut self.can_board).is_some_and(|column| pool.share_u8(column));
-        changed |= Arc::get_mut(&mut self.can_alight).is_some_and(|column| pool.share_u8(column));
+        for column in [
+            &mut self.departure_seconds,
+            &mut self.arrival_seconds,
+            &mut self.from_stop,
+            &mut self.to_stop,
+            &mut self.sequence,
+            &mut self.segment_trip,
+            &mut self.segment_run,
+            &mut self.trip_start,
+        ] {
+            changed |= Arc::get_mut(column).is_some_and(|column| pool.share_u32(column));
+        }
+        for column in [
+            &mut self.continuity_break,
+            &mut self.can_board,
+            &mut self.can_alight,
+        ] {
+            changed |= Arc::get_mut(column).is_some_and(|column| pool.share_u8(column));
+        }
         changed
     }
     pub fn source_block_references(&self) -> usize {
@@ -3604,7 +3620,6 @@ impl TimetableKernel {
     /// workspace, so another thread can search beside this one. The schedule
     /// is shared, not copied, and the fork keeps this kernel's transfer buffer.
     pub fn fork(&self, query: Option<TimetableQueryWorkspace>) -> Self {
-        let trips = self.trip_start.len().saturating_sub(1);
         Self {
             stop_count: self.stop_count,
             run_count: self.run_count,
@@ -3638,13 +3653,12 @@ impl TimetableKernel {
             reverse_transfer_edges: Arc::clone(&self.reverse_transfer_edges),
             exit_event_offset: Arc::clone(&self.exit_event_offset),
             exit_events: Arc::clone(&self.exit_events),
-            query: match query {
-                Some(mut query) => {
-                    query.rebind(self.stop_count, self.run_count, trips);
-                    query
-                }
-                None => TimetableQueryWorkspace::new(self.stop_count, self.run_count, trips),
-            },
+            query: TimetableQueryWorkspace::for_schedule(
+                query,
+                self.stop_count,
+                self.run_count,
+                self.trip_start.len().saturating_sub(1),
+            ),
         }
     }
 }

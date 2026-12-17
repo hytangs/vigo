@@ -1,16 +1,26 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { NativeRuntime, PresentedRoute, nativeLayout } from '../src/server/runtime/native-runtime.mjs'
-import { nativeRouteRequest, onServiceDate, presentedStudioBody, studioPresentation, studioRouteResponse } from '../src/server/studio-route-plans.mjs'
+import { decorateRoutingPlan, nativeRouteRequest, onServiceDate, presentedStudioBody, studioPresentation, studioRouteResponse } from '../src/server/studio-route-plans.mjs'
 import { standaloneBinary } from './helpers/standalone-runtime.mjs'
 import { writeCliFixtureInputs } from './helpers/cli-fixture-inputs.mjs'
 
 // Studio's server sends a plain scheduled Route with its presentation inputs,
 // and the runtime answers with Studio's response body itself. That body must
 // be byte for byte what the server would write from the detailed Result.
+
+// The runtime's port names the presenter it reproduces; a change to the
+// presenter needs the same change in the port.
+const presenter = await fs.readFile(new URL('../src/server/studio-route-plans.mjs', import.meta.url))
+const port = await fs.readFile(new URL('../crates/vigo-runtime/src/standalone/studio.rs', import.meta.url), 'utf8')
+const presenterHash = createHash('sha256').update(presenter).digest('hex')
+const portedHash = port.match(/studio-route-plans\.mjs` at SHA-256 ([0-9a-f]{64})/)?.[1]
+assert.equal(portedHash, presenterHash, 'src/server/studio-route-plans.mjs changed: make the same change in '
+  + `crates/vigo-runtime/src/standalone/studio.rs, then record SHA-256 ${presenterHash} in its header`)
 
 const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vigo-studio-presentation-'))
 const runtime = new NativeRuntime({ executable: standaloneBinary, maxProcesses: 1 })
@@ -63,12 +73,9 @@ try {
     const request = nativeRouteRequest(studioBody)
     const trace = await runtime.query(layout, request)
     assert(!(trace instanceof PresentedRoute), `${name}: a request without inputs gets its Result`)
+    // What the server sends: each plan decorated with its routing status.
     const response = studioRouteResponse(onServiceDate(trace, studioBody.serviceDate, context.timeZone), studioBody, context)
-    for (const plan of response.choices) {
-      assert.equal(typeof plan.diagnostics.routingStatus, 'string', `${name}: the server's decoration keeps each plan`)
-      assert.equal(plan.diagnostics.routingStatusSchemaVersion, 'vigo.routing.status.v1')
-    }
-    const expected = JSON.stringify(response)
+    const expected = JSON.stringify({ ...response, choices: response.choices.map(decorateRoutingPlan) })
     const answer = await runtime.query(layout, { ...request, studio: studioPresentation(studioBody, context) })
     if (answer instanceof PresentedRoute) {
       presented.add(name)
@@ -85,6 +92,11 @@ try {
     assert(!presented.has(name), `${name}: the server presents what the runtime does not`)
   }
   assert(connectors > 0, 'Snapped endpoints are measured by the server')
+  for (const [name, changes, selection] of [['departNow', { departNow: true }], ['live', { routingDataMode: 'realtime' }],
+    ['wheelchair', { wheelchair: true }], ['wheelchairCity', {}, { wheelchair: true }], ['scenario', {}, { scenario: true }],
+    ['waypoints', { waypoints: [{ coordinate: [-77.04, 38.905] }] }]]) {
+    assert.equal(studioPresentation(body(changes), context, selection), undefined, `${name}: the server presents it`)
+  }
   console.log(`Studio presentation: ${presented.size} of ${Object.keys(cases).length} Results presented by the runtime, byte-identical.`)
 } finally {
   await runtime.shutdown()

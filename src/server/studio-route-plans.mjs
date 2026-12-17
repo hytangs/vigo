@@ -1,5 +1,6 @@
 import crypto from 'node:crypto'
 import { haversineKm } from './geometry-utils.mjs'
+import { routingResultStatus } from './gtfs/route-results.mjs'
 import { directWalkEndToEndLimitKm, nationalRoutingAccessPolicy, routingHorizonMinutes } from './gtfs/routing-policy.mjs'
 
 // Studio's Route tool asks the native runtime and presents its detailed Result
@@ -697,13 +698,31 @@ export function studioRouteResponse(trace, body, context = {}) {
   }
 }
 
+/** A plan as Studio's server sends it: with its routing status and schema. */
+export function decorateRoutingPlan(plan) {
+  if (!plan || typeof plan !== 'object') return plan
+  const diagnostics = plan.diagnostics ?? {}
+  return {
+    ...plan,
+    diagnostics: {
+      ...diagnostics,
+      routingStatus: diagnostics.routingStatus ?? routingResultStatus(plan),
+      routingStatusSchemaVersion: 'vigo.routing.status.v1',
+    },
+  }
+}
+
 /**
  * The inputs with which the runtime presents a Route Result itself, byte for
- * byte as `studioRouteResponse` and `JSON.stringify` would: sent as the
- * request's `studio` text. Only Results presented the same way for every
- * caller are eligible; the runtime answers any other as before.
+ * byte as `studioRouteResponse`, `decorateRoutingPlan` and `JSON.stringify`
+ * would: sent as the request's `studio` text. `undefined` for a Result the
+ * server presents: depart-now, live, wheelchair, scenario and waypoint
+ * Routes. The runtime ports this module (`standalone/studio.rs`), checks the
+ * request again and answers whatever it does not reproduce as before.
  */
-export function studioPresentation(body, context) {
+export function studioPresentation(body, context, { wheelchair = false, scenario = false } = {}) {
+  if (body.departNow === true || body.wheelchair || wheelchair || scenario
+    || body.waypoints?.length || body.routingDataMode === 'realtime') return undefined
   return JSON.stringify({ body, context, walkingPolicy: nationalRoutingAccessPolicy,
     directWalkLimitKm: directWalkEndToEndLimitKm(body), horizonMinutes: routingHorizonMinutes(body) })
 }

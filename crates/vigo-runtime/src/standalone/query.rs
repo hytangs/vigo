@@ -58,6 +58,16 @@ pub(crate) struct Options {
     pub walk_speed: Option<f64>,
 }
 impl Options {
+    /// These options for a search at window minute `minute`, `horizon`
+    /// seconds long.
+    pub(super) fn at_minute(&self, minute: f64, horizon: f64) -> Self {
+        Self {
+            time: minute * 60.,
+            start: minute * 60.,
+            end: minute * 60. + horizon,
+            ..*self
+        }
+    }
     pub fn parse(q: &Value) -> Result<Self> {
         // A validated arrival request may be rebased onto an earlier service
         // date. The largest supported horizon, reserve and window fit here.
