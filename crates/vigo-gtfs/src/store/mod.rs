@@ -26,7 +26,7 @@ pub use topology::{
 };
 
 use crate::{Error, Result};
-use rusqlite::types::{ToSqlOutput, Value, ValueRef};
+use rusqlite::types::{Assign, Null};
 use rusqlite::{Connection, Statement, ToSql};
 use std::path::{Path, PathBuf};
 
@@ -140,13 +140,13 @@ impl<'a> V<'a> {
 }
 
 impl ToSql for V<'_> {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(match self {
-            V::Num(value) => ToSqlOutput::Owned(Value::Real(*value)),
-            V::Text(text) => ToSqlOutput::Borrowed(ValueRef::Text(text.as_bytes())),
-            V::Owned(text) => ToSqlOutput::Borrowed(ValueRef::Text(text.as_bytes())),
-            V::Null | V::Undefined => ToSqlOutput::Owned(Value::Null),
-        })
+    fn to_sql(&self, a: Assign) -> rusqlite::Result<()> {
+        match self {
+            V::Num(value) => value.to_sql(a),
+            V::Text(text) => text.to_sql(a),
+            V::Owned(text) => text.to_sql(a),
+            V::Null | V::Undefined => Null.to_sql(a),
+        }
     }
 }
 

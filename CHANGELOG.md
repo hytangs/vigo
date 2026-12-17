@@ -23,6 +23,9 @@
 - City builds write every number in the text they store as JavaScript does. When a number lies exactly halfway between its two shortest decimal forms, which is rare, the build now writes the even last digit, as Node does. It could write the odd one before. Studio's route responses use the same writer.
 - A walking Matrix returns journeys. With `includeJourneys`, each reachable cell holds the walk a Route between the same points returns, with the cell's distance and duration; with `includeGeometry` as well, its line is the street path that distance measures. Each destination's street search is prepared once, and every origin then needs one short search and one path, on several threads, so drawing many walks to each destination takes a fraction of the time of a Route per pair. The CLI and Python accept walking Matrix journeys too, and both capability documents list `walk` in the Matrix `journeyModes`.
 - Walking Matrices place their origins and destinations on the street network on several threads.
+- A resident `vigo stream` or `serve` worker opens the bicycle and driving networks once its first request is answered or no request is waiting. Before, it prepared them the moment it opened, so a first request that arrived at once shared the cores with them and answered later. Transit and walking preparation start as before, and every answer is unchanged.
+- Studio retries replacing a job, project or configuration file on Windows for a moment when another handle has it open, such as a status read of the same job. Before, an import could fail with `EPERM` while it saved its progress.
+- Dependencies: Electron 45.7.0, MapLibre GL 6.22.0, @vitejs/plugin-react 6.3.1, lucide-react 1.91.0, @types/node 26.6.12, rusqlite 0.44.0, jsonschema 0.66.1, serde 1.0.230, chrono 0.4.46 and the napi crates (napi 3.17.0).
 
 ## 1.0.3 — 2026-12-15
 

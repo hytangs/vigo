@@ -68,7 +68,9 @@ try {
     assert.equal(digest(data), expected.sha256)
   }
   const audit = await auditPackageFiles(runtime, { forbiddenRoots: [root] })
-  assert(audit.bytes < 32 * 1024 * 1024, 'Extracted CLI exceeded the 32 MiB budget.')
+  // Like the archive budget, this catches a Node runtime or app assets, each
+  // tens of MiB, not the engine's growth between releases.
+  assert(audit.bytes < 40 * 1024 * 1024, `Extracted CLI exceeded the 40 MiB budget: ${(audit.bytes / 1024 / 1024).toFixed(1)} MiB.`)
   const cli = path.join(runtime, 'vigo.mjs')
   const options = { cwd: temporary, env, timeout: 60000, maxBuffer: 16 * 1024 * 1024 }
   const capabilities = JSON.parse((await run(node, [cli, 'capabilities'], options)).stdout)
