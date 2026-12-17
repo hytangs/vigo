@@ -136,6 +136,10 @@ pub struct RequestedAlternatives {
 pub struct MatrixCapabilities {
     pub journeys: bool,
     pub journey_geometry: bool,
+    /// Modes whose Matrix answers `includeJourneys`. Runtimes that omit it
+    /// return journeys for transit only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub journey_modes: Vec<String>,
     pub traffic: bool,
     pub realtime_transit: bool,
 }

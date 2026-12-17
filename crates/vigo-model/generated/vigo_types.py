@@ -418,6 +418,9 @@ MatrixCapabilities = TypedDict(
     "MatrixCapabilities",
     {
         "journeyGeometry": bool,
+        # Modes whose Matrix answers `includeJourneys`. Runtimes that omit it
+        # return journeys for transit only.
+        "journeyModes": NotRequired[list[str]],
         "journeys": bool,
         "realtimeTransit": bool,
         "traffic": bool,
@@ -1044,6 +1047,9 @@ ReachSurface = TypedDict(
 RealtimeReport = TypedDict(
     "RealtimeReport",
     {
+        # Trips absent from the schedule that the feed adds, routed on their
+        # reported calls.
+        "addedTrips": int,
         # Present when the snapshot carries Service Alerts.
         "alerts": NotRequired[AlertReport],
         "appliedTrips": int,
@@ -1054,6 +1060,8 @@ RealtimeReport = TypedDict(
         "feedTripUpdates": int,
         "invalidTrips": int,
         "mode": str,
+        # Records marked `nonRevenue`, left out of routing.
+        "nonRevenueTrips": int,
         # Unix seconds at which the snapshot was evaluated.
         "observedAt": NotRequired[int],
         "omittedPastPrefixStops": int,
@@ -1407,8 +1415,12 @@ TripUpdate = TypedDict(
     {
         "delaySeconds": NotRequired[int],
         "directionId": NotRequired[Any],
+        # A vehicle that carries no passengers, such as a deadhead. Its record
+        # is left out of routing.
+        "nonRevenue": NotRequired[bool],
         "routeId": NotRequired[str],
-        # `SCHEDULED`, `CANCELED` or `DELETED`, or their codes 0, 3 and 7.
+        # `SCHEDULED`, `ADDED`, `CANCELED`, `REPLACEMENT`, `DELETED` or `NEW`,
+        # or their codes 0, 1, 3, 5, 7 and 8.
         "scheduleRelationship": NotRequired[Enumerated],
         "sourceFeedTimestamp": NotRequired[int],
         "sourceScope": NotRequired[str],

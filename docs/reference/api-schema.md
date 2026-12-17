@@ -1,6 +1,6 @@
 # API schema
 
-Generated for VIGO 1.0.3 from `crates/vigo-model`, the types that read every public request and write every public Result. Regenerate with `npm run docs:standalone`; the documentation check fails when this page is stale.
+Generated for VIGO 1.0.4 from `crates/vigo-model`, the types that read every public request and write every public Result. Regenerate with `npm run docs:standalone`; the documentation check fails when this page is stale.
 
 Use it to look up a field. The [engine reference](../guides/rust-standalone.md) explains how requests behave, and [public results](results.md) explains how to read answers. The same definitions are in the [OpenAPI document](../standalone-openapi.json). The engine also validates what a schema cannot express, such as combinations of fields, and accepts a few fields the typed model does not list yet; the engine reference documents every accepted field.
 
@@ -473,8 +473,9 @@ Type: string or integer.
 | --- | --- | --- | --- | --- |
 | `delaySeconds` | integer |  |  |  |
 | `directionId` | any |  |  |  |
+| `nonRevenue` | boolean |  |  | A vehicle that carries no passengers, such as a deadhead. Its record is left out of routing. |
 | `routeId` | string |  |  |  |
-| `scheduleRelationship` | [Enumerated](#enumerated) |  |  | `SCHEDULED`, `CANCELED` or `DELETED`, or their codes 0, 3 and 7. |
+| `scheduleRelationship` | [Enumerated](#enumerated) |  |  | `SCHEDULED`, `ADDED`, `CANCELED`, `REPLACEMENT`, `DELETED` or `NEW`, or their codes 0, 1, 3, 5, 7 and 8. |
 | `sourceFeedTimestamp` | integer |  |  | ≥ 1 |
 | `sourceScope` | string |  |  |  |
 | `startDate` | string |  |  |  |
@@ -957,6 +958,7 @@ How a supplied realtime snapshot was admitted and applied.
 
 | Field | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
+| `addedTrips` | integer | Yes | `0` | ≥ 0. Trips absent from the schedule that the feed adds, routed on their reported calls. |
 | `alerts` | [AlertReport](#alertreport) |  |  | Present when the snapshot carries Service Alerts. |
 | `appliedTrips` | integer | Yes |  | ≥ 0 |
 | `canceledTrips` | integer | Yes |  | ≥ 0 |
@@ -966,6 +968,7 @@ How a supplied realtime snapshot was admitted and applied.
 | `feedTripUpdates` | integer | Yes |  | ≥ 0 |
 | `invalidTrips` | integer | Yes |  | ≥ 0 |
 | `mode` | string | Yes |  |  |
+| `nonRevenueTrips` | integer | Yes | `0` | ≥ 0. Records marked `nonRevenue`, left out of routing. |
 | `observedAt` | integer |  |  | Unix seconds at which the snapshot was evaluated. |
 | `omittedPastPrefixStops` | integer | Yes |  | ≥ 0 |
 | `pastPrefixTrips` | integer | Yes |  | ≥ 0 |
@@ -1659,6 +1662,7 @@ Conditional GTFS service supported by this executable. Absent on older runtimes.
 | Field | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
 | `journeyGeometry` | boolean | Yes |  |  |
+| `journeyModes` | array of string |  |  | Modes whose Matrix answers `includeJourneys`. Runtimes that omit it return journeys for transit only. |
 | `journeys` | boolean | Yes |  |  |
 | `realtimeTransit` | boolean | Yes |  |  |
 | `traffic` | boolean | Yes |  |  |

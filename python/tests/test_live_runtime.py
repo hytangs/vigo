@@ -296,6 +296,40 @@ class LiveRuntimeTest(unittest.TestCase):
                     self.assertGreaterEqual(route.timing[field], 0)
                 self.assertEqual(route.query["serviceDate"], "2026-07-15")
 
+    def test_walking_matrix_journeys_match_walking_routes(self) -> None:
+        options = {"depart_at": "07:55", "service_date": "2026-07-15"}
+        origins = {"a": "A", "c": [-77.049, 38.9005]}
+        destinations = {"b": "B", "d": [-77.031, 38.9095]}
+        for geometry in (False, True):
+            with self.subTest(geometry=geometry):
+                query = vigo.Matrix(origins, destinations, mode="walk", include_journeys=True,
+                                    include_geometry=geometry, **options)
+                support = self.city.supports(query)
+                self.assertTrue(support.supported, support)
+                matrix = self.city.run(query)
+                self.assertEqual(len(matrix.rows), 4)
+                for row in matrix.rows:
+                    route = self.city.route(origins[row["originId"]], destinations[row["destinationId"]],
+                                            mode="walk", **options)
+                    self.assertEqual(route.status, "ready")
+                    self.assertEqual(row["status"], "ready")
+                    journey = row["journey"]
+                    self.assertAlmostEqual(row["durationMinutes"], route.duration_minutes, delta=0.001)
+                    self.assertEqual([leg["type"] for leg in journey["legs"]], ["walk"])
+                    summaries = list(matrix.iter_journeys())
+                    self.assertTrue(all(summary["hasJourney"] for summary in summaries))
+                    if geometry:
+                        # Matrix draws the walk Route draws, along the same street
+                        # path; its distance is the Matrix's own, the same within 1 mm,
+                        # and it names coordinate endpoints by their caller IDs.
+                        own = {"distanceKm", "fromName", "toName"}
+                        for leg, expected in zip(journey["legs"], route.value["legs"], strict=True):
+                            self.assertAlmostEqual(leg["distanceKm"], expected["distanceKm"], delta=1e-6)
+                            self.assertEqual({key: value for key, value in leg.items() if key not in own},
+                                             {key: value for key, value in expected.items() if key not in own})
+                    else:
+                        self.assertNotIn("coordinates", journey["legs"][0])
+
     def test_walking_reach_and_public_stop_references(self) -> None:
         options = {"service_date": "2026-07-15", "depart_at": "07:55", "max_walk_km": 0.2}
         matrix = self.city.matrix({"stop": {"id": "A"}}, {"stop": {"id": "B"}}, **options)

@@ -1,6 +1,6 @@
 # VIGO engine reference
 
-VIGO 1.0.3 · the `vigo` executable · request schema `vigo.standalone.query.v1` · City format `vigo.city.v1`
+VIGO 1.0.4 · the `vigo` executable · request schema `vigo.standalone.query.v1` · City format `vigo.city.v1`
 
 The engine is one native executable. It builds a City from GTFS and OpenStreetMap, opens it read-only and answers Route, Matrix and Reach from the command line, a resident NDJSON stream, or an HTTP service. The City compiler, the routing kernels, the City loader, the HTTP server and SQLite are compiled in; nothing else is needed to build or to query: no Node, Python, browser or network connection.
 
@@ -468,11 +468,13 @@ Supply `origins` and `destinations`, each at least one point. Rows follow origin
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `includeJourneys` | `false` | Transit only. Adds `journeys[row][column]`, with `null` for unreachable pairs |
+| `includeJourneys` | `false` | Transit or walk. Adds `journeys[row][column]`, with `null` for unreachable pairs |
 | `includeGeometry` | `false` | Requires journeys. Adds leg geometry |
 | `journeyFormat` | `full` | `compact` returns the same trips, stops, boarding sequences, clocks and totals without display metadata or walking evidence. Requires journeys; excludes geometry |
 
 When a direct walk wins a transit cell, its journey has one timed walking leg. Large journey matrices with geometry can reach the response limit; split them. Output detail never changes the search.
+
+A walking Matrix journey is the walk a Route between the same points returns, with the distance and duration of its Matrix cell. With `includeGeometry`, its line is the street path that distance measures. Every origin shares each destination's street search, so one Matrix per destination draws many walking paths far faster than separate Routes. Runtimes that list `walk` in `capabilities.matrix.journeyModes` accept it; earlier runtimes return journeys for transit only.
 
 ### Repeated endpoints
 
@@ -825,17 +827,20 @@ In real use, keep the provider's timestamps. Rewriting them to look current chan
 
 | Trip update field | Meaning |
 | --- | --- |
-| `tripId` | Exact, or unambiguous scoped or local, static trip ID; nested `trip.tripId` is also accepted |
+| `tripId` | Exact, or unambiguous scoped or local, static trip ID; nested `trip.tripId` is also accepted. An added trip's own ID |
 | `sourceScope` | The feed scope the record belongs to in a multi-feed City; omit it in a single-feed City |
 | `startDate` | Optional service date check (`YYYYMMDD` or `YYYY-MM-DD`) |
-| `routeId`, `directionId` | Optional identity checks |
+| `routeId`, `directionId` | Optional identity checks; an added trip's route and direction |
 | `delaySeconds` | Trip delay, propagated forward |
-| `scheduleRelationship` | `SCHEDULED`, `CANCELED`, `DELETED` or `REPLACEMENT` |
+| `scheduleRelationship` | `SCHEDULED`, `CANCELED`, `DELETED`, `REPLACEMENT`, `ADDED` or `NEW` |
+| `nonRevenue` | `true` leaves the record out: the vehicle carries no passengers |
 | `stopTimeUpdates` | Predictions for individual calls |
 
-A stop time update names its call by `stopSequence` or an unambiguous `stopId`; when both are present they must agree, and loops need the sequence. `arrival` and `departure` are separate objects with an integer `delay` or an absolute `time` in seconds. Absolute times need `realtimeSnapshot.timezone` when the City has more than one timezone. `SKIPPED` removes a call; `NO_DATA` resets the propagated delay. A `REPLACEMENT` must give every call with an existing stop, an increasing sequence and absolute times.
+A stop time update names its call by `stopSequence` or an unambiguous `stopId`, and loops need the sequence. When both are present and disagree, the update names the call at that sequence if `stopId` is a platform of the same station, or the trip's one call at that stop if the trip has no such sequence; calls named this way must follow the feed's order. `arrival` and `departure` are separate objects with an integer `delay` or an absolute `time` in seconds. Absolute times need `realtimeSnapshot.timezone` when the City has more than one timezone. `SKIPPED` removes a call; `NO_DATA` resets the propagated delay. An unreported call is removed the same way when the next prediction comes before the delay carried into it, as are unreported calls before a first prediction that comes before their schedule. A `REPLACEMENT` must give every call with an existing stop, an increasing sequence and absolute times.
 
-Invalid, duplicate, stale, ambiguous and unmatched records keep scheduled service and are counted. A malformed snapshot fails the request. `meta.realtime` reports coverage and the counts of applied, canceled, stale, invalid, duplicate and unmatched records; [Realtime transit](../guide.md#realtime-transit) explains how to read them. A transit leg on an updated trip reports `quality.schedule: "realtime"`.
+An `ADDED` or `NEW` trip runs on its reported calls when its `tripId` is not a scheduled trip's and `routeId` names exactly one route of its feed. Each call needs an unambiguous `stopId` and an absolute `time`; a call with only an arrival or a departure uses it for both. Sequences are all given and increasing, or all absent to number the calls in order. `SKIPPED` and `NO_DATA` calls are left out. A trip with one call left, as at its last stop, is admitted with nothing to ride. One trip ID added twice on a service day is a duplicate. An added trip that reuses a scheduled trip ID is unsupported.
+
+Invalid, duplicate, stale, ambiguous and unmatched records keep scheduled service and are counted. A malformed snapshot fails the request. `meta.realtime` reports coverage and the counts of applied, added, canceled, stale, invalid, duplicate, unmatched and non-revenue records; [Realtime transit](../guide.md#realtime-transit) explains how to read them. A transit leg on an updated trip reports `quality.schedule: "realtime"`.
 
 ### Service Alerts
 
@@ -885,6 +890,7 @@ vigo serve --city ./city --realtime-poll ./realtime.json
 | `sources[].kind` | `feed` (default: Trip Updates and Alerts), `tripUpdates` or `alerts`. Vehicle Positions are never polled |
 | `sources[].sourceScope` | The static feed the source describes, in a multi-feed City |
 | `sources[].headers` | Up to eight request headers, such as an API key. Status output never shows URLs, queries or headers |
+| `sources[].nonRevenueTripIdPrefixes` | Up to 16 trip ID prefixes the source gives vehicles that carry no passengers, such as deadheads. Their updates are marked `nonRevenue` |
 | `intervalSeconds` | 5–3600 |
 | `timeoutSeconds` | 1–60 per request |
 
@@ -894,7 +900,7 @@ Set `routingDataMode: "realtime"` and omit `realtimeSnapshot` to route on the se
 
 One background producer downloads, decodes and merges the sources; routing never waits for a download. While idle, the worker installs each publication and derives the realtime view of the last live query, so the next one normally finds it ready. A failed source keeps its last good records without extending their validity: they still expire after 180 seconds, and `coverage.complete` becomes false. Failures back off exponentially, up to one hour. `GET /v1/realtime` reports status (`fresh`, `stale_fallback` or `unavailable_fallback`), generation, snapshot ID, counts, attempts, failures, the next attempt and each source's state.
 
-Polling serves a single City, not a scenario collection. DIFFERENTIAL feeds, deleted entities, added trips and trip modifications are not applied.
+Polling serves a single City, not a scenario collection. DIFFERENTIAL feeds, deleted entities and trip modifications are not applied.
 
 ### Drive traffic
 
@@ -1158,7 +1164,8 @@ Clocks are in seconds. For A → B with an **08:40** deadline, the cell is **40 
 | `includeGeometry: true` | Lines and provenance on transit legs |
 | `journeyFormat: "compact"` | Timed trip and stop witnesses without display metadata |
 | A direct walk wins | A `mode: "walk"` journey with one timed leg |
-| Walk, Drive or Bike matrix | `distancesMeters` and durations; no journeys |
+| Walk, `includeJourneys: true` | One walking leg per reachable cell; its street line with `includeGeometry` |
+| Drive or Bike matrix, or Walk without journeys | `distancesMeters` and durations; no journeys |
 
 Journey cells have the [Route journey fields](#journey-clocks-and-totals) but no `status`, `mode` or dispatch metadata. `diagnostics.times` is the native flat array of clocks in seconds, at offset `row * destinationCount + column`; it is not the duration matrix, especially where a direct walk replaced transit. Use the `timetable.matrix` native operation for raw native journeys.
 
@@ -1503,7 +1510,7 @@ Every variable the engine reads. Command-line flags override the matching variab
 | `VIGO_CITY` | — | Default City or collection path; `--city` overrides it |
 | `PORT` | 8080 | Default port for `serve` and `health`; `--port` overrides it |
 | `VIGO_API_TOKEN` | — | Bearer token for `/v1` endpoints; required, at least 16 characters, for a non-loopback bind |
-| `VIGO_PREPARE` | `all` | Modes a single-City `stream` or `serve` worker prepares in the background when it opens: `all`, `none`, or a comma-separated list of `transit`, `walk`, `drive` and `bike`. Transit activates today's timetable in the City's timezone; walk loads the pedestrian hierarchy while no request is waiting; drive and bike open their networks. A request waits only for the part it needs. Collections prepare on first use |
+| `VIGO_PREPARE` | `all` | Modes a single-City `stream` or `serve` worker prepares in the background when it opens: `all`, `none`, or a comma-separated list of `transit`, `walk`, `drive` and `bike`. Transit activates today's timetable in the City's timezone; walk loads the pedestrian hierarchy while no request is waiting; drive and bike open their networks. A request waits only for the part it needs, but preparation shares the CPU, so a worker that serves one mode, such as bulk walking paths, should name only that mode. Collections prepare on first use |
 | `RAYON_NUM_THREADS` | Available CPUs | Threads used inside one query |
 | `VIGO_MAX_RESIDENT_SCENARIOS` | Collection's `maximumResidentScenarios` | 1–16 collection members kept loaded |
 | `VIGO_RESIDENT_HEAP_BYTES` | min(1 GiB, memory ÷ 3) | Retained-heap budget for a collection's resident members; not a process memory limit |

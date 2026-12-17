@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.4 — 2026-12-17
+
+VIGO Python 1.0.4 bundles Engine 1.0.4.
+The engine applies more realtime predictions, routes the trips feeds add, and answers Studio journeys faster with the same responses.
+
+- `Matrix(mode="walk", include_journeys=True)` returns each ready row's walk as a `journey`, with its street path when `include_geometry=True`, on runtimes whose Matrix capability lists `walk` in `journeyModes`. Other runtimes still return journeys for transit only.
+
 ## 1.0.3 — 2026-12-15
 
 VIGO Python 1.0.3 bundles Engine 1.0.3. The Python API stays the same.

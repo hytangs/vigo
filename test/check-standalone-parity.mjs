@@ -218,6 +218,50 @@ try {
         }
       }
     }
+    // A walking Matrix journey is the walk Route answers, priced by the
+    // Matrix: its line is the street path that distance measures. Repeated,
+    // identical and same-segment endpoints and private stop access take the
+    // point query inside the Matrix; the rest share one search per column.
+    for (const includeGeometry of [true, false]) {
+      const origins = [point('A'), coord(-77.049, 38.9005), coord(-77.048, 38.901), coord(-77.049, 38.9005), coord(-77.031, 38.9095), point('B')]
+      const destinations = [coord(-77.031, 38.9095), point('B'), coord(-77.0312, 38.9094), coord(-77.049, 38.9005)]
+      const q = { ...base, kind: 'matrix', mode: 'walk', origins, destinations, timeMinutes: 480, includeJourneys: true, includeGeometry }
+      for (const key of ['origin', 'destination', 'requireTransitRide']) delete q[key]
+      const matrix = await rust(q)
+      check(`${policy} walking Matrix journeys geometry=${includeGeometry}`, () => {
+        assert(!matrix.error, JSON.stringify(matrix.error))
+        assert.equal(matrix.journeys.length, origins.length)
+        const lines = matrix.journeys.flat().filter(Boolean).map(journey => journey.legs[0].coordinates.length)
+        // The fixture's few long streets give lines of two or three points.
+        assert.equal(lines.length, origins.length * destinations.length, 'every cell is reached')
+        if (includeGeometry) assert(lines.filter(points => points > 2).length >= 12, `street lines ${lines}`)
+      })
+      if (matrix.error) continue
+      for (let i = 0; i < origins.length; i++) {
+        for (let j = 0; j < destinations.length; j++) {
+          const request = { ...q, kind: 'route', origin: origins[i], destination: destinations[j] }
+          for (const key of ['origins', 'destinations', 'includeJourneys', 'includeGeometry']) delete request[key]
+          const walk = await rust(request)
+          check(`${policy} walking Matrix journey versus Route geometry=${includeGeometry} ${i},${j}`, () => {
+            assert(!walk.error, JSON.stringify(walk.error))
+            const journey = matrix.journeys[i][j]
+            assert.equal(journey !== null, walk.status === 'ready')
+            if (!journey) return
+            // The Matrix measures in the search's 0.1 mm units, Route sums metres.
+            close(journey.distanceMeters, walk.distanceMeters, 'distance', .01)
+            close(matrix.distancesMeters[i][j], walk.distanceMeters, 'Matrix distance', .01)
+            close(journey.durationMinutes, walk.durationMinutes, 'duration', 1e-4)
+            for (const key of ['status', 'mode', 'departureMinutes', 'transfers']) assert.equal(journey[key], walk[key], key)
+            assert.equal(journey.legs.length, 1)
+            const [leg] = journey.legs
+            const [expected] = walk.legs
+            for (const key of ['kind', 'departureMinutes', 'geometrySource', 'streetPathVerified']) assert.equal(leg[key], expected[key], key)
+            if (includeGeometry) assert.deepEqual(leg.coordinates, expected.coordinates, 'the measured street path')
+            else assert.deepEqual(leg.coordinates, [])
+          })
+        }
+      }
+    }
     for (const walkSpeedKph of [2, 4.8, 8]) {
       const q = { ...base, kind: 'reach', origin: coord(-77.049, 38.9005), walkSpeedKph, timeMinutes: 478, cutoffsMinutes: [15, 30, 45], extentRadiusKm: 2, rasterSize: 48, includeStreetEdges: true }
       delete q.destination

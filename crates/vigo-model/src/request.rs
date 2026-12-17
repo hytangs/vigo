@@ -1140,9 +1140,14 @@ pub struct TripUpdate {
     pub timestamp: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delay_seconds: Option<i64>,
-    /// `SCHEDULED`, `CANCELED` or `DELETED`, or their codes 0, 3 and 7.
+    /// `SCHEDULED`, `ADDED`, `CANCELED`, `REPLACEMENT`, `DELETED` or `NEW`,
+    /// or their codes 0, 1, 3, 5, 7 and 8.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule_relationship: Option<Enumerated>,
+    /// A vehicle that carries no passengers, such as a deadhead. Its record
+    /// is left out of routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_revenue: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_time_updates: Option<Vec<StopTimeUpdate>>,
 }

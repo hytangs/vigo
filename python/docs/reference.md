@@ -207,7 +207,7 @@ The Matrix Result is `ready` when the computation completes; some or all of its 
 | --- | --- | --- |
 | `walk_speed_kph` | `4.8` | Walking Matrix speed |
 | `max_distance_km` | `None` | Optional street distance limit |
-| `include_journeys` | `False` | Add timed transit journeys to ready rows |
+| `include_journeys` | `False` | Add timed transit or walking journeys to ready rows |
 | `include_geometry` | `False` | Add geometry; requires `include_journeys=True` |
 
 Transit supports both `depart_at` and `arrive_by` with one-to-many, many-to-one,
@@ -232,6 +232,14 @@ the same renderer as Route, without repeating timetable searches. The runtime
 must advertise journey support. Equal-objective paths can differ from Route's
 stable traversal order. The outer arrive-by row still reports the deadline;
 the nested journey reports actual arrival.
+
+For walking matrices, `include_journeys=True` adds the walk that Route returns
+for the same pair to each ready row's `journey`: one timed leg with the row's
+distance and duration. Add `include_geometry=True` for its street path. Every
+origin shares each destination's street search, so a Matrix to one destination
+draws its walks without a separate search per pair. The runtime's
+Matrix capability must list `walk` in `journeyModes`; earlier runtimes return
+journeys for transit only and raise `UnsupportedQuery` before execution.
 
 ## Reach
 

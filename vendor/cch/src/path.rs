@@ -344,6 +344,31 @@ impl<'a> PathQuery<'a> {
             .collect()
     }
 
+    /// Share the backward sweep of many-to-one paths: every `(node, offset)`
+    /// in `targets` starts at its offset, so a later path ends at whichever
+    /// target is nearest once its offset is counted. Labels above the
+    /// inclusive `limit` are never written. The sweep stays prepared until
+    /// another query on this `PathQuery` replaces it.
+    pub fn prepare_targets(&mut self, metric: &MetricView, targets: &[(u32, u32)], limit: u32) {
+        self.state.prepare_targets(self.cch, metric, targets, limit);
+    }
+
+    /// The shortest path from the nearest of `sources`, each `(node,
+    /// offset)` as in [`Self::prepare_targets`], to the prepared targets:
+    /// its distance including both offsets and its nodes, source first.
+    /// `None` when no target lies within `limit`, which may not exceed the
+    /// prepared one. One forward sweep and one unpacked path per call.
+    #[must_use]
+    pub fn path_to_prepared_targets(
+        &mut self,
+        metric: &MetricView,
+        sources: &[(u32, u32)],
+        limit: u32,
+    ) -> Option<(u32, Vec<u32>)> {
+        self.state
+            .path_to_prepared_targets(self.cch, metric, sources, limit)
+    }
+
     /// Price the shortest path from `source` to each target with `fold`,
     /// sharing the forward sweep, without building the node lists: `pair`
     /// prices each consecutive node pair of the path [`Self::path`] returns.
@@ -473,16 +498,32 @@ struct PathQueryState {
     /// Reconstruction scratch holding the forward elim-path `[meeting, .., s]`.
     /// Reused across queries; capacity grows monotonically.
     up_path: Vec<u32>,
-    /// Inclusive distance limit of the prepared forward sweep: labels above it
-    /// were never written, so a target query may not ask for more.
+    /// One cursor per elimination-tree chain of a multi-node sweep.
+    chains: Vec<u32>,
+    /// Inclusive distance limit of the prepared sweep: labels above it were
+    /// never written, so a later query may not ask for more.
     prepared_limit: u32,
+}
+
+/// Visits the union of the elimination-tree ancestor chains of `chains`, in
+/// ascending rank: a topological order, as every up-arc points to an ancestor.
+/// Each cursor moves to its parent once its node is visited; chains that meet
+/// share one cursor from there.
+fn next_chain_node(chains: &mut Vec<u32>, parent: &[u32]) -> Option<u32> {
+    let &x = chains.iter().min()?;
+    chains.retain(|&cursor| cursor != x);
+    let up = parent[x as usize];
+    if up != INVALID_ID && !chains.contains(&up) {
+        chains.push(up);
+    }
+    Some(x)
 }
 
 impl PathQueryState {
     fn scratch_bytes(&self) -> usize {
         self.fwd_dist.byte_length() + self.fwd_pred.byte_length()
             + self.bwd_dist.byte_length() + self.bwd_pred.byte_length()
-            + self.up_path.capacity() * std::mem::size_of::<u32>()
+            + (self.up_path.capacity() + self.chains.capacity()) * std::mem::size_of::<u32>()
     }
 
     // Bound accumulated regional coverage between queries. A large individual
@@ -494,6 +535,7 @@ impl PathQueryState {
             self.bwd_dist.fill(0);
             self.bwd_pred.fill(0);
             self.up_path = Vec::new();
+            self.chains = Vec::new();
         }
     }
 
@@ -527,6 +569,7 @@ impl PathQueryState {
             bwd_dist: PagedVec::new(n, 0),
             bwd_pred: PagedVec::new(n, 0),
             up_path: Vec::new(),
+            chains: Vec::new(),
             prepared_limit: INF_WEIGHT,
         }
     }
@@ -859,7 +902,12 @@ impl PathQueryState {
             return Some(vec![source]);
         }
         let meeting = self.meet_prepared(cch, metric, target, limit)?;
+        Some(self.unpack_meeting(cch, metric, meeting))
+    }
 
+    /// The node path through `meeting`: the forward labels lead back to a
+    /// source, the backward labels on to a target.
+    fn unpack_meeting(&mut self, cch: &CchView<'_>, metric: &MetricView, meeting: u32) -> Vec<u32> {
         // Forward half: chain source → meeting via fwd_pred (rank space).
         // up_path = [meeting, pred(meeting), ..., s]; unpack from top down so we
         // emit interior heads in source→target order.
@@ -888,8 +936,134 @@ impl PathQueryState {
             // x is now the last node on the backward chain (== t in rank space).
             out.push(order[x as usize]);
         }
+        out
+    }
 
-        Some(out)
+    /// Backward sweep from every target at once over the union of their
+    /// ancestor chains, each target starting at its offset. A target that a
+    /// nearer one reaches more cheaply keeps that predecessor instead.
+    #[allow(clippy::many_single_char_names)]
+    fn prepare_targets(
+        &mut self,
+        cch: &CchView<'_>,
+        metric: &MetricView,
+        targets: &[(u32, u32)],
+        limit: u32,
+    ) {
+        self.trim_scratch();
+        self.prepared_limit = limit;
+        self.bwd_dist.recycle(0);
+        self.bwd_pred.recycle(INVALID_ID);
+        let up_first_out = cch.up_first_out;
+        let up_head = cch.up_head;
+        let backward = metric.backward;
+        // As in `prepare_source`, a label above the limit is never written.
+        let ceiling = limit.min(INF_WEIGHT - 1) + 1;
+        self.chains.clear();
+        let mut highest = 0;
+        for &(target, offset) in targets {
+            let t = cch.rank[target as usize];
+            if offset < (self.bwd_dist[t as usize] ^ INF_WEIGHT).min(ceiling) {
+                self.bwd_dist[t as usize] = offset ^ INF_WEIGHT;
+                highest = highest.max(t);
+                if !self.chains.contains(&t) {
+                    self.chains.push(t);
+                }
+            }
+        }
+        while let Some(x) = next_chain_node(&mut self.chains, cch.elimination_tree_parent) {
+            // Once no label lies at or above `x`, the rest is unreached.
+            if x > highest {
+                break;
+            }
+            let dx = self.bwd_dist[x as usize] ^ INF_WEIGHT;
+            if dx >= ceiling {
+                continue;
+            }
+            let from = up_first_out[x as usize] as usize;
+            let to = up_first_out[x as usize + 1] as usize;
+            for (&yv, &w) in up_head[from..to].iter().zip(&backward[from..to]) {
+                let y = yv as usize;
+                let cand = dx.saturating_add(w);
+                if cand < (self.bwd_dist[y] ^ INF_WEIGHT).min(ceiling) {
+                    self.bwd_dist[y] = cand ^ INF_WEIGHT;
+                    self.bwd_pred[y] = x;
+                    highest = highest.max(yv);
+                }
+            }
+        }
+        self.chains.clear();
+    }
+
+    /// Forward sweep from every source at once, meeting the prepared target
+    /// labels: the first ancestor with the strictly smallest total wins.
+    #[allow(clippy::many_single_char_names)]
+    fn path_to_prepared_targets(
+        &mut self,
+        cch: &CchView<'_>,
+        metric: &MetricView,
+        sources: &[(u32, u32)],
+        limit: u32,
+    ) -> Option<(u32, Vec<u32>)> {
+        debug_assert!(limit <= self.prepared_limit, "source limit exceeds the prepared sweep");
+        self.fwd_dist.recycle(0);
+        self.fwd_pred.recycle(INVALID_ID);
+        let up_first_out = cch.up_first_out;
+        let up_head = cch.up_head;
+        let forward = metric.forward;
+        let bound = limit.min(INF_WEIGHT - 1);
+        self.chains.clear();
+        let mut highest = 0;
+        for &(source, offset) in sources {
+            let s = cch.rank[source as usize];
+            if offset <= bound && offset < self.fwd_dist[s as usize] ^ INF_WEIGHT {
+                self.fwd_dist[s as usize] = offset ^ INF_WEIGHT;
+                highest = highest.max(s);
+                if !self.chains.contains(&s) {
+                    self.chains.push(s);
+                }
+            }
+        }
+        let mut meeting = INVALID_ID;
+        let mut best = INF_WEIGHT;
+        while let Some(x) = next_chain_node(&mut self.chains, cch.elimination_tree_parent) {
+            if x > highest {
+                break;
+            }
+            let dx = self.fwd_dist[x as usize] ^ INF_WEIGHT;
+            if dx == INF_WEIGHT {
+                continue;
+            }
+            // As in `meet_prepared`, a label at or above the best meeting so
+            // far can neither win nor lead to a winner.
+            let ceiling = bound.min(best.saturating_sub(1)) + 1;
+            if dx < ceiling {
+                let from = up_first_out[x as usize] as usize;
+                let to = up_first_out[x as usize + 1] as usize;
+                for (&yv, &w) in up_head[from..to].iter().zip(&forward[from..to]) {
+                    let y = yv as usize;
+                    let cand = dx.saturating_add(w);
+                    if cand < (self.fwd_dist[y] ^ INF_WEIGHT).min(ceiling) {
+                        self.fwd_dist[y] = cand ^ INF_WEIGHT;
+                        self.fwd_pred[y] = x;
+                        highest = highest.max(yv);
+                    }
+                }
+            }
+            let bd = self.bwd_dist[x as usize] ^ INF_WEIGHT;
+            if bd != INF_WEIGHT {
+                let total = dx.saturating_add(bd);
+                if total < best {
+                    best = total;
+                    meeting = x;
+                }
+            }
+        }
+        self.chains.clear();
+        if meeting == INVALID_ID || best > limit {
+            return None;
+        }
+        Some((best, self.unpack_meeting(cch, metric, meeting)))
     }
 
     /// The cost and node count of the path [`Self::path_from_prepared_source`]
@@ -1460,6 +1634,103 @@ mod tests {
             compared > 100_000 && found > 20_000 && bounded_out > 20_000,
             "{compared} {found} {bounded_out}"
         );
+    }
+
+    /// Many-to-one paths on random graphs with zero weights, parallel arcs
+    /// and shared chains: each distance is the smallest offset-inclusive
+    /// pair distance within the limit, and each path runs from one of the
+    /// sources to one of the targets along original arcs that price it.
+    #[test]
+    fn prepared_target_paths_match_offset_distances_on_random_graphs() {
+        use crate::query::distance_matrix;
+        let mut state = 0xD1B5_4A32_D192_ED03u64;
+        let mut next = |bound: u32| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            u32::try_from(state % u64::from(bound)).expect("below a u32 bound")
+        };
+        let (mut found, mut missed, mut reused) = (0usize, 0usize, 0usize);
+        for _ in 0..40 {
+            let n = 6 + next(40);
+            let mut arcs: Vec<(u32, u32, u32)> = Vec::new();
+            for v in 0..n {
+                for _ in 0..=next(3) {
+                    let head = if next(4) == 0 { next(n) } else { (v + 1 + next(4)).min(n - 1) };
+                    if head != v {
+                        arcs.push((v, head, next(6)));
+                    }
+                }
+            }
+            arcs.sort_unstable();
+            let mut first_out = vec![0u32; n as usize + 1];
+            for &(tail, _, _) in &arcs {
+                first_out[tail as usize + 1] += 1;
+            }
+            for v in 0..n as usize {
+                first_out[v + 1] += first_out[v];
+            }
+            let graph = crate::graph::Graph {
+                first_out,
+                head: arcs.iter().map(|a| a.1).collect(),
+                weight: arcs.iter().map(|a| a.2).collect(),
+            };
+            let mut order: Vec<u32> = (0..n).collect();
+            for i in (1..order.len()).rev() {
+                order.swap(i, next(u32::try_from(i).unwrap() + 1) as usize);
+            }
+            let cch = crate::Cch::build(&graph, &order);
+            let metric = cch.customize(&graph.weight);
+            let (cv, mv) = (cch.view(), metric.view());
+            let arc_weight = |u: u32, v: u32| {
+                arcs.iter()
+                    .filter(|a| a.0 == u && a.1 == v)
+                    .map(|a| a.2)
+                    .min()
+                    .expect("consecutive path nodes share an original arc")
+            };
+            let mut q = PathQuery::new(&cv);
+            let seeds = |next: &mut dyn FnMut(u32) -> u32, count: u32| -> Vec<(u32, u32)> {
+                (0..1 + next(count)).map(|_| (next(n), next(8))).collect()
+            };
+            for _ in 0..8 {
+                let targets = seeds(&mut next, 3);
+                let limit = [INF_WEIGHT, next(20), next(8)][next(3) as usize];
+                q.prepare_targets(&mv, &targets, limit);
+                for _ in 0..12 {
+                    let sources = seeds(&mut next, 3);
+                    let mut expected = INF_WEIGHT;
+                    for &(s, a) in &sources {
+                        for &(t, b) in &targets {
+                            let d = distance_matrix(&cv, &mv, &[s], &[t])[0];
+                            if d != INF_WEIGHT {
+                                expected = expected.min(a + d + b);
+                            }
+                        }
+                    }
+                    let Some((distance, path)) = q.path_to_prepared_targets(&mv, &sources, limit)
+                    else {
+                        assert!(expected == INF_WEIGHT || expected > limit, "missed {expected} within {limit}");
+                        missed += 1;
+                        continue;
+                    };
+                    assert_eq!(distance, expected);
+                    let (first, last) = (path[0], *path.last().unwrap());
+                    let start = sources.iter().filter(|s| s.0 == first).map(|s| s.1).min();
+                    let end = targets.iter().filter(|t| t.0 == last).map(|t| t.1).min();
+                    let priced: u32 = path.windows(2).map(|w| arc_weight(w[0], w[1])).sum();
+                    assert_eq!(start.unwrap() + priced + end.unwrap(), distance, "{path:?}");
+                    found += 1;
+                }
+                // A different query on the same scratch replaces the sweep.
+                if next(2) == 0 {
+                    let (s, t) = (next(n), next(n));
+                    assert_eq!(q.path(&mv, s, t), node_path(&cv, &mv, s, t));
+                    reused += 1;
+                }
+            }
+        }
+        assert!(found > 1_000 && missed > 100 && reused > 50, "{found} {missed} {reused}");
     }
 
     /// Folded costs equal summing the pairs of each returned node path, with

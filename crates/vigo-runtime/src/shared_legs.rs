@@ -1,7 +1,10 @@
 //! Conservative path equivalence for shared-leg display. Matching stop IDs
 //! alone cannot prove that two services follow the same path.
 
-fn canonical_path(points: &[f64]) -> Option<Vec<[i64; 2]>> {
+/// A flattened `[longitude, latitude, …]` line as the path it draws: points
+/// on a microdegree grid, repeats and straight-line samples dropped. `None`
+/// for a line that is not a path.
+pub(crate) fn canonical_path(points: &[f64]) -> Option<Vec<[i64; 2]>> {
     if points.len() < 4 || !points.len().is_multiple_of(2) {
         return None;
     }
@@ -31,20 +34,22 @@ fn canonical_path(points: &[f64]) -> Option<Vec<[i64; 2]>> {
     (path.len() >= 2).then_some(path)
 }
 
-pub fn shared_leg_paths_match(a: Vec<f64>, b: Vec<f64>) -> bool {
-    canonical_path(&a).is_some_and(|a| canonical_path(&b).is_some_and(|b| a == b))
+pub(crate) fn proven_path(leg: &serde_json::Value) -> bool {
+    leg["geometrySource"].as_str().is_some_and(proven_source)
 }
 
-pub(crate) fn proven_path(leg: &serde_json::Value) -> bool {
-    matches!(
-        leg["geometrySource"].as_str(),
-        Some("gtfs_shape" | "shape" | "scenario_plan")
-    )
+/// Whether a leg's geometry source proves the path it draws.
+pub(crate) fn proven_source(source: &str) -> bool {
+    matches!(source, "gtfs_shape" | "shape" | "scenario_plan")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Whether two flattened lines draw the same path.
+    fn shared_leg_paths_match(a: Vec<f64>, b: Vec<f64>) -> bool {
+        canonical_path(&a).is_some_and(|a| canonical_path(&b).is_some_and(|b| a == b))
+    }
     #[test]
     fn paths_preserve_direction_and_detours_but_ignore_straight_line_sampling() {
         let a = vec![0., 0., 0.01, 0.];

@@ -265,42 +265,94 @@ impl<'de> serde::Deserialize<'de> for Js {
 /// ECMAScript `Number.prototype.toString()` for JSON: NaN and infinities are
 /// `null`, and negative zero is `0`.
 pub fn number(value: f64) -> String {
+    let mut out = Vec::with_capacity(24);
+    write_number(&mut out, value);
+    String::from_utf8(out).expect("ASCII number")
+}
+
+/// JavaScript `String(number)`: [`number`], with NaN and the infinities named.
+pub fn number_string(value: f64) -> String {
+    if value.is_nan() {
+        "NaN".into()
+    } else if value.is_infinite() {
+        if value > 0.0 { "Infinity" } else { "-Infinity" }.into()
+    } else {
+        number(value)
+    }
+}
+
+/// [`number`], appended to `out`.
+pub fn write_number(out: &mut Vec<u8>, value: f64) {
+    use std::io::Write as _;
+    const SAFE_INTEGER: f64 = 9_007_199_254_740_992.0;
     if !value.is_finite() {
-        return "null".to_owned();
+        out.extend_from_slice(b"null");
+        return;
     }
     if value == 0.0 {
-        return "0".to_owned();
+        out.push(b'0');
+        return;
     }
-    // Rust prints the shortest round-trip digits, as ECMAScript requires.
-    let scientific = format!("{:e}", value.abs());
-    let (mantissa, exponent) = scientific.split_once('e').expect("float exponent");
-    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-    let k = digits.len() as i32;
-    let n = exponent.parse::<i32>().expect("float exponent") + 1;
-    let mut out = String::new();
+    if value.fract() == 0.0 && value.abs() < SAFE_INTEGER {
+        write!(out, "{}", value as i64).expect("write to a Vec");
+        return;
+    }
+    // Ryū's shortest round-trip digits, which ECMAScript also requires,
+    // kept as written when the notation already matches: positional from
+    // 10^-6 below 10^21.
+    let start = out.len();
+    serde_json::to_writer(&mut *out, &value).expect("finite number");
+    let written = &out[start..];
+    let magnitude = value.abs();
+    if (1e-6..1e21).contains(&magnitude) && !written.contains(&b'e') && !written.ends_with(b".0") {
+        return;
+    }
+    let text = String::from_utf8(written.to_vec()).expect("ASCII number");
+    out.truncate(start);
+    let text = text.trim_start_matches('-');
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().expect("exponent")),
+        None => (text, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let mut digits: Vec<u8> = whole.bytes().chain(fraction.bytes()).collect();
+    let mut point = whole.len() as i32 + exponent;
+    let leading = digits.iter().take_while(|&&digit| digit == b'0').count();
+    digits.drain(..leading);
+    point -= leading as i32;
+    while digits.last() == Some(&b'0') {
+        digits.pop();
+    }
+    let (k, n) = (digits.len() as i32, point);
     if value < 0.0 {
-        out.push('-');
+        out.push(b'-');
     }
     if k <= n && n <= 21 {
-        out.push_str(&digits);
-        out.extend(std::iter::repeat_n('0', (n - k) as usize));
+        out.extend_from_slice(&digits);
+        out.extend(std::iter::repeat_n(b'0', (n - k) as usize));
     } else if 0 < n && n <= 21 {
-        out.push_str(&digits[..n as usize]);
-        out.push('.');
-        out.push_str(&digits[n as usize..]);
+        out.extend_from_slice(&digits[..n as usize]);
+        out.push(b'.');
+        out.extend_from_slice(&digits[n as usize..]);
     } else if -6 < n && n <= 0 {
-        out.push_str("0.");
-        out.extend(std::iter::repeat_n('0', (-n) as usize));
-        out.push_str(&digits);
+        out.extend_from_slice(b"0.");
+        out.extend(std::iter::repeat_n(b'0', (-n) as usize));
+        out.extend_from_slice(&digits);
     } else {
-        out.push_str(&digits[..1]);
+        out.push(digits[0]);
         if k > 1 {
-            out.push('.');
-            out.push_str(&digits[1..]);
+            out.push(b'.');
+            out.extend_from_slice(&digits[1..]);
         }
-        let _ = write!(out, "e{}{}", if n > 0 { '+' } else { '-' }, (n - 1).abs());
+        let exponent = n - 1;
+        write!(
+            out,
+            "e{}{}",
+            if exponent >= 0 { '+' } else { '-' },
+            exponent.abs()
+        )
+        .expect("write to a Vec");
     }
-    out
 }
 
 /// `left.localeCompare(right)` with Node's default en-US ICU collator:
@@ -408,11 +460,22 @@ mod tests {
             (0.1 + 0.2, "0.30000000000000004"),
             (2f64.powi(53), "9007199254740992"),
             (1234.5678, "1234.5678"),
+            (1e20, "100000000000000000000"),
+            (-71.0589123, "-71.0589123"),
+            (2f64.powi(60), "1152921504606847000"),
+            (f64::MAX, "1.7976931348623157e+308"),
+            (5e-324, "5e-324"),
+            // Two shortest forms equally near: JavaScript takes the even one.
+            (f64::from_bits(0x42d5_b82b_704e_a668), "95522987784857.62"),
+            (f64::from_bits(0x4303_6d1c_4a71_bb92), "683499104122738.2"),
             (f64::NAN, "null"),
             (f64::INFINITY, "null"),
         ] {
             assert_eq!(number(value), text, "{value}");
         }
+        assert_eq!(number_string(f64::NAN), "NaN");
+        assert_eq!(number_string(f64::NEG_INFINITY), "-Infinity");
+        assert_eq!(number_string(-1.0), "-1");
     }
 
     #[test]

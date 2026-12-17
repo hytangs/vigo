@@ -30,6 +30,8 @@ export const publicCliCommands = Object.freeze([
 const supported = 'supported'
 const unavailable = 'unavailable'
 const modes = Object.freeze({ available: Object.freeze(['transit', 'walk', 'drive', 'bike']), unavailable: Object.freeze([]) })
+/** Matrix modes that answer `includeJourneys`. */
+export const matrixJourneyModes = Object.freeze(['transit', 'walk'])
 const bike = Object.freeze({ profiles: Object.freeze(['fast', 'balanced', 'quiet']), speedKph: Object.freeze({ min: 5, max: 40 }), maxLts: Object.freeze({ min: 1, max: 4 }) })
 const monteCarlo = Object.freeze({ schema: 'vigo.distribution.v1', method: 'frequency-phase-v1', modes: Object.freeze(['transit']), timePreferences: Object.freeze(['depart_at']), scheduledOnly: true, plannedServices: true, maximumDraws: 10000, maximumObservationBytes: 64 * 1024 * 1024 })
 
@@ -73,6 +75,7 @@ const queryFamilies = Object.freeze([
     requireTransitRide: Object.freeze({ default: false }),
     label: 'Matrix',
     journeys: true,
+    journeyModes: matrixJourneyModes,
     maxTransfers: Object.freeze({ min: 0, max: 31, default: null }),
     resident: true,
     purpose: 'Compute travel times between sets of origins and destinations.',
@@ -82,6 +85,7 @@ const queryFamilies = Object.freeze([
       'transit, walk, drive, or bike',
       'scalar time and distance output',
       'optional compact transit journeys with walking, waiting, and transfers',
+      'optional walking journeys along their street paths',
       'maximum transfers (0–31 or unlimited)',
     ]),
     time: Object.freeze({ available: Object.freeze(['depart_at', 'arrive_by']), unavailable: Object.freeze([]) }),

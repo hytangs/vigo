@@ -52,7 +52,8 @@
     "test/check-shared-legs.mjs",
     "test/check-shared-legs-expanded-walk.mjs",
     "test/check-bounded-search.mjs",
-    "test/check-equal-time-routing.mjs"
+    "test/check-equal-time-routing.mjs",
+    "test/check-studio-presentation.mjs"
   ],
   "check:reach-scenarios": [
     "test/check-scenario-street-surface.mjs",

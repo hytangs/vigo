@@ -2,13 +2,12 @@ import { sendTimetableSource, vtfsOrigin } from './vtfs-handoff.mjs'
 import { searchStudioAddresses } from './studio-address-search.mjs'
 import { studioWheelchairAccessibility, studioWheelchairAvailability, studioWheelchairSelection } from './studio-wheelchair.mjs'
 import { buildStudioWheelchair, wheelchairBuildSources } from './studio-wheelchair-build.mjs'
-import { routingResultStatus } from './gtfs/route-results.mjs'
 import { cityCaseFeedIds, assertCaseRouteSources } from './gtfs/source-selection.mjs'
 import packageJson from '../../package.json' with { type: 'json' }
 import { NationalRouteWorkerPool, makeAbortError, maxNationalRouteWorkerStores } from './runtime/route-worker-pool.mjs'
-import { NativeCityUnavailableError, NativeQueryError, NativeRuntime, nativeLayout } from './runtime/native-runtime.mjs'
+import { NativeCityUnavailableError, NativeQueryError, NativeRuntime, PresentedRoute, nativeLayout } from './runtime/native-runtime.mjs'
 import { createRetiredRouting } from './runtime/retired-routing.mjs'
-import { nativeRouteRequest, onServiceDate, studioBlockedResponse, studioRouteResponse } from './studio-route-plans.mjs'
+import { decorateRoutingPlan, nativeRouteRequest, onServiceDate, presentedStudioBody, studioBlockedResponse, studioPresentation, studioRouteResponse } from './studio-route-plans.mjs'
 import { nativePreliminaryRequest, nativeReachRangeRequest, nativeSurface, plannedService, studioReachRange } from './studio-reach-ranges.mjs'
 import { nativeStoreContext } from './native-store-context.mjs'
 
@@ -3278,6 +3277,8 @@ async function runNationalRoute(projectId, body, signal) {
   const context = nativeStoreContext(selection.storePath, selection.streetPath)
   const request = nativeRouteRequest(pointed, { sourceScopes: selection.sourceScopes, wheelchair: selection.wheelchair,
     scenario: planned ? await nativeRouteScenario(selection, pointed) : undefined })
+  // The runtime presents a plain scheduled Result itself.
+  request.studio = studioPresentation(pointed, context, { wheelchair: selection.wheelchair, scenario: Boolean(planned) })
   if (testRouteBarrier && existsSync(testRouteBarrier)) {
     await fs.writeFile(`${testRouteBarrier}.reached`, '')
     while (existsSync(testRouteBarrier)) await new Promise(resolve => setTimeout(resolve, 10))
@@ -3292,6 +3293,7 @@ async function runNationalRoute(projectId, body, signal) {
     }
     throw error
   }
+  if (trace instanceof PresentedRoute) return trace
   // Depart now resolves its own service date; otherwise the requested day stays.
   if (body.departNow === true) {
     return studioRouteResponse(trace, trace.serviceDate ? { ...pointed, serviceDate: trace.serviceDate } : pointed, context)
@@ -4003,7 +4005,12 @@ function jobFailure(error) {
 
 function sendJson(response, statusCode, value) {
   if (response.destroyed || response.writableEnded) return false
-  const serialized = JSON.stringify(value)
+  return sendJsonText(response, statusCode, JSON.stringify(value))
+}
+
+/** JSON already serialized, such as a Route body the runtime presented. */
+function sendJsonText(response, statusCode, serialized) {
+  if (response.destroyed || response.writableEnded) return false
   response.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
   })
@@ -4034,19 +4041,6 @@ function apiErrorPayload(error) {
       ...(routingStatus === 'stale'
         ? { remediation: 'Rebuild the affected OSM/GTFS preparation artifact, then retry routing.' }
         : {}),
-    },
-  }
-}
-
-function decorateRoutingPlan(plan) {
-  if (!plan || typeof plan !== 'object') return plan
-  const diagnostics = plan.diagnostics ?? {}
-  return {
-    ...plan,
-    diagnostics: {
-      ...diagnostics,
-      routingStatus: diagnostics.routingStatus ?? routingResultStatus(plan),
-      routingStatusSchemaVersion: routingStatusSchemaVersion,
     },
   }
 }
@@ -4575,6 +4569,10 @@ async function route(request, response) {
         const body = await readBody(request)
         const result = await runNationalRoute(projectId, body, signal)
         if (signal.aborted) throw makeAbortError()
+        if (result instanceof PresentedRoute) {
+          sendJsonText(response, 200, presentedStudioBody(result))
+          return
+        }
         const decorate = plan => decorateRoutingPlan(body.wheelchair
           ? { ...plan, diagnostics: { ...plan.diagnostics, accessibility: studioWheelchairAccessibility(projectMetaDir(projectId)) } } : plan)
         sendJson(response, 200, { ...result, choices: result.choices.map(decorate) })

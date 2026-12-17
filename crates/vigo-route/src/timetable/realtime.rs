@@ -1,5 +1,6 @@
 //! Build one immutable realtime view. The scheduled arrays remain borrowed and
 //! unchanged; original trip indices survive cancellations and skipped calls.
+//! Trips a feed adds follow the scheduled ones.
 use super::preparation::departure_index;
 use crate::types::*;
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -34,6 +35,9 @@ pub struct RealtimeTimetableInput {
     pub trip_start: U32Buffer,
     pub canceled: U8Buffer,
     pub replacements: Vec<RealtimeTripInput>,
+    /// Trips absent from the schedule, numbered after its trips in order.
+    #[serde(default)]
+    pub added: Vec<RealtimeTripInput>,
 }
 /// Borrowed scheduled arrays for one realtime view. A resident schedule can
 /// derive any number of views; only the compiled view is allocated.
@@ -51,6 +55,8 @@ pub struct RealtimeTimetableView<'a> {
     pub trip_start: &'a [u32],
     pub canceled: &'a [u8],
     pub replacements: &'a [RealtimeTripInput],
+    /// Trips absent from the schedule, numbered after its trips in order.
+    pub added: &'a [RealtimeTripInput],
     /// Callers that prepare their own stop indexes may skip this one.
     pub index_departures: bool,
 }
@@ -70,6 +76,7 @@ impl RealtimeTimetableInput {
             trip_start: &self.trip_start,
             canceled: &self.canceled,
             replacements: &self.replacements,
+            added: &self.added,
             index_departures: true,
         }
     }
@@ -99,6 +106,34 @@ fn invalid(trip: usize, detail: &str) -> Error {
         ErrorCode::InvalidInput,
         format!("Invalid realtime timetable trip {trip}: {detail}."),
     )
+}
+/// Checks the calls of a replaced or added trip.
+fn check_calls(trip: usize, calls: &[RealtimeCallInput], stop_count: u32) -> Result<()> {
+    if calls.len() > (1 << 15) + 1 {
+        return Err(invalid(trip, "unsupported stop count"));
+    }
+    for (i, call) in calls.iter().enumerate() {
+        if call.stop >= stop_count {
+            return Err(invalid(trip, "unknown stop index"));
+        }
+        if [call.arrival, call.departure]
+            .iter()
+            .any(|&t| !t.is_finite() || t.fract() != 0.0 || t < 0.0 || t > ((1 << 20) - 1) as f64)
+            || call.departure < call.arrival
+            || (i > 0 && call.arrival < calls[i - 1].departure)
+        {
+            return Err(invalid(trip, "non-monotonic or unsupported event time"));
+        }
+        if !call.sequence.is_finite()
+            || call.sequence.fract() != 0.0
+            || call.sequence < 0.0
+            || call.sequence > u32::MAX as f64
+            || (i > 0 && call.sequence <= calls[i - 1].sequence)
+        {
+            return Err(invalid(trip, "non-increasing or unsupported stop sequence"));
+        }
+    }
+    Ok(())
 }
 fn malformed() -> Error {
     Error::new(
@@ -151,44 +186,43 @@ pub fn compile_realtime_timetable_view(
         }
         replacements[trip] = Some(replacement);
     }
+    // Scheduled trips in order, each with its replacement and whether it is
+    // canceled, then the added trips.
+    let trip_calls = || {
+        let scheduled = replacements
+            .iter()
+            .enumerate()
+            .map(|(trip, replacement)| (trip, *replacement, input.canceled[trip] != 0));
+        let added = input
+            .added
+            .iter()
+            .enumerate()
+            .map(|(i, added)| (trips + i, Some(added), false));
+        scheduled.chain(added)
+    };
     let mut count = 0_usize;
     let mut realtime_trip_indices = Vec::new();
-    for (trip, replacement) in replacements.iter().enumerate() {
-        if input.canceled[trip] != 0 {
+    for (trip, replacement, canceled) in trip_calls() {
+        if canceled {
             continue;
         }
-        let added = if let Some(replacement) = replacement {
-            let calls = &replacement.stops;
-            if calls.len() > (1 << 15) + 1 {
-                return Err(invalid(trip, "unsupported stop count"));
+        let segments = if let Some(replacement) = replacement {
+            // A replacement carries its scheduled trip's index; added trips
+            // number on from the schedule's.
+            if replacement.trip as usize != trip || trip > u32::MAX as usize {
+                return Err(invalid(
+                    trip,
+                    "added trips must follow the scheduled ones in order",
+                ));
             }
-            for (i, call) in calls.iter().enumerate() {
-                if call.stop >= input.stop_count {
-                    return Err(invalid(trip, "unknown stop index"));
-                }
-                if [call.arrival, call.departure].iter().any(|&t| {
-                    !t.is_finite() || t.fract() != 0.0 || t < 0.0 || t > ((1 << 20) - 1) as f64
-                }) || call.departure < call.arrival
-                    || (i > 0 && call.arrival < calls[i - 1].departure)
-                {
-                    return Err(invalid(trip, "non-monotonic or unsupported event time"));
-                }
-                if !call.sequence.is_finite()
-                    || call.sequence.fract() != 0.0
-                    || call.sequence < 0.0
-                    || call.sequence > u32::MAX as f64
-                    || (i > 0 && call.sequence <= calls[i - 1].sequence)
-                {
-                    return Err(invalid(trip, "non-increasing or unsupported stop sequence"));
-                }
-            }
+            check_calls(trip, &replacement.stops, input.stop_count)?;
             realtime_trip_indices.push(trip as u32);
-            calls.len().saturating_sub(1)
+            replacement.stops.len().saturating_sub(1)
         } else {
             (input.trip_start[trip + 1] - input.trip_start[trip]) as usize
         };
         count = count
-            .checked_add(added)
+            .checked_add(segments)
             .filter(|&v| v <= i32::MAX as usize)
             .ok_or_else(|| invalid(trip, "native segment domain exceeded"))?;
     }
@@ -202,11 +236,11 @@ pub fn compile_realtime_timetable_view(
     let mut breaks = Vec::with_capacity(count);
     let mut board = Vec::with_capacity(count);
     let mut alight = Vec::with_capacity(count);
-    let mut trip_start = Vec::with_capacity(trips + 1);
+    let mut trip_start = Vec::with_capacity(trips + input.added.len() + 1);
     let mut run_count = 0_u32;
-    for (trip, replacement) in replacements.iter().enumerate() {
+    for (trip, replacement, canceled) in trip_calls() {
         trip_start.push(departure.len() as u32);
-        if input.canceled[trip] != 0 {
+        if canceled {
             continue;
         }
         if let Some(replacement) = replacement {

@@ -1,6 +1,6 @@
 [package]
 name = "vigo-routing-kernel"
-version = "1.0.3"
+version = "1.0.4"
 edition = "2024"
 publish = false
 description = "Native timetable, street-routing, and accessibility kernel for VIGO."
@@ -13,7 +13,7 @@ crate-type = ["cdylib", "rlib"]
 [features]
 default = ["node"]
 node = ["dep:napi", "dep:napi-derive", "dep:chrono", "dep:chrono-tz"]
-standalone = ["dep:ureq", "dep:httparse", "dep:chrono", "dep:chrono-tz"]
+standalone = ["dep:ureq", "dep:httparse", "dep:chrono", "dep:chrono-tz", "dep:mimalloc"]
 
 [[bin]]
 name = "vigo"
@@ -44,6 +44,7 @@ chrono = { version = "0.4", default-features = false, features = ["std"], option
 chrono-tz = { version = "0.10", optional = true }
 sha2 = "0.10"
 flate2 = "1.1"
+mimalloc = { version = "0.1.52", default-features = false, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

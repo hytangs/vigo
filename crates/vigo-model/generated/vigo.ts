@@ -692,6 +692,9 @@ export type MatrixArrayEncoding = "json" | "base64";
 
 export interface MatrixCapabilities {
   journeyGeometry: boolean;
+  /** Modes whose Matrix answers `includeJourneys`. Runtimes that omit it */
+  /** return journeys for transit only. */
+  journeyModes?: string[];
   journeys: boolean;
   realtimeTransit: boolean;
   traffic: boolean;
@@ -1189,6 +1192,9 @@ export interface RealtimeCoverage {
  * How a supplied realtime snapshot was admitted and applied.
  */
 export interface RealtimeReport {
+  /** Trips absent from the schedule that the feed adds, routed on their */
+  /** reported calls. */
+  addedTrips: number;
   /** Present when the snapshot carries Service Alerts. */
   alerts?: AlertReport;
   appliedTrips: number;
@@ -1199,6 +1205,8 @@ export interface RealtimeReport {
   feedTripUpdates: number;
   invalidTrips: number;
   mode: string;
+  /** Records marked `nonRevenue`, left out of routing. */
+  nonRevenueTrips: number;
   /** Unix seconds at which the snapshot was evaluated. */
   observedAt?: number;
   omittedPastPrefixStops: number;
@@ -1748,8 +1756,12 @@ export interface TripDescriptor {
 export interface TripUpdate {
   delaySeconds?: number;
   directionId?: unknown;
+  /** A vehicle that carries no passengers, such as a deadhead. Its record */
+  /** is left out of routing. */
+  nonRevenue?: boolean;
   routeId?: string;
-  /** `SCHEDULED`, `CANCELED` or `DELETED`, or their codes 0, 3 and 7. */
+  /** `SCHEDULED`, `ADDED`, `CANCELED`, `REPLACEMENT`, `DELETED` or `NEW`, */
+  /** or their codes 0, 1, 3, 5, 7 and 8. */
   scheduleRelationship?: Enumerated;
   sourceFeedTimestamp?: number;
   sourceScope?: string;

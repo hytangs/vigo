@@ -461,7 +461,7 @@ impl TimetableKernel {
             trip_start: column(&self.trip_start),
             canceled: plan.canceled,
             canceled_spans: plan.canceled_spans,
-            transfer_offset: self.transfer_offset.clone().into(),
+            transfer_offset: self.transfer_offset.to_vec().into(),
             transfer_to: self
                 .transfer_edges
                 .iter()
@@ -475,7 +475,7 @@ impl TimetableKernel {
                 .collect::<Vec<_>>()
                 .into(),
             forbidden_same_stop: self.forbidden_same_stop.to_vec().into(),
-            same_stop_transfer_minimum: Some(self.same_stop_transfer_minimum.clone().into()),
+            same_stop_transfer_minimum: Some(self.same_stop_transfer_minimum.to_vec().into()),
             pattern_offsets: plan.pattern_offsets,
             pattern_stops: plan.pattern_stops,
             pattern_departure_offsets: plan.pattern_departure_offsets,

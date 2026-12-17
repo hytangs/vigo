@@ -43,7 +43,7 @@ export async function inspectRealtimeFeed(request, context = {}) {
           retainedStops += feed.entity.reduce((total, entity) => total + (entity.tripUpdate?.stopTimeUpdate?.length ?? 0), 0)
           if (retainedEntities > 200_000 || retainedStops > 500_000) throw new Error('Combined live feeds exceed 200,000 entities or 500,000 stop predictions.')
           record.fetchedAt = new Date().toISOString()
-          record.snapshot = realtimeSnapshotFromFeed(feed, source.url, record.fetchedAt, fetched.contentType, sourceScope)
+          record.snapshot = realtimeSnapshotFromFeed(feed, source.url, record.fetchedAt, fetched.contentType, sourceScope, source.nonRevenueTripIdPrefixes)
         } catch (error) { record.error = error.message }
       }
     }))

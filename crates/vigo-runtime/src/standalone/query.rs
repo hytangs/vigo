@@ -58,6 +58,16 @@ pub(crate) struct Options {
     pub walk_speed: Option<f64>,
 }
 impl Options {
+    /// These options for a search at window minute `minute`, `horizon`
+    /// seconds long.
+    pub(super) fn at_minute(&self, minute: f64, horizon: f64) -> Self {
+        Self {
+            time: minute * 60.,
+            start: minute * 60.,
+            end: minute * 60. + horizon,
+            ..*self
+        }
+    }
     pub fn parse(q: &Value) -> Result<Self> {
         // A validated arrival request may be rebased onto an earlier service
         // date. The largest supported horizon, reserve and window fit here.
@@ -133,6 +143,8 @@ impl Options {
 /// Journeys of a Matrix whose walk paths are searched ahead together. Each
 /// window's paths are dropped before the next is searched, which bounds them.
 const WALK_PATHS_AHEAD_JOURNEYS: usize = 1024;
+/// Rows of walking Matrix journeys built per task on the endpoint pool.
+const WALK_JOURNEY_ROWS_PER_TASK: usize = 32;
 
 impl City {
     pub(super) fn direct_walk_limit(&self, q: &Value, opt: &Options) -> Result<f64> {
@@ -2489,10 +2501,11 @@ impl City {
         opt: &Options,
         mode: &str,
     ) -> Result<Value> {
+        let mut journeys = None;
         let (distances, durations, diagnostics) = match mode {
             "walk" => {
                 let speed = opt.walk_speed.unwrap_or(self.speed);
-                let r = self.street.route_street_matrix(StreetMatrixInput {
+                let input = StreetMatrixInput {
                     origin_coordinates: origins.iter().flat_map(|p| p.coordinate).collect(),
                     destination_coordinates: destinations
                         .iter()
@@ -2500,7 +2513,22 @@ impl City {
                         .collect(),
                     maximum_distance_m: self.direct_walk_limit(q, opt)?,
                     disable_cache: Some(opt.disable_cache),
-                })?;
+                };
+                let (r, paths) = if flag(q, "includeGeometry", false)? {
+                    let (r, paths) = self.street.street_matrix_paths(input, 512)?;
+                    (r, Some(paths))
+                } else {
+                    (self.street.route_street_matrix(input)?, None)
+                };
+                if flag(q, "includeJourneys", false)? {
+                    journeys = Some(Self::walk_matrix_journeys(
+                        &r.distances_m,
+                        paths.as_deref(),
+                        [origins, destinations],
+                        opt,
+                        speed,
+                    )?);
+                }
                 (
                     r.distances_m.clone(),
                     r.distances_m
@@ -2570,9 +2598,67 @@ impl City {
             }
             _ => return fail("mode must be transit, walk, drive, or bike"),
         };
-        Ok(
-            json!({"kind":"matrix","mode":mode,"originCount":origins.len(),"destinationCount":destinations.len(),"durationsMinutes":durations.chunks(destinations.len()).collect::<Vec<_>>(),"distancesMeters":distances.chunks(destinations.len()).collect::<Vec<_>>(),"diagnostics":diagnostics}),
-        )
+        let mut output = json!({"kind":"matrix","mode":mode,"originCount":origins.len(),"destinationCount":destinations.len(),"durationsMinutes":durations.chunks(destinations.len()).collect::<Vec<_>>(),"distancesMeters":distances.chunks(destinations.len()).collect::<Vec<_>>(),"diagnostics":diagnostics});
+        if let Some(journeys) = journeys {
+            output["journeys"] = Value::Array(journeys);
+        }
+        Ok(output)
+    }
+    /// Rows of walking journeys, null where the Matrix reaches no cell. Each
+    /// is the walk a Route answers, with the Matrix's own distance; with
+    /// `paths`, its line is the cell's street path.
+    fn walk_matrix_journeys(
+        distances: &[f64],
+        paths: Option<&[Option<Vec<f64>>]>,
+        [origins, destinations]: [&[Point]; 2],
+        opt: &Options,
+        speed: f64,
+    ) -> Result<Vec<Value>> {
+        let journey = |row: usize| -> Result<Value> {
+            let width = destinations.len();
+            let cells = (row * width..(row + 1) * width).map(|cell| {
+                let distance = distances[cell];
+                if !distance.is_finite() {
+                    return Ok(Value::Null);
+                }
+                let coordinates = match paths.map(|paths| &paths[cell]) {
+                    Some(Some(path)) => walking_coordinates(
+                        path,
+                        origins[row].coordinate,
+                        destinations[cell % width].coordinate,
+                    ),
+                    Some(None) => return fail("Matrix selected walk could not be materialized"),
+                    None => vec![],
+                };
+                let leg = StreetLeg {
+                    kind: "walk",
+                    seconds: distance / speed * 3.6,
+                    meters: distance,
+                    coordinates,
+                    source: "osm",
+                    verified: true,
+                    wait_before: 0.,
+                };
+                let mut journey = Self::street_result(vec![leg], Value::Null, opt, "walk")?;
+                if let Some(fields) = journey.as_object_mut() {
+                    fields.remove("diagnostics");
+                }
+                Ok(journey)
+            });
+            Ok(Value::Array(cells.collect::<Result<_>>()?))
+        };
+        // Lines are most of a large Matrix; build its rows in parallel.
+        let tasks = (0..origins.len())
+            .step_by(WALK_JOURNEY_ROWS_PER_TASK)
+            .map(|start| start..origins.len().min(start + WALK_JOURNEY_ROWS_PER_TASK))
+            .collect::<Vec<_>>();
+        let mut rows = Vec::with_capacity(origins.len());
+        for task in crate::map_on_endpoint_pool(&tasks, |rows| {
+            rows.clone().map(journey).collect::<Result<Vec<_>>>()
+        }) {
+            rows.extend(task?);
+        }
+        Ok(rows)
     }
     fn native(&mut self, q: &Value) -> Result<Value> {
         let mut input = q["input"].clone();
@@ -2915,8 +3001,8 @@ pub(super) fn validate_request(command: &str, q: &Value, polling: bool, live: bo
     if command == "matrix" {
         let journeys = flag(q, "includeJourneys", false)?;
         let geometry = flag(q, "includeGeometry", false)?;
-        if journeys && mode != "transit" {
-            return fail("Matrix journeys require transit mode");
+        if journeys && !matches!(mode, "transit" | "walk") {
+            return fail("Matrix journeys require transit or walk mode");
         }
         if geometry && !journeys {
             return fail("includeGeometry requires includeJourneys");

@@ -6,7 +6,7 @@ import path from 'node:path'
 import JSZip from 'jszip'
 import { buildNationalGtfsCityStore, disposeNationalGtfsStore } from '../src/server/national-gtfs-store.mjs'
 import { PbfWriter } from 'pbf'
-import { realtimeSources, maximumRealtimeSources } from '../src/shared/realtime-sources.mjs'
+import { realtimeSources, maximumRealtimeSources, maximumNonRevenuePrefixes } from '../src/shared/realtime-sources.mjs'
 import { mbtaRealtimeSources, realtimeRequestFromSources } from '../src/app/realtime.ts'
 import { inspectRealtimeFeed } from '../src/server/realtime-inspector.mjs'
 
@@ -25,6 +25,17 @@ for (const url of ['', 'invalid', 'file:///tmp/feed.pb', 'https://user:secret@tr
 }
 assert.throws(() => realtimeSources({ sources: Array.from({ length: maximumRealtimeSources + 1 }, () => mbtaRealtimeSources[0]) }), /1 to/)
 assert.throws(() => realtimeSources({ sources: ['north', 'south'].map(sourceScope => ({ ...mbtaRealtimeSources[0], sourceScope })) }), /two static/)
+// Non-revenue trip ID prefixes are trimmed, deduplicated and merged per URL;
+// a source without any keeps its saved form.
+const updates = 'https://transit.example/updates'
+assert.deepEqual(realtimeSources({ sources: [{ url: updates, kind: 'tripUpdates', nonRevenueTripIdPrefixes: [' YARD-', '', 'YARD-', 'TEST'] }] }),
+  [{ url: updates, kind: 'tripUpdates', nonRevenueTripIdPrefixes: ['YARD-', 'TEST'] }])
+assert.deepEqual(realtimeSources({ sources: [{ url: updates, nonRevenueTripIdPrefixes: 'YARD-, TEST' }, { url: updates, nonRevenueTripIdPrefixes: ['X-'] }] })[0].nonRevenueTripIdPrefixes,
+  ['YARD-', 'TEST', 'X-'])
+assert.deepEqual(realtimeSources({ sources: [{ url: updates, nonRevenueTripIdPrefixes: [' ', ''] }] }), [{ url: updates, kind: 'feed' }])
+for (const nonRevenueTripIdPrefixes of [[1], { prefix: 'YARD-' }, ['A\nB'], Array.from({ length: maximumNonRevenuePrefixes + 1 }, (_, i) => `P${i}`)]) {
+  assert.throws(() => realtimeSources({ sources: [{ url: updates, nonRevenueTripIdPrefixes }] }), error => error.statusCode === 400 && /non-revenue/.test(error.message))
+}
 
 // Real protobuf documents over a real HTTP socket exercise the production
 // URL policy, decoder and aggregation. No transport or provider is replaced.
@@ -63,6 +74,10 @@ try {
   assert.equal(snapshot.feeds[2].error.includes('DIFFERENTIAL'), true)
   assert.equal(snapshot.freshness.status, 'unknown', 'A failed source cannot yield an all-fresh batch.')
   assert.equal(snapshot.tripUpdates[0].delaySeconds, undefined, 'A stop prediction cannot become a trip-wide delay.')
+  assert.deepEqual(snapshot.tripUpdates.map(update => update.nonRevenue), [undefined, undefined])
+  // Only the source that names the prefix marks its trips as non-revenue.
+  const marked = await inspectRealtimeFeed({ sources: [{ ...sources[0], nonRevenueTripIdPrefixes: ['same-'] }, sources[1]] })
+  assert.deepEqual(marked.tripUpdates.map(update => update.nonRevenue), [true, undefined])
   // The native overlay applies the decoded prediction to its scheduled trip.
   const u32 = values => Uint32Array.from(values)
   const trip = { stopIds: ['S0', 'S1', 'S2'], tripIds: ['north\u001fsame-trip'], routeIds: ['north\u001fR'], directionIds: [''],
@@ -96,4 +111,4 @@ try {
   disposeNationalGtfsStore(store)
   await fs.rm(directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
 }
-console.log('Multiple live feeds preserve static source identity, independent failures, and downstream-only predictions.')
+console.log('Multiple live feeds preserve static source identity, non-revenue trip prefixes, independent failures, and downstream-only predictions.')
