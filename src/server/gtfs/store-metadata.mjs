@@ -5,7 +5,7 @@ import path from 'node:path'
 import { performance as nodePerformance } from 'node:perf_hooks'
 import { DatabaseSync } from 'node:sqlite'
 import { stableJson } from '../routing-plan-identity.mjs'
-import { readerBusyTimeoutMs } from '../sqlite-readers.mjs'
+import { readUnchangedFile, readerBusyTimeoutMs, sqliteStoreStatSignature } from '../sqlite-readers.mjs'
 
 // v4 retains source trip headsigns and names. City containers and preparation
 // policies are versioned separately from the application release.
@@ -300,16 +300,6 @@ export function staticTopologySourceStorageIdentity(storePath) {
   return sqliteStoreStatSignature(storePath)
 }
 
-function sqliteFileStatSignature(filePath) {
-  const stats = fs.statSync(filePath, { bigint: true, throwIfNoEntry: false })
-  if (!stats) return ''
-  return `${stats.dev}:${stats.ino}:${stats.size}:${stats.mtimeNs}`
-}
-
-export function sqliteStoreStatSignature(storePath) {
-  return `${sqliteFileStatSignature(storePath)}|${sqliteFileStatSignature(`${storePath}-wal`)}`
-}
-
 function sqliteFileGeneration(filePath, headerBytes) {
   const stats = fs.statSync(filePath, { bigint: true, throwIfNoEntry: false })
   if (!stats) return ''
@@ -398,14 +388,16 @@ export function currentStreetStoreStorageIdentity(storePath) {
  * @returns {{routingLimitations?: unknown[], blockingRoutingFeatures?: unknown[], featureInventory?: {excludedTripCount?: number}, routeCount?: number, stopCount?: number, tripCount?: number, connectionCount?: number, departureIndexState?: string}}
  */
 export function readNationalGtfsStoreMetadata(storePath) {
-  const db = new DatabaseSync(storePath, { readOnly: true, timeout: readerBusyTimeoutMs })
-  try {
-    const metadata = metadataRecord(db)
-    admitRoutingStoreVersion(storePath, metadata)
-    return metadata
-  } finally {
-    db.close()
-  }
+  return readUnchangedFile('gtfs-store-metadata', path.resolve(storePath), () => {
+    const db = new DatabaseSync(storePath, { readOnly: true, timeout: readerBusyTimeoutMs })
+    try {
+      const metadata = metadataRecord(db)
+      admitRoutingStoreVersion(storePath, metadata)
+      return metadata
+    } finally {
+      db.close()
+    }
+  })
 }
 
 export function routingSemanticsFromMetadata(metadata, hasConnectionPermissions) {

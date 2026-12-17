@@ -13,7 +13,7 @@ import {
 import { validateArrivalBuffer } from './arrival-reserve.mjs'
 import { timingMilliseconds } from './number-utils.mjs'
 import { runCityCompiler, runCityCompilerSync } from './runtime/city-compiler.mjs'
-import { readerBusyTimeoutMs } from './sqlite-readers.mjs'
+import { readUnchangedFile, readerBusyTimeoutMs } from './sqlite-readers.mjs'
 
 // Keep the published v6 layout readable. Corrected walking permissions and
 // connected platform boundaries apply to newly prepared graphs; existing
@@ -524,14 +524,16 @@ function readStreetStoreMetadata(db, storePath) {
 
 export function readNationalOsmStoreMetadata(storePath) {
   const resolvedPath = path.resolve(storePath)
-  const database = new DatabaseSync(resolvedPath, { readOnly: true, timeout: readerBusyTimeoutMs })
-  try {
-    const metadata = readStreetStoreMetadata(database, resolvedPath)
-    admitStreetStoreVersion(resolvedPath, metadata)
-    return metadata
-  } finally {
-    database.close()
-  }
+  return readUnchangedFile('street-store-metadata', resolvedPath, () => {
+    const database = new DatabaseSync(resolvedPath, { readOnly: true, timeout: readerBusyTimeoutMs })
+    try {
+      const metadata = readStreetStoreMetadata(database, resolvedPath)
+      admitStreetStoreVersion(resolvedPath, metadata)
+      return metadata
+    } finally {
+      database.close()
+    }
+  })
 }
 
 function admitStreetStoreVersion(storePath, metadata) {

@@ -307,7 +307,7 @@ impl ShapeCache {
     }
 }
 
-fn route_details(
+pub(super) fn route_details(
     db: &rusqlite::Connection,
     cache: &mut HashMap<String, Value>,
     id: &str,
@@ -321,6 +321,9 @@ fn route_details(
     cache.insert(id.to_owned(), route.clone());
     Ok(route)
 }
+
+/// A ride's displayed line, its length when known, and its geometry source.
+type RideLine = (Vec<[f64; 2]>, Option<f64>, &'static str);
 
 impl City {
     fn expand_transfer_journey<'a>(
@@ -642,6 +645,73 @@ impl City {
         }
     }
 
+    /// Each stop as `[longitude, latitude]`.
+    pub(super) fn stop_coordinates(
+        &self,
+        stop_ids: &[String],
+        stops: impl IntoIterator<Item = u32>,
+    ) -> Result<Vec<[f64; 2]>> {
+        stops
+            .into_iter()
+            .map(|stop| self.stop(&stop_ids[stop as usize]).map(|s| [s.lon, s.lat]))
+            .collect()
+    }
+
+    /// The line a ride draws from call `first` to call `last` of its trip:
+    /// the trip's GTFS shape where its calls align with it, else the stop
+    /// sequence. Returns the line, its length when known, and its source.
+    pub(super) fn ride_line(
+        &mut self,
+        trip_id: &str,
+        trip_coordinates: &[[f64; 2]],
+        first: usize,
+        last: usize,
+    ) -> Result<RideLine> {
+        let located = |point: [f64; 2]| point.iter().all(|v| v.is_finite());
+        let mut shaped = None;
+        let shape_id = match self.trip_shape_ids.entry(trip_id.to_owned()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let id = self
+                    .db
+                    .prepare_cached("SELECT shape_id FROM trip_shapes WHERE trip_id=?")?
+                    .query_row([trip_id], |r| r.get::<_, String>(0))
+                    .optional()?;
+                entry.insert(id)
+            }
+        }
+        .clone();
+        if let Some(id) = shape_id {
+            let shape = match self.shape_cache.take(&id) {
+                Some(shape) => Some(shape),
+                None => self.shapes.read_shape(id.clone())?.map(CompiledShape::new),
+            };
+            if let Some(mut shape) = shape {
+                let alignment = shape.align(trip_coordinates)?;
+                if alignment.len() == trip_coordinates.len() && alignment[first] < alignment[last] {
+                    // One line definition for every runtime: the
+                    // stops plus every distinct aligned shape vertex.
+                    let (start, end) = (alignment[first] as usize, alignment[last] as usize);
+                    let (line, meters) = shape.geometry.clip_leg(
+                        start,
+                        end,
+                        Some(trip_coordinates[first]).filter(|p| located(*p)),
+                        Some(trip_coordinates[last]).filter(|p| located(*p)),
+                        !self.omit_leg_lines,
+                    )?;
+                    shaped = Some((line, Some(meters), "gtfs_shape"));
+                }
+                self.shape_cache.put(id, shape);
+            }
+        }
+        Ok(shaped.unwrap_or_else(|| {
+            let (line, distance) = crate::route_materialization::stop_sequence_polyline(
+                &trip_coordinates[first..=last],
+            );
+            (line, distance, "stop_sequence")
+        }))
+    }
+
     pub(crate) fn materialize(
         &mut self,
         journey: &TimetableMatrixJourney,
@@ -747,15 +817,7 @@ impl City {
                 v["tripShortName"] = details["shortName"].clone();
                 let board = leg.board_sequence.ok_or("Missing board sequence")?;
                 let alight = leg.alight_sequence.ok_or("Missing alight sequence")?;
-                // A linked trip rides only inside its through run. Read its calls
-                // there, then keep the trip's own span for stops and shapes.
-                let (ride_trip, ride_board, ride_alight, span) =
-                    match (t.links.through(trip, board), t.links.through(trip, alight)) {
-                        (Some((run, board, span)), Some((_, alight, _))) => {
-                            (run, board, alight, Some(span))
-                        }
-                        _ => (trip, board, alight, None),
-                    };
+                let (ride_trip, ride_board, ride_alight, span) = t.links.ride(trip, board, alight);
                 let (calls, first, last) =
                     t.kernel
                         .ride_leg_calls(ride_trip, ride_board, ride_alight, span)?;
@@ -797,59 +859,11 @@ impl City {
                 }).collect::<Result<Vec<Value>>>()?);
                 }
                 if geometry {
-                    let trip_coordinates: Vec<_> = calls
-                        .iter()
-                        .map(|c| {
-                            self.stop(&t.stop_ids[c.stop as usize])
-                                .map(|s| [s.lon, s.lat])
-                        })
-                        .collect::<Result<_>>()?;
-                    let located = |point: [f64; 2]| point.iter().all(|v| v.is_finite());
-                    let mut shaped = None;
-                    let shape_id = match self.trip_shape_ids.entry(trip_id.clone()) {
-                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(entry) => {
-                            let id = self
-                                .db
-                                .prepare_cached("SELECT shape_id FROM trip_shapes WHERE trip_id=?")?
-                                .query_row([trip_id], |r| r.get::<_, String>(0))
-                                .optional()?;
-                            entry.insert(id)
-                        }
-                    }
-                    .clone();
-                    if let Some(id) = shape_id {
-                        let shape = match self.shape_cache.take(&id) {
-                            Some(shape) => Some(shape),
-                            None => self.shapes.read_shape(id.clone())?.map(CompiledShape::new),
-                        };
-                        if let Some(mut shape) = shape {
-                            let alignment = shape.align(&trip_coordinates)?;
-                            if alignment.len() == trip_coordinates.len()
-                                && alignment[first] < alignment[last]
-                            {
-                                // One line definition for every runtime: the
-                                // stops plus every distinct aligned shape vertex.
-                                let (start, end) =
-                                    (alignment[first] as usize, alignment[last] as usize);
-                                let (line, meters) = shape.geometry.clip_leg(
-                                    start,
-                                    end,
-                                    Some(trip_coordinates[first]).filter(|p| located(*p)),
-                                    Some(trip_coordinates[last]).filter(|p| located(*p)),
-                                    !self.omit_leg_lines,
-                                )?;
-                                shaped = Some((line, Some(meters), "gtfs_shape"));
-                            }
-                            self.shape_cache.put(id, shape);
-                        }
-                    }
-                    let (selected, distance, source) = shaped.unwrap_or_else(|| {
-                        let (line, distance) = crate::route_materialization::stop_sequence_polyline(
-                            &trip_coordinates[first..=last],
-                        );
-                        (line, distance, "stop_sequence")
-                    });
+                    let trip_coordinates =
+                        self.stop_coordinates(&t.stop_ids, calls.iter().map(|c| c.stop))?;
+                    let trip_id = trip_id.clone();
+                    let (selected, distance, source) =
+                        self.ride_line(&trip_id, &trip_coordinates, first, last)?;
                     if let Some(distance) = distance {
                         v["distanceMeters"] = json!(distance);
                     }

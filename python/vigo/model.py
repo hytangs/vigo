@@ -1064,8 +1064,10 @@ class City:
                     return Support(False, "include_journeys", ("boolean",))
                 if query.include_geometry and not query.include_journeys:
                     return Support(False, "include_geometry", ("include_journeys=True",))
-                if query.include_journeys and (query.mode != "transit" or not capability.get("journeys")):
-                    return Support(False, "matrix_journeys", ("transit runtime with journey support",))
+                # Runtimes that do not list journey modes answer transit only.
+                journey_modes = capability.get("journeyModes", ("transit",))
+                if query.include_journeys and (query.mode not in journey_modes or not capability.get("journeys")):
+                    return Support(False, "matrix_journeys", ("runtime with journey support for this mode",))
             if query.max_transfers is not None and not capability.get("maxTransfers"):
                 return Support(False, "max_transfers_runtime", ("runtime with maxTransfers support",))
             if (

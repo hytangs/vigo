@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
-import { currentStreetStoreStorageIdentity, routingSemanticsFromMetadata, sqliteStoreStatSignature } from './gtfs/store-metadata.mjs'
-import { readerBusyTimeoutMs } from './sqlite-readers.mjs'
+import { currentStreetStoreStorageIdentity, routingSemanticsFromMetadata } from './gtfs/store-metadata.mjs'
+import { readerBusyTimeoutMs, sqliteStoreStatSignature } from './sqlite-readers.mjs'
 
 // What Studio's plans report about a routing store: its zone and data semantics.
 const nativeStoreContextCache = new Map()

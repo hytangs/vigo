@@ -1,5 +1,6 @@
 import crypto from 'node:crypto'
 import { haversineKm } from './geometry-utils.mjs'
+import { routingResultStatus } from './gtfs/route-results.mjs'
 import { directWalkEndToEndLimitKm, nationalRoutingAccessPolicy, routingHorizonMinutes } from './gtfs/routing-policy.mjs'
 
 // Studio's Route tool asks the native runtime and presents its detailed Result
@@ -695,6 +696,57 @@ export function studioRouteResponse(trace, body, context = {}) {
     selectedPlanId: selected?.id,
     ...(trace.earliestTransit ? { earliestTransit: trace.earliestTransit } : {}),
   }
+}
+
+/** A plan as Studio's server sends it: with its routing status and schema. */
+export function decorateRoutingPlan(plan) {
+  if (!plan || typeof plan !== 'object') return plan
+  const diagnostics = plan.diagnostics ?? {}
+  return {
+    ...plan,
+    diagnostics: {
+      ...diagnostics,
+      routingStatus: diagnostics.routingStatus ?? routingResultStatus(plan),
+      routingStatusSchemaVersion: 'vigo.routing.status.v1',
+    },
+  }
+}
+
+/**
+ * The inputs with which the runtime presents a Route Result itself, byte for
+ * byte as `studioRouteResponse`, `decorateRoutingPlan` and `JSON.stringify`
+ * would: sent as the request's `studio` text. `undefined` for a Result the
+ * server presents: depart-now, live, wheelchair, scenario and waypoint
+ * Routes. The runtime ports this module (`standalone/studio.rs`), checks the
+ * request again and answers whatever it does not reproduce as before.
+ */
+export function studioPresentation(body, context, { wheelchair = false, scenario = false } = {}) {
+  if (body.departNow === true || body.wheelchair || wheelchair || scenario
+    || body.waypoints?.length || body.routingDataMode === 'realtime') return undefined
+  return JSON.stringify({ body, context, walkingPolicy: nationalRoutingAccessPolicy,
+    directWalkLimitKm: directWalkEndToEndLimitKm(body), horizonMinutes: routingHorizonMinutes(body) })
+}
+
+/**
+ * The response body of a presented Route answer, with each coordinate snap's
+ * distance measured here: the runtime's trigonometry does not round as
+ * JavaScript's does.
+ */
+export function presentedStudioBody({ body, connectors }) {
+  if (!connectors.length) return body
+  const parts = []
+  let start = 0
+  for (let open = body.indexOf(0); open >= 0; open = body.indexOf(0, start)) {
+    const close = body.indexOf(0, open + 1)
+    const connector = connectors[Number(body.subarray(open + 1, close).toString('latin1'))]
+    if (close < 0 || !connector) throw new Error('Invalid presented Route connector')
+    const [fromLongitude, fromLatitude, toLongitude, toLatitude] = connector
+    parts.push(body.subarray(start, open),
+      Buffer.from(JSON.stringify(haversineKm([fromLongitude, fromLatitude], [toLongitude, toLatitude]))))
+    start = close + 1
+  }
+  parts.push(body.subarray(start))
+  return Buffer.concat(parts)
 }
 
 /** Studio's response when the runtime rejects a coverage-gated date. */

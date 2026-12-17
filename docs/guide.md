@@ -574,7 +574,7 @@ Use exact stop IDs (`{"stopId": "..."}`) or coordinates. Walk, Drive and Bike ma
 
 ### Read the result
 
-`durationsSeconds[originIndex][destinationIndex]` gives each pair's time, in request order. `null` means unreachable, never a zero-minute trip, and a completed matrix can contain both. With `includeJourneys: true`, `journeys` has the same shape; `includeGeometry: true` adds lines to them without another search.
+`durationsSeconds[originIndex][destinationIndex]` gives each pair's time, in request order. `null` means unreachable, never a zero-minute trip, and a completed matrix can contain both. With `includeJourneys: true`, `journeys` has the same shape; `includeGeometry: true` adds lines to them without another search. Transit and Walk matrices return journeys; a walking journey is the walk Route returns for that pair.
 
 For arrive-by, every pair shares the deadline, and a duration runs from the latest departure to the deadline, so it includes any wait at the destination. The matching journey gives the actual arrival. Use `includeJourneys: false` when only times matter.
 

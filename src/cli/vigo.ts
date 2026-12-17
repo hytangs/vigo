@@ -23,6 +23,7 @@ import { normalizeRoutingDataRequest, normalizeScheduledAnalysisRequest } from '
 import {
   apiVersion,
   cityFormatVersion,
+  matrixJourneyModes,
   resultSchemaVersion,
   vigoCapabilities,
 } from '../capabilities.mjs'
@@ -866,7 +867,9 @@ function analyticalJourney(raw: Record<string, any>) {
     ...Object.fromEntries(['durationMinutes', 'walkMinutes', 'rideMinutes', 'waitMinutes']
       .filter(key => typeof raw[key] === 'number').map(key => [key, rounded(raw[key])])),
     legs: legs.map((leg: Record<string, any>) => {
-      const { kind, departureMinutes, arrivalMinutes, ...fields } = leg
+      // A walking Matrix journey without geometry carries an empty line.
+      const { kind, departureMinutes, arrivalMinutes, coordinates, ...fields } = leg
+      if (Array.isArray(coordinates) && coordinates.length) fields.coordinates = coordinates
       return { ...fields, type: kind, startMinutes: rounded(departureMinutes),
         endMinutes: rounded(arrivalMinutes), durationMinutes: rounded(leg.durationMinutes) }
     }) }
@@ -897,7 +900,7 @@ async function computePreparedMatrix(
     if (request[option] != null && typeof request[option] !== 'boolean') throw new Error(`Matrix ${option} must be a boolean.`)
   }
   if (request.includeGeometry && !request.includeJourneys) throw new Error('Matrix includeGeometry requires includeJourneys: true.')
-  if (request.includeJourneys && mode !== 'transit') throw new Error('Matrix journeys require transit mode.')
+  if (request.includeJourneys && !matrixJourneyModes.includes(mode)) throw new Error('Matrix journeys require transit or walk mode.')
   const horizonMinutes = boundedAnalyticalNumber(
     args,
     request,
@@ -945,8 +948,10 @@ async function computePreparedMatrix(
   // presentation records. Geometry or an explicit full format opts into them.
   const compactJourneys = detailed && request.includeJourneys === true
     && request.includeGeometry !== true && request.journeyFormat !== 'full'
+  // A walking journey has one leg and no display metadata, so it is
+  // presented compactly from the runtime's ordinary journey.
   if (request.journeyFormat !== undefined) nativeRequest.journeyFormat = request.journeyFormat
-  else if (compactJourneys) nativeRequest.journeyFormat = 'compact'
+  else if (compactJourneys && mode === 'transit') nativeRequest.journeyFormat = 'compact'
   const { trace, openMs } = await queryNativeCity(paths.cityPath, nativeRequest)
   // Public Matrix output consumes native arrays directly. Only the explicit
   // legacy detailed stream needs flat rows and Studio journey adaptation.

@@ -250,15 +250,7 @@ pub(crate) fn encode_uri_component(text: &str) -> String {
 }
 
 /// JavaScript `String(number)`, including `NaN`.
-pub(crate) fn js_string(value: f64) -> String {
-    if value.is_nan() {
-        "NaN".into()
-    } else if value.is_infinite() {
-        if value > 0.0 { "Infinity" } else { "-Infinity" }.into()
-    } else {
-        js::number(value)
-    }
-}
+pub(crate) use vigo_format::js::number_string as js_string;
 
 /// `stableKeySuffix(value)`: a compact deterministic key over UTF-16 units.
 pub(crate) fn stable_key_suffix(value: &str) -> String {

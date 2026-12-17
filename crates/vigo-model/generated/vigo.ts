@@ -692,6 +692,9 @@ export type MatrixArrayEncoding = "json" | "base64";
 
 export interface MatrixCapabilities {
   journeyGeometry: boolean;
+  /** Modes whose Matrix answers `includeJourneys`. Runtimes that omit it */
+  /** return journeys for transit only. */
+  journeyModes?: string[];
   journeys: boolean;
   realtimeTransit: boolean;
   traffic: boolean;
