@@ -1521,7 +1521,7 @@ mod workspace_tests {
         assert_eq!((calls[0].departure, calls[1].arrival), (Some(30), Some(40)));
         assert!(kernel.ride_leg_calls(0, 2., 2., Some([1., 3.])).is_err());
         assert_eq!(kernel.ride_segments(0, 2, 1).count(), 0);
-        kernel.sequence = vec![1, u32::MAX].into();
+        kernel.sequence = Arc::new(vec![1, u32::MAX].into());
         assert_eq!(kernel.ride_segments(0, 2, 3).count(), 0);
         assert_eq!(
             kernel

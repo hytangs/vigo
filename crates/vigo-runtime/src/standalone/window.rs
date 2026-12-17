@@ -91,6 +91,30 @@ struct Endpoints {
     b: Candidates,
 }
 
+/// A certified sample: its journey, whether that journey still detours
+/// through a turnaround, and its frontier without detours.
+type Sample = (TimetableMatrixJourney, bool, Vec<TimetableMatrixJourney>);
+
+/// A window sample searched ahead of the window's sequential pass, with the
+/// frontier-collection setting it searched with and the one it left.
+struct Prefetched {
+    collect: [bool; 2],
+    sample: std::result::Result<Option<Sample>, String>,
+}
+
+/// Simplify a sample's journey and frontier, which only reads the timetable.
+fn settle_sample(
+    t: &super::city::Timetable,
+    input: &crate::TimetableMatrixQueryInput,
+    mut best: TimetableMatrixJourney,
+    mut frontier: Vec<TimetableMatrixJourney>,
+) -> Result<Sample> {
+    super::corridor::simplify(t, input, &mut best)?;
+    let detours = super::corridor::detours(&t.kernel, &t.links, input, &best);
+    super::corridor::settle(t, input, &mut frontier)?;
+    Ok((best, detours, frontier))
+}
+
 /// Primary samples also report station cycles. Frontier tradeoffs do not.
 #[derive(Clone, Copy)]
 enum DeferredWindowJourney {
@@ -895,7 +919,7 @@ impl City {
         opt: &Options,
         collect: &mut bool,
         retain_scalar: Option<&mut Option<crate::TimetableQueryResult>>,
-    ) -> Result<Option<(TimetableMatrixJourney, bool, Vec<TimetableMatrixJourney>)>> {
+    ) -> Result<Option<Sample>> {
         if ends.a.stops.is_empty() || ends.b.stops.is_empty() {
             return Ok(None);
         }
@@ -906,15 +930,79 @@ impl City {
             true,
         );
         let t = self.timetable.as_mut().ok_or("Timetable is not active")?;
-        let Some((mut best, mut frontier)) =
+        let Some((best, frontier)) =
             point::window_sample(&mut t.kernel, &input, collect, retain_scalar)?
         else {
             return Ok(None);
         };
-        super::corridor::simplify(t, &input, &mut best)?;
-        let detours = super::corridor::detours(&t.kernel, &t.links, &input, &best);
-        super::corridor::settle(t, &input, &mut frontier)?;
-        Ok(Some((best, detours, frontier)))
+        settle_sample(t, &input, best, frontier).map(Some)
+    }
+
+    /// Search the window samples at `minutes` ahead, on the endpoint pool and
+    /// the calling thread. Each lane searches with its own fork of the
+    /// timetable kernel. A sample depends only on its clock, the endpoints and
+    /// whether frontiers are still collected, which each result records.
+    /// Without the pool nothing is searched ahead.
+    fn prefetch_samples(
+        &self,
+        ends: &Endpoints,
+        opt: &Options,
+        horizon: f64,
+        minutes: &[f64],
+        collect: bool,
+    ) -> Result<HashMap<u64, Prefetched>> {
+        let Some(pool) = crate::ENDPOINT_ACCESS_POOL.as_ref() else {
+            return Ok(HashMap::new());
+        };
+        if ends.a.stops.is_empty() || ends.b.stops.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let t = self.timetable.as_ref().ok_or("Timetable is not active")?;
+        let lanes = (pool.current_num_threads() + 1).min(minutes.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let found = std::sync::Mutex::new(HashMap::new());
+        let lane = || {
+            let mut kernel = t.kernel.fork(None);
+            while let Some(&minute) =
+                minutes.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+            {
+                let at = Options {
+                    time: minute * 60.,
+                    start: minute * 60.,
+                    end: minute * 60. + horizon,
+                    ..*opt
+                };
+                let input = Self::matrix_input(
+                    std::slice::from_ref(&ends.a),
+                    std::slice::from_ref(&ends.b),
+                    &at,
+                    true,
+                );
+                let mut after = collect;
+                let sample = point::window_sample(&mut kernel, &input, &mut after, None)
+                    .and_then(|sample| {
+                        sample
+                            .map(|(best, frontier)| settle_sample(t, &input, best, frontier))
+                            .transpose()
+                    })
+                    .map_err(|error| error.to_string());
+                let mut found = found.lock().unwrap_or_else(|e| e.into_inner());
+                found.insert(
+                    minute.to_bits(),
+                    Prefetched {
+                        collect: [collect, after],
+                        sample,
+                    },
+                );
+            }
+        };
+        pool.in_place_scope(|scope| {
+            for _ in 1..lanes {
+                scope.spawn(|_| lane());
+            }
+            lane();
+        });
+        Ok(found.into_inner().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Ranked alternatives around `best` at the requested time.
@@ -1389,6 +1477,8 @@ impl City {
                 ..request
             });
         let mut ranked = None;
+        let mut prefetched: HashMap<u64, Prefetched> = HashMap::new();
+        let mut prefetching = true;
         let mut index = 0;
         while index < samples.len() {
             let t = samples[index];
@@ -1406,20 +1496,46 @@ impl City {
                 && at.start == opt.start
                 && at.end == opt.end)
                 .then_some(&mut scalar);
-            let (journey, frontier) =
-                match self.window_sample(&ends, &at, &mut collect_frontier, retain)? {
-                    Some((journey, detours, frontier)) => {
-                        if detours {
-                            detour_samples.insert(t.to_bits());
-                        }
-                        (Some(journey), frontier)
+            let sample =
+                match prefetched.remove(&t.to_bits()) {
+                    // A sample searched ahead with the same collection setting
+                    // is the one this pass would search now.
+                    Some(ahead) if retain.is_none() && ahead.collect[0] == collect_frontier => {
+                        collect_frontier = ahead.collect[1];
+                        ahead.sample.map_err(
+                            |error| -> Box<dyn std::error::Error + Send + Sync> { error.into() },
+                        )?
                     }
-                    None => (None, vec![]),
+                    _ => self.window_sample(&ends, &at, &mut collect_frontier, retain)?,
                 };
+            let (journey, frontier) = match sample {
+                Some((journey, detours, frontier)) => {
+                    if detours {
+                        detour_samples.insert(t.to_bits());
+                    }
+                    (Some(journey), frontier)
+                }
+                None => (None, vec![]),
+            };
             if index == 0
                 && let Some(request) = ranked_request.as_ref()
             {
-                ranked = Some(match self.window_search(&ends, &opt, scalar)? {
+                // A retained scalar means this sample searched the requested
+                // clock. Its certified journey has the lexicographic least
+                // arrival, boardings and walking, which a certification
+                // without slack finds again. Simplifying keeps arrival and
+                // boardings, the only values the ranked search reads at a
+                // fixed departure. A scan without a ride takes the Matrix
+                // rounds instead, so it is searched as before.
+                let reusable = matches!((&scalar, &journey), (Some(witness), Some(best))
+                    if witness.best_boardings.is_some_and(|b| b > 0)
+                        && witness.best_arrival.is_some_and(|a| best.arrival <= a + 0.1));
+                let certified = if reusable {
+                    journey.clone()
+                } else {
+                    self.window_search(&ends, &opt, scalar)?
+                };
+                ranked = Some(match certified {
                     Some(best) => self.window_alternatives(&ends, &opt, &best, Some(request))?,
                     None => Search::default(),
                 });
@@ -1543,6 +1659,22 @@ impl City {
                     deferred: defer_display.then_some(DeferredWindowJourney::Sample),
                 });
                 index += 1;
+            }
+            // A journey arriving near the end of its scan horizon cannot
+            // stand for later minutes, which see further. Each later minute
+            // that still catches it needs its own search, as usually do the
+            // minutes after: search the rest of the window ahead, together.
+            // Results never depend on which searches ran ahead.
+            if prefetching && !sound && index + 1 < samples.len() && samples[index] <= catch + 1e-9
+            {
+                prefetching = false;
+                prefetched = self.prefetch_samples(
+                    &ends,
+                    &opt,
+                    horizon,
+                    &samples[index..],
+                    collect_frontier,
+                )?;
             }
         }
         let earliest = earliest_transit(plans.iter().map(|p| &p.value));

@@ -399,7 +399,7 @@ mod tests {
         k.improve_interchanges(&mut j);
         assert_eq!(j.legs[0].to_stop, Some(1), "Keep the shorter total ride");
         let mut k = kernel(0, false, 0, 1, 1, 35);
-        k.continuity_break = vec![1, 1, 1, 0, 0, 0].into();
+        k.continuity_break = Arc::new(vec![1, 1, 1, 0, 0, 0].into());
         let mut j = journey();
         k.improve_interchanges(&mut j);
         assert_eq!(j.legs[0].to_stop, Some(1), "Never bridge a service gap");

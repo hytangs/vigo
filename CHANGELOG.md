@@ -6,6 +6,9 @@
 - Journey windows skip the walking path they search only to drop transit choices no better than walking. A walk is never shorter than the straight line between the endpoints, so when every choice already beats that bound, the walk cannot remove one.
 - Shared-service substitutions compare each candidate vehicle's ride line directly instead of building its whole journey first. Linked through trips are still built in full, as their rides split into physical parts.
 - The `vigo` executable allocates memory with mimalloc, which builds and frees the many small values of a response faster than the platform allocators.
+- Journey windows with ranked alternatives certify the requested minute once. The window's own search of that minute already certifies its journey, and the ranked search reads only that journey's arrival and boarding count, which a second certification always found again.
+- A journey window whose journey arrives near the end of the search horizon searches its remaining minutes together, on the calling thread and the endpoint threads. Each minute is searched with its own workspace over the same timetable, and the window takes the results in minute order, so every answer is unchanged.
+- Exact boarding rounds skip work that cannot change their result. A stop's labels are passed over when none is ready to board a vehicle in time or walks less than the rider already aboard. Each stop's reverse deadline corridor resumes its exit events where the previous round ended.
 
 ## 1.0.3 — 2026-12-15
 

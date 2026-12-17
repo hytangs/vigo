@@ -4,9 +4,13 @@ mod columns;
 pub use columns::TimetableBlockPool;
 type SourceU32 = columns::Column<u32>;
 type SourceU8 = columns::Column<u8>;
+/// Immutable schedule arrays. Forks of a kernel share them; each fork
+/// searches with its own query workspace.
+type Shared<T> = Arc<Vec<T>>;
 type SourceColumn<T> = columns::Column<T>;
 use crate::types::*;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 mod station_access_validation;
@@ -700,6 +704,18 @@ struct ProfileWorkspace {
     // Query-local overlay identity edges preserve a same-stop interchange
     // minimum. Ordinary explicit walk edges already include their duration.
     identity_transfer_edges: Vec<bool>,
+    // Per stop, bounds on the round's boarding labels.
+    stop_boarding: Vec<StopBoarding>,
+}
+
+/// A round's boarding labels at one stop are fixed while its runs are
+/// scanned: none is ready before `earliest_ready` or walks less than
+/// `minimum_walking`. `generation` names the round.
+#[derive(Clone, Copy, Default)]
+struct StopBoarding {
+    generation: u32,
+    earliest_ready: f64,
+    minimum_walking: f64,
 }
 
 impl ProfileWorkspace {
@@ -716,6 +732,7 @@ impl ProfileWorkspace {
             terminals: Vec::new(),
             overflowed: false,
             identity_transfer_edges: Vec::new(),
+            stop_boarding: vec![StopBoarding::default(); state_count / STATE_STRIDE],
         }
     }
 
@@ -725,6 +742,7 @@ impl ProfileWorkspace {
             self.transfer_generation.fill(0);
             self.run_generation.fill(0);
             self.frontier_generation.fill(0);
+            self.stop_boarding.fill(StopBoarding::default());
             self.epoch = 1;
         }
         self.labels.clear();
@@ -739,6 +757,7 @@ impl ProfileWorkspace {
             self.transfer_generation.fill(0);
             self.run_generation.fill(0);
             self.frontier_generation.fill(0);
+            self.stop_boarding.fill(StopBoarding::default());
             self.epoch = 1;
         }
         self.epoch
@@ -754,6 +773,7 @@ impl ProfileWorkspace {
             + self.labels.capacity() * std::mem::size_of::<ProfileLabel>()
             + self.terminals.capacity() * std::mem::size_of::<u32>()
             + self.identity_transfer_edges.capacity() * std::mem::size_of::<bool>()
+            + self.stop_boarding.len() * std::mem::size_of::<StopBoarding>()
     }
 }
 
@@ -2064,6 +2084,11 @@ fn execute_marked_run_round(
                 label = current.next;
             }
         }
+        workspace.stop_boarding[stop] = StopBoarding {
+            generation: epoch,
+            earliest_ready,
+            minimum_walking,
+        };
         if !earliest_ready.is_finite() || earliest_ready > ride_upper_bound {
             continue;
         }
@@ -2132,33 +2157,41 @@ fn execute_marked_run_round(
             if can_board[connection] == 1 {
                 let mut candidate = NO_STATE;
                 let mut candidate_walking = predecessor_walking;
-                for flags in boarding_states.clone() {
-                    if flags & 4 != 0
-                        && flags & 1 != 0
-                        && !transfer_allowed(forbidden_same_stop[stop] != 0, None, false)
-                    {
-                        continue;
-                    }
-                    let state = stop * STATE_STRIDE + flags;
-                    if workspace.transfer_generation[state] != epoch {
-                        continue;
-                    }
-                    let mut label = workspace.transfer_label[state];
-                    while label >= 0 {
-                        let current = &workspace.labels[label as usize];
-                        if boarding_ready_time(
-                            current.arrival,
-                            flags & 4 != 0,
-                            flags & 1 != 0,
-                            same_stop_transfer_minimum[stop],
-                            transfer_buffer_seconds,
-                        ) <= connection_departure
-                            && current.walking_seconds < candidate_walking
+                // Skip a stop whose labels are all too late to board here, or
+                // none of which walks less than the run's current predecessor.
+                let bounds = workspace.stop_boarding[stop];
+                if bounds.generation == epoch
+                    && bounds.earliest_ready <= connection_departure
+                    && bounds.minimum_walking < candidate_walking
+                {
+                    for flags in boarding_states.clone() {
+                        if flags & 4 != 0
+                            && flags & 1 != 0
+                            && !transfer_allowed(forbidden_same_stop[stop] != 0, None, false)
                         {
-                            candidate = label;
-                            candidate_walking = current.walking_seconds;
+                            continue;
                         }
-                        label = current.next;
+                        let state = stop * STATE_STRIDE + flags;
+                        if workspace.transfer_generation[state] != epoch {
+                            continue;
+                        }
+                        let mut label = workspace.transfer_label[state];
+                        while label >= 0 {
+                            let current = &workspace.labels[label as usize];
+                            if boarding_ready_time(
+                                current.arrival,
+                                flags & 4 != 0,
+                                flags & 1 != 0,
+                                same_stop_transfer_minimum[stop],
+                                transfer_buffer_seconds,
+                            ) <= connection_departure
+                                && current.walking_seconds < candidate_walking
+                            {
+                                candidate = label;
+                                candidate_walking = current.walking_seconds;
+                            }
+                            label = current.next;
+                        }
                     }
                 }
                 if candidate >= 0 {
@@ -2982,6 +3015,24 @@ fn exit_event_upper_bound(
     low
 }
 
+/// The first exit event at or after `deadline` in `events[low..high]`. A
+/// deadline usually lies a few events past `low`, so the search gallops
+/// forward from there before bisecting the last step.
+fn exit_event_gallop(events: &[ExitEvent], mut low: usize, high: usize, deadline: u32) -> usize {
+    let mut step = 1;
+    loop {
+        let probe = low + step - 1;
+        if probe >= high {
+            return exit_event_upper_bound(events, low, high, deadline);
+        }
+        if events[probe].time() >= deadline {
+            return exit_event_upper_bound(events, low, probe, deadline);
+        }
+        low = probe + 1;
+        step *= 2;
+    }
+}
+
 fn exit_event_lower_bound(
     events: &[ExitEvent],
     mut low: usize,
@@ -3116,6 +3167,12 @@ fn build_exact_deadline_corridor(
     let mut run_through = vec![0_u32; run_count];
     let mut processed_through = vec![0_u32; run_count];
     let mut transfer_seed_deadlines = vec![0_u32; stop_count];
+    // Exit events are sorted by time at each stop. A stop's first range
+    // starts at the minimum time. Incremental deadlines only grow, and a stop
+    // is processed whenever its deadline does, so each later range starts
+    // where the stop's previous range ended. Otherwise every round restarts
+    // at the minimum time.
+    let mut range_start = vec![u32::MAX; stop_count];
     for remaining in 0..boarding_upper_bound {
         let forward_round = boarding_upper_bound - remaining - 1;
         let forward_runs = forward_run_layers.map(|layers| &layers[forward_round]);
@@ -3146,14 +3203,17 @@ fn build_exact_deadline_corridor(
             }
             let offset_start = exit_event_offset[*stop] as usize;
             let offset_end = exit_event_offset[*stop + 1] as usize;
-            let start = exit_event_lower_bound(
-                exit_events,
-                offset_start,
-                offset_end,
-                layer_minimum_time.max(previous_deadline),
+            let floor = layer_minimum_time.max(previous_deadline);
+            let start = match range_start[*stop] {
+                u32::MAX => exit_event_lower_bound(exit_events, offset_start, offset_end, floor),
+                start => start as usize,
+            };
+            debug_assert_eq!(
+                start,
+                exit_event_lower_bound(exit_events, offset_start, offset_end, floor)
             );
-            let end =
-                exit_event_upper_bound(exit_events, start, offset_end, target_deadlines[*stop]);
+            let end = exit_event_gallop(exit_events, start, offset_end, target_deadlines[*stop]);
+            range_start[*stop] = (if incremental { end } else { start }) as u32;
             exit_events_scanned = exit_events_scanned.saturating_add((end - start) as u64);
             for event in &exit_events[start..end] {
                 let run = event.run();
@@ -3334,41 +3394,41 @@ fn boarding_ready_time(
 pub struct TimetableKernel {
     stop_count: usize,
     run_count: usize,
-    departure_seconds: SourceU32,
-    arrival_seconds: SourceU32,
-    from_stop: SourceU32,
-    to_stop: SourceU32,
-    sequence: SourceU32,
-    segment_trip: SourceU32,
-    segment_run: SourceU32,
-    continuity_break: SourceU8,
-    can_board: SourceU8,
-    can_alight: SourceU8,
-    trip_start: SourceU32,
+    departure_seconds: Arc<SourceU32>,
+    arrival_seconds: Arc<SourceU32>,
+    from_stop: Arc<SourceU32>,
+    to_stop: Arc<SourceU32>,
+    sequence: Arc<SourceU32>,
+    segment_trip: Arc<SourceU32>,
+    segment_run: Arc<SourceU32>,
+    continuity_break: Arc<SourceU8>,
+    can_board: Arc<SourceU8>,
+    can_alight: Arc<SourceU8>,
+    trip_start: Arc<SourceU32>,
     // These offsets index native-owned compact event arrays, so keep them in
     // the same immutable ownership domain instead of retaining JS views.
-    departure_offset: Vec<u32>,
-    departure_events: Vec<DepartureEvent>,
-    transfer_offset: Vec<u32>,
-    transfer_edges: Vec<TransferEdge>,
-    forbidden_same_stop: U8Buffer,
-    same_stop_transfer_minimum: Vec<u32>,
+    departure_offset: Shared<u32>,
+    departure_events: Shared<DepartureEvent>,
+    transfer_offset: Shared<u32>,
+    transfer_edges: Shared<TransferEdge>,
+    forbidden_same_stop: Arc<U8Buffer>,
+    same_stop_transfer_minimum: Shared<u32>,
     minimum_transfer_buffer_seconds: u32,
-    scan_events: Vec<ScanEvent>,
-    scan_times: Vec<u32>,
-    scan_time_offsets: Vec<u32>,
-    scan_time_needs_closure: Vec<bool>,
-    scan_arrivals: Vec<ScanArrival>,
+    scan_events: Shared<ScanEvent>,
+    scan_times: Shared<u32>,
+    scan_time_offsets: Shared<u32>,
+    scan_time_needs_closure: Shared<bool>,
+    scan_arrivals: Shared<ScanArrival>,
     // Departure order maps scan events back to their original segments.
     // Trip and stop sequence stay in the source columns, including for
     // bridge exits that need the previous segment in physical order.
-    scan_segments: Vec<u32>,
-    run_start: Vec<u32>,
-    run_end: Vec<u32>,
-    reverse_transfer_offset: Vec<u32>,
-    reverse_transfer_edges: Vec<TransferEdge>,
-    exit_event_offset: Vec<u32>,
-    exit_events: Vec<ExitEvent>,
+    scan_segments: Shared<u32>,
+    run_start: Shared<u32>,
+    run_end: Shared<u32>,
+    reverse_transfer_offset: Shared<u32>,
+    reverse_transfer_edges: Shared<TransferEdge>,
+    exit_event_offset: Shared<u32>,
+    exit_events: Shared<ExitEvent>,
     query: TimetableQueryWorkspace,
 }
 
@@ -3430,6 +3490,8 @@ impl TimetableQueryWorkspace {
         w.transfer_label.resize(states, NO_STATE);
         w.frontier_generation.resize(states, 0);
         w.frontier_head.resize(states, NO_STATE);
+        w.stop_boarding
+            .resize(states / STATE_STRIDE, StopBoarding::default());
         w.run_generation.resize(runs.max(w.run_generation.len()), 0);
         w.first_run_departure.resize(w.run_generation.len(), 0);
         w.epoch = u32::MAX;
@@ -3458,19 +3520,25 @@ impl Default for TimetableQueryWorkspace {
     }
 }
 impl TimetableKernel {
+    /// Pool this kernel's source columns. A column a live fork still reads
+    /// stays as it is.
     pub fn share_source_columns(&mut self, pool: &mut TimetableBlockPool) -> bool {
         let mut changed = false;
-        changed |= pool.share_u32(&mut self.departure_seconds);
-        changed |= pool.share_u32(&mut self.arrival_seconds);
-        changed |= pool.share_u32(&mut self.from_stop);
-        changed |= pool.share_u32(&mut self.to_stop);
-        changed |= pool.share_u32(&mut self.sequence);
-        changed |= pool.share_u32(&mut self.segment_trip);
-        changed |= pool.share_u32(&mut self.segment_run);
-        changed |= pool.share_u32(&mut self.trip_start);
-        changed |= pool.share_u8(&mut self.continuity_break);
-        changed |= pool.share_u8(&mut self.can_board);
-        changed |= pool.share_u8(&mut self.can_alight);
+        changed |=
+            Arc::get_mut(&mut self.departure_seconds).is_some_and(|column| pool.share_u32(column));
+        changed |=
+            Arc::get_mut(&mut self.arrival_seconds).is_some_and(|column| pool.share_u32(column));
+        changed |= Arc::get_mut(&mut self.from_stop).is_some_and(|column| pool.share_u32(column));
+        changed |= Arc::get_mut(&mut self.to_stop).is_some_and(|column| pool.share_u32(column));
+        changed |= Arc::get_mut(&mut self.sequence).is_some_and(|column| pool.share_u32(column));
+        changed |=
+            Arc::get_mut(&mut self.segment_trip).is_some_and(|column| pool.share_u32(column));
+        changed |= Arc::get_mut(&mut self.segment_run).is_some_and(|column| pool.share_u32(column));
+        changed |= Arc::get_mut(&mut self.trip_start).is_some_and(|column| pool.share_u32(column));
+        changed |=
+            Arc::get_mut(&mut self.continuity_break).is_some_and(|column| pool.share_u8(column));
+        changed |= Arc::get_mut(&mut self.can_board).is_some_and(|column| pool.share_u8(column));
+        changed |= Arc::get_mut(&mut self.can_alight).is_some_and(|column| pool.share_u8(column));
         changed
     }
     pub fn source_block_references(&self) -> usize {
@@ -3531,6 +3599,53 @@ impl TimetableKernel {
             self.trip_start.len().saturating_sub(1),
         );
         self.query = query;
+    }
+    /// A kernel over this schedule, searching with `query` or a new
+    /// workspace, so another thread can search beside this one. The schedule
+    /// is shared, not copied, and the fork keeps this kernel's transfer buffer.
+    pub fn fork(&self, query: Option<TimetableQueryWorkspace>) -> Self {
+        let trips = self.trip_start.len().saturating_sub(1);
+        Self {
+            stop_count: self.stop_count,
+            run_count: self.run_count,
+            departure_seconds: Arc::clone(&self.departure_seconds),
+            arrival_seconds: Arc::clone(&self.arrival_seconds),
+            from_stop: Arc::clone(&self.from_stop),
+            to_stop: Arc::clone(&self.to_stop),
+            sequence: Arc::clone(&self.sequence),
+            segment_trip: Arc::clone(&self.segment_trip),
+            segment_run: Arc::clone(&self.segment_run),
+            continuity_break: Arc::clone(&self.continuity_break),
+            can_board: Arc::clone(&self.can_board),
+            can_alight: Arc::clone(&self.can_alight),
+            trip_start: Arc::clone(&self.trip_start),
+            departure_offset: Arc::clone(&self.departure_offset),
+            departure_events: Arc::clone(&self.departure_events),
+            transfer_offset: Arc::clone(&self.transfer_offset),
+            transfer_edges: Arc::clone(&self.transfer_edges),
+            forbidden_same_stop: Arc::clone(&self.forbidden_same_stop),
+            same_stop_transfer_minimum: Arc::clone(&self.same_stop_transfer_minimum),
+            minimum_transfer_buffer_seconds: self.minimum_transfer_buffer_seconds,
+            scan_events: Arc::clone(&self.scan_events),
+            scan_times: Arc::clone(&self.scan_times),
+            scan_time_offsets: Arc::clone(&self.scan_time_offsets),
+            scan_time_needs_closure: Arc::clone(&self.scan_time_needs_closure),
+            scan_arrivals: Arc::clone(&self.scan_arrivals),
+            scan_segments: Arc::clone(&self.scan_segments),
+            run_start: Arc::clone(&self.run_start),
+            run_end: Arc::clone(&self.run_end),
+            reverse_transfer_offset: Arc::clone(&self.reverse_transfer_offset),
+            reverse_transfer_edges: Arc::clone(&self.reverse_transfer_edges),
+            exit_event_offset: Arc::clone(&self.exit_event_offset),
+            exit_events: Arc::clone(&self.exit_events),
+            query: match query {
+                Some(mut query) => {
+                    query.rebind(self.stop_count, self.run_count, trips);
+                    query
+                }
+                None => TimetableQueryWorkspace::new(self.stop_count, self.run_count, trips),
+            },
+        }
     }
 }
 mod alternatives;
