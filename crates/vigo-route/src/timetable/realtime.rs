@@ -186,13 +186,35 @@ pub fn compile_realtime_timetable_view(
         }
         replacements[trip] = Some(replacement);
     }
+    // Scheduled trips in order, each with its replacement and whether it is
+    // canceled, then the added trips.
+    let trip_calls = || {
+        let scheduled = replacements
+            .iter()
+            .enumerate()
+            .map(|(trip, replacement)| (trip, *replacement, input.canceled[trip] != 0));
+        let added = input
+            .added
+            .iter()
+            .enumerate()
+            .map(|(i, added)| (trips + i, Some(added), false));
+        scheduled.chain(added)
+    };
     let mut count = 0_usize;
     let mut realtime_trip_indices = Vec::new();
-    for (trip, replacement) in replacements.iter().enumerate() {
-        if input.canceled[trip] != 0 {
+    for (trip, replacement, canceled) in trip_calls() {
+        if canceled {
             continue;
         }
         let segments = if let Some(replacement) = replacement {
+            // A replacement carries its scheduled trip's index; added trips
+            // number on from the schedule's.
+            if replacement.trip as usize != trip || trip > u32::MAX as usize {
+                return Err(invalid(
+                    trip,
+                    "added trips must follow the scheduled ones in order",
+                ));
+            }
             check_calls(trip, &replacement.stops, input.stop_count)?;
             realtime_trip_indices.push(trip as u32);
             replacement.stops.len().saturating_sub(1)
@@ -201,21 +223,6 @@ pub fn compile_realtime_timetable_view(
         };
         count = count
             .checked_add(segments)
-            .filter(|&v| v <= i32::MAX as usize)
-            .ok_or_else(|| invalid(trip, "native segment domain exceeded"))?;
-    }
-    for (i, added) in input.added.iter().enumerate() {
-        let trip = trips + i;
-        if added.trip as usize != trip || trip > u32::MAX as usize {
-            return Err(invalid(
-                trip,
-                "added trips must follow the scheduled ones in order",
-            ));
-        }
-        check_calls(trip, &added.stops, input.stop_count)?;
-        realtime_trip_indices.push(trip as u32);
-        count = count
-            .checked_add(added.stops.len().saturating_sub(1))
             .filter(|&v| v <= i32::MAX as usize)
             .ok_or_else(|| invalid(trip, "native segment domain exceeded"))?;
     }
@@ -231,16 +238,7 @@ pub fn compile_realtime_timetable_view(
     let mut alight = Vec::with_capacity(count);
     let mut trip_start = Vec::with_capacity(trips + input.added.len() + 1);
     let mut run_count = 0_u32;
-    let scheduled = replacements
-        .iter()
-        .enumerate()
-        .map(|(trip, replacement)| (trip, *replacement, input.canceled[trip] != 0));
-    let added = input
-        .added
-        .iter()
-        .enumerate()
-        .map(|(i, added)| (trips + i, Some(added), false));
-    for (trip, replacement, canceled) in scheduled.chain(added) {
+    for (trip, replacement, canceled) in trip_calls() {
         trip_start.push(departure.len() as u32);
         if canceled {
             continue;

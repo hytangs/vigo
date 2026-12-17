@@ -97,6 +97,15 @@ fn resolve(stop_time_updates: Value, delay: Option<Value>) -> Resolved {
     }
     resolve_with(&ROWS, &SEQUENCES, &ABCD, update)
 }
+/// The realtime input of `snapshot` with no start date, stations or routes.
+fn input_of(snapshot: &Value) -> Input<'_> {
+    Input {
+        snapshot,
+        start_date: None,
+        stations: &[],
+        routes: &[],
+    }
+}
 fn minutes(result: Resolved) -> Vec<[f64; 2]> {
     let (calls, _) = result.expect("ready");
     calls
@@ -851,12 +860,7 @@ fn omitted_calls_remove_prefix_boarding() {
     let updates: Vec<_> = [(3, 589), (4, 602), (5, 610)].iter().map(|(seq, minute)| json!({"stopSequence":seq,"arrival":{"time":midnight+minute*60},"departure":{"time":midnight+minute*60}})).collect();
     let snapshot =
         json!({"feedTimestamp":feed,"tripUpdates":[{"tripId":"T0","stopTimeUpdates":updates}]});
-    let input = Input {
-        snapshot: &snapshot,
-        start_date: None,
-        stations: &[],
-        routes: &[],
-    };
+    let input = input_of(&snapshot);
     let clock = Clock {
         date: NaiveDate::from_ymd_opt(2026, 9, 15).unwrap(),
         zone: Some(chrono_tz::UTC),
@@ -918,12 +922,7 @@ fn outcomes_classify_every_update_in_feed_order() {
         date: NaiveDate::from_ymd_opt(2026, 9, 15).unwrap(),
         zone: None,
     };
-    let input = Input {
-        snapshot: &snapshot,
-        start_date: None,
-        stations: &[],
-        routes: &[],
-    };
+    let input = input_of(&snapshot);
     let overlay = apply(&schedule, &input, clock, now).unwrap();
     assert_eq!(
         overlay.outcomes,
@@ -959,12 +958,7 @@ fn outcomes_classify_every_update_in_feed_order() {
     assert_eq!(overlay.view.departure_seconds.as_ref(), &[160, 220, 120]);
     assert_eq!(overlay.view.realtime_trip_indices.as_ref(), &[0]);
     let unique = json!({"feedTimestamp":feed,"tripUpdates":[{"tripId":"T2","scheduleRelationship":"ADDED"},{"tripId":"T1","directionId":1}]});
-    let input = Input {
-        snapshot: &unique,
-        start_date: None,
-        stations: &[],
-        routes: &[],
-    };
+    let input = input_of(&unique);
     assert_eq!(
         apply(&schedule, &input, clock, now).unwrap().outcomes,
         [Outcome::Unsupported, Outcome::Invalid]
@@ -992,8 +986,20 @@ fn replacement_uses_new_sequence_and_requires_complete_absolute_clocks() {
       {"stopId":"B","stopSequence":5,"arrival":{"time":200},"departure":{"time":210}},
       {"stopId":"A","stopSequence":8,"arrival":{"time":300},"departure":{"time":300}}
     ]});
-    let convert = |n| Some(n as f64);
-    let (calls, _) = replacement_calls(&names, &update, &convert, &mut 0, None).unwrap();
+    fn replace(
+        stop_ids: &[String],
+        update: &Value,
+        scope: Option<&str>,
+    ) -> std::result::Result<(Vec<RealtimeCallInput>, usize), Rejection> {
+        replacement_calls(
+            &Stations::new(&[], stop_ids),
+            update,
+            &|n| Some(n as f64),
+            &mut 0,
+            scope,
+        )
+    }
+    let (calls, _) = replace(&names, &update, None).unwrap();
     assert_eq!(
         calls.iter().map(|c| c.stop).collect::<Vec<_>>(),
         vec![2, 1, 0]
@@ -1005,39 +1011,39 @@ fn replacement_uses_new_sequence_and_requires_complete_absolute_clocks() {
             .as_object_mut()
             .unwrap()
             .remove(field);
-        assert!(replacement_calls(&names, &broken, &convert, &mut 0, None).is_err());
+        assert!(replace(&names, &broken, None).is_err());
     }
     let mut restricted = update.clone();
     restricted["stopTimeUpdates"][1]["stopTimeProperties"] =
         json!({"pickupType":1,"dropOffType":2});
-    let (restricted, _) = replacement_calls(&names, &restricted, &convert, &mut 0, None).unwrap();
+    let (restricted, _) = replace(&names, &restricted, None).unwrap();
     assert!(!restricted[1].can_board && !restricted[1].can_alight);
     let mut flag_stop = update.clone();
     flag_stop["stopTimeUpdates"][1]["stopTimeProperties"] = json!({"pickupType":3,"dropOffType":3});
-    let (flag_stop, _) = replacement_calls(&names, &flag_stop, &convert, &mut 0, None).unwrap();
+    let (flag_stop, _) = replace(&names, &flag_stop, None).unwrap();
     assert!(flag_stop[1].can_board && flag_stop[1].can_alight);
     let mut backwards = update.clone();
     backwards["stopTimeUpdates"][1]["arrival"]["time"] = json!(99);
-    assert!(replacement_calls(&names, &backwards, &convert, &mut 0, None).is_err());
+    assert!(replace(&names, &backwards, None).is_err());
     let ambiguous = vec![
         "feed1\u{1f}A".into(),
         "feed2\u{1f}A".into(),
         "B".into(),
         "C".into(),
     ];
-    assert!(replacement_calls(&ambiguous, &update, &convert, &mut 0, None).is_err());
+    assert!(replace(&ambiguous, &update, None).is_err());
     let scoped = vec![
         "feed1\u{1f}A".into(),
         "feed2\u{1f}A".into(),
         "feed1\u{1f}B".into(),
         "feed1\u{1f}C".into(),
     ];
-    let (calls, _) = replacement_calls(&scoped, &update, &convert, &mut 0, Some("feed1")).unwrap();
+    let (calls, _) = replace(&scoped, &update, Some("feed1")).unwrap();
     assert_eq!(
         calls.iter().map(|c| c.stop).collect::<Vec<_>>(),
         vec![3, 2, 0]
     );
-    assert!(replacement_calls(&scoped, &update, &convert, &mut 0, Some("feed2")).is_err());
+    assert!(replace(&scoped, &update, Some("feed2")).is_err());
 }
 
 #[test]
@@ -1063,12 +1069,7 @@ fn replacement_overlay_does_not_retain_the_original_stop_sequence() {
         }]});
         let overlay = apply(
             &columns.schedule(&names),
-            &Input {
-                snapshot: &snapshot,
-                start_date: None,
-                stations: &[],
-                routes: &[],
-            },
+            &input_of(&snapshot),
             Clock {
                 date,
                 zone: Some(chrono_tz::UTC),
@@ -1113,12 +1114,7 @@ fn vehicle_prediction_does_not_retime_an_entire_headway_template() {
         json!({"tripId":"T0","scheduleRelationship":"CANCELED"}),
     ] {
         let snapshot = json!({"feedTimestamp":feed,"tripUpdates":[update]});
-        let input = Input {
-            snapshot: &snapshot,
-            start_date: None,
-            stations: &[],
-            routes: &[],
-        };
+        let input = input_of(&snapshot);
         let overlay =
             apply_with_headways(&schedule, &input, clock, feed as f64, &["T0".into()]).unwrap();
         assert_eq!(overlay.outcomes, vec![Outcome::Unsupported]);
@@ -1193,12 +1189,7 @@ fn a_supplied_direction_is_ignored_when_the_timetable_has_none() {
     };
     let snapshot = json!({"feedTimestamp":feed,"tripUpdates":[
         {"tripId":"T0","directionId":1,"delaySeconds":60}]});
-    let input = Input {
-        snapshot: &snapshot,
-        start_date: None,
-        stations: &[],
-        routes: &[],
-    };
+    let input = input_of(&snapshot);
     assert_eq!(
         apply(&schedule, &input, clock, feed as f64)
             .unwrap()
@@ -1302,10 +1293,8 @@ fn added_trips_follow_the_schedule_with_names_of_their_own() {
             "stopTimeUpdates":[{"stopId":"A","scheduleRelationship":"SKIPPED"}]}),
     ]});
     let input = Input {
-        snapshot: &snapshot,
-        start_date: None,
-        stations: &[],
         routes: &["R", "S"],
+        ..input_of(&snapshot)
     };
     let clock = Clock {
         date,
@@ -1380,10 +1369,8 @@ fn added_trips_need_one_route_of_their_feed() {
     let outcome = |update: Value| {
         let snapshot = json!({"feedTimestamp":feed,"tripUpdates":[update]});
         let input = Input {
-            snapshot: &snapshot,
-            start_date: None,
-            stations: &[],
             routes: &routes,
+            ..input_of(&snapshot)
         };
         let clock = Clock {
             date,
@@ -1435,10 +1422,8 @@ fn non_revenue_records_are_left_out() {
         {"tripId":"T0","delaySeconds":60,"nonRevenue":false},
     ]});
     let input = Input {
-        snapshot: &snapshot,
-        start_date: None,
-        stations: &[],
         routes: &["R"],
+        ..input_of(&snapshot)
     };
     let clock = Clock {
         date: NaiveDate::from_ymd_opt(2026, 9, 15).unwrap(),

@@ -374,28 +374,6 @@ fn schedule_fingerprint(
     Ok(hash.finalize().into())
 }
 
-/// The Result's `meta.realtime` for one overlay.
-fn realtime_diagnostics(outcomes: &[realtime::Outcome], snapshot: &Value) -> Value {
-    let c = realtime::Counts::of(outcomes);
-    let applied = c.applied + c.canceled + c.added;
-    // Non-revenue records are left out by design, not rejected.
-    let rejected = c.feed_updates - applied - c.non_revenue;
-    let status = if applied > 0 {
-        if rejected > 0 { "partial" } else { "applied" }
-    } else if c.stale > 0 {
-        "stale_fallback"
-    } else {
-        "no_matches"
-    };
-    // Relationships that routing does not model are reported as invalid.
-    json!({"mode":"full-snapshot","feedTripUpdates":c.feed_updates,"appliedTrips":c.applied,
-        "addedTrips":c.added,"nonRevenueTrips":c.non_revenue,"canceledTrips":c.canceled,"staleTrips":c.stale,"unmatchedTrips":c.unmatched,
-        "invalidTrips":c.invalid + c.unsupported,"duplicateTrips":c.duplicate,
-        "dateMismatches":c.date_mismatches,"pastPrefixTrips":c.past_prefix_trips,
-        "omittedPastPrefixStops":c.omitted_past_prefix_stops,"status":status,
-        "coverage":{"appliedUpdates":applied,"rejectedUpdates":rejected,
-            "complete":rejected == 0 && snapshot["failedFeeds"].as_u64().unwrap_or(0) == 0}})
-}
 pub(crate) struct Drive {
     pub automatic_traffic: Option<std::sync::Arc<vigo_traffic::Snapshot>>,
     pub kernel: DriveKernel,
@@ -1666,7 +1644,8 @@ impl City {
                 .collect::<std::result::Result<_, _>>()?;
             let changes =
                 realtime::resolve_updates(&base.schedule(), &input, clock, now, &headways)?;
-            let mut diagnostics = realtime_diagnostics(&changes.outcomes, input.snapshot);
+            let mut diagnostics =
+                realtime::Counts::of(&changes.outcomes).diagnostics(input.snapshot);
             diagnostics["observedAt"] = json!(now.floor() as i64);
             if let Some(live) = live.filter(|_| request.get("realtimeSnapshot").is_none()) {
                 diagnostics["snapshot"] = json!({"source":"server","id":live.id,"generation":live.generation,
@@ -1736,7 +1715,7 @@ impl City {
                     clock,
                     now,
                     &stations.parents,
-                    self.route_types()?,
+                    Arc::clone(&route_types),
                     &mut diagnostics,
                 )?
                 .map(Arc::new);

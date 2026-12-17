@@ -233,10 +233,7 @@ impl Status {
             };
             trip_updates.extend(state.trip_updates.iter().map(|update| {
                 let mut record = stamp(update);
-                let id = update["tripId"]
-                    .as_str()
-                    .or_else(|| update["trip"]["tripId"].as_str());
-                if id.is_some_and(|id| {
+                if crate::realtime::trip_id(update).is_some_and(|id| {
                     source
                         .non_revenue_trip_id_prefixes
                         .iter()
