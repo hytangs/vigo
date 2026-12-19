@@ -22,12 +22,16 @@ app.setPath('userData', ${JSON.stringify(path.join(temporary,'profile'))});
 app.whenReady().then(async () => {
   try {
     const window = new BrowserWindow({show:false,webPreferences:{backgroundThrottling:false,nodeIntegration:false,contextIsolation:true,sandbox:true}});
-    await window.loadURL(${JSON.stringify(`http://127.0.0.1:${server.httpServer.address().port}/scenario-stop-editor.html`)});
+    const url = ${JSON.stringify(`http://127.0.0.1:${server.httpServer.address().port}/scenario-stop-editor.html`)};
+    await window.loadURL(url);
     const result = await window.webContents.executeJavaScript('window.runTests()');
     if (result.failed) throw Error(result.failed);
-    const assembly = await window.webContents.executeJavaScript('window.runAssemblyTests()');
+    const assembly = await window.webContents.executeJavaScript('window.runAssemblyTests(350)');
     if (assembly.failed) throw Error(assembly.failed);
-    console.log(JSON.stringify({passed:true,...result,...assembly})); app.exit(0);
+    await window.loadURL(url+'?narrow');
+    const narrow = await window.webContents.executeJavaScript('window.runAssemblyTests(250)');
+    if (narrow.failed) throw Error(narrow.failed);
+    console.log(JSON.stringify({passed:true,...result,...assembly,narrow:narrow.compactActions})); app.exit(0);
   } catch(error) { console.error(error); app.exit(1); }
 });`)
 try {

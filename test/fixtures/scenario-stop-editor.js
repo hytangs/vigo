@@ -34,12 +34,15 @@ window.fetch = async (url, options = {}) => {
 };
 const stop = (id, lon) => ({id,label:'42.3500, ' + lon,coordinate:[lon,42.35],source:'map',editStatus:'added'});
 const line = {id:'line',name:'Clarkson Line',kind:'add-line',geometryMode:'straight-line',stops:[stop('a',-71.08),stop('b',-71.09)],headwayMinutes:10,averageSpeedKph:25,startMinutes:300,endMinutes:1500,bidirectional:true};
+// Each layout has its own document. A hidden Electron window can measure
+// the previous width when a resize and a React update happen in one frame.
+const panelWidth = new URLSearchParams(location.search).has('narrow') ? 250 : 350;
 function App() {
   library = useScenarioLibrary(project);
   useLayoutEffect(() => scenarios.set({projectId:project.id,library}));
   const change = library.scenarioDrafts[0]?.interventions[0];
   return React.createElement('div',{className:'app-shell appearance-light',style:{height:'100vh'}},
-    React.createElement('div',{className:'sidebar-panel',style:{width:'var(--test-panel-width, 350px)',height:'100vh',overflow:'auto',padding:'12px'}},
+    React.createElement('div',{className:'sidebar-panel',style:{width:panelWidth,flexShrink:0,height:'100vh',overflow:'auto',padding:'12px'}},
       assembly ? React.createElement(ScenarioPanel) : React.createElement(React.Fragment,null,React.createElement('h2',null,'Scenarios'), change ? React.createElement(ScenarioChangeEditor,{change}) : null)));
 }
 createRoot(document.getElementById('root')).render(React.createElement(App));
@@ -85,7 +88,7 @@ window.runTests = async () => {try {
   return {middleInsertion:true,localNames:true,movedStopSafety:true,keyboardActions:true,unitSpacing:true};
 } catch(error) {return {failed:error.stack}}};
 
-window.runAssemblyTests = async () => {try {
+window.runAssemblyTests = async (width = panelWidth) => {try {
   await until(()=>library?.saveState === 'saved');
   assembly = true;
   flushSync(()=>library.setScenarioDrafts([
@@ -109,20 +112,17 @@ window.runAssemblyTests = async () => {try {
   const buttons = handoff.querySelectorAll('.kit-button');
   const panel = document.querySelector('.sidebar-panel');
   await document.fonts.ready;
-  for (const width of [250, 350]) {
-    document.documentElement.style.setProperty('--test-panel-width', width + 'px');
-    await new Promise(requestAnimationFrame);
-    check(panel.offsetWidth === width, 'Expected a ' + width + 'px panel, got ' + panel.offsetWidth);
-    for (const row of [handoff, document.querySelector('.scenario-switcher-row')]) {
-      check(row.clientWidth > 0 && row.scrollWidth <= row.clientWidth && row.clientWidth <= width,
-        row.className + ' at ' + width + 'px: ' + JSON.stringify({content: row.scrollWidth, available: row.clientWidth}));
-    }
-    const [send, save] = Array.from(buttons, button => button.getBoundingClientRect());
-    const stacked = send.bottom <= save.top && send.left === save.left;
-    const adjacent = send.top === save.top && send.right <= save.left;
-    check(send.height >= 32 && save.height >= 32 && (width === 250 ? stacked : adjacent),
-      'VTFS actions at ' + width + 'px: ' + JSON.stringify({send, save, available: handoff.clientWidth}));
+  await new Promise(requestAnimationFrame);
+  check(panelWidth === width && panel.offsetWidth === width, 'Expected a ' + width + 'px panel, got ' + panel.offsetWidth + ' (' + panel.style.width + ')');
+  for (const row of [handoff, document.querySelector('.scenario-switcher-row')]) {
+    check(row.clientWidth > 0 && row.scrollWidth <= row.clientWidth && row.clientWidth <= width,
+      row.className + ' at ' + width + 'px: ' + JSON.stringify({content: row.scrollWidth, available: row.clientWidth}));
   }
+  const [send, save] = Array.from(buttons, button => button.getBoundingClientRect());
+  const stacked = send.bottom <= save.top && send.left === save.left;
+  const adjacent = send.top === save.top && send.right <= save.left;
+  check(send.height >= 32 && save.height >= 32 && (width === 250 ? stacked : adjacent),
+    'VTFS actions at ' + width + 'px: ' + JSON.stringify({send, save, available: handoff.clientWidth}));
   buttons[1].click();
   const zip = () => handoff.querySelector('input[accept=".zip"]');
   await until(zip);
