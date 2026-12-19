@@ -125,6 +125,20 @@ pub fn main() -> i32 {
         }
     }
 }
+// A Studio live stream serves an interactive request. Let macOS distinguish
+// the two threads on its request path from concurrent batch work.
+#[cfg(target_os = "macos")]
+fn live_stream_qos() {
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
+    }
+    // SAFETY: pthread/qos.h accepts QOS_CLASS_USER_INITIATED with offset 0.
+    // A denied hint leaves the normal scheduler policy in effect.
+    unsafe {
+        pthread_set_qos_class_self_np(0x19, 0);
+    }
+}
+
 fn run() -> Result<()> {
     let mut args = env::args().skip(1);
     let command = args.next().unwrap_or("help".into());
@@ -312,12 +326,22 @@ fn run() -> Result<()> {
     // Let the live stream receive and decode its first publication while
     // opening the City. Keep queued requests as bounded byte buffers.
     let early = command == "stream" && std::env::var_os("VIGO_LIVE_START").is_some();
+    #[cfg(target_os = "macos")]
+    if early {
+        live_stream_qos();
+    }
     let opened = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let start_reader = || {
         let ready = opened.clone();
         let mut first = early;
         read_requests(
-            || io::stdin().lock(),
+            move || {
+                #[cfg(target_os = "macos")]
+                if early {
+                    live_stream_qos();
+                }
+                io::stdin().lock()
+            },
             line_limit,
             outstanding.clone(),
             move || {

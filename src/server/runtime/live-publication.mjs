@@ -1,22 +1,17 @@
 import { randomUUID } from 'node:crypto'
-import { inheritedTrips } from '../realtime-snapshot.mjs'
+import { inheritedTrips, unreadTrips } from '../realtime-snapshot.mjs'
 
 // Immutable wire rows let an old, busy worker install the full observation
 // without making every resident worker receive it again. Keep no chain of
 // previous publications, even when a city stays connected for days.
 const contents = new WeakMap()
-const encoded = new WeakMap()
+const canonicalWire = entry => entry.wire ??= JSON.stringify(entry.row)
 const encodeRow = (row, clock, entry) => {
   // Callers may replace or reorder observations. Only an exact immutable
   // observation can inherit the corresponding cached wire row.
   const canonical = entry?.observation === row ? entry?.row : undefined
   if (canonical && row.sourceFeedTimestamp === clock) {
-    let text = encoded.get(canonical)
-    if (text === undefined) {
-      text = JSON.stringify(canonical)
-      encoded.set(canonical, text)
-    }
-    return text
+    return canonicalWire(entry)
   }
   // A single-source feed repeats its header clock on every trip. Inherit
   // the header where equivalent, preserving distinct clocks in merged feeds.
@@ -75,18 +70,22 @@ export function correctPublication(previous, corrections, feedTimestamp) {
 // The agency adapter receives FULL_DATASET observations. Compare their rows
 // at poll time, once per observation, outside routing and worker dispatch.
 export function routingPublication(snapshot, previous) {
-  const { tripUpdates, feedTimestamp, alerts, incrementality, timezone, failedFeeds } = snapshot
-  const entries = inheritedTrips(tripUpdates)
+  const { feedTimestamp, alerts, incrementality, timezone, failedFeeds } = snapshot
+  const unread = unreadTrips(snapshot)
+  const rowsIn = unread ?? snapshot.tripUpdates
+  const entries = unread ? undefined : inheritedTrips(rowsIn)
+  const wire = i => unread
+    ? canonicalWire(unread[i])
+    : encodeRow(rowsIn[i], feedTimestamp, entries?.[i])
   const header = JSON.parse(JSON.stringify({ feedTimestamp, alerts, incrementality, timezone, failedFeeds }))
   const base = contents.get(previous)
   const context = ({ feedTimestamp: _clock, ...fields }) => JSON.stringify(fields)
-  const compare = base && base.rows.length === tripUpdates.length && context(header) === context(base.header)
+  const compare = base && base.rows.length === rowsIn.length && context(header) === context(base.header)
   if (compare) {
     const corrections = []
-    for (let i = 0; i < tripUpdates.length; i++) {
-      const record = tripUpdates[i]
-      if (encodeRow(record, feedTimestamp, entries?.[i]) !== base.rows[i]) {
-        corrections.push([i, record])
+    for (let i = 0; i < rowsIn.length; i++) {
+      if (wire(i) !== base.rows[i]) {
+        corrections.push([i, unread ? unread[i].row : rowsIn[i]])
         if (corrections.length > 64) break
       }
     }
@@ -94,6 +93,6 @@ export function routingPublication(snapshot, previous) {
       return correctPublication(previous, corrections, feedTimestamp)
     }
   }
-  const rows = tripUpdates.map((record, i) => encodeRow(record, feedTimestamp, entries?.[i]))
+  const rows = rowsIn.map((_, i) => wire(i))
   return publish(header, rows, rows.reduce((n, row) => n + Buffer.byteLength(row), 0))
 }

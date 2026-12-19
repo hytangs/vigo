@@ -36,7 +36,7 @@ napi-derive = { version = "3.7.0", optional = true }
 rayon = "1"
 smallvec = { version = "1", features = ["union"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 ureq = { version = "3.4", default-features = false, features = ["rustls"], optional = true }
 httparse = { version = "1.10", optional = true }

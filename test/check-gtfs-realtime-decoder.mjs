@@ -237,6 +237,22 @@ assert.deepEqual(realtimeSnapshotFromFeed(feed, 'fixture', Date.now(), 'applicat
   assert.deepEqual(JSON.parse(next.line).snapshot, JSON.parse(publish(changed).line).snapshot)
   // Later polls cannot change an older observation. Caller edits or a new
   // order must bypass the previous position's cached wire row.
+  const snapshot = () => realtimeSnapshotFromFeed(changed, 'fixture', new Date().toISOString(), 'application/x-protobuf')
+  const delayed = Object.freeze(snapshot())
+  const single = realtimeSnapshotFromFeeds([{ snapshot: delayed }])
+  assert.deepEqual(JSON.parse(routingPublication(single).line).snapshot.tripUpdates, JSON.parse(next.line).snapshot.tripUpdates)
+  const override = snapshot()
+  override.tripUpdates = [{ tripId: 'override' }]
+  assert.deepEqual(JSON.parse(routingPublication(override).line).snapshot.tripUpdates, override.tripUpdates)
+  const redefined = snapshot()
+  Object.defineProperty(redefined, 'tripUpdates', { value: [] })
+  assert.deepEqual(JSON.parse(routingPublication(redefined).line).snapshot.tripUpdates, [])
+  const newHeader = snapshot()
+  newHeader.feedTimestamp = 999
+  assert.equal(JSON.parse(routingPublication(newHeader).line).snapshot.tripUpdates[0].sourceFeedTimestamp, 101)
+  assert.equal(delayed.tripUpdates[0].sourceFeedTimestamp, 101)
+  assert.notEqual(delayed.tripUpdates, single.tripUpdates)
+  assert.deepEqual(delayed.tripUpdates, single.tripUpdates)
   const prior = realtimeSnapshotFromFeed(changed, 'fixture', Date.now(), 'application/x-protobuf')
   const later = realtimeSnapshotFromFeed({ ...changed, header: { ...changed.header, timestamp: 103 } }, 'fixture', Date.now(), 'application/x-protobuf')
   assert.equal(prior.tripUpdates[1].sourceFeedTimestamp, 101)
@@ -269,7 +285,20 @@ assert.deepEqual(realtimeSnapshotFromFeed(feed, 'fixture', Date.now(), 'applicat
     }
     return p.finish()
   }
+  const { routingPublication } = await import('../src/server/runtime/live-publication.mjs')
+  const project = (value, scope, prefixes) => realtimeSnapshotFromFeed(value, 'fixture', 100000, 'application/x-protobuf', scope, prefixes)
   let previous = decodeGtfsRealtimeFeed(encode(), cache)
+  const initial = project(previous)
+  const published = routingPublication(initial)
+  const same = project(decodeGtfsRealtimeFeed(encode(), cache))
+  assert.equal(initial.tripUpdates[32], same.tripUpdates[32])
+  assert.deepEqual(JSON.parse(routingPublication(same, published).delta.line(1)).delta.rows, [])
+  const scoped = project(previous, 'agency', ['32'])
+  const changed = JSON.parse(routingPublication(scoped, published).line).snapshot.tripUpdates[32]
+  assert.equal(changed.sourceScope, 'agency')
+  assert.equal(changed.nonRevenue, true)
+  assert.equal(initial.tripUpdates[32].nonRevenue, undefined)
+  assert.deepEqual(JSON.parse(routingPublication(project(previous)).line).snapshot, JSON.parse(published.line).snapshot)
   for (const [index, delay] of [[51, 2], [51, 200], [95, 3], [0, 5]]) {
     const bytes = encode(index, delay)
     const current = decodeGtfsRealtimeFeed(bytes, cache)

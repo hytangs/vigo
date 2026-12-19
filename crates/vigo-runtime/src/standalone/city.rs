@@ -148,7 +148,7 @@ fn access_profile_path(layout: &super::project::Layout, key: &str) -> PathBuf {
     layout.sidecar(&format!(".native-access-profile.{suffix}.bin"))
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Stop {
     pub id: String,
     pub name: String,
@@ -223,6 +223,7 @@ pub(crate) fn realtime_grace_seconds() -> f64 {
 /// Stop-domain inputs of timetable index preparation. They depend only on the
 /// City's stops and access context, never on the active service, so every
 /// scheduled and realtime view of the City shares them.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct TransferInputs {
     pub index: Arc<HashMap<String, u32>>,
     // Stops kept for direct service even when no trip in the view serves them.
@@ -242,6 +243,7 @@ pub(crate) struct TransferInputs {
 }
 /// One SQLite read of a service-day view. It is retained so that each new
 /// realtime snapshot derives its view without reading the schedule again.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct ScheduleSource {
     pub key: String,
     pub arrays: ServiceTimetableResult,
@@ -433,7 +435,12 @@ impl SharedTransferIndex {
     }
 }
 
+type Opening<T> = Option<std::thread::JoinHandle<Option<T>>>;
+type PedestrianBundles = (Arc<cch::CchBundle>, Arc<cch::MetricBundle>);
 pub struct City {
+    live_cache: Option<super::live_cache::Cache>,
+    opening_source: Opening<ScheduleSource>,
+    opening_hierarchy: Opening<PedestrianBundles>,
     pub(crate) path: PathBuf,
     /// The routing store; a City's is `routing/project.sqlite`.
     pub(crate) routing_db: PathBuf,
@@ -602,9 +609,11 @@ impl City {
         let placeholder = CoordinateKernel::from_shared_snapshot(self.street.snapshot.clone());
         let mut street = std::mem::replace(&mut self.street, placeholder);
         let mut pending = self.pending_pedestrian_profile.take();
+        let opening = self.opening_hierarchy.take();
         let (streets, timetable) = std::thread::scope(|scope| {
-            let load =
-                || Self::load_pedestrian(&mut street, &directory, &mut pending, member_count);
+            let load = || {
+                Self::load_pedestrian(&mut street, &directory, &mut pending, member_count, opening)
+            };
             let worker = std::thread::Builder::new()
                 .name("vigo-pedestrian".into())
                 .spawn_scoped(scope, load)
@@ -630,6 +639,7 @@ impl City {
             &self.path,
             &mut self.pending_pedestrian_profile,
             self.members.len(),
+            self.opening_hierarchy.take(),
         )
     }
     fn load_pedestrian(
@@ -637,7 +647,11 @@ impl City {
         directory: &Path,
         pending: &mut Option<(PathBuf, String)>,
         member_count: usize,
+        opening: Opening<PedestrianBundles>,
     ) -> Result<()> {
+        if let Some((structure, metric)) = opening.and_then(|h| h.join().ok().flatten()) {
+            street.install_shared_street_cch(structure, metric)?;
+        }
         if street.street_cch_load_diagnostics().is_none() {
             let snapshot = directory.join("osm/street-index.sqlite.street-accelerator-v7.bin");
             let (structure_path, metric_path, _) = cch_files(&snapshot, "street")?;
@@ -679,6 +693,23 @@ impl City {
         // hierarchy and access profile are opened only for pedestrian queries;
         // Drive uses its own hierarchy and must not depend on those files.
         let street_path = path.join("osm/street-index.sqlite.street-accelerator-v7.bin");
+        let live_first = residents.is_empty() && std::env::var_os("VIGO_LIVE_START").is_some();
+        let opening_hierarchy = if live_first {
+            let snapshot = street_path.clone();
+            std::thread::Builder::new()
+                .name("vigo-live-hierarchy".into())
+                .spawn(move || {
+                    let (structure_path, metric_path, _) = cch_files(&snapshot, "street").ok()?;
+                    open_street_cch_bundles(&StreetCchLoadInput {
+                        structure_path,
+                        metric_path,
+                    })
+                    .ok()
+                })
+                .ok()
+        } else {
+            None
+        };
         let street_load = (!residents
             .iter()
             .any(|(directory, _)| *directory == street_directory))
@@ -690,6 +721,17 @@ impl City {
             })
         });
         let db_path = layout.routing.clone();
+        let live_cache = live_first
+            .then(|| super::live_cache::Cache::for_store(&db_path))
+            .flatten();
+        let opening_source = live_cache.as_ref().and_then(|c| {
+            c.open_with("schedule", |source: ScheduleSource| {
+                source.names.trip_index();
+                source
+            })
+        });
+        let opening_links = live_cache.as_ref().and_then(|c| c.opening("links"));
+        let opening_transfers = live_cache.as_ref().and_then(|c| c.opening("transfers"));
         if db_path.with_extension("sqlite-wal").exists() {
             return fail("City must be immutable and checkpointed (unexpected SQLite WAL)");
         }
@@ -773,20 +815,32 @@ impl City {
             if let Some(next) = day.succ_opt() {
                 services.extend(index.services_on(next));
             }
-            linked_candidates.prefetch(&db_path);
+            if opening_links.is_none() {
+                linked_candidates.prefetch(&db_path);
+            }
             let _ = calendar.set(index);
-            let _ = std::thread::Builder::new()
-                .name("vigo-live-prefetch".into())
-                .spawn(move || {
-                    vigo_format::preload_city_services(
-                        &store,
-                        permissions,
-                        &services.into_iter().collect::<Vec<_>>(),
-                    );
-                });
+            if opening_source.is_none() {
+                let _ = std::thread::Builder::new()
+                    .name("vigo-live-prefetch".into())
+                    .spawn(move || {
+                        vigo_format::preload_city_services(
+                            &store,
+                            permissions,
+                            &services.into_iter().collect::<Vec<_>>(),
+                        );
+                    });
+            }
         }
-        let (context, mut access) =
-            Image::open_with_metadata::<AccessContext>(&layout.sidecar(".access-context.bin"))?;
+        let access_path = layout.sidecar(".access-context.bin");
+        let (context, mut access, cached_stops) =
+            match live_cache.as_ref().and_then(|c| c.access(&access_path)) {
+                Some((context, access, stops)) => (context, access, Some(stops)),
+                None => {
+                    let (context, access) =
+                        Image::open_with_metadata::<AccessContext>(&access_path)?;
+                    (context, access, None)
+                }
+            };
         if access.schema_version != "vigo.routing.access-context.v2"
             || !access.materialized.stop_access_index.ready
         {
@@ -833,26 +887,36 @@ impl City {
         let speed = number(&policy, "walkingSpeedKph", 4.8, 1., 8.)?;
         let padding = number(&policy, "accessPaddingFactor", 1., 0.75, 3.)?;
         let overhead = number(&policy, "accessOverheadSeconds", 0., 0., 900.)?;
-        let records = std::mem::take(&mut access.materialized.stop_records);
-        let mut stops = Vec::with_capacity(records.len());
-        for (id, s) in records {
-            let location = s.location_type.as_u64().unwrap_or(0) as u32;
-            let coordinate = |value: &Value| -> Result<f64> {
-                match value.as_f64() {
-                    Some(value) => Ok(value),
-                    None if value.is_null() && [3, 4].contains(&location) => Ok(f64::NAN),
-                    _ => fail("Invalid stop coordinate"),
-                }
-            };
-            stops.push(Stop {
-                id,
-                name: s.name.as_str().unwrap_or("").to_owned(),
-                lon: coordinate(&s.lon)?,
-                lat: coordinate(&s.lat)?,
-                parent: s.parent_station.as_str().unwrap_or("").to_owned(),
-                location,
-            });
-        }
+        let stops = if let Some(stops) = cached_stops {
+            stops
+        } else {
+            let records = std::mem::take(&mut access.materialized.stop_records);
+            let mut stops = Vec::with_capacity(records.len());
+            for (id, s) in records {
+                let location = s.location_type.as_u64().unwrap_or(0) as u32;
+                let coordinate = |value: &Value| -> Result<f64> {
+                    match value.as_f64() {
+                        Some(value) => Ok(value),
+                        None if value.is_null() && [3, 4].contains(&location) => Ok(f64::NAN),
+                        _ => fail("Invalid stop coordinate"),
+                    }
+                };
+                stops.push(Stop {
+                    id,
+                    name: s.name.as_str().unwrap_or("").to_owned(),
+                    lon: coordinate(&s.lon)?,
+                    lat: coordinate(&s.lat)?,
+                    parent: s.parent_station.as_str().unwrap_or("").to_owned(),
+                    location,
+                });
+            }
+            if let Some(cache) = &live_cache
+                && let Ok(header) = serde_json::to_vec(&context.header)
+            {
+                cache.save("access", (header, &access, &stops));
+            }
+            stops
+        };
         if Some(stops.len() as u64) != metadata["stopCount"].as_u64() {
             return fail("Prepared stop count mismatch");
         }
@@ -999,7 +1063,17 @@ impl City {
             .enumerate()
             .map(|(i, (id, _))| (id.clone(), i))
             .collect();
+        let transfer_inputs = OnceLock::new();
+        if let Some(inputs) = opening_transfers.and_then(|h| h.join().ok().flatten()) {
+            let _ = transfer_inputs.set(Arc::new(inputs));
+        }
+        if let Some(links) = opening_links.and_then(|h| h.join().ok().flatten()) {
+            linked_candidates = links;
+        }
         Ok(Self {
+            live_cache,
+            opening_source,
+            opening_hierarchy,
             shapes: ShapeGeometrySource::new(str_path(&db_path)?)?,
             shape_cache: super::materialize::ShapeCache::default(),
             route_metadata: HashMap::new(),
@@ -1049,7 +1123,7 @@ impl City {
             flex_witness: None,
             window_shared_legs: None,
             calendar,
-            transfer_inputs: OnceLock::new(),
+            transfer_inputs,
             transfer_index: None,
             route_types: OnceLock::new(),
             live: None,
@@ -1574,6 +1648,17 @@ impl City {
                 s.iter().cloned().collect::<Vec<_>>().join("\u{1f}")
             )
         });
+        // Limit the search index, never the scheduled source or feed resolution.
+        // Both the view key and correction context include these bounds.
+        let live_bounds = if clocked
+            && snapshot.is_some()
+            && inline_snapshot.is_none()
+            && self.stops.len() >= 1000
+        {
+            super::live_window::bounds(request)
+        } else {
+            None
+        };
         let (key, instances, source_key) = if coverage_end.is_some() {
             (
                 format!("{date_text}:{allow}:scheduled{scope_key}"),
@@ -1629,7 +1714,9 @@ impl City {
                 .is_some()
                 .then(|| format!("{date_text}:{days_key:?}{scope_key}"));
             (
-                format!("{date_text}:{allow}:{realtime_key}:{days_key:?}{scope_key}"),
+                format!(
+                    "{date_text}:{allow}:{realtime_key}:{days_key:?}{scope_key}:{live_bounds:?}"
+                ),
                 instances,
                 source_key,
             )
@@ -1831,6 +1918,7 @@ impl City {
         let mut alerts = None;
         let mut predictions = None;
         let mut pending_transfers = None;
+        let mut pending_dates = None;
         let (mut source, mut names, realtime) = if let Some(source_key) = source_key {
             let base = match self.timetable_cache.source(&source_key) {
                 Some(base) => {
@@ -1838,8 +1926,30 @@ impl City {
                     base
                 }
                 None => {
-                    let read = self.read_schedule(services, instances, coverage_end)?;
-                    let base = Arc::new(ScheduleSource::new(source_key, read));
+                    let prepared = self
+                        .opening_source
+                        .take()
+                        .and_then(|h| h.join().ok().flatten());
+                    let base = match prepared {
+                        Some(saved) if saved.key == source_key => Arc::new(saved),
+                        _ => {
+                            let read = self.read_schedule(services, instances, coverage_end)?;
+                            let base = Arc::new(ScheduleSource::new(source_key, read));
+                            if let Some(cache) = &self.live_cache
+                                && scopes.is_none()
+                                && self.timetable.is_none()
+                            {
+                                // The schedule is immutable. Serialize alongside overlay
+                                // resolution. A short-lived worker can leave a cache miss.
+                                let cache = cache.clone();
+                                let scheduled = base.clone();
+                                let _ = std::thread::Builder::new()
+                                    .name("vigo-save-schedule".into())
+                                    .spawn(move || cache.save("schedule", scheduled));
+                            }
+                            base
+                        }
+                    };
                     if self.timetable_cache.insert_source(base.clone())
                         && let Some(pool) = &mut self.timetable_blocks
                     {
@@ -1858,6 +1968,15 @@ impl City {
                 && base.arrays.stop_count >= 1000
                 && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
             {
+                if live_bounds.is_some() {
+                    let schedule = base.clone();
+                    pending_dates = std::thread::Builder::new()
+                        .name("vigo-live-dates".into())
+                        .spawn(move || {
+                            super::linked_trips::DatedTrips::new(&schedule.arrays, &schedule.names)
+                        })
+                        .ok();
+                }
                 let base = base.clone();
                 let inputs = stations.clone();
                 let speed = self.speed;
@@ -1886,6 +2005,7 @@ impl City {
             let mut hash = Sha256::new();
             hash.update(serde_json::to_vec(&(
                 "realtime",
+                live_bounds,
                 &base.key,
                 &start_date,
                 allow,
@@ -2049,13 +2169,24 @@ impl City {
             &str_path(&self.routing_db)?,
             &linked_services,
         )?;
+        if !linked_candidates_reused && let Some(cache) = &self.live_cache {
+            cache.save("links", &self.linked_candidates);
+        }
         let linked_candidates_ms = linked_started.elapsed().as_secs_f64() * 1000.;
+        // Retained transfer stops must come from the complete service. Every
+        // physical trip appears in at least one run before window filtering.
+        let transfers = self.transfers_for(&names.stop_ids);
+        let retained = transfers.retained(&source);
+        let selected =
+            live_bounds.map(|span| super::live_window::selected(&source, &realtime_trips, span));
         let links = super::linked_trips::compile_with_previous(
             &candidates,
             &mut source,
             &mut names,
             self.timetable.as_ref(),
             predictions.is_some(),
+            selected.as_deref(),
+            pending_dates.and_then(|job| job.join().ok()),
         )?;
         if snapshot.is_some() {
             self.retire_timetable();
@@ -2064,11 +2195,7 @@ impl City {
         let linked_ms = linked_started.elapsed().as_secs_f64() * 1000.;
         let source_ms = source_started.elapsed().as_secs_f64() * 1000.;
         let index_started = std::time::Instant::now();
-        // Sources normally use exactly the City's stops; a source that adds a
-        // stop absent from them derives its own inputs.
-        let transfers = self.transfers_for(&names.stop_ids);
         let n = source.stop_count as usize;
-        let retained = transfers.retained(&source);
         if let Some(task) = pending_transfers {
             self.transfer_index = task.join().ok().flatten();
         }
@@ -2307,7 +2434,13 @@ impl City {
     fn transfers_for(&self, stop_ids: &[String]) -> Arc<TransferInputs> {
         if stop_ids.len() == self.stops.len() {
             self.transfer_inputs
-                .get_or_init(|| Arc::new(self.transfer_inputs_for(stop_ids)))
+                .get_or_init(|| {
+                    let inputs = self.transfer_inputs_for(stop_ids);
+                    if let Some(cache) = &self.live_cache {
+                        cache.save("transfers", &inputs);
+                    }
+                    Arc::new(inputs)
+                })
                 .clone()
         } else {
             Arc::new(self.transfer_inputs_for(stop_ids))

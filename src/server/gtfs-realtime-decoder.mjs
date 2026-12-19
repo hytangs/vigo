@@ -306,6 +306,11 @@ function readFeedMessage(tag, result, pbf) {
   }
 }
 
+// The same range object follows a byte-identical entity into the next poll.
+// Its normalized row is private to the decoder and snapshot adapter.
+const rangesByFeed = new WeakMap()
+export function decodedTripRanges(feed) { return rangesByFeed.get(feed) }
+
 export function decodeGtfsRealtimeFeed(bytes, cache) {
   const input = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
   const reader = new PbfReader(input)
@@ -325,6 +330,7 @@ export function decodeGtfsRealtimeFeed(bytes, cache) {
     // Keep a private copy, recycling its storage only after validation.
     const saved = reader.previous?.bytes
     if (saved?.length === input.length) saved.set(input)
+    rangesByFeed.set(feed, reader.ranges)
     cache.previous = { bytes: saved?.length === input.length ? saved : Buffer.from(input), ranges: reader.ranges }
   }
   return feed

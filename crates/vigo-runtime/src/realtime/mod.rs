@@ -95,13 +95,16 @@ impl TripIndex {
 /// String tables of one service-day view. Realtime views keep the original
 /// trip indices, so every view derived from one source shares these tables.
 #[derive(Clone)]
+#[cfg_attr(feature = "standalone", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct TimetableNames {
     pub stop_ids: Arc<[String]>,
     pub trip_ids: Arc<[String]>,
     pub route_ids: Arc<[String]>,
     pub direction_ids: Arc<[String]>,
     pub trip_service_dates: Arc<[String]>,
+    #[cfg_attr(feature = "standalone", serde(skip))]
     trip_index: Arc<OnceLock<TripIndex>>,
+    #[cfg_attr(feature = "standalone", serde(skip))]
     route_trips: Arc<OnceLock<HashMap<String, Vec<u32>>>>,
 }
 impl TimetableNames {

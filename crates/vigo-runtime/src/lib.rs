@@ -8,6 +8,7 @@ compile_error!(
 mod basemap_tiles;
 mod bike;
 mod bike_time;
+mod cache_files;
 pub(crate) mod deadline;
 mod decimal_rounding;
 mod drive_attachment;

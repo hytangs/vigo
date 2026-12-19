@@ -41,6 +41,21 @@ impl Snapshot {
         image.validate_portable_arrays()?;
         Ok((image, parsed.metadata))
     }
+    /// Restore a previously decoded directory for the same immutable file.
+    /// The caller binds it to the source generation. Recheck all mapped ranges.
+    pub fn open_with_directory(path: &Path, header: Value) -> Result<Self> {
+        let file = File::open(path)?;
+        // As in open_with_metadata the prepared snapshot is immutable.
+        let bytes = unsafe { Mmap::map(&file)? };
+        let (_, base) = portable_header(&bytes)?;
+        let image = Self {
+            header,
+            bytes,
+            base,
+        };
+        image.validate_portable_arrays()?;
+        Ok(image)
+    }
     fn validate_portable_arrays(&self) -> Result<()> {
         if !self.base.is_multiple_of(8) {
             return fail("Unaligned routing snapshot payload");
