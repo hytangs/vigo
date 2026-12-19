@@ -529,11 +529,7 @@ impl City {
             None => self.services_on(date)?,
         };
         let services: Vec<_> = services.into_iter().collect();
-        let permissions: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='connection_permissions')",
-            [],
-            |r| r.get(0),
-        )?;
+        let permissions: bool = self.has_connection_permissions()?;
         let path = str_path(&self.routing_db)?;
         std::thread::scope(|scope| {
             let _ = std::thread::Builder::new()
@@ -1283,6 +1279,13 @@ impl City {
             station_members,
         }
     }
+    fn has_connection_permissions(&self) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='connection_permissions')",
+            [],
+            |r| r.get(0),
+        )?)
+    }
     fn read_schedule(
         &mut self,
         services: BTreeSet<String>,
@@ -1291,11 +1294,7 @@ impl City {
     ) -> Result<ServiceTimetableResult> {
         // The reader retains complete trips for these service IDs. Another
         // horizon can replay them without reopening SQLite.
-        let has_permissions: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='connection_permissions')",
-            [],
-            |r| r.get(0),
-        )?;
+        let has_permissions: bool = self.has_connection_permissions()?;
         Ok(vigo_format::read_city_service_timetable(
             ServiceTimetableInput {
                 store_path: str_path(&self.routing_db)?,
@@ -1745,8 +1744,6 @@ impl City {
                 self.install_query_workspace();
                 return Ok(());
             }
-            self.retire_timetable();
-            self.timetable_preparations += 1;
             let mut compiled = changes.compile(&base.schedule())?;
             let names = changes.names(&base.names);
             realtime_overlay_ms = overlay_started.elapsed().as_secs_f64() * 1000.;
@@ -1799,7 +1796,16 @@ impl City {
             &linked_services,
         )?;
         let linked_candidates_ms = linked_started.elapsed().as_secs_f64() * 1000.;
-        let links = super::linked_trips::compile(&candidates, &mut source, &mut names)?;
+        let links = super::linked_trips::compile_with_previous(
+            &candidates,
+            &mut source,
+            &mut names,
+            self.timetable.as_ref(),
+        )?;
+        if snapshot.is_some() {
+            self.retire_timetable();
+            self.timetable_preparations += 1;
+        }
         let linked_ms = linked_started.elapsed().as_secs_f64() * 1000.;
         let source_ms = source_started.elapsed().as_secs_f64() * 1000.;
         let index_started = std::time::Instant::now();

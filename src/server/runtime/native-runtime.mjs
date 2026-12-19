@@ -71,6 +71,8 @@ const responseBudgetBytes = boundedInteger(process.env.VIGO_NATIVE_RESPONSE_BUDG
 const affinityWaitMs = boundedInteger(process.env.VIGO_NATIVE_AFFINITY_WAIT_MS, 500, 1, 60_000)
 // An analysis may be passed over by this many point routes, then goes next.
 const maximumAnalysisBypasses = 4
+const generationSuffix = generation => `,"realtimeGeneration":${generation}}\n`
+const generationSuffixBytes = Buffer.byteLength(generationSuffix(Number.MAX_SAFE_INTEGER))
 // Each process loads a mode when it is first asked for it (modePreparation), so
 // an opening process activates only the timetable. The engine default, all
 // modes, adds the bicycle hierarchy and street networks to every process:
@@ -272,8 +274,9 @@ class StreamProcess {
 
   writeQuery(job) {
     if (!job.publication) return this.child.stdin.write(job.line)
-    const query = { ...JSON.parse(job.line), realtimeGeneration: this.liveGeneration }
-    this.child.stdin.write(JSON.stringify(query) + '\n')
+    // The request was serialized at admission. Only the generation is
+    // worker-local and may change when a job is retried on another process.
+    this.child.stdin.write(job.line + generationSuffix(this.liveGeneration))
   }
 
   receive(chunk) {
@@ -330,7 +333,7 @@ class StreamProcess {
     if (this.installing && job) {
       this.installing = false
       if (response.installed === true && response.id === job.publication.id
-        && Number.isSafeInteger(response.generation)) {
+        && Number.isSafeInteger(response.generation) && response.generation >= 0) {
         this.liveId = response.id
         this.liveGeneration = response.generation
         if (!job.done) {
@@ -569,11 +572,17 @@ export class NativeRuntime {
     if (retiring && !hold) return Promise.reject(beingUpdated())
     let line
     try {
-      line = `${JSON.stringify(request)}\n`
+      if (publication) {
+        // Hold an open JSON object until the selected worker acknowledges
+        // the install. Strip any caller-supplied generation before pinning.
+        const encoded = JSON.stringify({ ...request, realtimeGeneration: undefined })
+        if (!encoded.startsWith('{') || encoded === '{}') throw new TypeError('A live observation requires a query object.')
+        line = encoded.slice(0, -1)
+      } else line = `${JSON.stringify(request)}\n`
     } catch (error) {
       return Promise.reject(error)
     }
-    const bytes = Buffer.byteLength(line) + (publication?.bytes ?? 0)
+    const bytes = Buffer.byteLength(line) + (publication ? publication.bytes + generationSuffixBytes : 0)
     const existing = this.cities.get(layout.key)
     if (!internal) {
       const cityCount = existing?.pendingCount ?? 0
@@ -922,7 +931,7 @@ export class NativeRuntime {
       const preparation = modePreparation(request)
       void (async () => {
         await this.#submit(city.layout, { kind: 'info' }, null, { internal: true, pinned: stream })
-        if (preparation) await this.#submit(city.layout, preparation, null, { internal: true, pinned: stream })
+        if (preparation && preparation.kind !== 'info') await this.#submit(city.layout, preparation, null, { internal: true, pinned: stream })
         stream.ready = true
         this.#dispatch(city)
       })().catch(error => stream.stop(error))
@@ -942,6 +951,12 @@ export class NativeRuntime {
     if (job.pinned) return idle.includes(job.pinned) ? job.pinned : null
     const ready = idle.filter(stream => stream.ready)
     if (!ready.length || !job.mode) return ready[0] ?? null
+    // Two idle transit workers may hold different feed generations.
+    // Prefer an exact match before loading a second copy of a large feed.
+    if (job.publication) {
+      const resident = ready.find(stream => stream.liveId === job.publication.id)
+      if (resident) return resident
+    }
     const loaded = ready.find(stream => stream.routeModes.has(job.mode))
     if (loaded) return loaded
     // A process ready for one mode may still be cold for another. Wait a

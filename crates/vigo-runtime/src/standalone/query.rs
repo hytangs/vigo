@@ -583,12 +583,7 @@ impl City {
             .transpose()?;
         let _deadline = crate::deadline::Guard;
         crate::deadline::set(started, deadline.map(std::time::Duration::from_millis));
-        if command == "native"
-            && request["operation"] == "timetable.prepare"
-            && uses_live_snapshot(command, request)
-        {
-            self.ensure_route_streets(request)?;
-        } else if matches!(command, "route" | "matrix" | "reach" | "isochrone")
+        if matches!(command, "route" | "matrix" | "reach" | "isochrone")
             && request["mode"] != "drive"
             && request["mode"] != "bike"
         {
@@ -2696,7 +2691,9 @@ impl City {
             };
         }
         let operation = q["operation"].as_str().ok_or("native requires operation")?;
-        if operation.starts_with("street.")
+        if operation == "timetable.prepare" && self.query_live.is_some() {
+            self.ensure_route_streets(q)?;
+        } else if operation.starts_with("street.")
             || operation.starts_with("access.")
             || operation.starts_with("timetable.")
         {

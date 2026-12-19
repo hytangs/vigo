@@ -155,12 +155,33 @@ pub(super) fn present(db: &Connection) -> Result<bool> {
     Ok(explicit || has_block_trips(db)?)
 }
 
-/// A name column's strings, moved out when no other timetable shares them.
-fn owned(column: &mut Arc<[String]>) -> Vec<String> {
-    match Arc::get_mut(column) {
-        Some(strings) => strings.iter_mut().map(std::mem::take).collect(),
-        None => column.to_vec(),
+/// A through trip is named after its first physical trip. Most updates
+/// change only clocks. Share a previous column only after comparing every
+/// physical name and every new head, even when the chain count is unchanged.
+fn expanded_names(
+    column: &mut Arc<[String]>,
+    chains: &[Vec<usize>],
+    prior: Option<&Arc<[String]>>,
+) -> Arc<[String]> {
+    if let Some(previous) = prior
+        && previous.len() == column.len() + chains.len()
+        && previous[..column.len()] == column[..]
+        && chains
+            .iter()
+            .zip(&previous[column.len()..])
+            .all(|(chain, name)| &column[chain[0]] == name)
+    {
+        return previous.clone();
     }
+    let mut values = Vec::with_capacity(column.len() + chains.len());
+    match Arc::get_mut(column) {
+        Some(strings) => values.extend(strings.iter_mut().map(std::mem::take)),
+        None => values.extend_from_slice(column),
+    }
+    for chain in chains {
+        values.push(values[chain[0]].clone());
+    }
+    values.into()
 }
 
 fn paths(
@@ -566,10 +587,20 @@ fn load_candidates(db: &Connection, services: &[String]) -> Result<Candidates> {
     Ok(CandidateCache::default().candidates(db, "", services)?.0)
 }
 
-pub(super) fn compile(
+#[cfg(test)]
+fn compile(
     candidates: &Candidates,
     a: &mut ServiceTimetableResult,
     names: &mut TimetableNames,
+) -> Result<Links> {
+    compile_with_previous(candidates, a, names, None)
+}
+
+pub(super) fn compile_with_previous(
+    candidates: &Candidates,
+    a: &mut ServiceTimetableResult,
+    names: &mut TimetableNames,
+    previous: Option<&super::city::Timetable>,
 ) -> Result<Links> {
     if candidates.all().next().is_none() {
         return Ok(Links::default());
@@ -717,28 +748,29 @@ pub(super) fn compile(
     }
     // Nothing below fails: move the name strings instead of copying them.
     let original_trips = names.trip_ids.len();
-    let mut trips = owned(&mut names.trip_ids);
-    let mut routes = owned(&mut names.route_ids);
-    let mut directions = owned(&mut names.direction_ids);
-    let mut dates = owned(&mut names.trip_service_dates);
-    for names in [&mut trips, &mut routes, &mut directions, &mut dates] {
-        names.reserve_exact(chains.len());
-    }
+    let trips = expanded_names(&mut names.trip_ids, &chains, previous.map(|t| &t.trip_ids));
+    let routes = expanded_names(
+        &mut names.route_ids,
+        &chains,
+        previous.map(|t| &t.route_ids),
+    );
+    let directions = expanded_names(&mut names.direction_ids, &chains, None);
+    let dates = expanded_names(
+        &mut names.trip_service_dates,
+        &chains,
+        previous.map(|t| &t.trip_service_dates),
+    );
     // A through run already serves every call of its physical trips, and a
     // rider may board or alight at any of them. Keeping the original copies
     // too doubled the scanned connections on Cities whose blocks link most
     // trips. Retain each linked trip's identity, but not its segments, as
     // for a canceled trip; presentation maps through-run rides to its parts.
-    let mut chained = vec![false; original_trips];
-    for &trip in chains.iter().flatten() {
-        chained[trip] = true;
-    }
     // Write each column once at its final length: the unlinked trips'
     // segments in source order, then one run per chain.
     let mut trip_start = Vec::with_capacity(original_trips + chains.len() + 1);
     let mut kept: Vec<(usize, usize)> = Vec::new();
     let mut length = 0;
-    for (trip, &linked) in chained.iter().enumerate() {
+    for (trip, &linked) in reached.iter().enumerate() {
         trip_start.push(length as u32);
         if !linked {
             let (start, end) = (a.trip_start[trip] as usize, a.trip_start[trip + 1] as usize);
@@ -769,11 +801,27 @@ pub(super) fn compile(
         can_board,
         can_alight
     );
-    let mut links = HashMap::new();
+    // Every kernel run must keep at least one segment: renumber only the unlinked runs
+    // that remain, preserving their order.
+    let mut run_ids = vec![u32::MAX; a.run_count as usize];
+    for &run in &segment_run {
+        run_ids[run as usize] = 0;
+    }
+    let mut next_run = 0;
+    for id in &mut run_ids {
+        if *id == 0 {
+            *id = next_run;
+            next_run += 1;
+        }
+    }
+    for run in &mut segment_run {
+        *run = run_ids[*run as usize];
+    }
+    a.run_count = next_run;
+    let mut links = HashMap::with_capacity(chains.len());
     let mut numbers = vec![];
-    for chain in chains {
-        let trip = trips.len() as u32;
-        let head = chain[0];
+    for (index, chain) in chains.into_iter().enumerate() {
+        let trip = (original_trips + index) as u32;
         let mut parts = Vec::with_capacity(chain.len());
         let mut next = 1;
         for physical in chain {
@@ -809,29 +857,8 @@ pub(super) fn compile(
         }
         a.run_count += 1;
         trip_start.push(departure_seconds.len() as u32);
-        trips.push(trips[head].clone());
-        routes.push(routes[head].clone());
-        directions.push(directions[head].clone());
-        dates.push(dates[head].clone());
         links.insert(trip, parts);
     }
-    // Every kernel run must keep at least one segment: renumber the runs
-    // that remain, preserving their order.
-    let mut run_ids = vec![u32::MAX; a.run_count as usize];
-    for &run in &segment_run {
-        run_ids[run as usize] = 0;
-    }
-    let mut next_run = 0;
-    for id in &mut run_ids {
-        if *id == 0 {
-            *id = next_run;
-            next_run += 1;
-        }
-    }
-    for run in &mut segment_run {
-        *run = run_ids[*run as usize];
-    }
-    a.run_count = next_run;
     macro_rules! install {($($field:ident),*) => {$ (a.$field=$field.into();)*};}
     install!(
         departure_seconds,
@@ -846,13 +873,7 @@ pub(super) fn compile(
         can_alight,
         trip_start
     );
-    *names = TimetableNames::new(
-        names.stop_ids.clone(),
-        trips.into(),
-        routes.into(),
-        directions.into(),
-        dates.into(),
-    );
+    *names = TimetableNames::new(names.stop_ids.clone(), trips, routes, directions, dates);
     numbers.shrink_to_fit();
     Ok(Links::new(links, numbers))
 }
@@ -860,6 +881,23 @@ pub(super) fn compile(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reuse_requires_matching_physical_names_and_chain_heads() {
+        let mut names: Arc<[String]> = vec!["A".into(), "B".into()].into();
+        let original = names.clone();
+        let prior = expanded_names(&mut names, &[vec![0, 1]], None);
+        assert!(Arc::ptr_eq(
+            &prior,
+            &expanded_names(&mut names, &[vec![0, 1]], Some(&prior))
+        ));
+        let reversed = expanded_names(&mut names, &[vec![1, 0]], Some(&prior));
+        assert_eq!(reversed[2], "B");
+        assert!(!Arc::ptr_eq(&prior, &reversed));
+        let mut changed: Arc<[String]> = vec!["A".into(), "C".into()].into();
+        let updated = expanded_names(&mut changed, &[vec![0, 1]], Some(&prior));
+        assert_eq!(updated[1], "C");
+        assert_eq!(original[1], "B");
+    }
     fn fixture(
         departures: &[u32],
         arrivals: &[u32],

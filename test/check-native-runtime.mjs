@@ -107,7 +107,7 @@ function fakeSpawn(_executable, args, options) {
 // Live generations are local to the worker. Install once, preserve a
 // rejected feed's predecessor and never send its route under an old ID.
 {
-  const pool = new NativeRuntime({ executable: '/fake/vigo', spawnProcess: fakeSpawn, maxProcessesPerCity: 1 })
+  const pool = new NativeRuntime({ executable: '/fake/vigo', spawnProcess: fakeSpawn, maxProcesses: 1 })
   const layout = nativeLayout('/cities/live')
   const route = { kind: 'route', routingDataMode: 'realtime', departNow: true }
   const send = (id, invalid = false) => {
@@ -123,6 +123,32 @@ function fakeSpawn(_executable, args, options) {
     await pool.query(layout, { kind: 'route', routingDataMode: 'scheduled' })
     assert.deepEqual(spawned[0].requests.map(r => r.kind === 'realtimeInstall' ? r.id : r.realtimeGeneration),
       ['a', 1, 1, 'bad', 1, 'b', 2, undefined])
+  } finally { pool.closeAll() }
+  spawned.length = 0
+}
+
+// Each stream can keep its own feed. When both become idle, an OD for
+// the second feed should go straight back to that process.
+{
+  const pool = new NativeRuntime({ executable: '/fake/vigo', spawnProcess: fakeSpawn, maxProcesses: 2 })
+  const layout = nativeLayout('/cities/two-live')
+  const send = (id, delayMs = 1) => {
+    const line = JSON.stringify({ kind: 'realtimeInstall', id, snapshot: {} }) + '\n'
+    return pool.query(layout, { kind: 'route', routingDataMode: 'realtime', serviceDate: '2026-07-15',
+      timeMinutes: 475, delayMs, realtimeGeneration: 99 }, undefined, { publication: { id, line, bytes: line.length } })
+  }
+  try {
+    const first = await send('a')
+    const busy = send('a', 100)
+    const second = await send('b')
+    await busy
+    assert.notEqual(first.process, second.process)
+    assert.equal((await send('b')).process, second.process)
+    assert.equal((await send('a')).process, first.process)
+    for (const child of spawned) {
+      assert.equal(child.requests.filter(r => r.kind === 'realtimeInstall').length, 1)
+      assert(child.requests.filter(r => r.kind === 'route').every(r => r.realtimeGeneration === 1))
+    }
   } finally { pool.closeAll() }
   spawned.length = 0
 }
