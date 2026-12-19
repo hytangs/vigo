@@ -1009,15 +1009,20 @@ export class NativeRuntime {
       const base = job.publication.delta?.baseId
       const compatible = base && ready.find(stream => stream.liveId === base)
       if (compatible) return compatible
-      // A burst may arrive before the preceding correction is acknowledged.
-      // Keep the chain together, including a base still in the queue.
-      const wait = delay(this.limits.liveAffinityMs)
-      if (wait > 0 && (city.processes.some(stream => {
+      // Give a correction the full affinity budget while a point query
+      // installs its base. Splitting this chain forces every following
+      // correction to catch up with a full feed after a scheduler pause.
+      const owner = city.processes.find(stream => {
         if (stream.closed || !stream.busy) return false
         const next = stream.current.publication?.id ?? stream.liveId
         return next === id || (base && next === base)
-      }) || (base && city.queue.some(other => !other.done && other.seq < job.seq && other.publication?.id === base)))) {
-        return { wait }
+      })
+      const predecessor = base && (owner?.current.publication?.id === base
+        ? owner.current
+        : city.queue.find(other => !other.done && other.seq < job.seq && other.publication?.id === base))
+      if (owner || predecessor) {
+        const wait = delay(predecessor && !predecessor.analysis ? this.limits.affinityWaitMs : this.limits.liveAffinityMs)
+        if (wait > 0) return { wait }
       }
     } else if (job.mode === 'transit' && ready.some(stream => stream.liveTransit)) {
       const scheduled = stream => !stream.liveTransit && stream.routeModes.has(job.mode)

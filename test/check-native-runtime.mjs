@@ -205,7 +205,7 @@ function fakeSpawn(_executable, args, options) {
 // could otherwise take a full feed before its base is acknowledged.
 {
   const pool = new NativeRuntime({ executable: '/fake/vigo', spawnProcess: fakeSpawn, maxProcesses: 2,
-    limits: { liveAffinityMs: 500 } })
+    limits: { liveAffinityMs: 5, affinityWaitMs: 500 } })
   const layout = nativeLayout('/cities/mixed-transit')
   const request = { kind: 'route', mode: 'transit', serviceDate: '2026-07-15', timeMinutes: 480 }
   const live = (publication, delayMs) => pool.query(layout, { ...request, routingDataMode: 'realtime', delayMs }, undefined, { publication })
@@ -219,7 +219,8 @@ function fakeSpawn(_executable, args, options) {
     const [, other] = await Promise.all([live(initial, 100), scheduled()])
     assert.notEqual(first.process, other.process)
     assert.equal((await scheduled()).process, other.process)
-    const answers = await Promise.all([live(initial), live(next), live(last), scheduled()])
+    // A brief event-loop stall can exceed the ordinary load-balancing wait.
+    const answers = await Promise.all([live(initial, 40), live(next), live(last), scheduled()])
     assert.deepEqual(answers.map(a => a.process), [first.process, first.process, first.process, other.process])
     assert.deepEqual(spawned[first.process].requests.filter(r => r.kind === 'realtimeInstall')
       .map(r => r.delta?.baseGeneration), [undefined, 1, 2])
