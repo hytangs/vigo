@@ -22,6 +22,7 @@ type Projection = (f64, u32, f64, [f64; 2]);
 pub(crate) struct DriveGraph<'a> {
     pub lons: &'a [f64],
     pub lats: &'a [f64],
+    pub source_blocks: &'a [u32],
     pub edge_offsets: &'a [u32],
     pub edge_targets: &'a [u32],
     pub edge_distance_units: &'a [u32],
@@ -34,11 +35,21 @@ pub(crate) struct DriveGraph<'a> {
 }
 
 impl DriveGraph<'_> {
-    fn edge_source(&self, edge: usize) -> usize {
-        // The last node whose first out-edge is at or before `edge`.
-        self.edge_offsets
+    #[inline]
+    pub(crate) fn edge_source(&self, edge: usize) -> usize {
+        if self.source_blocks.is_empty() {
+            return self
+                .edge_offsets
+                .partition_point(|&offset| offset as usize <= edge)
+                - 1;
+        }
+        // The first source is known. Include the next block's source: a
+        // node can span blocks and nodes without edges repeat an offset.
+        let block = edge / EDGE_BLOCK;
+        let from = self.source_blocks[block] as usize;
+        let to = self.source_blocks[block + 1] as usize;
+        from + self.edge_offsets[from + 1..to + 1]
             .partition_point(|&offset| offset as usize <= edge)
-            - 1
     }
 }
 
@@ -228,15 +239,30 @@ pub(crate) struct RoadIndex {
     cell_degrees: f64,
     cell_offsets: Vec<u32>,
     cell_edges: Vec<u32>,
-    // One source per block narrows the offset search for every projected
-    // edge. A restored bicycle index can use the original offsets directly.
+    // The small source directory is derived from immutable offsets on
+    // build or restore. Keep it out of the portable index.
     #[serde(skip)]
-    source_blocks: Vec<u32>,
+    pub(crate) source_blocks: Vec<u32>,
     component: Vec<u32>,
     largest_component: u32,
 }
 
 impl RoadIndex {
+    pub(crate) fn sources(offsets: &[u32]) -> Vec<u32> {
+        let nodes = offsets.len() - 1;
+        let edges = offsets[nodes] as usize;
+        let mut blocks = Vec::with_capacity(edges.div_ceil(EDGE_BLOCK) + 1);
+        let mut node = 0;
+        for edge in (0..edges).step_by(EDGE_BLOCK) {
+            while (offsets[node + 1] as usize) <= edge {
+                node += 1;
+            }
+            blocks.push(node as u32);
+        }
+        blocks.push(nodes as u32);
+        blocks
+    }
+
     pub(crate) fn valid_layout(&self, nodes: usize, edges: usize) -> bool {
         self.min_lon.is_finite()
             && self.min_lat.is_finite()
@@ -283,11 +309,7 @@ impl RoadIndex {
             cell_degrees,
             cell_offsets: Vec::new(),
             cell_edges: Vec::new(),
-            source_blocks: (0..graph.edge_targets.len())
-                .step_by(EDGE_BLOCK)
-                .map(|edge| graph.edge_source(edge) as u32)
-                .chain(std::iter::once(node_count as u32))
-                .collect(),
+            source_blocks: Self::sources(graph.edge_offsets),
             component: Vec::new(),
             largest_component: 0,
         };
@@ -436,20 +458,6 @@ impl RoadIndex {
         Some(found)
     }
 
-    #[inline]
-    fn source(&self, graph: &DriveGraph<'_>, edge: u32) -> usize {
-        if self.source_blocks.is_empty() {
-            return graph.edge_source(edge as usize);
-        }
-        // The first offset in this block is already known to be at or
-        // below the edge. Include the next block's source: a node can
-        // span several blocks, and nodes with no edges repeat an offset.
-        let block = edge as usize / EDGE_BLOCK;
-        let from = self.source_blocks[block] as usize;
-        let to = self.source_blocks[block + 1] as usize;
-        from + graph.edge_offsets[from + 1..to + 1].partition_point(|&offset| offset <= edge)
-    }
-
     pub(crate) fn visit_segments(
         &self,
         graph: &DriveGraph<'_>,
@@ -477,7 +485,7 @@ impl RoadIndex {
                     if !eligible(edge) {
                         continue;
                     }
-                    let source = self.source(graph, edge);
+                    let source = graph.edge_source(edge as usize);
                     let target = graph.edge_targets[edge as usize] as usize;
                     // Every edge occupies a rectangular range of index cells.
                     // Visit only the first cell shared with this query, avoiding
@@ -612,7 +620,7 @@ impl RoadIndex {
                 node: if origin {
                     graph.edge_targets[p.1 as usize]
                 } else {
-                    self.source(graph, p.1) as u32
+                    graph.edge_source(p.1 as usize) as u32
                 },
                 edge: p.1,
                 fraction: p.2,
@@ -709,7 +717,7 @@ impl RoadIndex {
         // A nearest road cut off from the main network (a parking aisle, a
         // fragment at the extract boundary) cannot be the only way in or out.
         let connected = |edge: u32| {
-            let source = self.source(graph, edge);
+            let source = graph.edge_source(edge as usize);
             self.component[source] == self.largest_component
         };
         if !nearest_road_only && !chosen.iter().any(|segment| connected(segment.1)) {
@@ -818,6 +826,7 @@ mod tests {
 
     fn view<'a>(parts: &'a GraphParts) -> DriveGraph<'a> {
         DriveGraph {
+            source_blocks: &[],
             lons: &parts.0,
             lats: &parts.1,
             edge_offsets: &parts.2,
@@ -841,8 +850,12 @@ mod tests {
         let graph = view(&parts);
         let mut index = RoadIndex::build(&graph);
         for _ in 0..2 {
+            let accelerated = DriveGraph {
+                source_blocks: &index.source_blocks,
+                ..graph
+            };
             for edge in 0..n {
-                assert_eq!(index.source(&graph, edge as u32), graph.edge_source(edge));
+                assert_eq!(accelerated.edge_source(edge), graph.edge_source(edge));
             }
             index.source_blocks.clear();
         }

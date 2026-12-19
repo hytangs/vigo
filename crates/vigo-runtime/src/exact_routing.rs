@@ -2463,6 +2463,10 @@ impl DriveKernel {
 impl DriveKernel {
     fn drive_graph(&self) -> DriveGraph<'_> {
         DriveGraph {
+            source_blocks: self
+                .road_index
+                .as_ref()
+                .map_or(&[][..], |index| &index.source_blocks),
             lons: &self.node_lons,
             lats: &self.node_lats,
             edge_offsets: &self.edge_offsets,

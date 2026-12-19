@@ -22,7 +22,7 @@ mod scoped;
 #[path = "bike_hierarchy_temporal.rs"]
 mod temporal;
 #[cfg(test)]
-pub(in crate::bike) use temporal::SEARCH_MOVEMENTS;
+pub(in crate::bike) use temporal::{FORCE_MOVEMENTS, PROBE_LABELS};
 
 const NONE: u32 = u32::MAX;
 const VIA: u32 = 1 << 31;
@@ -1940,7 +1940,7 @@ pub(super) fn measure(
     } else {
         0.8
     };
-    let maximum_speed = walk_speed_kph.max(45.) / 3.6;
+    let maximum_speed = options.maximum_speed_mps(walk_speed_kph);
     // A route that fits inside the requested time has cost at most
     // the largest per-second preference price times that time. Tighten
     // individual ceilings with the valid stationary paths below.
@@ -2150,6 +2150,7 @@ pub(super) fn measure(
     {
         let started = Instant::now();
         let query = temporal::Query {
+            reverse: &std::cell::OnceCell::new(),
             kernel,
             movements,
             hierarchy,
@@ -2184,8 +2185,8 @@ pub(super) fn measure(
         groups.dedup();
         let (mut tightened, mut unreachable) = (0, 0);
         for &group in &groups {
-            let fastest = query.earliest(&mut masks, group, false, None)?;
-            let cheapest = query.earliest(&mut masks, group, true, None)?;
+            let fastest = query.earliest(&mut masks, group, false)?;
+            let cheapest = query.earliest(&mut masks, group, true)?;
             for (cell, (&(fast, arrival), &(cheap, _))) in fastest.iter().zip(&cheapest).enumerate()
             {
                 if !possible[cell] || ends.groups[cell] != group || bounds[cell] < cutoff_cap {
@@ -2549,6 +2550,7 @@ pub(super) fn measure(
             };
             drop(workspace);
             let query = temporal::Query {
+                reverse: &std::cell::OnceCell::new(),
                 kernel,
                 movements,
                 hierarchy,

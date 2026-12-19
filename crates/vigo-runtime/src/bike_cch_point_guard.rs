@@ -153,8 +153,8 @@ pub(super) struct Point<'a> {
     pub prepared: &'a Prepared,
     pub start: &'a Attachment,
     pub end: &'a Attachment,
-    pub origin: [f64; 2],
-    pub destination: [f64; 2],
+    pub origin: &'a walk::Endpoint,
+    pub destination: &'a walk::Endpoint,
     pub options: BikeOptions,
     pub clock: Option<BikeClock>,
     pub reversed: bool,
@@ -556,7 +556,9 @@ impl Point<'_> {
         );
         let mut states: Vec<_> = remaining.iter().map(|&(state, _)| state).collect();
         let mut steady: Vec<_> = moves.dynamic.iter().map(|&dynamic| !dynamic).collect();
+        let reverse = std::cell::OnceCell::new();
         let base = temporal::Query {
+            reverse: &reverse,
             kernel: k,
             movements: moves,
             hierarchy: h,
@@ -570,7 +572,7 @@ impl Point<'_> {
             cap,
             horizon,
             distance_limit: self.meters,
-            maximum_speed: self.walk_speed.max(45.) / 3.6,
+            maximum_speed: opt.maximum_speed_mps(self.walk_speed),
             permissions: &permission,
             lower_start: &lower_start,
             lower_start_price: &lower_start_price,
@@ -645,6 +647,7 @@ impl Point<'_> {
             horizon,
             ..base
         };
+        let mut witness = None;
         if query.searches_movements() {
             // An ending's clock matters only through dated gates and dated
             // terminal roads. Seeds cost the least ending from a gate's entry,
@@ -688,9 +691,13 @@ impl Point<'_> {
             } else {
                 Arc::new(vec![f64::INFINITY; h.graph.node_count()])
             };
-            // Prefixes that cannot reach an ending inside a binding distance
-            // limit are dropped.
-            (lower_remaining_meters, priced) = if query.constrained() {
+            query.lower_through_gates = &lower_through_gates;
+            // Avoid building the distance metrics for the entire graph
+            // when a short exact search can already certify the optimum.
+            if query.constrained() && self.prepared.meter_priced.get().is_none() {
+                witness = query.point_within(&gates, &lower_remaining, &mut masks)?;
+            }
+            (lower_remaining_meters, priced) = if witness.is_none() && query.constrained() {
                 let meters = sweeps.costs(
                     Sweep::EndMeters,
                     !self.reversed,
@@ -739,9 +746,11 @@ impl Point<'_> {
             };
             query.lower_remaining_meters = &lower_remaining_meters;
             query.priced = &priced;
-            query.lower_through_gates = &lower_through_gates;
         }
-        if let Some(witness) = query.point(&gates, &lower_remaining, &mut masks)? {
+        if witness.is_none() {
+            witness = query.point(&gates, &lower_remaining, &mut masks)?;
+        }
+        if let Some(witness) = witness {
             let result = materialize(&witness, self.reversed)?
                 .ok_or("Bicycle hierarchy point witness could not be verified")?;
             if (result.elapsed - witness.elapsed).abs() > 1e-5 {

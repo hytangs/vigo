@@ -77,25 +77,20 @@ pub(in crate::bike) fn segment(
         kernel.allowed_edge(edge, options)
             && (clock.is_some() || kernel.attributes[edge as usize] & TIMED_EDGE == 0)
     };
-    let attach = |point, start| {
-        kernel.attach_bicycle_matching(
-            &roads,
-            point,
-            max_walk,
-            walk_speed / 3.6,
-            start,
-            false,
-            &allowed,
-        )
+    // Keep the walking witnesses until the chosen path is unpacked.
+    let mut from = walk::Endpoint::new(origin);
+    let mut to = walk::Endpoint::new(destination);
+    let attach = |end: &mut walk::Endpoint, start| {
+        kernel.attach_bicycle_matching(&roads, end, max_walk, walk_speed / 3.6, start, &allowed)
     };
     // Network walks at the two ends have independent search workspaces.
     // Keep cheap snap-only queries on the caller.
     let (starts, ends) = if kernel.walking.is_some() && max_walk > 0. {
         let (a, b) =
-            crate::join_endpoint_access(|| attach(origin, true), || attach(destination, false));
+            crate::join_endpoint_access(|| attach(&mut from, true), || attach(&mut to, false));
         (a?, b?)
     } else {
-        (attach(origin, true)?, attach(destination, false)?)
+        (attach(&mut from, true)?, attach(&mut to, false)?)
     };
     let mut result = BikeResult {
         status: "blocked",
@@ -176,8 +171,8 @@ pub(in crate::bike) fn segment(
                 prepared: &prepared,
                 start,
                 end,
-                origin,
-                destination,
+                origin: &from,
+                destination: &to,
                 options,
                 clock: dated,
                 reversed: arrival && dated.is_some(),
@@ -401,7 +396,7 @@ pub(in crate::bike) fn segment(
         incoming = Some(edge);
         history = state;
     }
-    result.legs = kernel.path_legs(origin, destination, options, a, b, parts)?;
+    result.legs = kernel.path_legs(&from, &to, options, a, b, parts)?;
     result.status = "ready";
     result.reason = None;
     result.cost = Some(cost + b.walk_seconds);

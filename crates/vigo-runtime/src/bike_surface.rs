@@ -566,11 +566,10 @@ impl BikeKernel {
         };
         let starts = self.attach_bicycle_matching(
             &graph,
-            origin,
+            &mut walk::Endpoint::new(origin),
             max_walk,
             walk_speed / 3.6,
             arrival_limit.is_none(),
-            false,
             &eligible,
         )?;
         let origin_access: HashSet<_> = starts
@@ -595,7 +594,9 @@ impl BikeKernel {
                     self, point, max_walk, reach, speed, arrive, &eligible, arrive, scratch,
                 );
             }
-            self.attach_bicycle_matching(&graph, point, max_walk, speed, arrive, false, &eligible)
+            Ok(self
+                .index
+                .attach_bicycle_matching(&graph, point, max_walk, speed, arrive, false, &eligible))
         };
         let ends_of = |attachments: Vec<Result<Attachment, String>>| {
             self.surface_ends(attachments, &starts_by_edge, &origin_access, arrive)
