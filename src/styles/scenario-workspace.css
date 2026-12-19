@@ -114,8 +114,11 @@
 
 /* Timetable handoff */
 .scenario-handoff > summary { min-height: 32px; font-size: var(--type-sm); color: var(--text-2); }
-.scenario-handoff-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 2px 0 4px; overflow-wrap: anywhere; }
-.scenario-handoff-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 128px), 1fr)); gap: 6px; }
+.scenario-handoff-body { container: handoff / inline-size; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 2px 0 4px; overflow-wrap: anywhere; }
+.scenario-handoff-actions { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+@container handoff (min-width: 262px) {
+  .scenario-handoff-actions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 .scenario-handoff-actions .kit-button { min-height: 32px; height: auto; padding: 6px 10px; white-space: normal; line-height: 1.3; }
 .scenario-handoff .kit-text-button { justify-self: start; min-height: 30px; gap: 6px; text-align: left; }
 .scenario-handoff .kit-text-button:disabled { opacity: 0.45; cursor: default; }

@@ -108,13 +108,19 @@ window.runAssemblyTests = async () => {try {
   handoff.querySelector('summary').click();
   const buttons = handoff.querySelectorAll('.kit-button');
   const panel = document.querySelector('.sidebar-panel');
-  panel.style.width = '250px';
-  for (const row of [handoff, document.querySelector('.scenario-switcher-row')]) {
-    check(row.scrollWidth <= row.clientWidth, 'Scenario controls overflow a narrow panel');
+  await document.fonts.ready;
+  for (const width of [250, 350]) {
+    panel.style.width = width + 'px';
+    await new Promise(requestAnimationFrame);
+    for (const row of [handoff, document.querySelector('.scenario-switcher-row')]) {
+      check(row.scrollWidth <= row.clientWidth && row.clientWidth <= width, 'Scenario controls overflow at ' + width);
+    }
+    const [send, save] = Array.from(buttons, button => button.getBoundingClientRect());
+    const stacked = send.bottom <= save.top && send.left === save.left;
+    const adjacent = send.top === save.top && send.right <= save.left;
+    check(send.height >= 32 && save.height >= 32 && (width === 250 ? stacked : adjacent),
+      'VTFS actions at ' + width + 'px: ' + JSON.stringify({send, save, available: handoff.clientWidth}));
   }
-  check(buttons[0].getBoundingClientRect().bottom <= buttons[1].getBoundingClientRect().top, 'Narrow actions did not wrap');
-  panel.style.width = '350px';
-  check(buttons[0].getBoundingClientRect().top === buttons[1].getBoundingClientRect().top, 'Wide actions should share a row');
   buttons[1].click();
   const zip = () => handoff.querySelector('input[accept=".zip"]');
   await until(zip);
