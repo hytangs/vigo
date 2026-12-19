@@ -120,6 +120,7 @@ mod timetable;
 #[cfg(feature = "node")]
 mod timetable_node;
 pub use timetable::*;
+mod radix_queue;
 mod street_analysis;
 pub use street_analysis::*;
 mod terminal_access;

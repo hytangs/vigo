@@ -136,11 +136,12 @@ pub(in crate::bike::surface) fn measure(
     max_distance: f64,
     cutoff: f64,
     max_elapsed: f64,
-    maximum_speed_kph: f64,
+    walk_speed_kph: f64,
     endpoint_ms: f64,
     first_pass: bool,
 ) -> Result<Vec<Option<f64>>, String> {
     let started = Instant::now();
+    let maximum_speed = options.maximum_speed_mps(walk_speed_kph);
     let (prepared, resident) = kernel.hierarchy(options)?;
     let graph = kernel.graph();
     let movements = &prepared.movements;
@@ -516,7 +517,7 @@ pub(in crate::bike::surface) fn measure(
             options,
             additional.iter().copied(),
             &mut masks,
-            &corridor,
+            Some(&corridor),
         );
         let bounds = metric.solve(&sources, &terminal_states, &mut masks);
         for (cell, attachment) in origins.attachments.iter().enumerate() {
@@ -631,7 +632,7 @@ pub(in crate::bike::surface) fn measure(
                     .copied()
                     .filter(|&(input, _)| admitted[input as usize]),
                 &mut masks,
-                &corridor,
+                Some(&corridor),
             );
             let exact_sources: Vec<_> = sources
                 .iter()
@@ -699,6 +700,7 @@ pub(in crate::bike::surface) fn measure(
                     feasible[cell] = Some((cost, seconds));
                 }
             }
+            let reverse = std::cell::OnceCell::new();
             // A replayed path may wait for a dated road to reopen, and a cell
             // whose replays all failed keeps the whole limit as its ceiling.
             // Either widens the horizon and dated gates of every cell. A legal
@@ -708,6 +710,7 @@ pub(in crate::bike::surface) fn measure(
                 let started = std::time::Instant::now();
                 let free: Vec<bool> = movements.dynamic.iter().map(|&dynamic| !dynamic).collect();
                 let latest = temporal::Query {
+                    reverse: &reverse,
                     kernel,
                     movements,
                     hierarchy,
@@ -722,7 +725,7 @@ pub(in crate::bike::surface) fn measure(
                     cap: f64::INFINITY,
                     horizon: limit,
                     distance_limit: max_distance,
-                    maximum_speed: maximum_speed_kph.max(45.) / 3.6,
+                    maximum_speed,
                     permissions: &permission,
                     lower_start: &lower_start,
                     lower_start_price: &lower_start,
@@ -741,11 +744,9 @@ pub(in crate::bike::surface) fn measure(
                 groups.sort_unstable();
                 groups.dedup();
                 let (mut tightened, mut unreachable) = (0, 0);
-                let backwards = latest.reverse_movements();
                 for &group in &groups {
-                    let latest_departures =
-                        latest.earliest(&mut masks, group, false, Some(&backwards))?;
-                    let cheapest = latest.earliest(&mut masks, group, true, Some(&backwards))?;
+                    let latest_departures = latest.earliest(&mut masks, group, false)?;
+                    let cheapest = latest.earliest(&mut masks, group, true)?;
                     for (cell, (&(fast, _), &(cheap, _))) in
                         latest_departures.iter().zip(&cheapest).enumerate()
                     {
@@ -865,8 +866,7 @@ pub(in crate::bike::surface) fn measure(
                     "remainingGates":gates.len(), "cap":cap, "horizonSeconds":horizon,
                 })
             });
-            let full_profile =
-                horizon < cap / rate || max_distance < horizon * (maximum_speed_kph.max(45.) / 3.6);
+            let full_profile = horizon < cap / rate || max_distance < horizon * maximum_speed;
             let mut ports = Vec::new();
             if !full_profile {
                 for gate in &gates {
@@ -924,6 +924,7 @@ pub(in crate::bike::surface) fn measure(
                 ports.iter().map(|&(state, _)| state).collect()
             };
             let query = temporal::Query {
+                reverse: &reverse,
                 kernel,
                 movements,
                 hierarchy,
@@ -937,7 +938,7 @@ pub(in crate::bike::surface) fn measure(
                 cap,
                 horizon,
                 distance_limit: max_distance,
-                maximum_speed: maximum_speed_kph.max(45.) / 3.6,
+                maximum_speed,
                 permissions: &permission,
                 lower_start: &lower_start,
                 lower_start_price: &lower_start_price,
@@ -1002,7 +1003,7 @@ pub(in crate::bike::surface) fn measure(
                     options,
                     private.chain(dated),
                     &mut masks,
-                    &corridor,
+                    Some(&corridor),
                 );
                 let choices = fixed.solve_scoped(&sources, &scopes, &terminal_states, &mut masks);
                 for (cell, attachment) in origins.attachments.iter().enumerate() {

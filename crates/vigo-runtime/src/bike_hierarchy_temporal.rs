@@ -15,10 +15,14 @@ type CompactMap<V> = HashMap<u32, V, BuildHasherDefault<crate::IntegerHasher>>;
 /// 1,500–2,600 corridor ranks customize in milliseconds, while a 44,000-rank
 /// corridor took 14 s against 3 s for the movement search.
 const CUSTOMIZED_CORRIDOR_RANKS: usize = 16_384;
-/// Tests resolve every dated query with the movement search when set.
+/// Number of labels to try before building the charged distance metrics.
+pub(in crate::bike) const PROBE_LABELS: usize = 8_192;
 #[cfg(test)]
-pub(in crate::bike) static SEARCH_MOVEMENTS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    // An exhaustive test can force the wide search and vary its probe
+    // budget without changing queries in tests on other threads.
+    pub(in crate::bike) static FORCE_MOVEMENTS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
 /// Settled labels one dated movement search may hold.
 const SEARCHED_LABELS: usize = 16_000_000;
 /// Profile variants one customization may hold before the movement search
@@ -208,11 +212,13 @@ pub(super) struct Priced {
     pub through_gates: std::sync::Arc<Vec<f64>>,
 }
 
+type ReverseMovements = (Vec<u32>, Vec<u32>);
+
 /// Query-specific indexes shared by the candidate and exact passes.
-struct MovementIndex {
+struct MovementIndex<'a> {
     corridor: usize,
     crossing: CompactMap<Vec<usize>>,
-    reverse: Option<(Vec<u32>, Vec<u32>)>,
+    reverse: Option<&'a ReverseMovements>,
     targets: HashSet<u32>,
 }
 
@@ -241,6 +247,9 @@ type TerminalCosts = Vec<(f64, f64)>;
 type ProfileSweep = (GateRoots, TerminalCosts, Option<PointWitness>);
 
 pub(super) struct Query<'a> {
+    /// Arrival bounds and exact searches traverse the same movement graph.
+    /// Keep its inverse only for this query, across all of its passes.
+    pub reverse: &'a std::cell::OnceCell<ReverseMovements>,
     pub kernel: &'a BikeKernel,
     pub movements: &'a MovementGraph,
     pub hierarchy: &'a Hierarchy,
@@ -1054,33 +1063,31 @@ impl Query<'_> {
 
     /// Movements by head state, for searches that walk the movement graph
     /// backwards from an arrival. Tails are found in the forward offsets.
-    pub(super) fn reverse_movements(&self) -> (Vec<u32>, Vec<u32>) {
-        let input = &self.movements.input;
-        let states = input.first_out.len() - 1;
-        let mut first = vec![0u32; states + 1];
-        for &head in &input.head {
-            first[head as usize + 1] += 1;
-        }
-        for state in 0..states {
-            first[state + 1] += first[state];
-        }
-        let mut next = first.clone();
-        let mut movements = vec![0u32; input.head.len()];
-        for (movement, &head) in input.head.iter().enumerate() {
-            movements[next[head as usize] as usize] = movement as u32;
-            next[head as usize] += 1;
-        }
-        (first, movements)
+    fn reverse_movements(&self) -> &ReverseMovements {
+        self.reverse.get_or_init(|| {
+            let input = &self.movements.input;
+            // Accumulate end offsets, then fill back to front. Each cursor
+            // finishes at its start offset and ties stay in input order.
+            let mut first = vec![0u32; input.first_out.len()];
+            for &head in &input.head {
+                first[head as usize] += 1;
+            }
+            for i in 1..first.len() {
+                first[i] += first[i - 1];
+            }
+            let mut movements = vec![0u32; input.head.len()];
+            for (movement, &head) in input.head.iter().enumerate().rev() {
+                let next = &mut first[head as usize];
+                *next -= 1;
+                movements[*next as usize] = movement as u32;
+            }
+            (first, movements)
+        })
     }
 
     /// Movements one search step crosses from `state`, with the state each
     /// reaches: heads forwards, tails backwards.
-    fn steps(
-        &self,
-        reverse: Option<&(Vec<u32>, Vec<u32>)>,
-        state: u32,
-        steps: &mut Vec<(u32, u32)>,
-    ) {
+    fn steps(&self, reverse: Option<&ReverseMovements>, state: u32, steps: &mut Vec<(u32, u32)>) {
         let input = &self.movements.input;
         steps.clear();
         if let Some((first, movements)) = reverse {
@@ -1122,16 +1129,15 @@ impl Query<'_> {
         masks: &mut SurfaceMasks,
         group: usize,
         by_price: bool,
-        reverse: Option<&(Vec<u32>, Vec<u32>)>,
     ) -> Result<Vec<(f64, f64)>, String> {
-        self.movement_bounds(masks, group, by_price, reverse, None)
+        self.movement_bounds(masks, group, by_price, None)
     }
 
     /// Point queries only need an upper bound. The exact search below
     /// still decides the path, including waits and the distance budget.
     pub(super) fn point_bound(&self, masks: &mut SurfaceMasks) -> Result<f64, String> {
         debug_assert_eq!(self.ends.attachments.len(), 1);
-        let bounds = self.movement_bounds(masks, 0, true, None, Some(self.lower_remaining))?;
+        let bounds = self.movement_bounds(masks, 0, true, Some(self.lower_remaining))?;
         Ok(bounds[0].0)
     }
 
@@ -1140,7 +1146,6 @@ impl Query<'_> {
         masks: &mut SurfaceMasks,
         group: usize,
         by_price: bool,
-        reverse: Option<&(Vec<u32>, Vec<u32>)>,
         remaining: Option<&[f64]>,
     ) -> Result<Vec<(f64, f64)>, String> {
         let key = |label: &Label| {
@@ -1159,15 +1164,7 @@ impl Query<'_> {
                     self.rate * costs[self.hierarchy.graph.rank[state as usize] as usize]
                 })
         };
-        let built;
-        let reverse = match reverse {
-            Some(reverse) => Some(reverse),
-            None if self.reversed => {
-                built = self.reverse_movements();
-                Some(&built)
-            }
-            None => None,
-        };
+        let reverse = self.reversed.then(|| self.reverse_movements());
         let mut best = CompactMap::<Label>::default();
         let mut queue = std::collections::BinaryHeap::new();
         let mut order = 0u32;
@@ -1323,7 +1320,7 @@ impl Query<'_> {
     fn wide(&self, corridor: usize) -> bool {
         let wide = corridor > CUSTOMIZED_CORRIDOR_RANKS;
         #[cfg(test)]
-        let wide = wide || SEARCH_MOVEMENTS.load(std::sync::atomic::Ordering::Relaxed);
+        let wide = wide || FORCE_MOVEMENTS.get().is_some();
         wide
     }
 
@@ -1389,6 +1386,43 @@ impl Query<'_> {
         Some(index)
     }
 
+    fn movement_index(&self, gates: &[Gate], corridor: usize) -> MovementIndex<'_> {
+        let mut crossing = CompactMap::<Vec<usize>>::default();
+        for (index, gate) in gates.iter().enumerate() {
+            crossing.entry(gate.input).or_default().push(index);
+        }
+        // An arrival search walks movements backwards: (movement, tail) by head.
+        let reverse = self.reversed.then(|| self.reverse_movements());
+        MovementIndex {
+            corridor,
+            crossing,
+            reverse,
+            targets: self.target_nodes.iter().copied().collect(),
+        }
+    }
+
+    /// Try the exact, clock-aware search with the bounds we already have.
+    /// An unfinished pass supplies no witness. A caller can then justify the
+    /// cost of stronger graph-wide bounds and use the full label workspace.
+    pub(super) fn point_within(
+        &self,
+        gates: &[Gate],
+        final_remaining: &[f64],
+        masks: &mut SurfaceMasks,
+    ) -> Result<Option<PointWitness>, String> {
+        let labels = PROBE_LABELS;
+        #[cfg(test)]
+        let labels = FORCE_MOVEMENTS.get().unwrap_or(labels);
+        let index = self.movement_index(gates, self.corridor_ranks().count());
+        let pass = Pass {
+            clockless: false,
+            incumbent: f64::INFINITY,
+            labels,
+        };
+        let searched = self.search_movements(gates, final_remaining, masks, true, pass, &index)?;
+        Ok(searched.and_then(|s| s.sweep.2))
+    }
+
     /// The movement search. A point witness first searches without clocks:
     /// a label as cheap and as short replaces any other, so the search is
     /// small, and every ending it finds is a legal route. That search is
@@ -1403,18 +1437,8 @@ impl Query<'_> {
         witness: bool,
         corridor: usize,
     ) -> Result<ProfileSweep, String> {
-        let mut crossing = CompactMap::<Vec<usize>>::default();
-        for (index, gate) in gates.iter().enumerate() {
-            crossing.entry(gate.input).or_default().push(index);
-        }
-        // An arrival search walks movements backwards: (movement, tail) by head.
-        let reverse = self.reversed.then(|| self.reverse_movements());
-        let index = MovementIndex {
-            corridor,
-            crossing,
-            reverse,
-            targets: self.target_nodes.iter().copied().collect(),
-        };
+        let index = self.movement_index(gates, corridor);
+        let exhausted = || "Dated movement search exceeded its label workspace".to_owned();
         // Without a dated gate in reach, the exact search is already clockless.
         let dated = self.lower_through_gates.iter().any(|cost| cost.is_finite());
         let mut pass = Pass {
@@ -1427,8 +1451,9 @@ impl Query<'_> {
                 clockless: true,
                 ..pass
             };
-            let first =
-                self.search_movements(gates, final_remaining, masks, witness, clockless, &index)?;
+            let first = self
+                .search_movements(gates, final_remaining, masks, witness, clockless, &index)?
+                .ok_or_else(exhausted)?;
             if first.exact {
                 return Ok(first.sweep);
             }
@@ -1439,8 +1464,9 @@ impl Query<'_> {
                 .map_or(f64::INFINITY, |&(cost, _)| cost);
             pass.labels -= first.settled;
         }
-        self.search_movements(gates, final_remaining, masks, witness, pass, &index)
+        self.search_movements(gates, final_remaining, masks, witness, pass, &index)?
             .map(|searched| searched.sweep)
+            .ok_or_else(exhausted)
     }
 
     /// The labels the profile sweep reaches, found by one time-dependent
@@ -1457,8 +1483,8 @@ impl Query<'_> {
         masks: &mut SurfaceMasks,
         witness: bool,
         pass: Pass,
-        indexes: &MovementIndex,
-    ) -> Result<Searched, String> {
+        indexes: &MovementIndex<'_>,
+    ) -> Result<Option<Searched>, String> {
         #[derive(PartialEq)]
         struct Next(f64, u32, u32);
         impl Eq for Next {}
@@ -1567,12 +1593,12 @@ impl Query<'_> {
             }
             settled += 1;
             if settled > pass.labels {
-                return Err("Dated movement search exceeded its label workspace".into());
+                return Ok(None);
             }
             if settled & 4095 == 0 && crate::deadline::expired() {
                 return Err(crate::deadline::MESSAGE.into());
             }
-            self.steps(indexes.reverse.as_ref(), state, &mut steps);
+            self.steps(indexes.reverse, state, &mut steps);
             for &(movement, to) in &steps {
                 if self.steady[movement as usize] {
                     let Some(path) = self.direct(movement, masks) else {
@@ -1769,7 +1795,7 @@ impl Query<'_> {
         let cheapest = endings
             .first()
             .map_or(f64::INFINITY, |ending| ending.value.0);
-        Ok(Searched {
+        Ok(Some(Searched {
             sweep: (
                 roots,
                 endings.into_iter().map(|ending| ending.value).collect(),
@@ -1777,7 +1803,7 @@ impl Query<'_> {
             ),
             exact: !clockless || clock_free.get() > ceiling.min(cheapest * (1. + 1e-9)),
             settled,
-        })
+        }))
     }
 
     fn run_profiles(

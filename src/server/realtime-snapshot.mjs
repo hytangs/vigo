@@ -1,4 +1,4 @@
-import { decodedTripRanges, gtfsRealtimeEnums as gtfsRealtime } from './gtfs-realtime-decoder.mjs'
+import { decodedTripRanges, freezeRecord, gtfsRealtimeEnums as gtfsRealtime } from './gtfs-realtime-decoder.mjs'
 
 const numeric = (value) => typeof value === 'number' && Number.isFinite(value) ? value : undefined
 const enumLabels = new WeakMap()
@@ -103,9 +103,14 @@ function stopTimeUpdateToRecord(update) {
   return Object.freeze(row)
 }
 
-// A decoder cache hit returns the same validated entity. Keep the immutable
-// predictions independent from the header clock, which advances on each poll.
-const decodedTrips = new WeakMap()
+// The decoder identifies adjacent polls. The publisher compares identities
+// of projections, since a caller may project a poll with different policies.
+// No projection holds a reference to its predecessor.
+export const maxTripCorrections = 64
+const projections = new WeakMap()
+const edits = new WeakMap()
+export function tripEdits(entries) { return edits.get(entries) }
+
 const inherited = new WeakMap()
 // One lookup per publication. A new header clock replaces the observation
 // on the existing entry without re-indexing thousands of short-lived keys.
@@ -147,15 +152,7 @@ function withTrips(snapshot, entries) {
   })
 }
 
-function freezeRecord(value) {
-  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
-    for (const child of Object.values(value)) freezeRecord(child)
-    Object.freeze(value)
-  }
-  return value
-}
-
-function tripUpdateToRecord(entity) {
+function tripUpdateToRecord(entity, decoded = false) {
   const tripUpdate = entity.tripUpdate
   const firstUpcoming = tripUpdate?.stopTimeUpdate?.find((update) => update.stopId || update.stopSequence)
   return compactObject({
@@ -169,7 +166,11 @@ function tripUpdateToRecord(entity) {
     stopUpdateCount: tripUpdate?.stopTimeUpdate?.length ?? 0,
     nextStopId: firstUpcoming?.stopId,
     nextStopSequence: firstUpcoming?.stopSequence,
-    stopTimeUpdates: Object.freeze((tripUpdate?.stopTimeUpdate ?? []).map(stopTimeUpdateToRecord)),
+    // Cached protobuf calls already contain finite numeric fields and
+    // frozen events. Only enum labels and empty stop IDs need conversion.
+    stopTimeUpdates: decoded && tripUpdate.stopTimeUpdate.every(stop => stop.scheduleRelationship == null && stop.stopId !== '')
+      ? tripUpdate.stopTimeUpdate
+      : Object.freeze((tripUpdate?.stopTimeUpdate ?? []).map(stopTimeUpdateToRecord)),
   })
 }
 
@@ -203,7 +204,13 @@ export function realtimeSnapshotFromFeed(feed, sourceUrl, fetchedAt, contentType
   const nonRevenue = record => excluded(record.tripId) ? { ...record, nonRevenue: true } : record
   const vehicles = [], alerts = [], entries = []
   let entityCount = 0
-  const ranges = decodedTripRanges(feed)
+  const decoded = decodedTripRanges(feed)
+  const ranges = decoded?.ranges
+  const prior = projections.get(decoded?.previous)
+  const sameSource = prior && prior.url === sourceUrl && prior.scope === sourceScope &&
+    prior.prefixes.length === nonRevenueTripIdPrefixes.length &&
+    prior.prefixes.every((prefix, i) => prefix === nonRevenueTripIdPrefixes[i])
+  let changes = sameSource ? [] : undefined
   const entities = feed.entity ?? []
   for (let i = 0; i < entities.length; i++) {
     const entity = entities[i]
@@ -214,21 +221,31 @@ export function realtimeSnapshotFromFeed(feed, sourceUrl, fetchedAt, contentType
     if (entity.vehicle) vehicles.push(identity(vehiclePositionToRecord(entity)))
     if (entity.tripUpdate) {
       const range = ranges?.[i]
+      // A caller can freely edit a raw, uncached feed. Reuse a projection
+      // only for the exact immutable trip validated by the decoder.
       const aligned = range?.entity === entity
-      const cached = aligned ? range.normalized : decodedTrips.get(entity)
-      let row = cached?.row
-      if (!row || row.sourceUrl !== sourceUrl || row.sourceScope !== sourceScope ||
-          Boolean(row.nonRevenue) !== excluded(row.tripId)) {
-        row = freezeRecord(nonRevenue({ ...tripUpdateToRecord(entity), ...(sourceScope ? { sourceScope } : {}), sourceUrl }))
-      }
-      const entry = cached?.row === row ? cached : { row }
-      if (entry !== cached) {
-        if (aligned) range.normalized = entry
-        else decodedTrips.set(entity, entry)
+      let entry = aligned ? range.normalized : undefined
+      if (!entry || !sameSource || entry !== prior.entries[entries.length]) {
+        if (changes) {
+          if (changes.length === maxTripCorrections) changes = undefined
+          else changes.push(entries.length)
+        }
+        const row = entry?.row
+        if (!row || row.sourceUrl !== sourceUrl || row.sourceScope !== sourceScope ||
+            Boolean(row.nonRevenue) !== excluded(row.tripId)) {
+          const trip = tripUpdateToRecord(entity, aligned)
+          entry = { row: freezeRecord(nonRevenue({ ...trip, ...(sourceScope ? { sourceScope } : {}), sourceUrl })) }
+          if (aligned) range.normalized = entry
+        }
       }
       entries.push(entry)
     }
     if (entity.alert) alerts.push(identity(alertToRecord(entity)))
+  }
+  if (decoded) {
+    const id = Symbol()
+    projections.set(decoded.key, { id, entries, url: sourceUrl, scope: sourceScope, prefixes: nonRevenueTripIdPrefixes.slice() })
+    edits.set(entries, { id, base: prior?.id, changes })
   }
   const classified = vehicles.length + entries.length + alerts.length
   const ageSeconds = Number.isFinite(feedTimestamp)

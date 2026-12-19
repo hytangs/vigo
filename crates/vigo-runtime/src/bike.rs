@@ -56,6 +56,7 @@ const NODE_TURN: u32 = 1 << 30;
 const WAY_TURN: u32 = 1 << 29;
 const STRESS_SHIFT: u32 = 23;
 const PUSH_ALLOWED: u32 = 1 << 26;
+const PUSH_SPEED_KPH: f64 = 4.;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -92,6 +93,23 @@ impl Default for BikeOptions {
     }
 }
 impl BikeOptions {
+    fn riding_speed(self, surface: usize, grade: f64) -> f64 {
+        (self.speed_kph * [1., 0.85, 0.65, 0.35][surface] / (1. + grade.max(0.) * 0.12)
+            * (1. + (-grade).clamp(0., 8.) * 0.03))
+            .clamp(3., 45.)
+    }
+
+    /// Maximum distance per second over every part of a bicycle journey.
+    /// The best surface and steepest effective descent attain the speed
+    /// ceiling. Walking to a snap or pushing a bike can also set the bound.
+    fn maximum_speed_mps(self, walking_kph: f64) -> f64 {
+        self.riding_speed(0, -8.)
+            .max(PUSH_SPEED_KPH)
+            .max(walking_kph)
+            / 3.6
+            * (1. + 1e-9)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !self.speed_kph.is_finite() || !(5.0..=40.0).contains(&self.speed_kph) {
             return Err("bike.speedKph must be between 5 and 40".into());
@@ -247,6 +265,9 @@ impl BikeKernel {
         let started = std::time::Instant::now();
         let source = index::Source::open(path);
         let mut graph = cache::read(path).map_err(|e| format!("Cannot open bicycle graph: {e}"))?;
+        if graph.index.source_blocks.is_empty() {
+            graph.index.source_blocks = RoadIndex::sources(&graph.offsets);
+        }
         let graph_ms = started.elapsed().as_secs_f64() * 1000.;
         graph.cch_source = source.filter(index::Source::current);
         if let Some(walking) = &graph.walking {
@@ -546,6 +567,7 @@ impl BikeKernel {
             }
         }
         let graph = DriveGraph {
+            source_blocks: &[],
             lons: &lons,
             lats: &lats,
             edge_offsets: &offsets,
@@ -660,28 +682,34 @@ impl BikeKernel {
                 .sum::<usize>()
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Keep routing bounds and attachment policy explicit at the search boundary."
-    )]
     fn attach_bicycle_matching(
         &self,
         graph: &DriveGraph<'_>,
-        point: [f64; 2],
+        end: &mut walk::Endpoint,
         maximum: f64,
         speed: f64,
         origin: bool,
-        nearest: bool,
         eligible: &impl Fn(u32) -> bool,
     ) -> Result<Attachment, String> {
         if let Some(walking) = &self.walking {
-            walking.attach(self, point, maximum, speed, origin, eligible)
+            walking.attach_with_workspace(
+                self,
+                end.point,
+                maximum,
+                maximum,
+                speed,
+                origin,
+                eligible,
+                false,
+                &mut end.walk,
+            )
         } else {
             Ok(self
                 .index
-                .attach_bicycle_matching(graph, point, maximum, speed, origin, nearest, eligible))
+                .attach_bicycle_matching(graph, end.point, maximum, speed, origin, false, eligible))
         }
     }
+
     fn attach_bicycle_full_radius(
         &self,
         graph: &DriveGraph<'_>,
@@ -691,8 +719,15 @@ impl BikeKernel {
         origin: bool,
         eligible: &impl Fn(u32) -> bool,
     ) -> Result<Attachment, String> {
-        if let Some(walking) = &self.walking {
-            walking.attach(self, point, maximum, speed, origin, eligible)
+        if self.walking.is_some() {
+            self.attach_bicycle_matching(
+                graph,
+                &mut walk::Endpoint::new(point),
+                maximum,
+                speed,
+                origin,
+                eligible,
+            )
         } else {
             self.index
                 .attach_bicycle_full_radius(graph, point, maximum, speed, origin, eligible)
@@ -701,6 +736,7 @@ impl BikeKernel {
 
     fn graph(&self) -> DriveGraph<'_> {
         DriveGraph {
+            source_blocks: &self.index.source_blocks,
             lons: &self.lons,
             lats: &self.lats,
             edge_offsets: &self.offsets,
@@ -713,7 +749,7 @@ impl BikeKernel {
         }
     }
     fn source(&self, edge: u32) -> u32 {
-        (self.offsets.partition_point(|&v| v <= edge) - 1) as u32
+        self.graph().edge_source(edge as usize) as u32
     }
     fn point(&self, node: u32) -> [f64; 2] {
         [self.lons[node as usize], self.lats[node as usize]]
@@ -1012,8 +1048,8 @@ impl BikeKernel {
         let a = self.attributes[edge as usize];
         if self.dismount(edge, opt) {
             return (
-                3.6 / 4.0,
-                3.6 / 4.0
+                3.6 / PUSH_SPEED_KPH,
+                3.6 / PUSH_SPEED_KPH
                     * if matches!(opt.profile, Profile::Fast) {
                         1.
                     } else {
@@ -1026,9 +1062,7 @@ impl BikeKernel {
         let surface = ((a >> 5) & 3) as usize;
         let grade = ((a >> 8) & 63) as f64 - 30.;
         let motor_speed = (a >> 14) & 255;
-        let speed = (opt.speed_kph * [1., 0.85, 0.65, 0.35][surface] / (1. + grade.max(0.) * 0.12)
-            * (1. + (-grade).clamp(0., 8.) * 0.03))
-            .clamp(3., 45.);
+        let speed = opt.riding_speed(surface, grade);
         let stress = [0., 0.1, 0.05, 0.2, 0.6, 1.1, 1.8, 0.3][class]
             + (motor_speed as f64 - 30.).max(0.) / 80.;
         let stress = stress
@@ -1262,8 +1296,8 @@ impl BikeKernel {
 
     fn path_legs(
         &self,
-        origin: [f64; 2],
-        destination: [f64; 2],
+        origin: &walk::Endpoint,
+        destination: &walk::Endpoint,
         opt: BikeOptions,
         a: RoadCandidate,
         b: RoadCandidate,
@@ -1292,7 +1326,7 @@ impl BikeKernel {
         {
             legs.extend(walk);
         } else {
-            gap(&mut legs, a, origin, a.road);
+            gap(&mut legs, a, origin.point, a.road);
         }
         for (edge, meters, from, to, wait_before_seconds) in parts {
             if meters < 1e-7 {
@@ -1343,7 +1377,7 @@ impl BikeKernel {
         {
             legs.extend(walk);
         } else {
-            gap(&mut legs, b, b.road, destination);
+            gap(&mut legs, b, b.road, destination.point);
         }
         if legs.is_empty() {
             legs.push(BikeLeg {
@@ -1351,7 +1385,7 @@ impl BikeKernel {
                 seconds: 0.,
                 meters: 0.,
                 wait_before_seconds: 0.,
-                coordinates: vec![origin, destination],
+                coordinates: vec![origin.point, destination.point],
                 source: "osm",
                 verified: true,
             });
@@ -1560,6 +1594,35 @@ mod tests {
 
     const STRESS_COLUMNS: &str = "INSERT INTO metadata VALUES('bikeStressVersion','1');
         ALTER TABLE bike_edges ADD COLUMN stress INTEGER NOT NULL DEFAULT 9;";
+
+    #[test]
+    fn speed_bound_covers_every_encoded_grade_surface_and_dismount() {
+        let mut k = fixture(&[[0., 0.], [0.001, 0.]], &[(0, 1, 10000, 10, CYCLE)], &[]);
+        for profile in [Profile::Fast, Profile::Balanced, Profile::Quiet] {
+            for speed_kph in [5., 18., 40.] {
+                let options = BikeOptions {
+                    profile,
+                    speed_kph,
+                    max_lts: None,
+                };
+                for walk in [3., 8., 50.] {
+                    let bound = options.maximum_speed_mps(walk);
+                    let mut fastest = walk / 3.6;
+                    for grade in 0..64 {
+                        for surface in 0..4 {
+                            for dismount in [0, 128] {
+                                k.attributes[0] = grade << 8 | surface << 5 | dismount;
+                                let speed = 1. / k.metric(0, options).0;
+                                assert!(speed <= bound);
+                                fastest = fastest.max(speed);
+                            }
+                        }
+                    }
+                    assert!(bound >= fastest && bound - fastest < 1e-6);
+                }
+            }
+        }
+    }
 
     #[test]
     fn requests_cannot_select_an_unknown_profile() {
@@ -3606,17 +3669,13 @@ mod tests {
 
     #[test]
     fn dated_movement_search_matches_exhaustive_paths_waits_preferences_and_caps() {
-        // Wide corridors resolve dated gates by searching movements instead of
-        // customizing profiles; both must reach the same exhaustive optima.
-        use std::sync::atomic::Ordering;
-        let forced = &super::surface::hierarchy::SEARCH_MOVEMENTS;
-        forced.store(true, Ordering::Relaxed);
-        let outcome = std::panic::catch_unwind(
-            dated_search_matches_exhaustive_paths_waits_preferences_and_caps,
-        );
-        forced.store(false, Ordering::Relaxed);
-        if let Err(panic) = outcome {
-            std::panic::resume_unwind(panic);
+        // Force both exact paths, including an immediate retry with the
+        // full distance bounds after the first label exceeds the budget.
+        use super::surface::hierarchy::{FORCE_MOVEMENTS, PROBE_LABELS};
+        for budget in [PROBE_LABELS, 0] {
+            FORCE_MOVEMENTS.set(Some(budget));
+            dated_search_matches_exhaustive_paths_waits_preferences_and_caps();
+            FORCE_MOVEMENTS.set(None);
         }
     }
 

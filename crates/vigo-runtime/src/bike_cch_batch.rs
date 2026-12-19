@@ -74,11 +74,10 @@ impl<'a> Batch<'a> {
         let endpoint = |&point: &[f64; 2], origin: bool| -> Result<Endpoint, String> {
             let candidates = kernel.attach_bicycle_matching(
                 &roads,
-                point,
+                &mut walk::Endpoint::new(point),
                 request.max_walk,
                 request.walk_speed / 3.6,
                 origin,
-                false,
                 &eligible,
             )?;
             let mut terminals = Vec::with_capacity(candidates.candidates.len());

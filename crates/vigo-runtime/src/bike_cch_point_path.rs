@@ -35,8 +35,8 @@ pub(super) struct Replay<'a> {
 impl Replay<'_> {
     pub fn path(
         &self,
-        origin: [f64; 2],
-        destination: [f64; 2],
+        origin: &walk::Endpoint,
+        destination: &walk::Endpoint,
         a: RoadCandidate,
         b: RoadCandidate,
         witness: &temporal::PointWitness,

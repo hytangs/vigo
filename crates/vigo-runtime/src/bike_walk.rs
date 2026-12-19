@@ -32,18 +32,6 @@ impl WalkLinks {
                 .map(|i| links[i].1),
         }
     }
-    fn walk_node(&self, node: u32) -> Option<u32> {
-        match self {
-            Self::Dense(nodes) => nodes
-                .iter()
-                .position(|&bike| bike == node)
-                .map(|i| i as u32),
-            Self::Sparse(links) => links
-                .iter()
-                .find(|&&(_, bike)| bike == node)
-                .map(|&(walk, _)| walk),
-        }
-    }
     #[cfg(any(feature = "standalone", test))]
     fn heap_bytes(&self) -> usize {
         match self {
@@ -55,11 +43,34 @@ impl WalkLinks {
 #[derive(Default)]
 pub(super) struct WalkSearch {
     snap: SnapWorkspace,
-    reached: Vec<(u32, f64)>,
+    // Pair both network identities while visiting the walk, so unpacking
+    // a chosen connector only inspects this endpoint's reached nodes.
+    reached: Vec<(u32, u32, f64)>,
     projection: [f64; 2],
     gap: f64,
     attached_bike_nodes: Vec<u32>,
     ranked: hierarchy::Scratch,
+}
+
+pub(super) struct Endpoint {
+    pub point: [f64; 2],
+    pub walk: WalkSearch,
+}
+
+impl Endpoint {
+    pub fn new(point: [f64; 2]) -> Self {
+        Self {
+            point,
+            walk: WalkSearch::default(),
+        }
+    }
+}
+impl WalkSearch {
+    fn walk_node(&self, node: u32) -> Option<u32> {
+        self.reached
+            .iter()
+            .find_map(|&(bike, walk, _)| (bike == node).then_some(walk))
+    }
 }
 
 const MAX_LABELS: usize = 32_768;
@@ -252,11 +263,6 @@ impl WalkNetwork {
     fn bike_node(&self, node: u32) -> Option<u32> {
         self.links.bike_node(node)
     }
-    fn search(&self, point: [f64; 2], maximum: f64, origin: bool) -> Result<WalkSearch, String> {
-        let mut walk = WalkSearch::default();
-        self.search_into(point, maximum, maximum, origin, false, &mut walk)?;
-        Ok(walk)
-    }
     /// `reach` limits the network search below `maximum` without changing
     /// seeds; every bicycle node within `reach` keeps its exact distance.
     fn search_into(
@@ -265,7 +271,6 @@ impl WalkNetwork {
         maximum: f64,
         reach: f64,
         origin: bool,
-        collect_bike_nodes: bool,
         walk: &mut WalkSearch,
     ) -> Result<(), String> {
         // A batch reuses bounded allocations, never labels or answers from
@@ -318,38 +323,16 @@ impl WalkNetwork {
                 |node, meters| {
                     // A pruned search can label a seed above its reach; such a
                     // label is not necessarily its full-radius distance.
-                    if collect_bike_nodes
-                        && meters <= reach
+                    if meters <= reach
                         && let Some(bike_node) = self.bike_node(node)
                     {
-                        walk.reached.push((bike_node, meters));
+                        walk.reached.push((bike_node, node, meters));
                     }
                 },
             )?;
         walk.projection = projected;
         walk.gap = gap;
         Ok(())
-    }
-    pub(super) fn attach(
-        &self,
-        bike: &BikeKernel,
-        point: [f64; 2],
-        maximum: f64,
-        speed: f64,
-        origin: bool,
-        eligible: &impl Fn(u32) -> bool,
-    ) -> Result<Attachment, String> {
-        self.attach_with_workspace(
-            bike,
-            point,
-            maximum,
-            maximum,
-            speed,
-            origin,
-            eligible,
-            false,
-            &mut WalkSearch::default(),
-        )
     }
     #[expect(
         clippy::too_many_arguments,
@@ -369,7 +352,7 @@ impl WalkNetwork {
         vertex_origins: bool,
         walk: &mut WalkSearch,
     ) -> Result<Attachment, String> {
-        self.search_into(point, maximum, reach, origin, true, walk)?;
+        self.search_into(point, maximum, reach, origin, walk)?;
         let graph = bike.graph();
         // A coordinate can choose a nearer bicycle road, but cannot jump over
         // its nearer pedestrian attachment to an unrelated road. Remaining
@@ -396,7 +379,7 @@ impl WalkNetwork {
         });
         // No pre-sort: candidates are fully ordered by (metres, road,
         // fraction) below, and each road and fraction determines its node.
-        for &(node, meters) in &walk.reached {
+        for &(node, _, meters) in &walk.reached {
             let edges = bike.offsets[node as usize]..bike.offsets[node as usize + 1];
             let mut outgoing = edges.filter(|&e| eligible(e));
             if origin && vertex_origins {
@@ -487,7 +470,7 @@ impl WalkNetwork {
     pub(super) fn legs(
         &self,
         bike: &BikeKernel,
-        point: [f64; 2],
+        endpoint: &Endpoint,
         candidate: RoadCandidate,
         origin: bool,
     ) -> Result<Option<Vec<BikeLeg>>, String> {
@@ -501,11 +484,8 @@ impl WalkNetwork {
         } else {
             return Err("A network bicycle connector must end at a joined node".into());
         };
-        let walk = self.search(point, candidate.walk_meters + 1e-5, origin)?;
-        let target = self
-            .links
-            .walk_node(node)
-            .ok_or("Missing bicycle walking join")?;
+        let walk = &endpoint.walk;
+        let target = walk.walk_node(node).ok_or("Missing bicycle walking join")?;
         let hierarchy = self
             .hierarchy
             .get()
@@ -568,7 +548,7 @@ impl WalkNetwork {
                 kind: "walk",
                 meters: walk.gap,
                 seconds: walk.gap * seconds_per_meter,
-                coordinates: vec![point, walk.projection],
+                coordinates: vec![endpoint.point, walk.projection],
                 source: "coordinate-snap",
                 verified: false,
                 wait_before_seconds: 0.,
@@ -604,9 +584,13 @@ mod tests {
         for node in 0..8 {
             assert_eq!(dense.bike_node(node), sparse.bike_node(node));
         }
-        for node in 0..10 {
-            assert_eq!(dense.walk_node(node), sparse.walk_node(node));
+        let mut search = WalkSearch::default();
+        for walk in [2, 4, 0] {
+            let bike = dense.bike_node(walk).unwrap();
+            search.reached.push((bike, walk, 1.));
+            assert_eq!(search.walk_node(bike), Some(walk));
         }
+        assert_eq!(search.walk_node(9), None);
         assert!(dense.heap_bytes() <= sparse.heap_bytes());
     }
 }

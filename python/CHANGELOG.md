@@ -3,6 +3,7 @@
 ## 1.0.5 — 2026-12-19
 
 VIGO Python 1.0.5 bundles Engine 1.0.5 and keeps the same Python API.
+The corrected download replaces `build-c8fb410c9b24` and fixes driving with road closures and distance limits.
 The engine overlaps timetable preparation with City opening, can repair departures after a realtime correction and streams bicycle index writes.
 
 ## 1.0.4 — 2026-12-17
