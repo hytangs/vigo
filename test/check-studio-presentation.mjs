@@ -29,6 +29,25 @@ try {
   const city = path.join(root, 'city')
   execFileSync(process.execPath, ['public/vigo.mjs', 'build', '--gtfs', gtfsPath, '--osm', osmPath, '--street-modes=walk,drive,bike', '--output', city], { stdio: 'pipe' })
   const layout = nativeLayout(city)
+  // A single OD on the scheduled network, with resident updates. Verify
+  // both changed predictions and a scheduled query between live requests.
+  const od = { kind: 'route', mode: 'transit', routingDataMode: 'realtime',
+    requireTransitRide: true, serviceDate: '2026-07-15', time: '07:55',
+    origin: { stopId: 'A' }, destination: { stopId: 'B' }, maxWalkKm: 0.2 }
+  const installed = (id, tripUpdates, request = od) => {
+    const line = JSON.stringify({ kind: 'realtimeInstall', warm: false, id,
+      snapshot: { feedTimestamp: Math.floor(Date.now() / 1000), tripUpdates } }) + '\n'
+    return runtime.query(layout, request, undefined, { publication: { id, line, bytes: Buffer.byteLength(line) } })
+  }
+  const delay = [{ tripId: 'T2', delaySeconds: 600 }]
+  await installed('delay', delay, { kind: 'native', operation: 'timetable.prepare',
+    routingDataMode: 'realtime', serviceDate: od.serviceDate, time: od.time })
+  assert.equal((await installed('delay', delay)).arrivalMinutes, 520)
+  assert.equal((await runtime.query(layout, { ...od, routingDataMode: 'scheduled' })).arrivalMinutes, 510)
+  assert.equal((await installed('delay', delay)).arrivalMinutes, 520)
+  assert.equal((await installed('change', [{ tripId: 'T2', delaySeconds: 300 }])).arrivalMinutes, 515)
+  await assert.rejects(installed('invalid', 'bad'), /tripUpdates/)
+  assert.equal((await installed('cancel', [{ tripId: 'T1', scheduleRelationship: 'CANCELED' }])).status, 'blocked')
   const context = {
     timeZone: 'America/New_York',
     staticTimetableIdentity: 'fixture-timetable',

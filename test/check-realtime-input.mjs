@@ -7,8 +7,14 @@ import JSZip from 'jszip'
 import { buildNationalGtfsCityStore, disposeNationalGtfsStore } from '../src/server/national-gtfs-store.mjs'
 import { PbfWriter } from 'pbf'
 import { realtimeSources, maximumRealtimeSources, maximumNonRevenuePrefixes } from '../src/shared/realtime-sources.mjs'
-import { mbtaRealtimeSources, realtimeRequestFromSources } from '../src/app/realtime.ts'
+import { mbtaRealtimeSources, realtimeRequestFromSources, routingSnapshot } from '../src/app/realtime.ts'
 import { inspectRealtimeFeed } from '../src/server/realtime-inspector.mjs'
+
+const routingFields = { feedTimestamp: 100, tripUpdates: [{ tripId: 'T', sourceFeedTimestamp: 99 }], alerts: [{ id: 'A' }] }
+const mapSnapshot = { ...routingFields, vehicles: [{ id: 'V' }] }
+assert.deepEqual(routingSnapshot(mapSnapshot), routingFields)
+assert.equal(mapSnapshot.vehicles.length, 1)
+assert.equal(routingSnapshot(null), undefined)
 
 assert.deepEqual(realtimeRequestFromSources(mbtaRealtimeSources), { sources: mbtaRealtimeSources })
 assert.equal(realtimeSources({ sources: [{ url: 'https://transit.example/updates', kind: 'tripUpdates' }] }).length, 1, 'Trip predictions do not require a vehicle feed.')

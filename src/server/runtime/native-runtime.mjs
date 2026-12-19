@@ -262,7 +262,18 @@ class StreamProcess {
     this.lastUsed = Date.now()
     job.state = 'sent'
     job.stream = this
-    this.child.stdin.write(job.line)
+    // Keep the install and query in the same dispatch slot. A second OD
+    // sends only the generation. Replacement processes start without one.
+    if (job.publication && job.publication.id !== this.liveId) {
+      this.installing = true
+      this.child.stdin.write(job.publication.line)
+    } else this.writeQuery(job)
+  }
+
+  writeQuery(job) {
+    if (!job.publication) return this.child.stdin.write(job.line)
+    const query = { ...JSON.parse(job.line), realtimeGeneration: this.liveGeneration }
+    this.child.stdin.write(JSON.stringify(query) + '\n')
   }
 
   receive(chunk) {
@@ -316,6 +327,21 @@ class StreamProcess {
     }
     this.answered = true
     const job = this.current
+    if (this.installing && job) {
+      this.installing = false
+      if (response.installed === true && response.id === job.publication.id
+        && Number.isSafeInteger(response.generation)) {
+        this.liveId = response.id
+        this.liveGeneration = response.generation
+        if (!job.done) {
+          this.writeQuery(job)
+          return
+        }
+      } else if (response.status !== 'error') {
+        this.stop(new NativeCityUnavailableError('The runtime did not acknowledge the live observation.'))
+        return
+      }
+    }
     this.current = null
     this.lastUsed = Date.now()
     if (!job) return
@@ -516,11 +542,11 @@ export class NativeRuntime {
    * fresh process, within its original deadline. `timeoutMs` shortens that
    * deadline for a caller with less time to spend.
    */
-  async query(layout, request, signal, { timeoutMs } = {}) {
-    return this.#submit(layout, request, signal, { internal: false, timeoutMs })
+  async query(layout, request, signal, { timeoutMs, publication } = {}) {
+    return this.#submit(layout, request, signal, { internal: false, timeoutMs, publication })
   }
 
-  #submit(layout, request, signal, { internal, pinned = null, timeoutMs }) {
+  #submit(layout, request, signal, { internal, pinned = null, timeoutMs, publication }) {
     if (this.shut) return Promise.reject(new NativeCityUnavailableError('The VIGO runtime has shut down.'))
     if (!this.executable) {
       return Promise.reject(new NativeCityUnavailableError('The VIGO executable is missing. Run npm run build:standalone.'))
@@ -547,7 +573,7 @@ export class NativeRuntime {
     } catch (error) {
       return Promise.reject(error)
     }
-    const bytes = Buffer.byteLength(line)
+    const bytes = Buffer.byteLength(line) + (publication?.bytes ?? 0)
     const existing = this.cities.get(layout.key)
     if (!internal) {
       const cityCount = existing?.pendingCount ?? 0
@@ -572,7 +598,7 @@ export class NativeRuntime {
     return new Promise((resolve, reject) => {
       const now = performance.now()
       const job = {
-        seq: (this.sequence += 1), request, line, bytes, internal, pinned, city: null, layout, root,
+        seq: (this.sequence += 1), request, line, bytes, publication, internal, pinned, city: null, layout, root,
         mode: routeMode(request), analysis: analysisRequest(request), preparing: preparationRequest(request),
         epoch: this.epoch, generation: this.#generation(root), admittedAt: now, queuedAt: now,
         deadline: now + budgetMs, budgetMs, attempts: 0, bypasses: 0, state: 'queued', stream: null,
@@ -755,7 +781,7 @@ export class NativeRuntime {
             stream.routeModes.add(job.mode)
             // A replacement process loads the mode without replaying a journey.
             const request = job.request
-            if (!job.internal && this.leases.has(city.layout.key) && !request.scenario && !request.realtimeSnapshot) {
+            if (!job.internal && this.leases.has(city.layout.key) && !request.scenario && !request.realtimeSnapshot && !job.publication) {
               const known = this.warmRoutes.get(city.layout.key) ?? new Map()
               known.set(job.mode, modePreparation({ ...request, serviceDate: outcome.value.serviceDate ?? request.serviceDate }))
               this.warmRoutes.set(city.layout.key, known)

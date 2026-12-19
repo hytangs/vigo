@@ -3138,13 +3138,13 @@ async function nativeRouteSelection(projectId, project, body) {
  * when its stores changed since they were last prepared (the JavaScript City
  * preparation step writes them; queries never do).
  */
-async function queryNativeCity(selection, request, signal, { afterPreparation = true } = {}) {
+async function queryNativeCity(selection, request, signal, { afterPreparation = true, publication } = {}) {
   // A route sent while its City opens waits for that preparation rather than
   // opening another process and activating the date twice.
   const preparing = afterPreparation && preparingLayouts.get(selection.layout.key)
   if (preparing) await preparing.catch(() => {})
   try {
-    return await nativeRuntime.query(selection.layout, request, signal)
+    return await nativeRuntime.query(selection.layout, request, signal, { publication })
   } catch (error) {
     if (!(error instanceof NativeCityUnavailableError) || !error.preparation || selection.wheelchair) throw error
     nativePreparationStats.repaired += 1
@@ -3159,7 +3159,7 @@ async function queryNativeCity(selection, request, signal, { afterPreparation = 
     })
     // The prepared files are on disk; the JavaScript worker need not stay resident.
     await nationalRouteWorkerPool.retire(selection.storePath, { idleOnly: true })
-    return nativeRuntime.query(selection.layout, request, signal)
+    return nativeRuntime.query(selection.layout, request, signal, { publication })
   }
 }
 
@@ -3175,7 +3175,7 @@ const preparingLayouts = new Map()
  * through 36:00 so later departures reuse it. Concurrent callers with the
  * same context share one preparation.
  */
-function prepareNativeCity(selection, context) {
+function prepareNativeCity(selection, context, publication) {
   const mode = context.mode ?? 'transit'
   const settings = {
     allowStreetTransfers: context.allowStreetTransfers !== false,
@@ -3183,7 +3183,7 @@ function prepareNativeCity(selection, context) {
   }
   const arriving = context.timePreference === 'arrive'
   const key = JSON.stringify([selection.layout.key, mode, ...(mode === 'transit'
-    ? [context.serviceDate ?? null, settings, arriving] : [])])
+    ? [context.serviceDate ?? null, settings, arriving, publication?.id] : [])])
   let preparation = nativePreparations.get(key)
   if (!preparation) {
     nativePreparationStats.started += 1
@@ -3193,10 +3193,12 @@ function prepareNativeCity(selection, context) {
       const operation = { walk: 'street.prepare', drive: 'drive.prepare', bike: 'bike.prepare' }[mode]
       const request = operation ? { kind: 'native', operation } : activate
         ? { kind: 'native', operation: 'timetable.prepare', serviceDate: context.serviceDate,
-            timeMinutes: 1439, ...settings, ...(selection.wheelchair ? { wheelchair: true } : {}) }
+            timeMinutes: publication ? context.departMinutes : 1439, ...settings,
+            ...(publication ? { routingDataMode: 'realtime', sourceScopes: selection.sourceScopes } : {}),
+            ...(selection.wheelchair ? { wheelchair: true } : {}) }
         : { kind: 'info' }
       const [trace] = await Promise.all([
-        queryNativeCity(selection, request, undefined, { afterPreparation: false }),
+        queryNativeCity(selection, request, undefined, { afterPreparation: false, publication }),
         Promise.resolve().then(prepareNativeResultRendering),
       ])
       // An arrive-by deadline within the search horizon of midnight runs on the
@@ -3291,6 +3293,14 @@ async function runNationalRoute(projectId, body, signal) {
   const context = nativeStoreContext(selection.storePath, selection.streetPath)
   const request = nativeRouteRequest(pointed, { sourceScopes: selection.sourceScopes, wheelchair: selection.wheelchair,
     scenario: planned ? await nativeRouteScenario(selection, pointed) : undefined })
+  let publication
+  if (!planned && body.routingDataMode === 'realtime' && body.routingSnapshotId !== undefined
+    && !body.realtimeSnapshot && request.mode === 'transit') {
+    publication = await agency.publication(projectId, selection.storePath, body.routingSnapshotId)
+    if (!publication) throw Object.assign(new Error('The displayed observation is no longer resident.'),
+      { statusCode: 409, code: 'observation_unavailable' })
+    request.routingDataMode = 'realtime'
+  }
   // The runtime presents a plain scheduled Result itself.
   request.studio = studioPresentation(pointed, context, { wheelchair: selection.wheelchair, scenario: Boolean(planned) })
   if (testRouteBarrier && existsSync(testRouteBarrier)) {
@@ -3299,7 +3309,7 @@ async function runNationalRoute(projectId, body, signal) {
   }
   let trace
   try {
-    trace = await queryNativeCity(selection, request, signal)
+    trace = await queryNativeCity(selection, request, signal, { publication })
   } catch (error) {
     if (error instanceof NativeQueryError && /incomplete service coverage/i.test(error.message)) {
       return studioBlockedResponse(pointed, context, ['coverage_incomplete', 'Incomplete timetable coverage',
@@ -3726,9 +3736,12 @@ async function prepareNationalRouting(projectId, body, signal) {
   const selection = projectStreetStorePath
     ? await nativeRouteSelection(projectId, project, { ...body, mode: 'transit' }).catch(() => null)
     : null
+  const publication = selection && departingNow && body.routingSnapshotId
+    ? await agency.publication(projectId, selection.storePath, body.routingSnapshotId)
+    : undefined
   const preparation = selection
     ? prepareNativeCity(selection, { ...routingContext, ...transferSettings(body),
-        ...(body?.timePreference === 'arrive' ? { timePreference: 'arrive' } : {}) })
+        ...(body?.timePreference === 'arrive' ? { timePreference: 'arrive' } : {}) }, publication)
     : null
   preparation?.catch((error) => {
     if (!isAbortError(error)) {
@@ -4298,7 +4311,9 @@ async function route(request, response) {
   if (request.method === 'POST' && pathname === '/api/realtime/inspect') {
     const body = await readBody(request)
     const { projectId, ...feedRequest } = body
-    sendJson(response, 200, { snapshot: projectId ? await agency.connect(projectId, feedRequest) : await inspectRealtimeFeed(feedRequest) })
+    const snapshot = projectId ? await agency.connect(projectId, feedRequest) : await inspectRealtimeFeed(feedRequest)
+    const routingSnapshotId = projectId ? agency.routingObservation(projectId, snapshot) : undefined
+    sendJson(response, 200, { snapshot: routingSnapshotId ? { ...snapshot, routingSnapshotId } : snapshot })
     return true
   }
 

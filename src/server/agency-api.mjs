@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { realtimeSources } from '../shared/realtime-sources.mjs'
 import { indexedEntityId, workspaceSelection, selectedStopIds, eventInSelection } from '../agency/workspaceSelection.mjs'
 import fs from 'node:fs/promises'
@@ -105,7 +106,7 @@ export function createAgencyService(adapters, { clock = () => Date.now(), policy
       if (!coverage.valid) throw Object.assign(new Error(coverage.message), { statusCode: 409 })
       const sameRequest = JSON.stringify(session.request) === JSON.stringify(request)
       if (!sameRequest) {
-        session.generation++; session.request = request; session.snapshot = null; session.refreshError = null
+        session.generation++; session.routing = null; session.request = request; session.snapshot = null; session.refreshError = null
         session.history = createObservationHistory(policy)
         // Commit the new source before its fetch. A failed replacement must never
         // present or restore an observation from the previously connected feed.
@@ -138,10 +139,35 @@ export function createAgencyService(adapters, { clock = () => Date.now(), policy
 
   return {
     async connect(projectId, request) { authorize(await access(projectId), true); return resume(projectId, request) },
+    // One observation per connected project, shared by consecutive ODs.
+    // Background polling can advance independently of the map's displayed
+    // snapshot. A new connection or a store replacement invalidates the ID.
+    routingObservation(projectId, snapshot) {
+      const session = sessions.get(projectId)
+      if (!session || session.snapshot !== snapshot || !snapshot) return undefined
+      if (session.routing?.source !== snapshot || session.routing.generation !== session.generation) {
+        const { vehicles: _positions, feeds: _sources, ...input } = snapshot
+        const id = randomUUID()
+        const line = JSON.stringify({ kind: 'realtimeInstall', id, warm: false, snapshot: input }) + '\n'
+        session.routing = { source: snapshot, generation: session.generation,
+          publication: Object.freeze({ id, line, bytes: Buffer.byteLength(line) }) }
+      }
+      return session.routing.publication.id
+    },
+    async publication(projectId, storePath, id) {
+      authorize(await access(projectId))
+      const session = sessions.get(projectId)
+      if (typeof id !== 'string' || !session?.routing || session.routing.publication.id !== id
+        || session.routing.generation !== session.generation || session.storePath !== storePath) return undefined
+      const stat = await fs.stat(storePath)
+      if (session.retired || session.modified !== stat.mtimeMs || session.routing?.publication.id !== id
+        || session.routing.generation !== session.generation) return undefined
+      return session.routing.publication
+    },
     async disconnect(projectId) {
       authorize(await access(projectId), true)
       return withSession(projectId, async session => {
-        session.generation++; clearInterval(session.timer); session.timer = null; session.request = null; session.snapshot = null; session.refreshError = null
+        session.generation++; session.routing = null; clearInterval(session.timer); session.timer = null; session.request = null; session.snapshot = null; session.refreshError = null
         session.history = createObservationHistory(policy)
         session.observation.set(null)
         return { ok: true }

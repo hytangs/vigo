@@ -4,11 +4,27 @@ pub(crate) fn kernel_input_is_valid(
     input: &TimetableKernelInput,
     scan_run_mask: u32,
     exit_time_mask: u32,
+    derive_departures: bool,
 ) -> bool {
     let stop_count = input.stop_count as usize;
     let run_count = input.run_count as usize;
     let segment_count = input.departure_seconds.len();
     let trip_count = input.trip_start.len().saturating_sub(1);
+    let departures_valid = || {
+        if derive_departures {
+            input.departure_offset.is_empty() && input.departure_order.is_empty()
+        } else {
+            departure_index_is_valid(
+                stop_count,
+                segment_count,
+                &input.departure_offset,
+                &input.departure_order,
+                &input.from_stop,
+                &input.departure_seconds,
+                &input.can_board,
+            )
+        }
+    };
     stop_count != 0
         // An exact service date (or a fully canceled realtime snapshot) may
         // have no runs. Keep the stop/transfer domain for walking and overlays.
@@ -45,15 +61,7 @@ pub(crate) fn kernel_input_is_valid(
             &input.can_alight,
         )
         && trip_index_is_valid(segment_count, &input.trip_start, &input.segment_trip)
-        && departure_index_is_valid(
-            stop_count,
-            segment_count,
-            &input.departure_offset,
-            &input.departure_order,
-            &input.from_stop,
-            &input.departure_seconds,
-            &input.can_board,
-        )
+        && departures_valid()
         && transfer_index_is_valid(
             stop_count,
             &input.transfer_offset,

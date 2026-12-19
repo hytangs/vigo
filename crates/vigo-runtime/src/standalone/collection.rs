@@ -144,10 +144,8 @@ impl Runtime {
                         else {
                             return Ok(None);
                         };
-                        // The second view also reads the shared street files
-                        // the worker's first request maps.
-                        view.prefetch_streets();
-                        view.prepare_streets()?;
+                        // Only the serving City needs pedestrian access. The
+                        // timetable is independent of its street hierarchy.
                         view.activate(&request)?;
                         Ok(view.take_timetable())
                     })()

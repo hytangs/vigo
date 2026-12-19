@@ -49,6 +49,7 @@ function fakeSpawn(_executable, args, options) {
   child.killed = false
   child.served = []
   child.requests = []
+  child.generation = 0
   child.stdout = new EventEmitter()
   child.stderr = new EventEmitter()
   let queue = Promise.resolve()
@@ -87,6 +88,13 @@ function fakeSpawn(_executable, args, options) {
           }
           return
         }
+        if (request.kind === 'realtimeInstall') {
+          const reply = request.snapshot.invalid
+            ? { status: 'error', error: { message: 'Invalid live feed' } }
+            : { installed: true, generation: ++child.generation, id: request.id }
+          child.stdout.emit('data', Buffer.from(JSON.stringify(reply) + '\n'))
+          return
+        }
         child.served.push(request.id)
         child.stdout.emit('data', Buffer.from(`${JSON.stringify({ status: 'ok', trace: request.trace ?? { id: request.id, process: child.id } })}\n`))
       })
@@ -94,6 +102,29 @@ function fakeSpawn(_executable, args, options) {
   }
   spawned.push(child)
   return child
+}
+
+// Live generations are local to the worker. Install once, preserve a
+// rejected feed's predecessor and never send its route under an old ID.
+{
+  const pool = new NativeRuntime({ executable: '/fake/vigo', spawnProcess: fakeSpawn, maxProcessesPerCity: 1 })
+  const layout = nativeLayout('/cities/live')
+  const route = { kind: 'route', routingDataMode: 'realtime', departNow: true }
+  const send = (id, invalid = false) => {
+    const line = JSON.stringify({ kind: 'realtimeInstall', id, snapshot: { invalid } }) + '\n'
+    return pool.query(layout, route, undefined, { publication: { id, line, bytes: line.length } })
+  }
+  try {
+    await send('a')
+    await send('a')
+    await assert.rejects(send('bad', true), /Invalid live feed/)
+    await send('a')
+    await send('b')
+    await pool.query(layout, { kind: 'route', routingDataMode: 'scheduled' })
+    assert.deepEqual(spawned[0].requests.map(r => r.kind === 'realtimeInstall' ? r.id : r.realtimeGeneration),
+      ['a', 1, 1, 'bad', 1, 'b', 2, undefined])
+  } finally { pool.closeAll() }
+  spawned.length = 0
 }
 
 // Completed and fragmented lines obey the same per-response byte budget.

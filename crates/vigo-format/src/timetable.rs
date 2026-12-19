@@ -111,7 +111,22 @@ fn seconds(value: f64) -> u32 {
 /// trips share stop patterns and time profiles. Later reads of any service
 /// set, such as another service date, replay that memory without SQLite.
 pub fn read_service_timetable(input: ServiceTimetableInput) -> Result<ServiceTimetableResult> {
-    scan::read(input)
+    scan::read(input, false)
+}
+
+/// Compiled Cities assign every connection the service of its trip. Use
+/// that index to avoid decoding inactive calendars on the first query.
+/// General-purpose callers can supply rows without a trips dictionary.
+pub fn read_city_service_timetable(input: ServiceTimetableInput) -> Result<ServiceTimetableResult> {
+    scan::read(input, true)
+}
+
+/// Best-effort, concurrent with the first pedestrian hierarchy load. The
+/// actual reader checks the file generation and coverage again.
+pub fn preload_city_services(path: &str, permissions: bool, services: &[String]) {
+    if scan::generation(path).is_some() {
+        let _ = scan::store(path, permissions, scan::workers(), Some(services));
+    }
 }
 
 /// FxHash, for the short stop, trip and service identifiers of prepared City
@@ -472,7 +487,10 @@ mod scan {
 
     /// Every row of one unchanged store, compacted for replay. A read of any
     /// service set then walks memory instead of SQLite.
-    struct Store {
+    pub(super) struct Store {
+        /// Sorted service IDs read in full, including services with no trips.
+        /// None means every calendar is available.
+        coverage: Option<Vec<String>>,
         routes: Vec<String>,
         directions: Vec<String>,
         services: Vec<String>,
@@ -530,7 +548,7 @@ mod scan {
 
     /// Every block trip of the store, or None when its tables cannot be read
     /// as text, which callers then query themselves.
-    fn read_blocks(path: &str) -> Option<BlockRows> {
+    fn read_blocks(path: &str, selected: Option<&str>) -> Option<BlockRows> {
         let db = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -546,13 +564,16 @@ mod scan {
         if !table {
             return Some(BlockRows::default());
         }
-        let mut statement = db
-            .prepare(
-                "SELECT o.trip_id,t.service_id,o.block_id FROM trip_operations o
-                JOIN trips t USING(trip_id) WHERE o.block_id IS NOT NULL ORDER BY o.trip_id",
-            )
-            .ok()?;
-        let mut rows = statement.query([]).ok()?;
+        let sql = if selected.is_some() {
+            "SELECT t.trip_id,t.service_id,o.block_id FROM trips t INDEXED BY trips_service
+             CROSS JOIN trip_operations o USING(trip_id)
+             WHERE t.service_id IN (SELECT value FROM json_each(?1)) AND o.block_id IS NOT NULL ORDER BY t.trip_id"
+        } else {
+            "SELECT o.trip_id,t.service_id,o.block_id FROM trip_operations o
+             JOIN trips t USING(trip_id) WHERE o.block_id IS NOT NULL ORDER BY o.trip_id"
+        };
+        let mut statement = db.prepare(sql).ok()?;
+        let mut rows = statement.query(rusqlite::params_from_iter(selected)).ok()?;
         let (mut services, mut blocks) = (Map::<String, u32>::default(), Map::default());
         let mut read = BlockRows::default();
         let mut previous = String::new();
@@ -656,6 +677,7 @@ mod scan {
                 all.check()?;
             }
             let mut store = Self {
+                coverage: None,
                 routes: all.routes.names,
                 directions: all.directions.names,
                 services: all.services.names,
@@ -676,6 +698,12 @@ mod scan {
             Ok(store)
         }
 
+        fn covers(&self, wanted: Option<&[String]>) -> bool {
+            self.coverage.as_ref().is_none_or(|ids| {
+                wanted
+                    .is_some_and(|services| services.iter().all(|id| ids.binary_search(id).is_ok()))
+            })
+        }
         fn id(&self, trip: usize) -> &str {
             let start = trip
                 .checked_sub(1)
@@ -722,7 +750,8 @@ mod scan {
                     .map(|v| v.capacity() + size_of::<String>())
                     .sum::<usize>()
             };
-            strings(&self.routes)
+            self.coverage.as_ref().map_or(0, |c| strings(c))
+                + strings(&self.routes)
                 + strings(&self.directions)
                 + strings(&self.services)
                 + strings(&self.stops)
@@ -774,21 +803,23 @@ mod scan {
     }
 
     /// The retained compaction of the file as it is now.
-    fn current(path: &str) -> Option<Arc<Store>> {
+    fn current(path: &str, services: &[String]) -> Option<Arc<Store>> {
         let generation = generation(path)?;
         Some(
             STORES
                 .lock()
                 .ok()?
                 .iter()
-                .find(|r| r.path == path && r.generation == generation)?
+                .find(|r| {
+                    r.path == path && r.generation == generation && r.store.covers(Some(services))
+                })?
                 .store
                 .clone(),
         )
     }
 
     pub(super) fn block_trips(path: &str, services: &[String]) -> Option<StoredBlockTrips> {
-        let store = current(path)?;
+        let store = current(path, services)?;
         let blocks = store.blocks.as_ref()?;
         let mut wanted = vec![false; blocks.services.len()];
         for service in services {
@@ -819,7 +850,7 @@ mod scan {
 
     /// The store file's identity, or None when commits could change rows
     /// without changing it (a WAL journal).
-    fn generation(path: &str) -> Option<String> {
+    pub(super) fn generation(path: &str) -> Option<String> {
         use std::io::Read;
         if std::path::Path::new(&format!("{path}-wal")).exists() {
             return None;
@@ -853,10 +884,18 @@ mod scan {
     /// SQLite twice.
     static BUILDING: Mutex<()> = Mutex::new(());
 
-    fn retained(path: &str, generation: &str, permissions: bool) -> Option<Arc<Store>> {
+    fn retained(
+        path: &str,
+        generation: &str,
+        permissions: bool,
+        services: Option<&[String]>,
+    ) -> Option<Arc<Store>> {
         let mut stores = STORES.lock().ok()?;
         let index = stores.iter().position(|r| {
-            r.path == path && r.generation == generation && r.permissions == permissions
+            r.path == path
+                && r.generation == generation
+                && r.permissions == permissions
+                && r.store.covers(services)
         })?;
         // Most recently used last.
         let retained = stores.remove(index);
@@ -866,25 +905,36 @@ mod scan {
     }
 
     /// The compacted store, from memory while its file is unchanged.
-    fn store(path: &str, permissions: bool, threads: usize) -> Result<Arc<Store>> {
+    pub(super) fn store(
+        path: &str,
+        permissions: bool,
+        threads: usize,
+        services: Option<&[String]>,
+    ) -> Result<Arc<Store>> {
         let generation = generation(path);
         if let Some(generation) = &generation
-            && let Some(store) = retained(path, generation, permissions)
+            && let Some(store) = retained(path, generation, permissions, services)
         {
             return Ok(store);
         }
         let _building = generation.as_ref().map(|_| BUILDING.lock());
         if let Some(generation) = &generation
-            && let Some(store) = retained(path, generation, permissions)
+            && let Some(store) = retained(path, generation, permissions, services)
         {
             return Ok(store);
         }
-        let store = Arc::new(build(path, permissions, threads)?);
+        let store = Arc::new(build(path, permissions, threads, services)?);
         if let Some(generation) = generation
             && let Ok(mut stores) = STORES.lock()
         {
-            // Another generation of this file is stale.
-            stores.retain(|r| r.path != path || r.generation == generation);
+            // Keep other dates under the same LRU and memory limits. Drop
+            // stale generations and slices subsumed by this read.
+            stores.retain(|r| {
+                r.path != path
+                    || (r.generation == generation
+                        && (r.permissions != permissions
+                            || !store.covers(r.store.coverage.as_deref())))
+            });
             stores.push(Retained {
                 path: path.to_owned(),
                 generation,
@@ -902,8 +952,51 @@ mod scan {
         Ok(store)
     }
 
-    /// Reads every connection row once, in parallel trip-id ranges.
-    fn build(path: &str, has_permissions: bool, threads: usize) -> Result<Store> {
+    /// Restrict large compiled stores to whole active trips. Small stores,
+    /// missing indexes and broad selections keep the sequential range scan.
+    fn selected_trips(db: &Connection, services: &[String]) -> Option<(String, Vec<String>)> {
+        let count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM trips INDEXED BY trips_service",
+                [],
+                |r| r.get(0),
+            )
+            .ok()?;
+        if count < 20_000 {
+            return None;
+        }
+        let selected = serde_json::to_string(services).ok()?;
+        let active: i64 = db
+            .query_row(
+                "SELECT count(*) FROM trips INDEXED BY trips_service
+             WHERE service_id IN (SELECT value FROM json_each(?1))",
+                [&selected],
+                |r| r.get(0),
+            )
+            .ok()?;
+        if active >= count / 2 {
+            return None;
+        }
+        let mut stmt = db
+            .prepare(
+                "SELECT trip_id FROM trips INDEXED BY trips_service
+            WHERE service_id IN (SELECT value FROM json_each(?1)) ORDER BY trip_id",
+            )
+            .ok()?;
+        let trips = stmt
+            .query_map([&selected], |r| r.get(0))
+            .ok()?
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .ok()?;
+        Some((selected, trips))
+    }
+
+    fn build(
+        path: &str,
+        has_permissions: bool,
+        threads: usize,
+        services: Option<&[String]>,
+    ) -> Result<Store> {
         let db = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -932,8 +1025,31 @@ mod scan {
         }
         // Several ranges per thread: efficiency cores and contended
         // threads then take fewer of them instead of finishing last.
-        let bounds = trip_bounds(&db, threads * 4)?;
         let frequencies = frequency_departures(&db)?;
+        let selected = services.and_then(|ids| selected_trips(&db, ids));
+        if let Some((service_json, trips)) = selected {
+            let chunks: Vec<_> = trips
+                .chunks(trips.len().div_ceil(threads * 4).max(1))
+                .collect();
+            let (tables, blocks) = std::thread::scope(|scope| {
+                let blocks = scope.spawn(|| read_blocks(path, Some(&service_json)));
+                let tables = on_workers(&chunks, threads, |ids| {
+                    let ids = serde_json::to_string(ids).map_err(source_error)?;
+                    read_range(path, &permissions, (None, None), Some(&ids))
+                });
+                (tables, blocks.join().ok().flatten())
+            });
+            let mut store = Store::assemble(tables?, frequencies)?;
+            store.blocks = blocks.map(|rows| rows.resolve(&store));
+            store.coverage = services.map(|ids| {
+                let mut ids = ids.to_vec();
+                ids.sort_unstable();
+                ids.dedup();
+                ids
+            });
+            return Ok(store);
+        }
+        let bounds = trip_bounds(&db, threads * 4)?;
         drop(db);
         let ranges: Vec<(Option<&str>, Option<&str>)> = (0..=bounds.len())
             .map(|i| {
@@ -946,9 +1062,9 @@ mod scan {
         let permissions = &permissions;
         // Block rows join two other tables; read them beside the ranges.
         let (tables, blocks) = std::thread::scope(|scope| {
-            let blocks = scope.spawn(|| read_blocks(path));
+            let blocks = scope.spawn(|| read_blocks(path, None));
             let tables = on_workers(&ranges, threads, |&range| {
-                read_range(path, permissions, range)
+                read_range(path, permissions, range, None)
             });
             (tables, blocks.join().ok().flatten())
         });
@@ -1084,6 +1200,7 @@ mod scan {
         path: &str,
         permissions: &Map<String, Map<u64, (bool, bool)>>,
         (low, high): (Option<&str>, Option<&str>),
+        trips: Option<&str>,
     ) -> Result<Tables> {
         let db = Connection::open_with_flags(
             path,
@@ -1096,6 +1213,10 @@ mod scan {
             .map_err(source_error)?;
         let mut sql = columns(&db)?;
         let mut parameters = vec![];
+        if let Some(ids) = trips {
+            sql.push_str(" WHERE trip_id IN (SELECT value FROM json_each(?1))");
+            parameters.push(ids);
+        }
         for (bound, comparison) in [(low, ">="), (high, "<")] {
             if let Some(bound) = bound {
                 sql.push_str(if parameters.is_empty() {
@@ -1136,11 +1257,14 @@ mod scan {
         maximum: f64,
     }
 
-    pub(super) fn read(input: ServiceTimetableInput) -> Result<ServiceTimetableResult> {
-        let threads = std::thread::available_parallelism()
+    pub(super) fn workers() -> usize {
+        std::thread::available_parallelism()
             .map_or(1, |n| n.get())
-            .min(8);
-        let store = store(&input.store_path, input.has_connection_permissions, threads)?;
+            .min(8)
+    }
+
+    pub(super) fn read(input: ServiceTimetableInput, city: bool) -> Result<ServiceTimetableResult> {
+        let threads = workers();
         let mut instances: Map<String, Vec<Instance>> = Map::default();
         let mut add = |service: &str, offset: i32, date: &str| {
             let list = instances.entry(service.to_owned()).or_default();
@@ -1161,6 +1285,13 @@ mod scan {
         instances
             .values_mut()
             .for_each(|list| list.sort_by_key(|i| i.offset));
+        let services = city.then(|| instances.keys().cloned().collect::<Vec<_>>());
+        let store = store(
+            &input.store_path,
+            input.has_connection_permissions,
+            threads,
+            services.as_deref(),
+        )?;
         let context = Context {
             store: &store,
             instances: store
@@ -1668,6 +1799,54 @@ mod tests {
         ] {
             assert_eq!(seconds(value), value.trunc().rem_euclid(4294967296.) as u32);
         }
+    }
+
+    #[test]
+    fn city_slices_match_sql_and_never_mask_another_calendar() {
+        let path =
+            std::env::temp_dir().join(format!("vigo-active-trips-{}.sqlite", std::process::id()));
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE trips(trip_id TEXT PRIMARY KEY,service_id TEXT);
+             CREATE INDEX trips_service ON trips(service_id);
+             CREATE TABLE connections(departure INTEGER,arrival INTEGER,
+                trip_id TEXT,route_id TEXT,service_id TEXT,direction_id TEXT,
+                from_stop_id TEXT,to_stop_id TEXT,stop_sequence INTEGER,
+                PRIMARY KEY(trip_id,stop_sequence)) WITHOUT ROWID;
+             CREATE TABLE trip_operations(trip_id TEXT PRIMARY KEY,block_id TEXT);
+             CREATE TABLE connection_permissions(trip_id TEXT,stop_sequence INTEGER,
+                can_board INTEGER,can_alight INTEGER,PRIMARY KEY(trip_id,stop_sequence));
+             WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<20000)
+                INSERT INTO trips SELECT 'trip-'||n, CASE WHEN n<101 THEN 'first' WHEN n<201 THEN 'second' ELSE 'other' END FROM ids;
+             INSERT INTO connections SELECT 87000,87100,trip_id,'R',service_id,'0','A','B',1 FROM trips WHERE service_id!='other';
+             INSERT INTO trip_operations SELECT trip_id,'block' FROM trips WHERE service_id!='other';
+             INSERT INTO connection_permissions VALUES('trip-15',1,0,1);"
+        ).unwrap();
+        drop(db);
+        let file = path.to_str().unwrap();
+        for id in ["first", "second", "first", "absent"] {
+            let input = || ServiceTimetableInput {
+                store_path: file.into(),
+                stop_ids: vec!["A".into(), "B".into()],
+                service_ids: vec![],
+                has_connection_permissions: true,
+                segment_count: None,
+                service_instances: Some(vec![ServiceInstance {
+                    service_id: id.into(),
+                    offset_seconds: -86400,
+                    service_date: "2026-12-17".into(),
+                }]),
+                maximum_departure_seconds: None,
+            };
+            assert!(
+                read_city_service_timetable(input()).unwrap()
+                    == read_service_timetable_sql(input()).unwrap()
+            );
+            let blocks = stored_block_trips(file, &[id.into()]).unwrap();
+            assert_eq!(blocks.trips.len(), if id == "absent" { 0 } else { 100 });
+            assert!(stored_block_trips(file, &["other".into()]).is_none());
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -112,6 +112,7 @@ pub fn prepare_timetable_indexes_view(
 /// Walking transfers between retained stops: the part of
 /// [`prepare_timetable_indexes_view`] that does not depend on departures, so
 /// views with the same stops, transfers and walking speed can share it.
+#[derive(Clone)]
 pub struct TransferIndex {
     pub transfer_offset: U32Buffer,
     pub transfer_to: U32Buffer,

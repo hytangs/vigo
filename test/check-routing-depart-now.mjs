@@ -115,6 +115,12 @@ try {
   const point = stopId => ({ source: 'stop', stopId, coordinate: coordinates[stopId] })
   const request = { ...live, feedId: 'feed', origin: point('A'), destination: point('B'), maxWalkKm: .2 }
   runtime = await start('2026-09-19T15:00:50Z')
+  const expired = await runtime.requestJson(`/api/projects/${projectId}/national-route`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ ...request, routingSnapshotId: 'evicted' }),
+  })
+  assert.equal(expired.status, 409)
+  assert.equal(expired.body.routing.code, 'observation_unavailable')
   const { choices: [currentMinute] } = await post('national-route', request)
   assert.equal(currentMinute.status, 'ready')
   assert.equal(currentMinute.departMinutes, 481)

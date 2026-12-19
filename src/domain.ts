@@ -326,6 +326,7 @@ export type RealtimeAlert = {
 }
 
 export type RealtimeSnapshot = {
+  routingSnapshotId?: string
   feeds?: Array<{ sourceUrl: string; kind: string; sourceScope?: string; fetchedAt: string; feedTimestamp?: number; feedVersion?: string; incrementality?: string; freshness?: RealtimeSnapshot['freshness']; error?: string }>
   sourceUrl?: string
   sourceUrls?: string[]

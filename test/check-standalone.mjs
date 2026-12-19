@@ -360,6 +360,21 @@ try {
   assert(results[1].error)
   assert.deepEqual(results.filter(r => !r.error).map(r => [r.id, r.journey.arrivalTime]), [[1, "08:40:00"], [2, "08:30:00"]])
   count++
+  // Every sample sees the same inline feed. The next window has its own
+  // predictions, even after a rejected request in the same stream.
+  const windowQuery = { kind: 'route', ...base, windowMinutes: 3, realtimeSnapshot }
+  const windowStream = spawnSync(binary, ['stream', '--city', city], { input: [
+    windowQuery,
+    { ...windowQuery, realtimeSnapshot: { tripUpdates: 'invalid' } },
+    { ...windowQuery, windowChoices: 'supported', includeEarliestTransit: true,
+      realtimeSnapshot: { feedTimestamp, tripUpdates: [{ tripId: 'T2', delaySeconds: 300 }] } },
+    { kind: 'route', ...base },
+  ].map(q => JSON.stringify(q)).join('\n') + '\n', env, encoding: 'utf8' })
+  assert.equal(windowStream.status, 0, windowStream.stderr)
+  const windows = windowStream.stdout.trim().split('\n').map(s => JSON.parse(s))
+  assert(windows[1].error)
+  assert.deepEqual(windows.filter(r => !r.error).map(r => r.journey.arrivalTime), ['08:40:00', '08:35:00', '08:30:00'])
+  count++
   // A snapshot with no fresh trip update changes no trip: the scheduled view
   // answers it, and the realtime diagnostics say what was received.
   for (const [snapshot, status] of [[{ feedTimestamp, tripUpdates: [] }, 'no_matches'],

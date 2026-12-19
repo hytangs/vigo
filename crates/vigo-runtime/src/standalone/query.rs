@@ -311,7 +311,21 @@ impl City {
             ]
             .iter()
             .all(|key| request.get(*key).is_none());
+        // Composed routes clone their options for wider walks, probes and
+        // window samples. Keep one immutable feed for these subqueries. The
+        // key stays present for validation and mode selection. Projection
+        // and stream retention still see the original, complete request.
+        if command == "route"
+            && query["realtimeSnapshot"].is_object()
+            && (super::window::requested(&query) || query.get("windowMinutes").is_some())
+        {
+            self.query_inline = Some(std::sync::Arc::new(
+                query.to_mut()["realtimeSnapshot"].take(),
+            ));
+        }
         let execution = self.execute(command, &query);
+        self.query_inline = None;
+        self.query_inline_key = None;
         self.omit_intermediate_stops = false;
         self.omit_leg_lines = false;
         self.select_public_choices = false;
@@ -569,11 +583,20 @@ impl City {
             .transpose()?;
         let _deadline = crate::deadline::Guard;
         crate::deadline::set(started, deadline.map(std::time::Duration::from_millis));
-        if matches!(command, "route" | "matrix" | "reach" | "isochrone")
+        if command == "native"
+            && request["operation"] == "timetable.prepare"
+            && uses_live_snapshot(command, request)
+        {
+            self.ensure_route_streets(request)?;
+        } else if matches!(command, "route" | "matrix" | "reach" | "isochrone")
             && request["mode"] != "drive"
             && request["mode"] != "bike"
         {
-            self.ensure_pedestrian_hierarchy()?;
+            if command == "route" && request["mode"] != "walk" {
+                self.ensure_route_streets(request)?;
+            } else {
+                self.ensure_pedestrian_hierarchy()?;
+            }
         }
         self.timetable_activation_ms = 0.;
         self.timetable_preparation_profile = Value::Null;
@@ -1723,6 +1746,11 @@ impl City {
         let mut searches = 0;
         let mut sample = 0_u32;
         let mut reused = 0_u32;
+        // Only the clock varies. Keep the snapshot and its content key local
+        // to this window. Activation still checks freshness and service days.
+        let mut request = q.clone();
+        request.as_object_mut().unwrap().remove("time");
+        request["windowMinutes"] = json!(0);
         while sample <= (window / step).floor() as u32 {
             let seconds =
                 opt.time + if opt.arrive { -1. } else { 1. } * f64::from(sample) * step * 60.;
@@ -1730,10 +1758,7 @@ impl City {
                 sample += 1;
                 continue;
             }
-            let mut request = q.clone();
-            request.as_object_mut().unwrap().remove("time");
             request["timeMinutes"] = json!(seconds / 60.);
-            request["windowMinutes"] = json!(0);
             let mut result = self.route_options(&request, true)?;
             searches += 1;
             // The latest departure remains optimal for every tighter deadline
@@ -1756,7 +1781,10 @@ impl City {
                 .as_object_mut()
                 .unwrap()
                 .remove("choices")
-                .and_then(|v| v.as_array().cloned())
+                .and_then(|v| match v {
+                    Value::Array(items) => Some(items),
+                    _ => None,
+                })
             {
                 choices.extend(items);
             }
@@ -2841,7 +2869,8 @@ fn arrival_reserve(command: &str, q: &Value) -> Result<Option<(Value, Value)>> {
 
 // Realtime transit queries without their own snapshot use the server's.
 fn uses_live_snapshot(command: &str, q: &Value) -> bool {
-    matches!(command, "route" | "matrix" | "reach" | "isochrone")
+    (matches!(command, "route" | "matrix" | "reach" | "isochrone")
+        || (command == "native" && q["operation"] == "timetable.prepare"))
         && q.get("realtimeSnapshot").is_none()
         && q["mode"].as_str().unwrap_or("transit") == "transit"
         && q.get("routingDataMode")

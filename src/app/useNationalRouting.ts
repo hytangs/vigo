@@ -1,3 +1,4 @@
+import { routingSnapshot } from './realtime'
 import { publicRouting } from './publicRouting'
 import type { RoutingBikeOptions } from '../routingModel'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -192,12 +193,20 @@ export function useNationalRouting({
 
   useEffect(() => () => routeRequestGate.current.cancel(), [])
 
+  // Prepare each new generation while the map is open. A background
+  // refresh never clears readiness or dispatches another journey.
+  const routingSnapshotId = departNow && !publicRouting ? realtimeSnapshot?.routingSnapshotId : undefined
+  const preparedObservation = useRef<string | undefined>(undefined)
   useEffect(() => {
-    if (streetMode || !active || !feedId || !storeKey || ready) return
+    if (streetMode || !active || !feedId || !storeKey) return
+    const observation = routingSnapshotId && JSON.stringify([readinessKey, routingSnapshotId, allowStreetTransfers, minimumTransferBufferMinutes])
+    if (ready && (!observation || observation === preparedObservation.current)) return
     const controller = new AbortController()
-    setError('')
-    setErrorStatus(undefined)
-    setServiceDateSuggestions(undefined)
+    if (!ready) {
+      setError('')
+      setErrorStatus(undefined)
+      setServiceDateSuggestions(undefined)
+    }
     apiJson<{ routing: {
       ready: boolean
       serviceCoverage?: RoutingServiceCoverage
@@ -206,20 +215,22 @@ export function useNationalRouting({
       method: 'POST',
       signal: controller.signal,
       // Transfer settings let readiness activate the timetable the routes use.
-      body: JSON.stringify({ wheelchair, ...(routeScenario ? { feedIds: routeScenario.feedIds } : { feedId }), mode, routingDataMode: publicRouting ? 'scheduled' : routingDataMode, departNow: departNow || undefined, serviceDate: requestServiceDate, serviceDay: requestServiceDay, allowServiceDateFallback: false, allowStreetTransfers, minimumTransferBufferMinutes, timePreference: requestTimePreference }),
+      body: JSON.stringify({ wheelchair, routingSnapshotId, ...(routeScenario ? { feedIds: routeScenario.feedIds } : { feedId }), mode, routingDataMode: publicRouting ? 'scheduled' : routingDataMode, departNow: departNow || undefined, serviceDate: requestServiceDate, serviceDay: requestServiceDay, allowServiceDateFallback: false, allowStreetTransfers, minimumTransferBufferMinutes, timePreference: requestTimePreference }),
     }).then(({ routing }) => {
       if (controller.signal.aborted) return
+      preparedObservation.current = observation
+      if (ready) return
       setServiceCoverage(routing.serviceCoverage ?? null)
       setServiceDateSuggestions(routing.serviceDateOptions)
       if (routing.ready) setReadyKey(readinessKey)
     }).catch((reason) => {
-      if (controller.signal.aborted) return
+      if (controller.signal.aborted || ready) return
       const message = reason instanceof Error ? reason.message : 'Routing database unavailable'
       setError(message)
       setErrorStatus(reason instanceof ApiRequestError ? reason.routingStatus : 'error')
     })
     return () => controller.abort()
-  }, [routeScenario, wheelchair, active, allowStreetTransfers, departNow, feedId, minimumTransferBufferMinutes, mode, projectId, readinessKey, ready, requestServiceDate, requestServiceDay, requestTimePreference, routingDataMode, streetMode])
+  }, [routeScenario, wheelchair, active, allowStreetTransfers, departNow, feedId, minimumTransferBufferMinutes, mode, projectId, readinessKey, routingSnapshotId, ready, requestServiceDate, requestServiceDay, requestTimePreference, routingDataMode, streetMode])
 
   // Early arrive-by deadlines search the preceding service day's timetable.
   // Readiness opens it while the points are picked; its answer changes nothing here.
@@ -264,21 +275,26 @@ export function useNationalRouting({
     setLoading(true)
     setAlternativesLoading(!streetMode && departureWindowMinutes > 0)
 
-    void apiJson<NationalRouteResponse>(
+    // Pin the exact observation displayed at dispatch. If the server has
+    // evicted it, retry once with that same feed, even if the map refreshed.
+    const observation = !publicRouting && request.body.mode === 'transit' && request.body.routingDataMode === 'realtime'
+      ? latestSnapshot.current : null
+    const send = (routingSnapshotId?: string) => apiJson<NationalRouteResponse>(
       `/api/projects/${encodeURIComponent(projectId)}/national-route`,
       {
         method: 'POST',
         signal: controller.signal,
-        // Capture the newest observation only when dispatching a new request.
-        // The server validates its freshness against this run's departure.
         body: JSON.stringify({
           ...request.body,
-          realtimeSnapshot: !publicRouting && request.body.mode === 'transit' && request.body.routingDataMode === 'realtime'
-            ? latestSnapshot.current ?? undefined
-            : undefined,
+          ...(routingSnapshotId ? { routingSnapshotId } : { realtimeSnapshot: routingSnapshot(observation) }),
         }),
       },
-    ).then((response) => {
+    )
+    void send(observation?.routingSnapshotId).catch((error) => {
+      if (observation?.routingSnapshotId && ownsCommit() && error instanceof ApiRequestError
+        && error.code === 'observation_unavailable') return send()
+      throw error
+    }).then((response) => {
       if (!ownsCommit()) return
       const normalized = normalizeChoices(response)
       completedRequest.current = request
