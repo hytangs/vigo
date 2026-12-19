@@ -406,18 +406,9 @@ impl Point<'_> {
             let b = self.end.candidate(&g, witness.destination);
             replay.path(self.origin, self.destination, a, b, witness, reverse_seed)
         };
-        let zeros = zero_bounds(h.graph.node_count());
-        let unconstrained = corridor(&zeros);
         let mut metric = scoped::Metric::new(h, &masks).reuse(&guard.admitted);
         if !extra.is_empty() {
-            metric.admit(
-                k,
-                moves,
-                opt,
-                extra.iter().copied(),
-                &mut masks,
-                &unconstrained,
-            );
+            metric.admit(k, moves, opt, extra.iter().copied(), &mut masks, None);
         }
         let Some(cheap) = self.minimum(&metric, &terminals, &mut masks, false, rate) else {
             return Ok(None);
@@ -444,7 +435,7 @@ impl Point<'_> {
                     opt,
                     extra.iter().copied(),
                     &mut masks,
-                    &unconstrained,
+                    None,
                     |road| k.distances[road as usize] as f64 / 100.,
                 );
             }
@@ -779,10 +770,6 @@ pub(super) struct Guarded {
     lengths: std::sync::OnceLock<(Weights, scoped::Admitted)>,
 }
 
-fn zero_bounds(nodes: usize) -> Vec<f64> {
-    vec![0.; nodes]
-}
-
 impl Prepared {
     fn guard(
         &self,
@@ -817,7 +804,6 @@ impl Prepared {
                         )?;
                     }
                 }
-                let zeros = zero_bounds(self.hierarchy.graph.node_count());
                 let mut metric = scoped::Metric::new(&self.hierarchy, &masks);
                 metric.admit(
                     kernel,
@@ -825,7 +811,7 @@ impl Prepared {
                     opt,
                     guarded.iter().copied(),
                     &mut masks,
-                    &corridor(&zeros),
+                    None,
                 );
                 Ok(Guarded {
                     allowed,
@@ -848,7 +834,6 @@ impl Prepared {
         let (lengths, admitted) = guard.lengths.get_or_init(|| {
             let lengths = Weights::distance(kernel, &self.movements, &self.hierarchy.graph, opt);
             let mut masks = guard.admitted.masks.clone();
-            let zeros = zero_bounds(self.hierarchy.graph.node_count());
             let mut metric = scoped::Metric::weighted(&self.hierarchy, &lengths, &masks);
             metric.admit_weighted(
                 kernel,
@@ -856,23 +841,13 @@ impl Prepared {
                 opt,
                 guard.guarded.iter().copied(),
                 &mut masks,
-                &corridor(&zeros),
+                None,
                 |road| kernel.distances[road as usize] as f64 / 100.,
             );
             let admitted = metric.admitted(masks);
             (lengths, admitted)
         });
         (lengths, admitted)
-    }
-}
-
-fn corridor(zeros: &[f64]) -> scoped::Corridor<'_> {
-    scoped::Corridor {
-        start: zeros,
-        remaining: zeros,
-        cap: f64::INFINITY,
-        start_scale: 1.,
-        remaining_scale: 1.,
     }
 }
 
@@ -934,20 +909,16 @@ fn endpoint_inputs(
             && k.attributes[road as usize] & (1 << 22) != 0
             && access.contains(&k.destination_components[k.source(road) as usize])
     };
-    let mut allowed: Vec<_> = moves
-        .roads
-        .iter()
-        .zip(&moves.dynamic)
-        .map(|(&road, &dynamic)| !dynamic && (public(k, opt, road) || reached(road)))
-        .collect();
+    // Public roads and their dated turns already have the profile's exact
+    // admission. Only private movements can differ between endpoint pairs.
+    let mut allowed = shared.allowed.clone();
     let mut extra = Vec::new();
     for &(component, input) in &moves.private {
-        if access.contains(&component) && allowed[input as usize] {
+        let i = input as usize;
+        if access.contains(&component) && !moves.dynamic[i] && k.allowed_edge(moves.roads[i], opt) {
+            allowed[i] = true;
             extra.push((input, all));
         }
-    }
-    for &(input, _) in &shared.guarded {
-        allowed[input as usize] = true;
     }
     let reference = dated_reference(dated)?;
     for (from, road, range) in &moves.timed {
@@ -971,6 +942,56 @@ fn endpoint_inputs(
 #[cfg(test)]
 mod bound_cache_tests {
     use super::*;
+
+    #[test]
+    fn private_access_extends_only_the_requested_components_and_clock() {
+        const PUBLIC: u32 = (30 << 8) | (15 << 14) | (2 << 3);
+        const PRIVATE: u32 = PUBLIC | (1 << 22);
+        let nodes = std::array::from_fn::<_, 6, _>(|i| [i as f64 * 0.001, 0.]);
+        let mut k = crate::bike::tests::fixture(
+            &nodes,
+            &[
+                (0, 1, 10000, 10, PRIVATE),
+                (1, 2, 10000, 20, PUBLIC),
+                (2, 3, 10000, 30, PUBLIC),
+                (3, 4, 10000, 40, PRIVATE),
+                (4, 5, 10000, 50, PRIVATE),
+            ],
+            &[],
+        );
+        k.windows.schedules = vec![vec![(480, 540)]];
+        for road in [1, 3] {
+            k.attributes[road] |= TIMED_EDGE;
+            k.edge_windows.insert(road as u32, 1);
+        }
+        let opt = BikeOptions::default();
+        let (prepared, _) = k.hierarchy(opt).unwrap();
+        let moves = &prepared.movements;
+        let a = k.destination_components[0];
+        let b = k.destination_components[3];
+        assert_ne!(a, b);
+        for dated in [true, false] {
+            let guard = prepared.guard(&k, opt, dated).unwrap();
+            for access in [
+                HashSet::from([a]),
+                HashSet::from([b]),
+                HashSet::from([a, b]),
+                HashSet::new(),
+            ] {
+                let (allowed, extras) =
+                    endpoint_inputs(&k, moves, opt, &access, guard, dated, 1).unwrap();
+                for (i, &road) in moves.roads.iter().enumerate() {
+                    let permitted = dated || !matches!(road, 1 | 3);
+                    let public = matches!(road, 1 | 2);
+                    let component = k.destination_components[k.source(road) as usize];
+                    let local = !public && access.contains(&component);
+                    assert_eq!(guard.allowed[i], public && permitted);
+                    assert_eq!(allowed[i], (public || local) && permitted);
+                    assert_eq!(extras.contains(&(i as u32, 1)), local && permitted);
+                }
+            }
+        }
+    }
 
     #[test]
     fn point_bounds_match_static_sweep_inputs_and_respect_the_memory_limit() {

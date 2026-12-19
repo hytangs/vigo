@@ -270,7 +270,7 @@ impl<'a> Metric<'a> {
         opt: BikeOptions,
         inputs: impl Iterator<Item = (u32, u32)>,
         masks: &mut SurfaceMasks,
-        corridor: &Corridor<'_>,
+        corridor: Option<&Corridor<'_>>,
     ) {
         self.admit_weighted(kernel, movements, opt, inputs, masks, corridor, |road| {
             kernel.distances[road as usize] as f64 / 100. * kernel.metric(road, opt).1
@@ -288,10 +288,13 @@ impl<'a> Metric<'a> {
         opt: BikeOptions,
         inputs: impl Iterator<Item = (u32, u32)>,
         masks: &mut SurfaceMasks,
-        corridor: &Corridor<'_>,
+        corridor: Option<&Corridor<'_>>,
         weight: impl Fn(u32) -> f64,
     ) {
         let graph = &self.base.graph;
+        // A point query starts without a corridor. It needs no per-rank
+        // lower-bound arrays until the first path gives a finite ceiling.
+        let ceiling = |from, to| corridor.map_or(f64::INFINITY, |c| c.ceiling(from, to));
         const UP: u8 = 1;
         const DOWN: u8 = 2;
         let mut pending = vec![0u64; graph.node_count().div_ceil(64)];
@@ -322,7 +325,7 @@ impl<'a> Metric<'a> {
             } else {
                 (graph.rank[from], graph.rank[to])
             };
-            if cost > corridor.ceiling(from, to) {
+            if cost > ceiling(from, to) {
                 continue;
             }
             let up = from < to;
@@ -364,8 +367,8 @@ impl<'a> Metric<'a> {
                             continue;
                         }
                         let z = graph.up_head[right as usize];
-                        let fwd_limit = corridor.ceiling(y, z);
-                        let bwd_limit = corridor.ceiling(z, y);
+                        let fwd_limit = ceiling(y, z);
+                        let bwd_limit = ceiling(z, y);
                         let forwards = (changed & DOWN != 0 || right_changed & UP != 0)
                             && fwd_limit >= 0.
                             && !y_to_x.is_empty();

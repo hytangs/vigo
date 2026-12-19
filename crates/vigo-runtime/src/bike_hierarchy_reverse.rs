@@ -517,7 +517,7 @@ pub(in crate::bike::surface) fn measure(
             options,
             additional.iter().copied(),
             &mut masks,
-            &corridor,
+            Some(&corridor),
         );
         let bounds = metric.solve(&sources, &terminal_states, &mut masks);
         for (cell, attachment) in origins.attachments.iter().enumerate() {
@@ -632,7 +632,7 @@ pub(in crate::bike::surface) fn measure(
                     .copied()
                     .filter(|&(input, _)| admitted[input as usize]),
                 &mut masks,
-                &corridor,
+                Some(&corridor),
             );
             let exact_sources: Vec<_> = sources
                 .iter()
@@ -1003,7 +1003,7 @@ pub(in crate::bike::surface) fn measure(
                     options,
                     private.chain(dated),
                     &mut masks,
-                    &corridor,
+                    Some(&corridor),
                 );
                 let choices = fixed.solve_scoped(&sources, &scopes, &terminal_states, &mut masks);
                 for (cell, attachment) in origins.attachments.iter().enumerate() {

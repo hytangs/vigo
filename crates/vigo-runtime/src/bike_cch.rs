@@ -2356,7 +2356,7 @@ pub(super) fn measure(
         options,
         private.into_iter().chain(extra),
         &mut masks,
-        &corridor,
+        Some(&corridor),
     );
     let sparse_customization_ms = ms(before);
     let mut post_gate_roots = Vec::new();
