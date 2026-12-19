@@ -4,6 +4,7 @@
 use super::{Result, fail};
 use crate::realtime::TimetableNames;
 use rusqlite::Connection;
+use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use vigo_format::{IdMap, ServiceTimetableResult};
@@ -47,6 +48,10 @@ impl Part {
 pub(crate) struct Links {
     runs: HashMap<u32, Vec<Part>>,
     physical: HashMap<u32, (u32, usize)>,
+    copies: HashMap<u32, Vec<(u32, usize)>>,
+    // Physical trip -> (source, target) representatives. Keep potential
+    // continuations too, even when the last prediction missed the link.
+    dependencies: Option<Vec<(u32, (u32, u32))>>,
     /// Segment numbers of the physical trips that skip some.
     numbers: Vec<u32>,
 }
@@ -68,21 +73,51 @@ impl<'a> IntoIterator for &'a Links {
 
 impl super::memory::Heap for Links {
     fn heap_bytes(&self) -> usize {
-        self.runs.heap_bytes() + self.physical.heap_bytes() + self.numbers.heap_bytes()
+        self.runs.heap_bytes()
+            + self.physical.heap_bytes()
+            + self.copies.heap_bytes()
+            + self.dependencies.heap_bytes()
+            + self.numbers.heap_bytes()
     }
 }
 
 impl Links {
+    pub(super) fn dependencies(&self, trip: u32) -> Option<impl Iterator<Item = (u32, u32)> + '_> {
+        let entries = self.dependencies.as_ref()?;
+        let first = entries.partition_point(|&(i, _)| i < trip);
+        Some(
+            entries[first..]
+                .iter()
+                .take_while(move |&&(i, _)| i == trip)
+                .map(|&(_, pair)| pair),
+        )
+    }
+
+    pub(super) fn occurrences(&self, trip: u32) -> impl Iterator<Item = (u32, &Part)> {
+        self.physical
+            .get(&trip)
+            .into_iter()
+            .chain(self.copies.get(&trip).into_iter().flatten())
+            .map(|&(run, i)| (run, &self.runs[&run][i]))
+    }
     pub(super) fn new(runs: HashMap<u32, Vec<Part>>, numbers: Vec<u32>) -> Self {
         let mut physical = HashMap::new();
+        let mut copies = HashMap::<u32, Vec<_>>::new();
         for (&run, parts) in &runs {
             for (index, part) in parts.iter().enumerate() {
-                physical.entry(part.trip).or_insert((run, index));
+                if let std::collections::hash_map::Entry::Vacant(entry) = physical.entry(part.trip)
+                {
+                    entry.insert((run, index));
+                } else {
+                    copies.entry(part.trip).or_default().push((run, index));
+                }
             }
         }
         Self {
             runs,
             physical,
+            copies,
+            dependencies: None,
             numbers,
         }
     }
@@ -155,17 +190,41 @@ pub(super) fn present(db: &Connection) -> Result<bool> {
     Ok(explicit || has_block_trips(db)?)
 }
 
-/// A name column's strings, moved out when no other timetable shares them.
-fn owned(column: &mut Arc<[String]>) -> Vec<String> {
-    match Arc::get_mut(column) {
-        Some(strings) => strings.iter_mut().map(std::mem::take).collect(),
-        None => column.to_vec(),
+/// A through trip is named after its first physical trip. Most updates
+/// change only clocks. Share a previous column only after comparing every
+/// physical name and every new head, even when the chain count is unchanged.
+fn expanded_names(
+    column: &mut Arc<[String]>,
+    chains: &[Vec<usize>],
+    prior: Option<&Arc<[String]>>,
+) -> Arc<[String]> {
+    if chains.is_empty() {
+        return column.clone();
     }
+    if let Some(previous) = prior
+        && previous.len() == column.len() + chains.len()
+        && previous[..column.len()] == column[..]
+        && chains
+            .iter()
+            .zip(&previous[column.len()..])
+            .all(|(chain, name)| &column[chain[0]] == name)
+    {
+        return previous.clone();
+    }
+    let mut values = Vec::with_capacity(column.len() + chains.len());
+    match Arc::get_mut(column) {
+        Some(strings) => values.extend(strings.iter_mut().map(std::mem::take)),
+        None => values.extend_from_slice(column),
+    }
+    for chain in chains {
+        values.push(values[chain[0]].clone());
+    }
+    values.into()
 }
 
 fn paths(
     node: usize,
-    edges: &[Vec<usize>],
+    edges: &[SmallVec<[usize; 1]>],
     path: &mut Vec<usize>,
     out: &mut Vec<Vec<usize>>,
     retained: &mut usize,
@@ -197,6 +256,7 @@ fn paths(
 /// Static adjacency for the requested service calendars. Each calendar includes
 /// all its source trips, including canceled trips, so filtering calendars cannot
 /// create a continuation across a missing vehicle.
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Candidate {
     from: String,
     to: String,
@@ -215,7 +275,7 @@ pub(super) struct Candidates {
 /// GTFS in-seat links, read once per City and shared by every calendar set:
 /// the continuations themselves and the trips whose explicit links (of any
 /// type) override block inference.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Explicit {
     links: Vec<Candidate>,
     from: HashSet<String>,
@@ -228,8 +288,10 @@ pub(super) struct Explicit {
 /// are independent of the others: consecutive dates mostly share services and
 /// need no new query. Least recently used services beyond the budget are
 /// dropped; the services of the active timetable always stay.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct CandidateCache {
+    #[serde(skip)]
+    opening: Option<std::thread::JoinHandle<Option<Arc<Explicit>>>>,
     explicit: Option<Arc<Explicit>>,
     by_service: HashMap<String, Arc<Vec<Candidate>>>,
     /// Least recently used first.
@@ -242,6 +304,66 @@ pub(super) struct CandidateCache {
 const RETAINED_SERVICE_BYTES: usize = 8 * 1024 * 1024;
 
 impl CandidateCache {
+    // Read the immutable routing store alongside the graph. A failed speculative
+    // read leaves normal loading (including its error reporting) intact.
+    pub(super) fn prefetch(&mut self, path: &std::path::Path) {
+        let path = path.to_owned();
+        self.opening = std::thread::Builder::new()
+            .name("vigo-live-links".into())
+            .spawn(move || {
+                let db =
+                    Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .ok()?;
+                load_explicit(&db).ok().map(Arc::new)
+            })
+            .ok();
+    }
+
+    /// The link tables are immutable and shared. Copy only the service
+    /// keys and their LRU order. A pending prefetch belongs to the reader.
+    pub(super) fn save_background(&self, cache: &super::live_cache::Cache) {
+        let snapshot = Self {
+            opening: None,
+            explicit: self.explicit.clone(),
+            by_service: self.by_service.clone(),
+            recent: self.recent.clone(),
+            present: self.present,
+            has_blocks: self.has_blocks,
+        };
+        cache.save_background(super::live_cache::Slot::Links, snapshot);
+    }
+
+    /// Resolve block adjacencies alongside the first overlay, or alongside
+    /// City opening when a persisted timetable has no matching link index.
+    /// The normal lookup checks coverage and retries failed speculative reads.
+    pub(super) fn prepare_first(
+        &mut self,
+        store: &std::path::Path,
+        services: &[String],
+        cache: Option<super::live_cache::Cache>,
+    ) -> Option<std::thread::JoinHandle<Option<Self>>> {
+        if self.explicit.is_some() || self.opening.is_none() {
+            return None;
+        }
+        let store = store.to_owned();
+        let services = services.to_vec();
+        let mut pending = std::mem::take(self);
+        std::thread::Builder::new()
+            .name("vigo-first-links".into())
+            .spawn(move || {
+                let db =
+                    Connection::open_with_flags(&store, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .ok()?;
+                let _ = db.execute_batch("PRAGMA mmap_size=268435456;");
+                let (_, reused) = pending.candidates(&db, store.to_str()?, &services).ok()?;
+                if !reused && let Some(cache) = cache {
+                    pending.save_background(&cache);
+                }
+                Some(pending)
+            })
+            .ok()
+    }
+
     /// Candidates for `services`, and whether every part was already cached.
     /// `store` names the routing store whose compacted rows, when retained,
     /// give the block trips and their first and last calls without a query.
@@ -263,6 +385,9 @@ impl CandidateCache {
                 },
                 true,
             ));
+        }
+        if let Some(opening) = self.opening.take() {
+            self.explicit = opening.join().ok().flatten();
         }
         let mut reused = true;
         let explicit = match &self.explicit {
@@ -461,28 +586,30 @@ fn infer_block_links(
                 .collect::<Vec<_>>(),
         ),
         None => {
-            let rows = db
-                .prepare(
-                    "SELECT trip_id,service_id,block_id,head,tail FROM (
-                    SELECT t.trip_id,t.service_id,o.block_id,
-                      (SELECT (stop_sequence<<32)|departure FROM connections WHERE trip_id=t.trip_id
-                        ORDER BY stop_sequence LIMIT 1) AS head,
-                      (SELECT (stop_sequence<<32)|arrival FROM connections WHERE trip_id=t.trip_id
-                        ORDER BY stop_sequence DESC LIMIT 1) AS tail
-                    FROM trip_operations o JOIN trips t USING(trip_id)
-                    WHERE o.block_id IS NOT NULL AND t.service_id IN (SELECT value FROM json_each(?1)))
-                  WHERE head IS NOT NULL",
-                )?
-                .query_map([serde_json::to_string(services)?], |r| {
-                    Ok((
+            // Keep the NULL test here. Filtering a correlated head subquery
+            // in an outer WHERE makes SQLite seek each first connection twice.
+            let mut statement = db.prepare(
+                "SELECT t.trip_id,t.service_id,o.block_id,
+                    (SELECT (stop_sequence<<32)|departure FROM connections WHERE trip_id=t.trip_id
+                        ORDER BY stop_sequence LIMIT 1),
+                    (SELECT (stop_sequence<<32)|arrival FROM connections WHERE trip_id=t.trip_id
+                        ORDER BY stop_sequence DESC LIMIT 1)
+                   FROM trip_operations o JOIN trips t USING(trip_id)
+                  WHERE o.block_id IS NOT NULL AND t.service_id IN (SELECT value FROM json_each(?1))",
+            )?;
+            let mut cursor = statement.query([serde_json::to_string(services)?])?;
+            let mut rows = Vec::new();
+            while let Some(r) = cursor.next()? {
+                if let Some(head) = r.get::<_, Option<i64>>(3)? {
+                    rows.push((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
-                        r.get::<_, i64>(3)?,
+                        head,
                         r.get::<_, i64>(4)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+                    ));
+                }
+            }
             let ranked = |column: fn(&(String, String, String, i64, i64)) -> &String| {
                 let mut names: Vec<&String> = rows.iter().map(column).collect();
                 names.sort_unstable();
@@ -566,49 +693,122 @@ fn load_candidates(db: &Connection, services: &[String]) -> Result<Candidates> {
     Ok(CandidateCache::default().candidates(db, "", services)?.0)
 }
 
-pub(super) fn compile(
+// Match the scheduled trip names while predictions are being resolved.
+// Replacements can change timings and lengths. Only the table identity
+// and the presence of each trip affect this lookup.
+pub(super) struct DatedTrips {
+    ids: Arc<[String]>,
+    dates: Arc<[String]>,
+    present: Vec<bool>,
+    instances: IdMap<String, SmallVec<[usize; 2]>>,
+    trip_dates: Vec<u32>,
+    next_day: Vec<Option<u32>>,
+}
+impl DatedTrips {
+    fn present(a: &ServiceTimetableResult) -> impl Iterator<Item = bool> + '_ {
+        a.trip_start.windows(2).map(|range| range[0] < range[1])
+    }
+    fn matches(&self, a: &ServiceTimetableResult, names: &TimetableNames) -> bool {
+        Arc::ptr_eq(&self.ids, &names.trip_ids)
+            && Arc::ptr_eq(&self.dates, &names.trip_service_dates)
+            && Self::present(a).eq(self.present.iter().copied())
+    }
+    pub(super) fn new(a: &ServiceTimetableResult, names: &TimetableNames) -> Self {
+        // Most names have just one or two service days. Keep them inline.
+        let mut instances: IdMap<String, SmallVec<[usize; 2]>> =
+            IdMap::with_capacity_and_hasher(names.trip_ids.len(), Default::default());
+        let starts = a.trip_start.as_ref();
+        for (i, id) in names.trip_ids.iter().enumerate() {
+            if starts[i] < starts[i + 1] {
+                if let Some(days) = instances.get_mut(id) {
+                    days.push(i);
+                } else {
+                    instances.insert(id.clone(), smallvec::smallvec![i]);
+                }
+            }
+        }
+        // Trips share a few service dates: number them, each with its next day.
+        let mut date_ids: IdMap<&str, u32> = IdMap::default();
+        let trip_dates: Vec<u32> = names
+            .trip_service_dates
+            .iter()
+            .map(|date| {
+                let next = date_ids.len() as u32;
+                *date_ids.entry(date).or_insert(next)
+            })
+            .collect();
+        let mut next_day = vec![None; date_ids.len()];
+        for (date, &id) in &date_ids {
+            next_day[id as usize] = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+                .ok()
+                .and_then(|d| d.succ_opt())
+                .and_then(|d| date_ids.get(d.to_string().as_str()).copied());
+        }
+        Self {
+            ids: names.trip_ids.clone(),
+            dates: names.trip_service_dates.clone(),
+            present: Self::present(a).collect(),
+            instances,
+            trip_dates,
+            next_day,
+        }
+    }
+}
+
+#[cfg(test)]
+fn compile(
     candidates: &Candidates,
     a: &mut ServiceTimetableResult,
     names: &mut TimetableNames,
 ) -> Result<Links> {
-    if candidates.all().next().is_none() {
-        return Ok(Links::default());
+    compile_with_previous(candidates, a, names, None, false, None, None)
+}
+
+pub(super) fn compile_with_previous(
+    candidates: &Candidates,
+    a: &mut ServiceTimetableResult,
+    names: &mut TimetableNames,
+    previous: Option<&super::city::Timetable>,
+    live: bool,
+    selected: Option<&[bool]>,
+    prepared: Option<DatedTrips>,
+) -> Result<Links> {
+    let mut dependencies = live.then(Vec::new);
+    if candidates.all().next().is_none() && selected.is_none() {
+        return Ok(Links {
+            dependencies,
+            ..Default::default()
+        });
     }
-    let mut instances: IdMap<&str, Vec<usize>> = IdMap::default();
-    for (i, id) in names.trip_ids.iter().enumerate() {
-        if a.trip_start[i] < a.trip_start[i + 1] {
-            instances.entry(id).or_default().push(i);
-        }
-    }
-    // Trips share a few service dates: number them, each with its next day.
-    let mut date_ids: IdMap<&str, u32> = IdMap::default();
-    let trip_dates: Vec<u32> = names
-        .trip_service_dates
-        .iter()
-        .map(|date| {
-            let next = date_ids.len() as u32;
-            *date_ids.entry(date).or_insert(next)
-        })
-        .collect();
-    let mut next_day = vec![None; date_ids.len()];
-    for (date, &id) in &date_ids {
-        next_day[id as usize] = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
-            .ok()
-            .and_then(|d| d.succ_opt())
-            .and_then(|d| date_ids.get(d.to_string().as_str()).copied());
-    }
+    let DatedTrips {
+        instances,
+        trip_dates,
+        next_day,
+        ..
+    } = prepared
+        .filter(|index| index.matches(a, names))
+        .unwrap_or_else(|| DatedTrips::new(a, names));
+    // Resolve borrowed column storage once, outside the per-segment loops.
+    let starts = a.trip_start.as_ref();
+    let runs = a.segment_run.as_ref();
+    let breaks = a.continuity_break.as_ref();
+    let sequences = a.sequence.as_ref();
+    let origins = a.from_stop.as_ref();
+    let destinations = a.to_stop.as_ref();
+    let boarding = a.can_board.as_ref();
+    let alighting = a.can_alight.as_ref();
+    let arrivals = a.arrival_seconds.as_ref();
+    let departures = a.departure_seconds.as_ref();
     // A trip broken by a cancellation, an untimed discontinuity, or a removed
     // prefix is never bridged merely because the remaining clocks fit.
-    let intact: Vec<bool> = a
-        .trip_start
+    let intact: Vec<bool> = starts
         .windows(2)
         .map(|trip| {
             let (start, end) = (trip[0] as usize, trip[1] as usize);
-            (start + 1..end)
-                .all(|i| a.segment_run[i] == a.segment_run[start] && a.continuity_break[i] == 0)
+            (start + 1..end).all(|i| runs[i] == runs[start] && breaks[i] == 0)
         })
         .collect();
-    let mut edges = vec![Vec::new(); names.trip_ids.len()];
+    let mut edges = vec![SmallVec::new(); names.trip_ids.len()];
     let mut incoming = vec![false; edges.len()];
     for Candidate {
         from,
@@ -623,43 +823,57 @@ pub(super) fn compile(
         else {
             continue;
         };
+        // One pair of IDs suffices to recover all service dates via the
+        // schedule index. If the index exceeds its budget, rebuild on a
+        // terminal change instead of risking an incomplete dependency set.
+        if let Some(index) = &mut dependencies {
+            if index.len() + sources.len() + targets.len() > 524_288 {
+                dependencies = None;
+            } else {
+                let pair = (sources[0] as u32, targets[0] as u32);
+                index.extend(sources.iter().chain(targets).map(|&i| (i as u32, pair)));
+            }
+        }
         for &source in sources {
-            let end = a.trip_start[source + 1] as usize - 1;
+            let end = starts[source + 1] as usize - 1;
             // A truncated horizon or canceled tail is not the end of a trip.
-            if a.sequence[end] != *terminal {
+            if sequences[end] != *terminal {
                 continue;
             }
             let target = targets
                 .iter()
                 .copied()
                 .filter(|&target| {
-                    let start = a.trip_start[target] as usize;
+                    let start = starts[target] as usize;
                     let (date_a, date_b) = (trip_dates[source], trip_dates[target]);
                     let dates = date_a == date_b || next_day[date_a as usize] == Some(date_b);
                     dates
-                        && (!*inferred
-                            || (date_a == date_b && a.to_stop[end] == a.from_stop[start]))
+                        && (!*inferred || (date_a == date_b && destinations[end] == origins[start]))
                         && source != target
-                        && a.departure_seconds[start] >= a.arrival_seconds[end]
+                        && departures[start] >= arrivals[end]
                 })
-                .min_by_key(|&target| a.departure_seconds[a.trip_start[target] as usize]);
+                .min_by_key(|&target| departures[starts[target] as usize]);
             if let Some(target) = target
                 && intact[source]
                 && intact[target]
-                && Some(a.sequence[a.trip_start[target] as usize]) == *first
+                && Some(sequences[starts[target] as usize]) == *first
             {
                 edges[source].push(target);
                 incoming[target] = true;
             }
         }
     }
+    if let Some(index) = &mut dependencies {
+        index.sort_unstable();
+    }
     // Explicit splitting/coupling is represented by complete through paths.
     // Refuse pathological input instead of silently dropping continuations.
     let mut chains = Vec::new();
     let mut retained = 0;
+    let mut path = Vec::new();
     for start in 0..edges.len() {
         if !incoming[start] && !edges[start].is_empty() {
-            paths(start, &edges, &mut Vec::new(), &mut chains, &mut retained)?;
+            paths(start, &edges, &mut path, &mut chains, &mut retained)?;
         }
     }
     let mut reached = vec![false; edges.len()];
@@ -675,15 +889,18 @@ pub(super) fn compile(
     {
         return fail("GTFS linked trips contain a cycle");
     }
-    if chains.is_empty() {
-        return Ok(Links::default());
+    if chains.is_empty() && selected.is_none() {
+        return Ok(Links {
+            dependencies,
+            ..Default::default()
+        });
     }
     let added: usize = chains
         .iter()
         .flatten()
-        .map(|&t| (a.trip_start[t + 1] - a.trip_start[t]) as usize)
+        .map(|&t| (starts[t + 1] - starts[t]) as usize)
         .sum();
-    if added > a.departure_seconds.len().max(100_000) * 4 {
+    if added > departures.len().max(100_000) * 4 {
         return fail("GTFS linked-trip expansion exceeds the bounded segment limit");
     }
     // Budget additional preparation allocations before cloning any columns.
@@ -717,31 +934,32 @@ pub(super) fn compile(
     }
     // Nothing below fails: move the name strings instead of copying them.
     let original_trips = names.trip_ids.len();
-    let mut trips = owned(&mut names.trip_ids);
-    let mut routes = owned(&mut names.route_ids);
-    let mut directions = owned(&mut names.direction_ids);
-    let mut dates = owned(&mut names.trip_service_dates);
-    for names in [&mut trips, &mut routes, &mut directions, &mut dates] {
-        names.reserve_exact(chains.len());
-    }
+    let trips = expanded_names(&mut names.trip_ids, &chains, previous.map(|t| &t.trip_ids));
+    let routes = expanded_names(
+        &mut names.route_ids,
+        &chains,
+        previous.map(|t| &t.route_ids),
+    );
+    let directions = expanded_names(&mut names.direction_ids, &chains, None);
+    let dates = expanded_names(
+        &mut names.trip_service_dates,
+        &chains,
+        previous.map(|t| &t.trip_service_dates),
+    );
     // A through run already serves every call of its physical trips, and a
     // rider may board or alight at any of them. Keeping the original copies
     // too doubled the scanned connections on Cities whose blocks link most
     // trips. Retain each linked trip's identity, but not its segments, as
     // for a canceled trip; presentation maps through-run rides to its parts.
-    let mut chained = vec![false; original_trips];
-    for &trip in chains.iter().flatten() {
-        chained[trip] = true;
-    }
     // Write each column once at its final length: the unlinked trips'
     // segments in source order, then one run per chain.
     let mut trip_start = Vec::with_capacity(original_trips + chains.len() + 1);
     let mut kept: Vec<(usize, usize)> = Vec::new();
     let mut length = 0;
-    for (trip, &linked) in chained.iter().enumerate() {
+    for (trip, &linked) in reached.iter().enumerate() {
         trip_start.push(length as u32);
-        if !linked {
-            let (start, end) = (a.trip_start[trip] as usize, a.trip_start[trip + 1] as usize);
+        if !linked && selected.is_none_or(|s| s[trip]) {
+            let (start, end) = (starts[trip] as usize, starts[trip + 1] as usize);
             length += end - start;
             match kept.last_mut() {
                 Some(range) if range.1 == start => range.1 = end,
@@ -750,11 +968,25 @@ pub(super) fn compile(
         }
     }
     trip_start.push(length as u32);
-    let total = length + added;
+    // Keep stable trip slots for excluded runs and preserve all copies
+    // of a predicted physical trip, including branches after a split.
+    let visible = |chain: &[usize]| selected.is_none_or(|s| chain.iter().any(|&t| s[t]));
+    let total = length
+        + if selected.is_none() {
+            added
+        } else {
+            chains
+                .iter()
+                .filter(|c| visible(c))
+                .flatten()
+                .map(|&t| (starts[t + 1] - starts[t]) as usize)
+                .sum()
+        };
     macro_rules! column {($($field:ident),*) => {$(
         let mut $field = Vec::with_capacity(total);
+        let source = a.$field.as_ref();
         for &(start, end) in &kept {
-            $field.extend_from_slice(&a.$field[start..end]);
+            $field.extend_from_slice(&source[start..end]);
         }
     )*};}
     column!(
@@ -769,53 +1001,7 @@ pub(super) fn compile(
         can_board,
         can_alight
     );
-    let mut links = HashMap::new();
-    let mut numbers = vec![];
-    for chain in chains {
-        let trip = trips.len() as u32;
-        let head = chain[0];
-        let mut parts = Vec::with_capacity(chain.len());
-        let mut next = 1;
-        for physical in chain {
-            let range = a.trip_start[physical] as usize..a.trip_start[physical + 1] as usize;
-            let count = range.len();
-            let own = &a.sequence[range.clone()];
-            let consecutive = own
-                .windows(2)
-                .all(|pair| pair[0].checked_add(1) == Some(pair[1]));
-            parts.push(Part {
-                trip: physical as u32,
-                first: next,
-                len: count as u32,
-                numbers: match own.first() {
-                    Some(&number) if consecutive => Numbers::From(number),
-                    _ => {
-                        numbers.extend_from_slice(own);
-                        Numbers::Listed((numbers.len() - count) as u32)
-                    }
-                },
-            });
-            departure_seconds.extend_from_slice(&a.departure_seconds[range.clone()]);
-            arrival_seconds.extend_from_slice(&a.arrival_seconds[range.clone()]);
-            from_stop.extend_from_slice(&a.from_stop[range.clone()]);
-            to_stop.extend_from_slice(&a.to_stop[range.clone()]);
-            can_board.extend_from_slice(&a.can_board[range.clone()]);
-            can_alight.extend_from_slice(&a.can_alight[range]);
-            sequence.extend(next..next + count as u32);
-            next += count as u32;
-            segment_trip.extend(std::iter::repeat_n(trip, count));
-            segment_run.extend(std::iter::repeat_n(a.run_count, count));
-            continuity_break.extend(std::iter::repeat_n(0, count));
-        }
-        a.run_count += 1;
-        trip_start.push(departure_seconds.len() as u32);
-        trips.push(trips[head].clone());
-        routes.push(routes[head].clone());
-        directions.push(directions[head].clone());
-        dates.push(dates[head].clone());
-        links.insert(trip, parts);
-    }
-    // Every kernel run must keep at least one segment: renumber the runs
+    // Every kernel run must keep at least one segment: renumber only the unlinked runs
     // that remain, preserving their order.
     let mut run_ids = vec![u32::MAX; a.run_count as usize];
     for &run in &segment_run {
@@ -832,6 +1018,51 @@ pub(super) fn compile(
         *run = run_ids[*run as usize];
     }
     a.run_count = next_run;
+    let mut links = HashMap::with_capacity(chains.len());
+    let mut numbers = vec![];
+    for (index, chain) in chains.into_iter().enumerate() {
+        if !visible(&chain) {
+            trip_start.push(departure_seconds.len() as u32);
+            continue;
+        }
+        let trip = (original_trips + index) as u32;
+        let mut parts = Vec::with_capacity(chain.len());
+        let mut next = 1;
+        for physical in chain {
+            let range = starts[physical] as usize..starts[physical + 1] as usize;
+            let count = range.len();
+            let own = &sequences[range.clone()];
+            let consecutive = own
+                .windows(2)
+                .all(|pair| pair[0].checked_add(1) == Some(pair[1]));
+            parts.push(Part {
+                trip: physical as u32,
+                first: next,
+                len: count as u32,
+                numbers: match own.first() {
+                    Some(&number) if consecutive => Numbers::From(number),
+                    _ => {
+                        numbers.extend_from_slice(own);
+                        Numbers::Listed((numbers.len() - count) as u32)
+                    }
+                },
+            });
+            departure_seconds.extend_from_slice(&departures[range.clone()]);
+            arrival_seconds.extend_from_slice(&arrivals[range.clone()]);
+            from_stop.extend_from_slice(&origins[range.clone()]);
+            to_stop.extend_from_slice(&destinations[range.clone()]);
+            can_board.extend_from_slice(&boarding[range.clone()]);
+            can_alight.extend_from_slice(&alighting[range]);
+            sequence.extend(next..next + count as u32);
+            next += count as u32;
+            segment_trip.extend(std::iter::repeat_n(trip, count));
+            segment_run.extend(std::iter::repeat_n(a.run_count, count));
+            continuity_break.extend(std::iter::repeat_n(0, count));
+        }
+        a.run_count += 1;
+        trip_start.push(departure_seconds.len() as u32);
+        links.insert(trip, parts);
+    }
     macro_rules! install {($($field:ident),*) => {$ (a.$field=$field.into();)*};}
     install!(
         departure_seconds,
@@ -846,20 +1077,34 @@ pub(super) fn compile(
         can_alight,
         trip_start
     );
-    *names = TimetableNames::new(
-        names.stop_ids.clone(),
-        trips.into(),
-        routes.into(),
-        directions.into(),
-        dates.into(),
-    );
+    *names = TimetableNames::new(names.stop_ids.clone(), trips, routes, directions, dates);
     numbers.shrink_to_fit();
-    Ok(Links::new(links, numbers))
+    Ok(Links {
+        dependencies,
+        ..Links::new(links, numbers)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reuse_requires_matching_physical_names_and_chain_heads() {
+        let mut names: Arc<[String]> = vec!["A".into(), "B".into()].into();
+        let original = names.clone();
+        let prior = expanded_names(&mut names, &[vec![0, 1]], None);
+        assert!(Arc::ptr_eq(
+            &prior,
+            &expanded_names(&mut names, &[vec![0, 1]], Some(&prior))
+        ));
+        let reversed = expanded_names(&mut names, &[vec![1, 0]], Some(&prior));
+        assert_eq!(reversed[2], "B");
+        assert!(!Arc::ptr_eq(&prior, &reversed));
+        let mut changed: Arc<[String]> = vec!["A".into(), "C".into()].into();
+        let updated = expanded_names(&mut changed, &[vec![0, 1]], Some(&prior));
+        assert_eq!(updated[1], "C");
+        assert_eq!(original[1], "B");
+    }
     fn fixture(
         departures: &[u32],
         arrivals: &[u32],
@@ -902,14 +1147,39 @@ mod tests {
         (db, a, names)
     }
     #[test]
+    fn live_span_keeps_whole_paths_and_all_prediction_copies() {
+        for (span, predicted, expected) in [
+            ((200, 300), vec![], 2),
+            ((1, 99), vec![0], 2),
+            ((1, 99), vec![], 0),
+        ] {
+            let (db, mut a, mut names) = fixture(&[100, 200], &[200, 300], &["2026-07-15"; 2]);
+            let candidates = load_candidates(&db, &["S".into()]).unwrap();
+            let keep = super::super::live_window::selected(&a, &predicted, span);
+            let links = compile_with_previous(
+                &candidates,
+                &mut a,
+                &mut names,
+                None,
+                true,
+                Some(&keep),
+                None,
+            )
+            .unwrap();
+            assert_eq!(&*a.trip_start, &[0, 0, 0, expected]);
+            assert_eq!(a.run_count, u32::from(expected > 0));
+            assert_eq!(links.occurrences(0).count(), usize::from(expected > 0));
+        }
+    }
+    #[test]
     fn branching_paths_stop_before_unbounded_retention() {
         // Two choices at each layer create over a million complete paths.
         let layers = 21;
-        let mut edges = vec![Vec::new(); layers * 2 + 1];
-        edges[0] = vec![1, 2];
+        let mut edges = vec![SmallVec::new(); layers * 2 + 1];
+        edges[0].extend([1, 2]);
         for layer in 0..layers - 1 {
             for node in [layer * 2 + 1, layer * 2 + 2] {
-                edges[node] = vec![layer * 2 + 3, layer * 2 + 4];
+                edges[node].extend([layer * 2 + 3, layer * 2 + 4]);
             }
         }
         let mut chains = Vec::new();
@@ -1236,6 +1506,27 @@ mod tests {
         }
         let store = path.to_str().unwrap();
         let services = ["weekday".to_owned(), "weekend".to_owned()];
+        // A trip with no usable connections must not split a block. Recover
+        // missing links before the compacted store can supply the trip bounds.
+        db.execute_batch(
+            "INSERT INTO trips VALUES('empty','weekday');
+             INSERT INTO trip_operations VALUES('empty','block-1');",
+        )
+        .unwrap();
+        let mut cache = CandidateCache::default();
+        cache.prefetch(&path);
+        let mut recovered = cache
+            .prepare_first(&path, &services[..1], None)
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+        let (weekday, reused) = recovered.candidates(&db, store, &services[..1]).unwrap();
+        assert!(reused);
+        assert!(weekday.all().next().is_some());
+        assert!(weekday.all().all(|c| c.from != "empty" && c.to != "empty"));
+        // A request covering a second calendar must still fill the gap.
+        assert!(!recovered.candidates(&db, store, &services).unwrap().1);
         vigo_format::read_service_timetable(vigo_format::ServiceTimetableInput {
             store_path: store.into(),
             stop_ids: vec![],

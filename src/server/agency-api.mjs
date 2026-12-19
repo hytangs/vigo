@@ -1,3 +1,4 @@
+import { routingPublication } from './runtime/live-publication.mjs'
 import { realtimeSources } from '../shared/realtime-sources.mjs'
 import { indexedEntityId, workspaceSelection, selectedStopIds, eventInSelection } from '../agency/workspaceSelection.mjs'
 import fs from 'node:fs/promises'
@@ -21,10 +22,16 @@ export function createAgencyService(adapters, { clock = () => Date.now(), policy
   const sessions = new Map()
   const revisions = new Map()
   let closed = false
+  function resetRouting(session) {
+    session.generation++
+    session.routing = null
+    session.pendingRouting = null
+    session.decoderCache = []
+  }
   function retire(session) {
     clearInterval(session.timer)
     session.timer = null
-    session.generation++
+    resetRouting(session)
     session.retired = true
     if (!session.active && !session.disposed) {
       session.disposed = true
@@ -88,9 +95,22 @@ export function createAgencyService(adapters, { clock = () => Date.now(), policy
     const request = session.request
     session.inFlight = (async () => {
       let snapshot
-      try { snapshot = await adapters.inspectRealtime(request, { feedIds: session.feedIds, sourceScopes: session.context.scopes }); if (generation === session.generation) session.refreshError = null }
-      catch (error) { if (generation === session.generation) session.refreshError = `Realtime refresh failed: ${error.message}`; throw error }
-      if (generation === session.generation) { session.snapshot = snapshot; const { history, tripHistory } = current(session); session.observation.set({ request: session.request, snapshot, history, tripHistory, scheduleIdentity: session.scheduleIdentity }) }
+      try {
+        snapshot = await adapters.inspectRealtime(request, {
+          feedIds: session.feedIds, sourceScopes: session.context.scopes, decoderCache: session.decoderCache ??= [],
+        })
+        if (generation === session.generation) session.refreshError = null
+      } catch (error) {
+        if (generation === session.generation) session.refreshError = `Realtime refresh failed: ${error.message}`
+        throw error
+      }
+      if (generation === session.generation) {
+        session.snapshot = snapshot
+        const { history, tripHistory } = current(session)
+        session.observation.set({ request: session.request, snapshot, history, tripHistory, scheduleIdentity: session.scheduleIdentity })
+        if (session.routing) session.pendingRouting = { source: snapshot, generation,
+          publication: routingPublication(snapshot, session.routing.publication) }
+      }
       return session.snapshot
     })().finally(() => { session.inFlight = null })
     return session.inFlight
@@ -105,7 +125,8 @@ export function createAgencyService(adapters, { clock = () => Date.now(), policy
       if (!coverage.valid) throw Object.assign(new Error(coverage.message), { statusCode: 409 })
       const sameRequest = JSON.stringify(session.request) === JSON.stringify(request)
       if (!sameRequest) {
-        session.generation++; session.request = request; session.snapshot = null; session.refreshError = null
+        resetRouting(session)
+        session.request = request; session.snapshot = null; session.refreshError = null
         session.history = createObservationHistory(policy)
         // Commit the new source before its fetch. A failed replacement must never
         // present or restore an observation from the previously connected feed.
@@ -138,10 +159,35 @@ export function createAgencyService(adapters, { clock = () => Date.now(), policy
 
   return {
     async connect(projectId, request) { authorize(await access(projectId), true); return resume(projectId, request) },
+    // One observation per connected project, shared by consecutive ODs.
+    // Background polling can advance independently of the map's displayed
+    // snapshot. A new connection or a store replacement invalidates the ID.
+    routingObservation(projectId, snapshot) {
+      const session = sessions.get(projectId)
+      if (!session || session.snapshot !== snapshot || !snapshot) return undefined
+      if (session.routing?.source !== snapshot || session.routing.generation !== session.generation) {
+        const pending = session.pendingRouting
+        session.routing = pending?.source === snapshot && pending.generation === session.generation
+          ? pending : { source: snapshot, generation: session.generation, publication: routingPublication(snapshot, session.routing?.publication) }
+        session.pendingRouting = null
+      }
+      return session.routing.publication.id
+    },
+    async publication(projectId, storePath, id) {
+      authorize(await access(projectId))
+      const session = sessions.get(projectId)
+      if (typeof id !== 'string' || !session?.routing || session.routing.publication.id !== id
+        || session.routing.generation !== session.generation || session.storePath !== storePath) return undefined
+      const stat = await fs.stat(storePath)
+      if (session.retired || session.modified !== stat.mtimeMs || session.routing?.publication.id !== id
+        || session.routing.generation !== session.generation) return undefined
+      return session.routing.publication
+    },
     async disconnect(projectId) {
       authorize(await access(projectId), true)
       return withSession(projectId, async session => {
-        session.generation++; clearInterval(session.timer); session.timer = null; session.request = null; session.snapshot = null; session.refreshError = null
+        resetRouting(session)
+        clearInterval(session.timer); session.timer = null; session.request = null; session.snapshot = null; session.refreshError = null
         session.history = createObservationHistory(policy)
         session.observation.set(null)
         return { ok: true }

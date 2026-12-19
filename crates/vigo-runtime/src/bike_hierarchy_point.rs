@@ -77,24 +77,26 @@ pub(in crate::bike) fn segment(
         kernel.allowed_edge(edge, options)
             && (clock.is_some() || kernel.attributes[edge as usize] & TIMED_EDGE == 0)
     };
-    let starts = kernel.attach_bicycle_matching(
-        &roads,
-        origin,
-        max_walk,
-        walk_speed / 3.6,
-        true,
-        false,
-        &allowed,
-    )?;
-    let ends = kernel.attach_bicycle_matching(
-        &roads,
-        destination,
-        max_walk,
-        walk_speed / 3.6,
-        false,
-        false,
-        &allowed,
-    )?;
+    let attach = |point, start| {
+        kernel.attach_bicycle_matching(
+            &roads,
+            point,
+            max_walk,
+            walk_speed / 3.6,
+            start,
+            false,
+            &allowed,
+        )
+    };
+    // Network walks at the two ends have independent search workspaces.
+    // Keep cheap snap-only queries on the caller.
+    let (starts, ends) = if kernel.walking.is_some() && max_walk > 0. {
+        let (a, b) =
+            crate::join_endpoint_access(|| attach(origin, true), || attach(destination, false));
+        (a?, b?)
+    } else {
+        (attach(origin, true)?, attach(destination, false)?)
+    };
     let mut result = BikeResult {
         status: "blocked",
         reason: Some("no_path"),

@@ -210,6 +210,17 @@ pub struct TimetableBlockPool {
     u8s: Pool<u8>,
 }
 impl TimetableBlockPool {
+    pub(super) fn set_clock(&mut self, column: &mut Column<u32>, index: usize, value: u32) {
+        match column {
+            Column::Owned(values) => values[index] = value,
+            Column::Shared { blocks, .. } => {
+                let block = &mut blocks[index / BLOCK];
+                let mut copy = block.to_vec();
+                copy[index % BLOCK] = value;
+                *block = self.u32s.intern(&copy);
+            }
+        }
+    }
     pub(super) fn share_u32(&mut self, column: &mut Column<u32>) -> bool {
         self.u32s.share(column)
     }

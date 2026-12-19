@@ -38,7 +38,7 @@ import {
 } from './map/reachFeatures'
 
 import type { GeoJsonProperties, Geometry } from 'geojson'
-import { X } from 'lucide-react'
+import { Minus, Plus, X } from 'lucide-react'
 import {
   type FilterSpecification,
   type GeoJSONFeatureDiff,
@@ -1599,9 +1599,20 @@ export function VigoMap({
     return () => { map.off('idle', focus) }
   }, [focusLocation])
 
+  const zoomMap = (step: 1 | -1) => {
+    const map = mapRef.current
+    if (!map || mapRemovedRef.current) return
+    map.easeTo({ zoom: map.getZoom() + step, duration: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 250 })
+  }
+
   return (
     <div className={classNames('map-stage', `basemap-${basemap}`)} data-map-state={mapVisualState}>
       <div ref={containerRef} className="maplibre-canvas" />
+      {/* Buttons for pinch and wheel zoom, for one pointer or a keyboard (WCAG 2.5.1, 2.5.7). */}
+      <div className="map-zoom-controls" role="group" aria-label="Map zoom">
+        <button type="button" aria-label="Zoom in" onClick={() => zoomMap(1)}><Plus size={15} aria-hidden="true" /></button>
+        <button type="button" aria-label="Zoom out" onClick={() => zoomMap(-1)}><Minus size={15} aria-hidden="true" /></button>
+      </div>
       {basemap === 'offline' ? (
         <div
           className={classNames('map-basemap-status', `is-${localBasemapStatus.phase}`)}

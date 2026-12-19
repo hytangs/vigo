@@ -28,7 +28,8 @@ try {
   observation.close(); observation = null
 
   let calls = 0, role = 'admin', fail = false, pending = null
-  const options = { clock: () => observationTime * 1000, refreshMs: 60_000, access: async () => ({ id: 'fixture', role }) }
+  let now = observationTime * 1000
+  const options = { clock: () => now, refreshMs: 60_000, access: async () => ({ id: 'fixture', role }) }
   const adapters = {
     context: async () => ({ storePath, agencyDirectory, cityName: 'City X' }),
     inspectRealtime: async () => { calls++; if (pending) return pending; if (fail) throw new Error('Fixture feed unavailable'); return snapshot },
@@ -62,8 +63,31 @@ try {
   service.close(); service = createAgencyService(adapters, options)
   assert.equal((await service.state('city')).counts.matchedTrips, 0, 'Restart cannot restore reports from the replaced source')
   fail = false
-  await service.connect('city', source)
+  const observed = await service.connect('city', source)
+  const id = service.routingObservation('city', observed)
+  assert.equal(service.routingObservation('city', observed), id)
+  const publication = await service.publication('city', storePath, id)
+  assert.equal(publication.id, id)
+  const install = JSON.parse(publication.line)
+  assert.equal(install.kind, 'realtimeInstall')
+  assert.equal(install.snapshot.vehicles, undefined)
+  assert.deepEqual(install.snapshot.tripUpdates, JSON.parse(JSON.stringify(observed.tripUpdates)))
+  assert.equal(await service.publication('other', storePath, id), undefined)
+  assert.equal(await service.publication('city', storePath, 'wrong'), undefined)
+  assert.equal(await service.publication('city', 'other.sqlite', id), undefined)
+  now += 60_000
+  const correction = tripUpdate('T2', 60)
+  pending = Promise.resolve(realtimeFixture([snapshot.tripUpdates[0], correction, snapshot.tripUpdates[2]]))
+  const changed = await service.connect('city', source)
+  pending = null
+  const newest = service.routingObservation('city', changed)
+  const updated = await service.publication('city', storePath, newest)
+  assert.deepEqual(JSON.parse(updated.delta.line(1)).delta, { baseId: id, baseGeneration: 1, rows: [[1, correction]] })
+  assert.deepEqual(JSON.parse(updated.line).snapshot.tripUpdates, changed.tripUpdates)
+  assert.equal(await service.publication('city', storePath, id), undefined)
+  now -= 60_000
   await service.disconnect('city')
+  assert.equal(await service.publication('city', storePath, id), undefined)
   service.close(); service = createAgencyService(adapters, options)
   const before = calls
   assert.equal((await service.handle('city', { action: 'connection' })).request, null)

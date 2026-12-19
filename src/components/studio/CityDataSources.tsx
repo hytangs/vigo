@@ -65,7 +65,7 @@ export function CityDataSources({ project, grouping, cases, deletingDisabled, on
   return <div className="city-data-library">
     {readiness.state !== 'ready' ? <div className="city-data-topline"><span className="city-data-state">{readiness.label}</span></div> : null}
     {grouping.error ? <p className="city-data-error" role="alert">{grouping.error} <button type="button" onClick={grouping.retry}>Retry</button></p> : null}
-    <div className="city-data-groups" aria-label="Feed groups">
+    <div role="group" className="city-data-groups" aria-label="Feed groups">
       <div className="city-group-filters" role="group" aria-label="Filter by group">
         <button type="button" aria-pressed={!selected} onClick={() => setFilter('')}>All data</button>
         {groups.map(group => <button key={group.id} type="button" aria-pressed={group.id === selected?.id} onClick={() => setFilter(group.id)}><Folder size={14} />{group.name}</button>)}

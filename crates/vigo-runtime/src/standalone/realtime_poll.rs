@@ -18,6 +18,7 @@ use std::{
 const WIRE_LIMIT: u64 = 32 * 1024 * 1024;
 const DECODED_LIMIT: u64 = 128 * 1024 * 1024;
 const MAXIMUM_SOURCES: usize = 16;
+const MAX_SNAPSHOT_GROWTH: i64 = 8 * 1024 * 1024;
 fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -141,9 +142,134 @@ pub(crate) struct LiveSnapshot {
     // Timetables live in this City only. Client IDs and generation
     // numbers may be reused, but a local publication number never is.
     pub cache_key: u64,
+    pub(super) correction: Option<Correction>,
+    // Difference in encoded size from the last full install. Smaller
+    // replacements return their space to this snapshot.
+    growth_bytes: i64,
+}
+
+/// Count just the changed rows, without allocating serialized copies.
+fn encoded_size(value: &Value) -> serde_json::Result<i64> {
+    struct Size(i64);
+    impl std::io::Write for Size {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len() as i64;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut size = Size(0);
+    serde_json::to_writer(&mut size, value)?;
+    Ok(size.0)
+}
+
+pub(super) struct Correction {
+    pub previous: u64,
+    pub indices: Vec<usize>,
+    pub old_clock: Option<Value>,
 }
 
 impl LiveSnapshot {
+    /// An indexed replacement is relative to one acknowledged stream state.
+    /// Check the entire batch before borrowing any mutable row.
+    pub(super) fn correct(
+        &mut self,
+        generation: u64,
+        id: String,
+        delta: &mut Value,
+    ) -> Result<usize> {
+        if delta["baseId"].as_str() != Some(&self.id)
+            || delta["baseGeneration"].as_u64() != Some(self.generation)
+            || generation <= self.generation
+            || id == self.id
+        {
+            return fail("Realtime correction requires the installed base and a new identity");
+        }
+        if delta.as_object().is_none_or(|d| {
+            d.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "baseId" | "baseGeneration" | "feedTimestamp" | "rows"
+                )
+            })
+        }) {
+            return fail("Invalid realtime correction fields");
+        }
+        let key = self
+            .cache_key
+            .checked_add(1)
+            .ok_or("Live publication counter exhausted")?;
+        let mut growth = self.growth_bytes;
+        let updates = self.snapshot["tripUpdates"].as_array().unwrap();
+        let count = updates.len();
+        let rows = delta["rows"]
+            .as_array()
+            .filter(|a| a.len() <= 64)
+            .ok_or("Expected at most 64 corrected updates")?;
+        let mut indices = Vec::with_capacity(rows.len());
+        for pair in rows {
+            let pair = pair
+                .as_array()
+                .filter(|p| p.len() == 2)
+                .ok_or("Expected [index, trip update]")?;
+            let i = pair[0]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&i| i < count)
+                .ok_or("Invalid correction index")?;
+            if indices.last().is_some_and(|&last| i <= last) {
+                return fail("Expected increasing correction indices");
+            }
+            let before = updates[i].as_object().ok_or("Invalid base update")?;
+            let after = pair[1].as_object().ok_or("Invalid corrected update")?;
+            // No change in identity, freshness clocks or call budget. This
+            // preserves global duplicate and aggregate limit decisions.
+            if before.keys().chain(after.keys()).any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "stopTimeUpdates" | "delaySeconds" | "tripDelaySeconds"
+                ) && before.get(k) != after.get(k)
+            }) || updates[i]["stopTimeUpdates"].as_array().map(Vec::len)
+                != pair[1]["stopTimeUpdates"].as_array().map(Vec::len)
+            {
+                return fail("Structural update requires a full snapshot");
+            }
+            growth += encoded_size(&pair[1])? - encoded_size(&updates[i])?;
+            indices.push(i);
+        }
+        if let Some(t) = delta.get("feedTimestamp") {
+            if t.as_u64().is_none() {
+                return fail("Invalid corrected feed clock");
+            }
+            growth += encoded_size(t)?
+                + match self.snapshot.get("feedTimestamp") {
+                    Some(old) => -encoded_size(old)?,
+                    None => br#","feedTimestamp":"#.len() as i64,
+                };
+        }
+        if growth > MAX_SNAPSHOT_GROWTH {
+            return fail("Refresh the full realtime snapshot");
+        }
+        let old_clock = delta
+            .get("feedTimestamp")
+            .map(|t| std::mem::replace(&mut self.snapshot["feedTimestamp"], t.clone()));
+        for (&i, pair) in indices.iter().zip(delta["rows"].as_array_mut().unwrap()) {
+            self.snapshot["tripUpdates"][i] = pair[1].take();
+        }
+        self.correction = Some(Correction {
+            previous: self.cache_key,
+            indices,
+            old_clock,
+        });
+        self.cache_key = key;
+        self.growth_bytes = growth;
+        self.id = id;
+        self.generation = generation;
+        Ok(count)
+    }
+
     pub(super) fn install(
         current: &mut Option<Arc<Self>>,
         generation: u64,
@@ -170,6 +296,8 @@ impl LiveSnapshot {
             id,
             snapshot,
             cache_key,
+            correction: None,
+            growth_bytes: 0,
         });
         if let Some(previous) = current.replace(next).and_then(Arc::into_inner) {
             crate::defer_drop(previous.snapshot);
@@ -476,6 +604,39 @@ fn read(agent: &ureq::Agent, source: &Source) -> Result<SourceState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn correction_budget_tracks_the_installed_snapshot() {
+        let mut current = None;
+        let initial = json!({"tripUpdates":[{"tripId":"T","delaySeconds":1}]});
+        let bytes = encoded_size(&initial).unwrap();
+        LiveSnapshot::install(&mut current, 1, "a".into(), initial).unwrap();
+        let live = Arc::get_mut(current.as_mut().unwrap()).unwrap();
+        for n in 2..102 {
+            let delay = if n % 2 == 0 { -125 } else { 2 };
+            let mut delta = json!({"baseId":live.id, "baseGeneration":n-1,
+                "rows":[[0,{"tripId":"T","delaySeconds":delay}]],"feedTimestamp":n});
+            live.correct(n, n.to_string(), &mut delta).unwrap();
+            assert_eq!(
+                live.growth_bytes,
+                encoded_size(&live.snapshot).unwrap() - bytes
+            );
+        }
+
+        // At the boundary a same-size replacement still fits. Reject a
+        // larger batch before changing either its clock or any installed row.
+        live.growth_bytes = MAX_SNAPSHOT_GROWTH;
+        let mut delta = json!({"baseId":"101", "baseGeneration":101,
+            "rows":[[0,{"tripId":"T","delaySeconds":3}]],"feedTimestamp":1000});
+        let before = live.snapshot.clone();
+        assert!(live.correct(102, "b".into(), &mut delta).is_err());
+        assert_eq!(live.snapshot, before);
+        assert_eq!(live.generation, 101);
+        assert_eq!(live.growth_bytes, MAX_SNAPSHOT_GROWTH);
+        delta["feedTimestamp"] = json!(102);
+        live.correct(102, "b".into(), &mut delta).unwrap();
+        assert_eq!(live.growth_bytes, MAX_SNAPSHOT_GROWTH);
+    }
+
     #[test]
     fn install_distinguishes_retries_changes_and_reverts() {
         let mut current = None;

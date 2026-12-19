@@ -35,7 +35,7 @@ export function AgencyOverview({ state, refreshFailed, onBrowse, onRoute, onFeed
       <span className={classNames('agency-pulse-state', live ? 'is-live' : refreshFailed ? 'is-stale' : 'is-timetable')}><i aria-hidden="true" />{live ? 'Live' : refreshFailed ? 'Stale' : 'Timetable'}</span>
       <span className="agency-pulse-time" title={`${refreshFailed ? 'Last successful snapshot' : 'Snapshot'} ${time} · ${state.coverage.timezone || 'UTC · agency timezone unknown'} · Service date ${state.coverage.serviceDate || 'unknown'}`}>{refreshFailed ? 'Last updated' : 'Updated'} {shortTime}</span>
     </header>
-    <div className="agency-overview-metrics kit-stats" aria-label="Network snapshot measures">
+    <div role="group" className="agency-overview-metrics kit-stats" aria-label="Network snapshot measures">
       <button onClick={() => onBrowse('all')}><strong>{count(state.routes.length)}</strong><span>Routes</span></button>
       <button onClick={() => reporting === null ? onFeeds() : onBrowse('reporting')}><strong>{reporting === null ? '—' : count(reporting)}</strong><span>Reporting</span></button>
       <button className={attention.length ? 'has-attention' : ''} onClick={() => onBrowse('attention')}><strong>{freshness.predictions || freshness.alerts ? count(attention.length) : '—'}</strong><span>To review</span></button>

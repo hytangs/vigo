@@ -1,6 +1,6 @@
-//! GTFS-Realtime overlays (RFC 0002) for the standalone runtime. A snapshot never edits the schedule it describes: each overlay
-//! compiles a new view from the retained schedule arrays, so every later
-//! snapshot reuses the same resident source. Predictions replace the calls of
+//! GTFS-Realtime overlays (RFC 0002) for the standalone runtime. A snapshot never edits the schedule it describes: clock-only corrections
+//! can repair a resident view. Structural changes compile from the retained
+//! schedule arrays. Predictions replace the calls of
 //! their trips and cancellations remove trips; [`alerts`] closes service.
 //! Views keep the original trip indices and so share the schedule's names;
 //! trips a feed adds follow them, with names of their own.
@@ -58,10 +58,15 @@ impl TripIndex {
                 .cmp(&trip_ids[b as usize])
                 .then(a.cmp(&b))
         });
-        // Stable: equal local identifiers keep ascending trip order.
-        let mut local = exact.clone();
-        local
-            .sort_by(|&a, &b| local_id(&trip_ids[a as usize]).cmp(local_id(&trip_ids[b as usize])));
+        // An unscoped City has the same numeric order for both lookups.
+        // Scoped IDs use a stable sort to keep their exact tie order.
+        let mut local = Vec::new();
+        if trip_ids.iter().any(|id| id.contains('\u{1f}')) {
+            local.clone_from(&exact);
+            local.sort_by(|&a, &b| {
+                local_id(&trip_ids[a as usize]).cmp(local_id(&trip_ids[b as usize]))
+            });
+        }
         let instance_dates = trip_service_dates
             .iter()
             .collect::<HashSet<_>>()
@@ -79,11 +84,12 @@ impl TripIndex {
         trip_ids: &'a [String],
         id: &'a str,
     ) -> impl Iterator<Item = usize> + 'a {
-        let (order, key): (&[u32], fn(&str) -> &str) = if id.contains('\u{1f}') {
-            (&self.exact, |s| s)
-        } else {
-            (&self.local, local_id)
-        };
+        let (order, key): (&[u32], fn(&str) -> &str) =
+            if self.local.is_empty() || id.contains('\u{1f}') {
+                (&self.exact, |s| s)
+            } else {
+                (&self.local, local_id)
+            };
         let start = order.partition_point(|&i| key(&trip_ids[i as usize]) < id);
         order[start..]
             .iter()
@@ -95,13 +101,16 @@ impl TripIndex {
 /// String tables of one service-day view. Realtime views keep the original
 /// trip indices, so every view derived from one source shares these tables.
 #[derive(Clone)]
+#[cfg_attr(feature = "standalone", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct TimetableNames {
     pub stop_ids: Arc<[String]>,
     pub trip_ids: Arc<[String]>,
     pub route_ids: Arc<[String]>,
     pub direction_ids: Arc<[String]>,
     pub trip_service_dates: Arc<[String]>,
+    #[cfg_attr(feature = "standalone", serde(skip))]
     trip_index: Arc<OnceLock<TripIndex>>,
+    #[cfg_attr(feature = "standalone", serde(skip))]
     route_trips: Arc<OnceLock<HashMap<String, Vec<u32>>>>,
 }
 impl TimetableNames {
@@ -125,6 +134,13 @@ impl TimetableNames {
     pub fn trip_index(&self) -> &TripIndex {
         self.trip_index
             .get_or_init(|| TripIndex::new(&self.trip_ids, &self.trip_service_dates))
+    }
+    #[cfg(feature = "standalone")]
+    pub(crate) fn trip_index_bytes(&self) -> usize {
+        self.trip_index.get().map_or(0, |index| {
+            (index.exact.capacity() + index.local.capacity()) * size_of::<u32>()
+                + index.instance_dates.capacity() * size_of::<NaiveDate>()
+        })
     }
     /// Trips by local route identifier, for alerts that select a route.
     pub fn route_trips(&self) -> &HashMap<String, Vec<u32>> {
@@ -325,13 +341,15 @@ pub(crate) fn apply_with_headways(
     })
 }
 
+const MAX_STOP_UPDATES: usize = 500_000;
+
 pub(crate) struct ResolvedUpdates {
     pub(crate) outcomes: Vec<Outcome>,
-    canceled: Vec<u8>,
-    replacements: Vec<RealtimeTripInput>,
+    pub(crate) canceled: Vec<u8>,
+    pub(crate) replacements: Vec<RealtimeTripInput>,
     /// Added trips in view order, and their trip, route, direction and
     /// service date names.
-    added: Vec<RealtimeTripInput>,
+    pub(crate) added: Vec<RealtimeTripInput>,
     added_names: Vec<[String; 4]>,
 }
 
@@ -367,6 +385,14 @@ enum Target {
     Added(String),
 }
 
+// GTFS direction IDs may be JSON strings or numbers.
+fn direction_text(id: &Value) -> std::borrow::Cow<'_, str> {
+    match id.as_str() {
+        Some(text) => text.into(),
+        None => id.to_string().into(),
+    }
+}
+
 pub(crate) fn resolve_updates(
     schedule: &Schedule,
     input: &Input,
@@ -384,10 +410,6 @@ pub(crate) fn resolve_updates(
     let service_seconds = |epoch: i64| origin.map(|origin| (epoch - origin) as f64);
     let trips = names.trip_index();
     let stations = Stations::new(input.stations, &names.stop_ids);
-    let mut canceled = vec![0; names.trip_ids.len()];
-    let mut replacements = vec![];
-    let mut added = vec![];
-    let mut added_names = vec![];
     let resolve = |update: &Value| -> Option<usize> {
         let id = trip_id(update)?;
         only(trips.matches(&names.trip_ids, id).filter(|&i| {
@@ -408,7 +430,7 @@ pub(crate) fn resolve_updates(
     };
     // Resolve each fresh ID and service day once. Count all identities
     // before applying anything, so duplicate rejection is order independent.
-    let mut identities = HashMap::new();
+    let mut identities = HashMap::with_capacity(updates.len().min(names.trip_ids.len()));
     let mut added_identities = HashMap::new();
     let resolved: Vec<_> = updates
         .iter()
@@ -453,136 +475,237 @@ pub(crate) fn resolve_updates(
             Ok(Target::Trip(trip))
         })
         .collect();
-    let mut total = 0;
-    let outcome = |(update, resolved): (&Value, std::result::Result<Target, Outcome>)| -> Outcome {
-        let trip = match resolved {
-            Ok(Target::Trip(trip)) => trip,
-            Ok(Target::Added(key)) => {
-                if added_identities[&key] > 1 {
-                    return Outcome::Duplicate;
-                }
-                let route = update["routeId"]
-                    .as_str()
-                    .or_else(|| update["trip"]["routeId"].as_str());
-                let added_trip = route
-                    .and_then(|route| {
-                        only(input.routes.iter().copied().filter(|r| {
-                            same_id(route, r)
-                                && update["sourceScope"]
-                                    .as_str()
-                                    .is_none_or(|scope| scope_of(r) == Some(scope))
-                        }))
-                    })
-                    .ok_or(Invalid)
-                    .and_then(|route| {
-                        let scope = scope_of(route);
-                        let id = trip_id(update).unwrap_or_default();
-                        if id.contains('\u{1f}') && scope_of(id) != scope {
-                            return Err(Invalid);
-                        }
-                        let calls =
-                            added_calls(&stations, update, &service_seconds, &mut total, scope)?;
-                        let direction = match update.get("directionId") {
-                            None | Some(Value::Null) => String::new(),
-                            Some(Value::String(s)) => s.clone(),
-                            Some(other) => other.to_string(),
-                        };
-                        let day = supplied_start(update)
-                            .and_then(Value::as_str)
-                            .and_then(|s| {
-                                NaiveDate::parse_from_str(&s.replace('-', ""), "%Y%m%d").ok()
-                            })
-                            .unwrap_or(date);
-                        let local = local_id(id);
-                        let name =
-                            scope.map_or_else(|| local.to_owned(), |s| format!("{s}\u{1f}{local}"));
-                        Ok((calls, [name, route.to_owned(), direction, day.to_string()]))
-                    });
-                return match added_trip {
-                    Ok((stops, trip_names)) => {
-                        let trip = (names.trip_ids.len() + added.len()) as u32;
-                        added.push(RealtimeTripInput { trip, stops });
-                        added_names.push(trip_names);
-                        Outcome::Added { trip }
+    // Identities are global. Once counted, independent scheduled trips can
+    // be predicted together. Additions receive sequential trip numbers and
+    // an over-budget feed rejects calls in order, so keep those serial.
+    let parallel = updates.len() >= 256
+        && added_identities.is_empty()
+        && updates
+            .iter()
+            .map(|u| u["stopTimeUpdates"].as_array().map_or(0, Vec::len))
+            .sum::<usize>()
+            <= MAX_STOP_UPDATES;
+    let batch = |range: &std::ops::Range<usize>| {
+        let mut replacements = Vec::new();
+        let mut added = Vec::new();
+        let mut added_names = Vec::new();
+        let mut total = 0;
+        let outcome = |index: usize| -> Outcome {
+            let update = &updates[index];
+            let resolved = &resolved[index];
+            let trip = match resolved {
+                Ok(Target::Trip(trip)) => *trip,
+                Ok(Target::Added(key)) => {
+                    if added_identities[key] > 1 {
+                        return Outcome::Duplicate;
                     }
-                    Err(rejection) => rejection.into(),
-                };
+                    let route = update["routeId"]
+                        .as_str()
+                        .or_else(|| update["trip"]["routeId"].as_str());
+                    let added_trip = route
+                        .and_then(|route| {
+                            only(input.routes.iter().copied().filter(|r| {
+                                same_id(route, r)
+                                    && update["sourceScope"]
+                                        .as_str()
+                                        .is_none_or(|scope| scope_of(r) == Some(scope))
+                            }))
+                        })
+                        .ok_or(Invalid)
+                        .and_then(|route| {
+                            let scope = scope_of(route);
+                            let id = trip_id(update).unwrap_or_default();
+                            if id.contains('\u{1f}') && scope_of(id) != scope {
+                                return Err(Invalid);
+                            }
+                            let calls = added_calls(
+                                &stations,
+                                update,
+                                &service_seconds,
+                                &mut total,
+                                scope,
+                            )?;
+                            let direction = match update.get("directionId") {
+                                None | Some(Value::Null) => String::new(),
+                                Some(id) => direction_text(id).into_owned(),
+                            };
+                            let day = supplied_start(update)
+                                .and_then(Value::as_str)
+                                .and_then(|s| {
+                                    NaiveDate::parse_from_str(&s.replace('-', ""), "%Y%m%d").ok()
+                                })
+                                .unwrap_or(date);
+                            let local = local_id(id);
+                            let name = scope
+                                .map_or_else(|| local.to_owned(), |s| format!("{s}\u{1f}{local}"));
+                            Ok((calls, [name, route.to_owned(), direction, day.to_string()]))
+                        });
+                    return match added_trip {
+                        Ok((stops, trip_names)) => {
+                            let trip = (names.trip_ids.len() + added.len()) as u32;
+                            added.push(RealtimeTripInput { trip, stops });
+                            added_names.push(trip_names);
+                            Outcome::Added { trip }
+                        }
+                        Err(rejection) => rejection.into(),
+                    };
+                }
+                Err(reason) => return *reason,
+            };
+            if headways.iter().any(|id| id == &names.trip_ids[trip]) {
+                return Outcome::Unsupported;
             }
-            Err(reason) => return reason,
-        };
-        if headways.iter().any(|id| id == &names.trip_ids[trip]) {
-            return Outcome::Unsupported;
-        }
-        if identities[&trip] > 1 {
-            return Outcome::Duplicate;
-        }
-        let matches_id = |supplied: &Value, actual: &str| {
-            supplied.is_null() || supplied.as_str().is_some_and(|id| same_id(id, actual))
-        };
-        // A timetable without direction_id cannot contradict a supplied one.
-        let direction = names.direction_ids.get(trip).map_or("", String::as_str);
-        if !matches_id(&update["routeId"], &names.route_ids[trip])
-            || (!direction.is_empty()
-                && update.get("directionId").is_some_and(|id| {
-                    id.as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| id.to_string())
-                        != direction
-                }))
-        {
-            return Outcome::Invalid;
-        }
-        let relationship = relationship(update);
-        if relationship.is_some_and(|v| v == "CANCELED" || v == "DELETED" || v == 3 || v == 7) {
-            canceled[trip] = 1;
-            return Outcome::Canceled { trip: trip as u32 };
-        }
-        let replacement = relationship.is_some_and(|v| v == "REPLACEMENT" || v == 5);
-        if !replacement && relationship.is_some_and(|v| v != "SCHEDULED" && v != 0) {
-            return Outcome::Unsupported;
-        }
-        let predicted = if replacement {
-            replacement_calls(
+            if identities[&trip] > 1 {
+                return Outcome::Duplicate;
+            }
+            let matches_id = |supplied: &Value, actual: &str| {
+                supplied.is_null() || supplied.as_str().is_some_and(|id| same_id(id, actual))
+            };
+            // A timetable without direction_id cannot contradict a supplied one.
+            let direction = names.direction_ids.get(trip).map_or("", String::as_str);
+            if !matches_id(&update["routeId"], &names.route_ids[trip])
+                || (!direction.is_empty()
+                    && update
+                        .get("directionId")
+                        .is_some_and(|id| direction_text(id) != direction))
+            {
+                return Outcome::Invalid;
+            }
+            let relationship = relationship(update);
+            if relationship.is_some_and(|v| v == "CANCELED" || v == "DELETED" || v == 3 || v == 7) {
+                return Outcome::Canceled { trip: trip as u32 };
+            }
+            let predicted = resolve_calls(
+                schedule,
+                trip,
                 &stations,
                 update,
                 &service_seconds,
                 &mut total,
-                scope_of(&names.trip_ids[trip]),
-            )
-        } else {
-            scheduled_calls(schedule, trip).and_then(|calls| {
-                predict(
-                    calls,
-                    &names.stop_ids,
-                    &stations,
-                    update,
-                    &service_seconds,
-                    &mut total,
-                )
-            })
-        };
-        match predicted {
-            Ok((stops, omitted)) => {
-                replacements.push(RealtimeTripInput {
-                    trip: trip as u32,
-                    stops,
-                });
-                Outcome::Applied {
-                    trip: trip as u32,
-                    omitted: omitted as u32,
+            );
+            match predicted {
+                Ok((stops, omitted)) => {
+                    replacements.push(RealtimeTripInput {
+                        trip: trip as u32,
+                        stops,
+                    });
+                    Outcome::Applied {
+                        trip: trip as u32,
+                        omitted: omitted as u32,
+                    }
                 }
+                Err(rejection) => rejection.into(),
             }
-            Err(rejection) => rejection.into(),
+        };
+        let outcomes = range.clone().map(outcome).collect();
+        ResolvedUpdates {
+            canceled: Vec::new(),
+            replacements,
+            outcomes,
+            added,
+            added_names,
         }
     };
-    let outcomes: Vec<_> = updates.iter().zip(resolved).map(outcome).collect();
-    Ok(ResolvedUpdates {
-        canceled,
-        replacements,
-        outcomes,
-        added,
-        added_names,
-    })
+    let mut result = if parallel {
+        let count = crate::ENDPOINT_ACCESS_THREAD_COUNT;
+        let size = updates.len().div_ceil(count);
+        let ranges: Vec<_> = (0..updates.len())
+            .step_by(size)
+            .map(|i| i..(i + size).min(updates.len()))
+            .collect();
+        let mut batches = crate::map_on_endpoint_pool(&ranges, batch).into_iter();
+        let mut first = batches.next().unwrap();
+        for tail in batches {
+            first.replacements.extend(tail.replacements);
+            first.outcomes.extend(tail.outcomes);
+        }
+        first
+    } else {
+        batch(&(0..updates.len()))
+    };
+    result.canceled.resize(names.trip_ids.len(), 0);
+    for outcome in &result.outcomes {
+        if let Outcome::Canceled { trip } = *outcome {
+            result.canceled[trip as usize] = 1;
+        }
+    }
+    Ok(result)
+}
+
+fn resolve_calls(
+    schedule: &Schedule,
+    trip: usize,
+    stations: &Stations,
+    update: &Value,
+    service_seconds: &dyn Fn(i64) -> Option<f64>,
+    total: &mut usize,
+) -> std::result::Result<(Vec<RealtimeCallInput>, usize), Rejection> {
+    let names = schedule.names;
+    let relationship = relationship(update);
+    let replacement = relationship.is_some_and(|v| v == "REPLACEMENT" || v == 5);
+    if !replacement && relationship.is_some_and(|v| v != "SCHEDULED" && v != 0) {
+        return Err(Rejection::Unsupported);
+    }
+    if replacement {
+        replacement_calls(
+            stations,
+            update,
+            service_seconds,
+            total,
+            scope_of(&names.trip_ids[trip]),
+        )
+    } else {
+        scheduled_calls(schedule, trip).and_then(|calls| {
+            predict(
+                calls,
+                &names.stop_ids,
+                stations,
+                update,
+                service_seconds,
+                total,
+            )
+        })
+    }
+}
+
+/// The publisher checked identity, clocks and aggregate call counts, and
+/// the caller checked the publication, service view and freshness. Resolve
+/// only changed calls against their original trips. Any different outcome
+/// requires full resolution before the resident view can be touched.
+#[cfg(feature = "standalone")]
+pub(crate) fn corrected_calls(
+    outcomes: &[Outcome],
+    schedule: &Schedule,
+    input: &Input,
+    clock: Clock,
+    indices: &[usize],
+) -> Option<Vec<RealtimeTripInput>> {
+    let updates = input.snapshot["tripUpdates"].as_array()?;
+    let origin = clock
+        .zone
+        .and_then(|zone| service_epoch(zone, clock.date).ok());
+    let stations = Stations::new(input.stations, &schedule.names.stop_ids);
+    let mut total = 0;
+    let mut changed = Vec::with_capacity(indices.len());
+    for &index in indices {
+        let &Outcome::Applied { trip, omitted } = outcomes.get(index)? else {
+            return None;
+        };
+        let (stops, skipped) = resolve_calls(
+            schedule,
+            trip as usize,
+            &stations,
+            updates.get(index)?,
+            &|epoch| origin.map(|s| (epoch - s) as f64),
+            &mut total,
+        )
+        .ok()?;
+        if skipped != omitted as usize {
+            return None;
+        }
+        changed.push(RealtimeTripInput { trip, stops });
+    }
+    Some(changed)
 }
 
 impl ResolvedUpdates {
@@ -712,7 +835,7 @@ fn replacement_calls(
 ) -> std::result::Result<(Vec<RealtimeCallInput>, usize), Rejection> {
     let rows = update["stopTimeUpdates"].as_array().ok_or(Invalid)?;
     *total += rows.len();
-    if rows.len() < 2 || rows.len() > 32768 || *total > 500_000 {
+    if rows.len() < 2 || rows.len() > 32768 || *total > MAX_STOP_UPDATES {
         return Err(Invalid);
     }
     let mut calls = Vec::with_capacity(rows.len());
@@ -817,7 +940,7 @@ fn added_calls(
 ) -> std::result::Result<Vec<RealtimeCallInput>, Rejection> {
     let rows = update["stopTimeUpdates"].as_array().ok_or(Invalid)?;
     *total += rows.len();
-    if rows.len() > 32768 || *total > 500_000 {
+    if rows.len() > 32768 || *total > MAX_STOP_UPDATES {
         return Err(Invalid);
     }
     let numbered = rows
@@ -938,12 +1061,18 @@ fn predict(
         None => &[],
     };
     *total += stop_updates.len();
-    if *total > 500_000 {
+    if *total > MAX_STOP_UPDATES {
         return Err(Invalid);
     }
     // A prediction binds to exactly one call. A stop sequence identifies one
     // call on a loop; a stop alone must not be ambiguous.
-    let mut matched = HashMap::new();
+    let mut matched = vec![None; calls.len()];
+    // Both sequences normally increase. Advance a single cursor across the
+    // trip, keeping the full ambiguity check for unnumbered or irregular calls.
+    let increasing = calls
+        .windows(2)
+        .all(|pair| pair[0].sequence < pair[1].sequence);
+    let mut cursor = 0;
     let mut last_sequence = None;
     // Calls bound by reconciling a disagreeing stop and sequence must still
     // follow the feed's order.
@@ -969,57 +1098,61 @@ fn predict(
             }
             last_sequence = Some(n);
         }
+        let stop_id = u["stopId"].as_str();
         let stop_matches = |c: &RealtimeCallInput| {
-            u["stopId"]
-                .as_str()
-                .is_none_or(|id| same_id(id, &stop_ids[c.stop as usize]))
+            stop_id.is_none_or(|id| same_id(id, &stop_ids[c.stop as usize]))
         };
-        let mut indexes: Vec<_> = calls
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| sequence.is_none_or(|n| c.sequence == n as f64) && stop_matches(c))
-            .map(|(i, _)| i)
-            .collect();
-        // The terminal's inferred sequence yields to a later one that the
-        // feed reports for the same stop, or another platform of its station.
-        if indexes.is_empty()
-            && sequence.is_some_and(|n| n as f64 > calls[calls.len() - 2].sequence)
-            && let Some(id) = u["stopId"].as_str()
-        {
-            let i = calls.len() - 1;
-            let exact = stop_matches(&calls[i]);
-            if exact || stations.shared(id, calls[i].stop) {
-                calls[i].sequence = sequence.unwrap() as f64;
-                indexes.push(i);
-                reconciled |= !exact;
+        let exact = if let Some(n) = sequence.filter(|_| increasing) {
+            while cursor < calls.len() && calls[cursor].sequence < n as f64 {
+                cursor += 1;
             }
-        }
-        // A sequence and stop that disagree still name one call when the stop
-        // is another platform of the call at that sequence, or when the trip
-        // has no such sequence and the stop occurs once.
-        if indexes.is_empty()
-            && let (Some(n), Some(id)) = (sequence, u["stopId"].as_str())
-        {
-            let at_sequence: Vec<_> = (0..calls.len())
-                .filter(|&i| calls[i].sequence == n as f64)
-                .collect();
-            indexes = if at_sequence.is_empty() {
-                (0..calls.len())
-                    .filter(|&i| same_id(id, &stop_ids[calls[i].stop as usize]))
-                    .collect()
-            } else {
-                at_sequence
-                    .into_iter()
-                    .filter(|&i| stations.shared(id, calls[i].stop))
-                    .collect()
+            (cursor < calls.len()
+                && calls[cursor].sequence == n as f64
+                && stop_matches(&calls[cursor]))
+            .then_some(cursor)
+        } else {
+            let mut matches = (0..calls.len()).filter(|&i| {
+                sequence.is_none_or(|n| calls[i].sequence == n as f64) && stop_matches(&calls[i])
+            });
+            let first = matches.next();
+            if matches.next().is_some() {
+                return Err(Invalid);
+            }
+            first
+        };
+        let index = if let Some(i) = exact {
+            i
+        } else {
+            let (Some(n), Some(id)) = (sequence, stop_id) else {
+                return Err(Invalid);
             };
-            reconciled |= !indexes.is_empty();
-        }
-        if indexes.len() != 1 || matched.insert(indexes[0], u).is_some() {
+            let terminal = calls.len() - 1;
+            // The terminal has an inferred sequence. Its own platform or a
+            // sibling platform may supply its actual sequence.
+            if n as f64 > calls[terminal - 1].sequence
+                && (stop_matches(&calls[terminal]) || stations.shared(id, calls[terminal].stop))
+            {
+                reconciled |= !stop_matches(&calls[terminal]);
+                calls[terminal].sequence = n as f64;
+                terminal
+            } else {
+                // A disagreement can only resolve to a unique sibling at
+                // that sequence, or a unique stop if no such sequence exists.
+                reconciled = true;
+                let at_sequence = (0..calls.len()).filter(|&i| calls[i].sequence == n as f64);
+                if at_sequence.clone().next().is_some() {
+                    only(at_sequence.filter(|&i| stations.shared(id, calls[i].stop)))
+                } else {
+                    only((0..calls.len()).filter(|&i| stop_matches(&calls[i])))
+                }
+                .ok_or(Invalid)?
+            }
+        };
+        if matched[index].replace(u).is_some() {
             return Err(Invalid);
         }
-        ordered &= last_index.is_none_or(|last| last < indexes[0]);
-        last_index = Some(indexes[0]);
+        ordered &= last_index.is_none_or(|last| last < index);
+        last_index = Some(index);
     }
     if reconciled && !ordered {
         return Err(Invalid);
@@ -1029,13 +1162,12 @@ fn predict(
         .map(|v| v.as_i64().map(|v| v as f64).ok_or(Invalid))
         .transpose()?;
     let trip_delay = update.get("delaySeconds").is_some();
-    let mut output: Vec<RealtimeCallInput> = vec![];
+    let mut output: Vec<RealtimeCallInput> = Vec::with_capacity(calls.len());
     // How many output calls precede the calls left out since the last update.
     let mut reported = None;
     let mut used = 0;
     let mut omitted = 0;
-    for (i, mut call) in calls.into_iter().enumerate() {
-        let update = matched.get(&i).copied();
+    for (mut call, update) in calls.into_iter().zip(matched) {
         used += usize::from(update.is_some());
         let state = update.and_then(|u| u.get("scheduleRelationship"));
         let no_data = state.is_some_and(|v| v == "NO_DATA" || v == 2);
@@ -1206,7 +1338,21 @@ fn supplied_start(update: &Value) -> Option<&Value> {
         .or_else(|| update.get("trip").and_then(|t| t.get("startDate")))
 }
 fn same_day(text: &str, date: &NaiveDate) -> bool {
-    text.replace('-', "") == date.format("%Y%m%d").to_string()
+    // A feed repeats the same service date for thousands of trips. Compare
+    // its eight digits directly, retaining the accepted hyphenated form.
+    use chrono::Datelike;
+    if !(0..=9999).contains(&date.year()) {
+        return text.replace('-', "") == date.format("%Y%m%d").to_string();
+    }
+    let mut digits = text.bytes().filter(|&b| b != b'-');
+    let mut value = 0;
+    for _ in 0..8 {
+        let Some(b) = digits.next().filter(u8::is_ascii_digit) else {
+            return false;
+        };
+        value = 10 * value + u32::from(b - b'0');
+    }
+    digits.next().is_none() && value == date.year() as u32 * 10000 + date.month() * 100 + date.day()
 }
 fn date_matches(update: &Value, date: &NaiveDate, start_date: Option<&str>) -> bool {
     match supplied_start(update) {
@@ -1214,7 +1360,7 @@ fn date_matches(update: &Value, date: &NaiveDate, start_date: Option<&str>) -> b
         None => start_date.is_none_or(|s| same_day(s, date)),
     }
 }
-fn fresh(v: &Value, now: f64) -> bool {
+pub(crate) fn fresh(v: &Value, now: f64) -> bool {
     v.as_f64()
         .is_some_and(|t| t > 0. && t.fract() == 0. && now - t <= 180. && t - now <= 60.)
 }

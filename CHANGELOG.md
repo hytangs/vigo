@@ -1,5 +1,14 @@
 # Version history
 
+## 1.0.5 — 2026-12-19
+
+[Release notes](docs/releases/1.0.5.md) · API 1.0 · City format 1 · Result schema 1
+
+- Studio compares GTFS Realtime records, sends changed predictions to a worker holding the preceding publication, and checks the installed generation before accepting the route.
+- Clock corrections repair departure order and affected through trips. Structural changes and expired predictions take the full validation path.
+- A first transit query can overlap timetable preparation with City opening. Workers share static inputs across restarts, check street hierarchies in parallel and stream bicycle index writes.
+- Studio groups VTFS actions under Timetables and imports edits as a copy. Studio and the guide improve contrast, keyboard access, control names and touch targets.
+
 ## 1.0.4 — 2026-12-17
 
 [Release notes](docs/releases/1.0.4.md) · API 1.0 · City format 1 · Result schema 1

@@ -58,6 +58,51 @@ try {
     checks++
    }
   }
+  // Keep the link through the first corrections, break it at a missed
+  // continuation, then restore it. A split carries the edit on both paths.
+  if (['linked','block','different-terminal','split'].includes(variant)) {
+   for (const delaySeconds of [30,60,300,301,330,45]) {
+    const realtimeSnapshot={feedTimestamp:Math.floor(Date.now()/1000),tripUpdates:[{tripId:'T1',delaySeconds}]}
+    for (const stopId of variant==='split'?['B','C']:['B']) {
+     const q={...base,destination:{stopId},realtimeSnapshot}
+     const answer=await run(q)
+     const fresh=JSON.parse(execFileSync(standaloneBinary,['stream','--city',city],{
+      input:JSON.stringify(q)+'\n',encoding:'utf8',env:{...process.env,VIGO_TIMETABLE_CACHE_BYTES:'0'}
+     }).trim())
+     assert.deepEqual([answer.status,answer.journey],[fresh.status,fresh.journey])
+     assert.equal(answer.status,delaySeconds>300?'not_found':'ok')
+     if (stopId==='B') {
+      const profile=answer.trace.timing.timetablePreparation
+      assert.equal(profile?.incremental===true,[60,300,330].includes(delaySeconds),JSON.stringify(profile))
+      if (profile?.incremental) assert.equal(profile.retimedSegments,variant==='split' && delaySeconds<=300?2:1)
+     }
+     checks++
+    }
+   }
+  }
+  if (['linked', 'block', 'different-terminal', 'split'].includes(variant)) {
+   // A delayed *second* trip can create a continuation that the previous
+   // view missed. Include a batch changing both sides of the connection.
+   const feedTimestamp = Math.floor(Date.now() / 1000)
+   let previous
+   for (const [index, [a, b]] of [[330, 1], [330, 60], [340, 61], [350, 20], [350, 100]].entries()) {
+    const tripUpdates = [{ tripId: 'T1', delaySeconds: a }, { tripId: 'T2', delaySeconds: b }]
+    const snapshot = { feedTimestamp, tripUpdates }
+    const rows = tripUpdates.flatMap((row, i) => previous?.[i].delaySeconds === row.delaySeconds ? [] : [[i, row]])
+    const install = await run({ kind: 'realtimeInstall', warm: false, id: 'live-' + index,
+     ...(previous ? { delta: { baseId: 'live-' + (index - 1), baseGeneration: index, rows } } : { snapshot }) })
+    assert.equal(install.generation, index + 1)
+    const answer = await run({ ...base, routingDataMode: 'realtime', realtimeGeneration: install.generation })
+    const fresh = JSON.parse(execFileSync(standaloneBinary, ['stream', '--city', city], {
+     input: JSON.stringify({ ...base, realtimeSnapshot: snapshot }) + '\n', encoding: 'utf8',
+    }).trim())
+    assert.deepEqual([answer.status, answer.journey], [fresh.status, fresh.journey])
+    assert.equal(answer.status, a > b + 300 ? 'not_found' : 'ok')
+    if (index === 2) assert.equal(answer.trace.timing.timetablePreparation.resolvedUpdates, 2)
+    previous = tripUpdates
+    checks++
+   }
+  }
   for(const reverse of [false,true]) {
    const r=await run({...base,...(reverse?{timePreference:'arrive_by',timeMinutes:510}:{})})
    if((type!==4 && variant!=='block') || variant==='overlap') {assert.equal(r.status,'not_found',JSON.stringify(r));checks++;continue}

@@ -311,7 +311,21 @@ impl City {
             ]
             .iter()
             .all(|key| request.get(*key).is_none());
+        // Composed routes clone their options for wider walks, probes and
+        // window samples. Keep one immutable feed for these subqueries. The
+        // key stays present for validation and mode selection. Projection
+        // and stream retention still see the original, complete request.
+        if command == "route"
+            && query["realtimeSnapshot"].is_object()
+            && (super::window::requested(&query) || query.get("windowMinutes").is_some())
+        {
+            self.query_inline = Some(std::sync::Arc::new(
+                query.to_mut()["realtimeSnapshot"].take(),
+            ));
+        }
         let execution = self.execute(command, &query);
+        self.query_inline = None;
+        self.query_inline_key = None;
         self.omit_intermediate_stops = false;
         self.omit_leg_lines = false;
         self.select_public_choices = false;
@@ -573,7 +587,26 @@ impl City {
             && request["mode"] != "drive"
             && request["mode"] != "bike"
         {
-            self.ensure_pedestrian_hierarchy()?;
+            if command == "route" && request["mode"] != "walk" {
+                // A direct transit OD activates the timetable and pedestrian
+                // hierarchy together after validating the points and feed.
+                if super::window::requested(request)
+                    || [
+                        "scenario",
+                        "flex",
+                        "journeyPolicy",
+                        "via",
+                        "waypoints",
+                        "windowMinutes",
+                    ]
+                    .iter()
+                    .any(|k| request.get(*k).is_some())
+                {
+                    self.ensure_route_streets(request)?;
+                }
+            } else {
+                self.ensure_pedestrian_hierarchy()?;
+            }
         }
         self.timetable_activation_ms = 0.;
         self.timetable_preparation_profile = Value::Null;
@@ -703,7 +736,16 @@ impl City {
     /// the view of the last live query, or of a departure now.
     pub(crate) fn install_live_snapshot(&mut self, message: &mut Value) -> Result<Value> {
         for key in message.as_object().into_iter().flatten().map(|(k, _)| k) {
-            if !["kind", "id", "generation", "snapshot", "warm", "sequence"].contains(&key.as_str())
+            if ![
+                "kind",
+                "id",
+                "generation",
+                "snapshot",
+                "delta",
+                "warm",
+                "sequence",
+            ]
+            .contains(&key.as_str())
             {
                 return fail(format!("Unknown realtimeInstall field: {key}"));
             }
@@ -730,17 +772,29 @@ impl City {
             Some(value) => value.as_bool().ok_or("warm must be boolean")?,
             None => true,
         };
-        if !message["snapshot"].is_object() || !message["snapshot"]["tripUpdates"].is_array() {
-            return fail("realtimeInstall requires a snapshot object with tripUpdates");
-        }
-        let snapshot = message["snapshot"].take();
-        let updates = snapshot["tripUpdates"].as_array().map_or(0, Vec::len);
-        super::realtime_poll::LiveSnapshot::install(
-            &mut self.live,
-            generation,
-            id.clone(),
-            snapshot,
-        )?;
+        let updates = if message.get("delta").is_some() {
+            if message.get("snapshot").is_some() {
+                return fail("Supply a snapshot or a delta");
+            }
+            self.live
+                .as_mut()
+                .and_then(std::sync::Arc::get_mut)
+                .ok_or("Install a full snapshot before corrections")?
+                .correct(generation, id.clone(), &mut message["delta"])?
+        } else {
+            if !message["snapshot"].is_object() || !message["snapshot"]["tripUpdates"].is_array() {
+                return fail("realtimeInstall requires a snapshot object with tripUpdates");
+            }
+            let snapshot = message["snapshot"].take();
+            let updates = snapshot["tripUpdates"].as_array().map_or(0, Vec::len);
+            super::realtime_poll::LiveSnapshot::install(
+                &mut self.live,
+                generation,
+                id.clone(),
+                snapshot,
+            )?;
+            updates
+        };
         if self
             .realtime_target
             .as_ref()
@@ -1251,7 +1305,7 @@ impl City {
         if mode != "transit" {
             return self.street_route(q, &origin, &destination, &opt, mode);
         }
-        self.activate(q)?;
+        self.activate_with_streets(q)?;
         let (a, b) = self.point_candidates(&origin, &destination, &opt)?;
         // Opt-in Flex rides this same scan as extra access and egress.
         let flexible = self.flex_overlay.take().map(|(o, d)| {
@@ -1723,6 +1777,11 @@ impl City {
         let mut searches = 0;
         let mut sample = 0_u32;
         let mut reused = 0_u32;
+        // Only the clock varies. Keep the snapshot and its content key local
+        // to this window. Activation still checks freshness and service days.
+        let mut request = q.clone();
+        request.as_object_mut().unwrap().remove("time");
+        request["windowMinutes"] = json!(0);
         while sample <= (window / step).floor() as u32 {
             let seconds =
                 opt.time + if opt.arrive { -1. } else { 1. } * f64::from(sample) * step * 60.;
@@ -1730,10 +1789,7 @@ impl City {
                 sample += 1;
                 continue;
             }
-            let mut request = q.clone();
-            request.as_object_mut().unwrap().remove("time");
             request["timeMinutes"] = json!(seconds / 60.);
-            request["windowMinutes"] = json!(0);
             let mut result = self.route_options(&request, true)?;
             searches += 1;
             // The latest departure remains optimal for every tighter deadline
@@ -1756,7 +1812,10 @@ impl City {
                 .as_object_mut()
                 .unwrap()
                 .remove("choices")
-                .and_then(|v| v.as_array().cloned())
+                .and_then(|v| match v {
+                    Value::Array(items) => Some(items),
+                    _ => None,
+                })
             {
                 choices.extend(items);
             }
@@ -2670,7 +2729,7 @@ impl City {
         let operation = q["operation"].as_str().ok_or("native requires operation")?;
         if operation.starts_with("street.")
             || operation.starts_with("access.")
-            || operation.starts_with("timetable.")
+            || (operation.starts_with("timetable.") && operation != "timetable.prepare")
         {
             self.ensure_pedestrian_hierarchy()?;
         }
@@ -2720,7 +2779,11 @@ impl City {
                 serde_json::to_value(compile_realtime_timetable(serde_json::from_value(input)?)?)?
             }
             _ => {
-                self.activate(q)?;
+                if operation == "timetable.prepare" {
+                    self.activate_with_streets(q)?;
+                } else {
+                    self.activate(q)?;
+                }
                 let t = self.timetable.as_mut().unwrap();
                 match operation {
                     "timetable.prepare" => json!({"ready":true,
@@ -2841,7 +2904,8 @@ fn arrival_reserve(command: &str, q: &Value) -> Result<Option<(Value, Value)>> {
 
 // Realtime transit queries without their own snapshot use the server's.
 fn uses_live_snapshot(command: &str, q: &Value) -> bool {
-    matches!(command, "route" | "matrix" | "reach" | "isochrone")
+    (matches!(command, "route" | "matrix" | "reach" | "isochrone")
+        || (command == "native" && q["operation"] == "timetable.prepare"))
         && q.get("realtimeSnapshot").is_none()
         && q["mode"].as_str().unwrap_or("transit") == "transit"
         && q.get("routingDataMode")

@@ -12,11 +12,19 @@ import { scenarioPointFromMap, moveScenarioStopFromMap } from '/src/state/scenar
 import { buildRoutingPointFromMap } from '/src/routingUi.ts';
 import '/src/index.css';
 import '/src/App.css';
-const project = {id:'fixture',name:'Boston',feeds:[],summary:{feeds:0,routes:0,stops:0},jobs:[],artifacts:[]};
+const feeds = ['Bus', 'Rail'].map(name => ({
+  id:name, name, warnings:[], issues:[], tables:[], summary:{routes:0,stops:0}, routingStore:{status:'ready'},
+}));
+const project = {id:'fixture',name:'Boston',feeds,summary:{feeds:feeds.length,routes:0,stops:0},jobs:[],artifacts:[]};
 city.set({projects:[project],selectedProjectId:project.id});
 shell.set({activeRouteTool:'scenarios'});
 let library, requests = 0, assembly = false;
 window.fetch = async (url, options = {}) => {
+  if (String(url).includes('/vtfs-timetable?')) return new Response(null, {status:404});
+  if (String(url).endsWith('/vtfs-return') && options.body === '{}') return Response.json({
+    group:{id:'baseline',name:'Baseline',feedIds:feeds.map(feed=>feed.id)},
+    scenario:{id:'returned',name:'Returned edits',interventions:[]},
+  });
   if (String(url).includes('/place?')) {
     requests++;
     const points = new URL(String(url), location.origin).searchParams.get('points').split(';');
@@ -26,12 +34,15 @@ window.fetch = async (url, options = {}) => {
 };
 const stop = (id, lon) => ({id,label:'42.3500, ' + lon,coordinate:[lon,42.35],source:'map',editStatus:'added'});
 const line = {id:'line',name:'Clarkson Line',kind:'add-line',geometryMode:'straight-line',stops:[stop('a',-71.08),stop('b',-71.09)],headwayMinutes:10,averageSpeedKph:25,startMinutes:300,endMinutes:1500,bidirectional:true};
+// Each layout has its own document. A hidden Electron window can measure
+// the previous width when a resize and a React update happen in one frame.
+const panelWidth = new URLSearchParams(location.search).has('narrow') ? 250 : 350;
 function App() {
   library = useScenarioLibrary(project);
   useLayoutEffect(() => scenarios.set({projectId:project.id,library}));
   const change = library.scenarioDrafts[0]?.interventions[0];
   return React.createElement('div',{className:'app-shell appearance-light',style:{height:'100vh'}},
-    React.createElement('div',{className:'sidebar-panel',style:{width:'350px',height:'100vh',overflow:'auto',padding:'12px'}},
+    React.createElement('div',{className:'sidebar-panel',style:{width:panelWidth,flexShrink:0,height:'100vh',overflow:'auto',padding:'12px'}},
       assembly ? React.createElement(ScenarioPanel) : React.createElement(React.Fragment,null,React.createElement('h2',null,'Scenarios'), change ? React.createElement(ScenarioChangeEditor,{change}) : null)));
 }
 createRoot(document.getElementById('root')).render(React.createElement(App));
@@ -77,7 +88,7 @@ window.runTests = async () => {try {
   return {middleInsertion:true,localNames:true,movedStopSafety:true,keyboardActions:true,unitSpacing:true};
 } catch(error) {return {failed:error.stack}}};
 
-window.runAssemblyTests = async () => {try {
+window.runAssemblyTests = async (width = panelWidth) => {try {
   await until(()=>library?.saveState === 'saved');
   assembly = true;
   flushSync(()=>library.setScenarioDrafts([
@@ -95,7 +106,46 @@ window.runAssemblyTests = async () => {try {
   flushSync(()=>toggle().click());
   check(library.scenarioDrafts[0].interventions[0].id==='line','Reassembly copied the definition');
   check(document.querySelector('.scenario-library-delete').disabled,'Used definition can be deleted accidentally');
-  return {compositionControls:true,sharedScope:true};
+  const handoff = document.querySelector('section[aria-label="Timetables"] .scenario-handoff');
+  check(!handoff.open, 'VTFS actions should start collapsed');
+  handoff.querySelector('summary').click();
+  const buttons = handoff.querySelectorAll('.kit-button');
+  const panel = document.querySelector('.sidebar-panel');
+  await document.fonts.ready;
+  await new Promise(requestAnimationFrame);
+  check(panelWidth === width && panel.offsetWidth === width, 'Expected a ' + width + 'px panel, got ' + panel.offsetWidth + ' (' + panel.style.width + ')');
+  for (const row of [handoff, document.querySelector('.scenario-switcher-row')]) {
+    check(row.clientWidth > 0 && row.scrollWidth <= row.clientWidth && row.clientWidth <= width,
+      row.className + ' at ' + width + 'px: ' + JSON.stringify({content: row.scrollWidth, available: row.clientWidth}));
+  }
+  const [send, save] = Array.from(buttons, button => button.getBoundingClientRect());
+  const stacked = send.bottom <= save.top && send.left === save.left;
+  const adjacent = send.top === save.top && send.right <= save.left;
+  check(send.height >= 32 && save.height >= 32 && (width === 250 ? stacked : adjacent),
+    'VTFS actions at ' + width + 'px: ' + JSON.stringify({send, save, available: handoff.clientWidth}));
+  buttons[1].click();
+  const zip = () => handoff.querySelector('input[accept=".zip"]');
+  await until(zip);
+  check(zip().hidden && buttons[0].disabled && buttons[1].disabled, 'Missing source did not request the original archive');
+  const choose = (input, file) => {
+    const data = new DataTransfer();
+    data.items.add(file);
+    input.files = data.files;
+    flushSync(() => input.dispatchEvent(new Event('change', {bubbles:true})));
+    check(!input.value, 'Choosing the same file again would not trigger a change');
+  };
+  choose(zip(), new File(['sample'], 'original.zip'));
+  check(!buttons[1].disabled && handoff.textContent.includes('original.zip'), 'Selected source was not shown');
+  const select = handoff.querySelector('select');
+  select.selectedIndex = 1;
+  flushSync(() => select.dispatchEvent(new Event('change', {bubbles:true})));
+  await until(() => !zip());
+  check(!handoff.textContent.includes('original.zip'), 'Stale ZIP carried over to another timetable');
+  const original = JSON.stringify(library.scenarioDrafts);
+  choose(handoff.querySelector('input[accept=".json"]'), new File(['{}'], 'edits.json'));
+  await until(() => library.activeScenarioId === 'returned');
+  check(JSON.stringify(library.scenarioDrafts.slice(0,2)) === original, 'Import changed the original scenarios');
+  return {compositionControls:true,sharedScope:true,vtfsCopy:true,compactActions:true};
 } catch(error) {return {failed:error.stack}}};
 
 const runButton = document.createElement('button'); runButton.textContent = 'Load test scenario'; runButton.onclick = () => (location.search.includes('assembly') ? window.runAssemblyTests() : window.runTests()).then(result => { runButton.textContent = JSON.stringify(result); }); document.body.append(runButton);

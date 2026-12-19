@@ -655,6 +655,10 @@ impl PathQueryState {
             }
         }
 
+        // INF_WEIGHT is 2^31 - 1. For a finite cost d its stored label
+        // d ^ INF_WEIGHT is exactly INF_WEIGHT - d. Subtract the edge
+        // weight directly: a zero label stays unreachable, and the
+        // larger label always gives the shorter path.
         let dist = &mut self.fwd_dist;
         let mut out = vec![0u32; sources.len() * targets.len()];
         for (row, &source) in out.chunks_exact_mut(targets.len()).zip(sources) {
@@ -662,16 +666,13 @@ impl PathQueryState {
             dist[s as usize] = INF_WEIGHT; // distance 0
             let mut x = s;
             loop {
-                let dx = dist[x as usize] ^ INF_WEIGHT;
-                if dx != INF_WEIGHT {
+                let label = dist[x as usize];
+                if label != 0 {
                     let from = up_first_out[x as usize] as usize;
                     let to = up_first_out[x as usize + 1] as usize;
                     for (&y, &w) in up_head[from..to].iter().zip(&forward[from..to]) {
-                        let cand = dx.saturating_add(w);
                         let slot = &mut dist[y as usize];
-                        if cand < (*slot ^ INF_WEIGHT) {
-                            *slot = cand ^ INF_WEIGHT;
-                        }
+                        *slot = (*slot).max(label.saturating_sub(w));
                     }
                 }
                 let parent = elim[x as usize];
@@ -683,16 +684,13 @@ impl PathQueryState {
             for &x in sweep.iter().rev() {
                 let from = up_first_out[x as usize] as usize;
                 let to = up_first_out[x as usize + 1] as usize;
-                let current = dist[x as usize] ^ INF_WEIGHT;
+                let current = dist[x as usize];
                 let mut best = current;
                 for (&y, &w) in up_head[from..to].iter().zip(&backward[from..to]) {
-                    let dy = dist[y as usize] ^ INF_WEIGHT;
-                    if dy != INF_WEIGHT {
-                        best = best.min(dy.saturating_add(w));
-                    }
+                    best = best.max(dist[y as usize].saturating_sub(w));
                 }
                 if best != current {
-                    dist[x as usize] = best ^ INF_WEIGHT;
+                    dist[x as usize] = best;
                 }
             }
             for (value, &t) in row.iter_mut().zip(&target_node) {
@@ -739,12 +737,12 @@ impl PathQueryState {
         // Mirrors routingkit's `run()`, except that a label above the limit
         // is never written: no path within the limit passes through it, and
         // it is never the first offer of a smaller label, so every label and
-        // predecessor within the limit is the full sweep's. One comparison
-        // against the smaller of the label and `ceiling`, at most INF_WEIGHT,
-        // keeps the loop's single branch. Up-arcs point to ancestors, so once
+        // predecessor within the limit is the full sweep's. In the stored
+        // INF_WEIGHT - distance representation, a larger label is better.
+        // It must beat the floor and the old label. Up-arcs point to ancestors, so once
         // no label lies above `x` the rest of the chain is unreached and the
         // sweep ends.
-        let ceiling = limit.min(INF_WEIGHT - 1) + 1;
+        let floor = (INF_WEIGHT - 1).saturating_sub(limit);
         self.fwd_dist[s as usize] = INF_WEIGHT;
         self.fwd_pred[s as usize] = INVALID_ID;
         {
@@ -753,18 +751,18 @@ impl PathQueryState {
             let mut highest = s;
             let mut x = s;
             loop {
-                let dx = fwd_dist[x as usize] ^ INF_WEIGHT;
-                if dx != INF_WEIGHT {
+                let label = fwd_dist[x as usize];
+                if label != 0 {
                     let from = up_first_out[x as usize] as usize;
                     let to = up_first_out[x as usize + 1] as usize;
                     let heads = &up_head[from..to];
                     let weights = &forward[from..to];
                     for (&yv, &w) in heads.iter().zip(weights) {
                         let y = yv as usize;
-                        let cand = dx.saturating_add(w);
+                        let cand = label.saturating_sub(w);
                         let slot = &mut fwd_dist[y];
-                        if cand < (*slot ^ INF_WEIGHT).min(ceiling) {
-                            *slot = cand ^ INF_WEIGHT;
+                        if cand > (*slot).max(floor) {
+                            *slot = cand;
                             fwd_pred[y] = x;
                             highest = highest.max(yv);
                         }
@@ -827,21 +825,21 @@ impl PathQueryState {
             let mut highest = t;
             let mut x = t;
             loop {
-                let dx = bwd_dist[x as usize] ^ INF_WEIGHT;
-                // Labels below `ceiling` are within the limit and below the
-                // best meeting so far; it is at most INF_WEIGHT.
-                let ceiling = bound.min(best.saturating_sub(1)) + 1;
-                if dx < ceiling {
+                let label = bwd_dist[x as usize];
+                // A stored label above this floor is within the limit and
+                // can improve the best meeting so far.
+                let floor = INF_WEIGHT - 1 - bound.min(best.saturating_sub(1));
+                if label > floor {
                     let from = up_first_out[x as usize] as usize;
                     let to = up_first_out[x as usize + 1] as usize;
                     let heads = &up_head[from..to];
                     let weights = &backward[from..to];
                     for (&yv, &w) in heads.iter().zip(weights) {
                         let y = yv as usize;
-                        let cand = dx.saturating_add(w);
+                        let cand = label.saturating_sub(w);
                         let slot = &mut bwd_dist[y];
-                        if cand < (*slot ^ INF_WEIGHT).min(ceiling) {
-                            *slot = cand ^ INF_WEIGHT;
+                        if cand > (*slot).max(floor) {
+                            *slot = cand;
                             bwd_pred[y] = x;
                             highest = highest.max(yv);
                         }
@@ -1312,6 +1310,31 @@ pub fn node_path(cch: &CchView, metric: &MetricView, source: u32, target: u32) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoded_labels_keep_the_last_finite_distance_and_exclude_infinity() {
+        let graph = crate::graph::Graph {
+            first_out: vec![0, 1, 2, 3, 3],
+            head: vec![1, 2, 3],
+            weight: vec![INF_WEIGHT - 2, 1, 1],
+        };
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 2, 0, 3]] {
+            let hierarchy = crate::Cch::build(&graph, &order);
+            let metric = hierarchy.customize(&graph.weight);
+            let (view, weights) = (hierarchy.view(), metric.view());
+            let mut query = PathQuery::new(&view);
+            assert_eq!(
+                query.distance_matrix(&weights, &[0, 3], &[0, 1, 2, 3]),
+                [0, INF_WEIGHT - 2, INF_WEIGHT - 1, INF_WEIGHT, INF_WEIGHT, INF_WEIGHT, INF_WEIGHT, 0]
+            );
+            assert_eq!(query.path(&weights, 0, 2), Some(vec![0, 1, 2]));
+            assert_eq!(query.path(&weights, 0, 3), None);
+            assert_eq!(
+                query.paths_from_with_limit(&weights, 0, &[1, 2], INF_WEIGHT - 2),
+                [Some(vec![0, 1]), None]
+            );
+        }
+    }
 
     /// A 10-node cycle with a costly chord, persisted as mmappable bundles.
     ///

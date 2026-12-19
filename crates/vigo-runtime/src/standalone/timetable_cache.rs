@@ -80,6 +80,15 @@ impl TimetableCache {
         })
     }
 
+    pub(super) fn find_publication(&self, key: u64) -> Option<usize> {
+        self.entries.iter().rposition(|e| {
+            e.value
+                .predictions
+                .as_ref()
+                .is_some_and(|p| p.publication == Some(key))
+        })
+    }
+
     pub(crate) fn find_fingerprint(&self, fingerprint: [u8; 32]) -> Option<usize> {
         self.entries
             .iter()

@@ -59,7 +59,7 @@ impl Heap for std::sync::Arc<str> {
         (2 * size_of::<usize>() + self.len()).div_ceil(std::sync::Arc::strong_count(self))
     }
 }
-impl<K: Heap, V: Heap> Heap for std::sync::Arc<HashMap<K, V>> {
+impl<K: Heap, V: Heap, S> Heap for std::sync::Arc<HashMap<K, V, S>> {
     fn heap_bytes(&self) -> usize {
         self.as_ref().heap_bytes()
     }
@@ -74,7 +74,7 @@ impl<A: Heap, B: Heap> Heap for (A, B) {
         self.0.heap_bytes() + self.1.heap_bytes()
     }
 }
-impl<K: Heap, V: Heap> Heap for HashMap<K, V> {
+impl<K: Heap, V: Heap, S> Heap for HashMap<K, V, S> {
     fn heap_bytes(&self) -> usize {
         // Swiss-table bucket/control estimate; allocator rounding is excluded.
         self.capacity().saturating_mul(8).div_ceil(7) * (size_of::<(K, V)>() + 1)
@@ -154,7 +154,9 @@ impl std::ops::Deref for TimetableFields<'_> {
 }
 impl Heap for Timetable {
     fn heap_bytes(&self) -> usize {
-        *self.heap.get_or_init(|| TimetableFields(self).heap_bytes())
+        *self.heap.get_or_init(|| {
+            TimetableFields(self).heap_bytes() + self.predictions.as_ref().map_or(0, |p| p.bytes())
+        })
     }
 }
 

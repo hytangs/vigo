@@ -211,6 +211,12 @@
   font: 500 var(--type-sm)/1.3 var(--font-ui);
   cursor: pointer;
 }
+/* A text button standing alone is a 24px target (WCAG 2.5.8); one inside a
+   sentence keeps its line. */
+:where(:not(p)) > .kit-text-button { min-height: 24px; }
+
+/* Read by assistive technology, not shown. */
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 /* Notices sit in the flow; tone comes from the service state colours. */
 .kit-notice {
@@ -311,7 +317,7 @@
 :where(.sidebar-panel, .agency-panel, .routing-detail-panel) :where(select, input):hover:not(:disabled, :focus) { background-color: var(--fill-3); }
 :where(.sidebar-panel, .agency-panel, .routing-detail-panel) :where(select, input):disabled { opacity: 0.45; cursor: not-allowed; }
 :where(.sidebar-panel, .agency-panel, .routing-detail-panel) :where(select, input):focus-visible { outline: 2px solid var(--signal-text); outline-offset: 0; }
-:where(.sidebar-panel, .agency-panel, .routing-detail-panel) input::placeholder { color: var(--text-4); }
+:where(.sidebar-panel, .agency-panel, .routing-detail-panel) input::placeholder { color: var(--text-3); }
 :where(.sidebar-panel, .agency-panel, .routing-detail-panel) input[type="number"] { appearance: textfield; }
 :where(.sidebar-panel, .agency-panel, .routing-detail-panel) input[type="number"]::-webkit-inner-spin-button,
 :where(.sidebar-panel, .agency-panel, .routing-detail-panel) input[type="number"]::-webkit-outer-spin-button { margin: 0; appearance: none; }

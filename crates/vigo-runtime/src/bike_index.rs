@@ -4,6 +4,8 @@ use super::cache::Binding;
 use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use std::io::Read;
+#[cfg(any(feature = "standalone", test))]
+use std::io::{BufWriter, Seek, SeekFrom};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
@@ -15,11 +17,6 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-};
-#[cfg(any(feature = "standalone", test))]
-use std::{
-    io::{BufWriter, Seek, SeekFrom},
-    mem::size_of_val,
 };
 
 const MAGIC: &[u8; 8] = b"VGBCCH01";
@@ -98,6 +95,18 @@ pub(super) struct Store {
     structure: Option<(PathBuf, [u8; 32])>,
 }
 impl Store {
+    #[cfg(test)]
+    pub(super) fn for_test(path: &str, directory: PathBuf) -> Self {
+        Self {
+            source: Source {
+                path: path.to_owned(),
+                binding: Binding::read(path).unwrap(),
+                directory,
+            },
+            structure: None,
+        }
+    }
+
     #[cfg(any(feature = "standalone", test))]
     fn current(&self) -> bool {
         self.source.current()
@@ -338,7 +347,7 @@ mod sealed {
     impl Word for i64 {}
     impl Word for f64 {}
 }
-pub(super) trait Word: sealed::Word + Copy {
+pub(super) trait Word: sealed::Word + crate::SnapshotWord {
     fn little_endian(bytes: &[u8]) -> Self;
 }
 macro_rules! words {
@@ -538,11 +547,7 @@ impl Writer {
 
     pub(super) fn column<T: Word>(&mut self, values: &[T]) -> io::Result<()> {
         self.bytes(&(values.len() as u64).to_le_bytes())?;
-        // A slice of primitive words is initialized, with no padding.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), size_of_val(values))
-        };
-        self.bytes(bytes)?;
+        self.bytes(crate::snapshot_slice_bytes(values))?;
         self.bytes(&[0; 8][..self.bytes.next_multiple_of(8) - self.bytes])
     }
 }
@@ -564,14 +569,7 @@ mod tests {
         file.set_len(4 * 1024 * 1024).unwrap();
         drop(file);
         let source = source.to_str().unwrap();
-        let store = Store {
-            source: Source {
-                path: source.to_owned(),
-                binding: Binding::read(source).unwrap(),
-                directory: root.join("cache"),
-            },
-            structure: None,
-        };
+        let store = Store::for_test(source, root.join("cache"));
         store
             .publish("test", b"profile", |writer| writer.column(&[1u32, 2, 3]))
             .unwrap();

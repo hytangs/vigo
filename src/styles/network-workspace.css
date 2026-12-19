@@ -300,6 +300,8 @@
 .agency-route-search button > svg { width: 11px; height: 11px; stroke-width: 3; }
 
 .agency-route-filter-count { color: var(--text-3); font-size: var(--type-xs); font-weight: 400; }
+/* The selected segment's thumb is lighter than the panel in dark mode. */
+.agency-route-filters > button[aria-pressed="true"] .agency-route-filter-count { color: var(--text-2); }
 .agency-route-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
 .agency-route-toolbar > p { color: var(--text-3); font-size: var(--type-sm); }
 .agency-route-toolbar > .agency-route-sort { flex: 0 1 auto; max-width: 190px; height: 24px; padding-left: 6px; color: var(--text-2); background-color: transparent; font-size: var(--type-sm); text-align: right; }
@@ -490,7 +492,7 @@
 .object-section-heading small { color: var(--text-3); font-size: var(--type-xs); font-variant-numeric: tabular-nums; }
 
 .temporal-axis { position: relative; height: 14px; margin-left: 104px; }
-.temporal-axis span { position: absolute; top: 0; color: var(--text-4); font-size: 10px; font-variant-numeric: tabular-nums; }
+.temporal-axis span { position: absolute; top: 0; color: var(--text-3); font-size: 10px; font-variant-numeric: tabular-nums; }
 .temporal-rows { display: grid; min-width: 0; }
 
 .temporal-row {

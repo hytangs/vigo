@@ -188,11 +188,15 @@ function readStopTimeUpdate(tag, result, pbf) {
   else if (tag === 6) result.stopTimeProperties = message(pbf, readStopTimeProperties, {})
 }
 
+function countStops(pbf, count) {
+  pbf.vigoStopUpdates = (pbf.vigoStopUpdates ?? 0) + count
+  if (pbf.vigoStopUpdates > 500_000) throw new Error('GTFS-RT feed exceeds 500,000 stop predictions.')
+}
+
 function readTripUpdate(tag, result, pbf) {
   if (tag === 1) result.trip = tripDescriptor(pbf)
   else if (tag === 2) {
-    pbf.vigoStopUpdates = (pbf.vigoStopUpdates ?? 0) + 1
-    if (pbf.vigoStopUpdates > 500_000) throw new Error('GTFS-RT feed exceeds 500,000 stop predictions.')
+    countStops(pbf, 1)
     result.stopTimeUpdate.push(message(pbf, readStopTimeUpdate, {}))
   }
   else if (tag === 3) result.vehicle = vehicleDescriptor(pbf)
@@ -235,17 +239,121 @@ function readFeedHeader(tag, result, pbf) {
   else if (tag === 4) result.feedVersion = pbf.readString()
 }
 
-function readFeedMessage(tag, result, pbf) {
-  if (tag === 1) result.header = message(pbf, readFeedHeader, {})
-  else if (tag === 2) {
-    if (result.entity.length >= 100_000) throw new Error('GTFS-RT feed exceeds 100,000 entities.')
-    result.entity.push(message(pbf, readFeedEntity, {}))
+// Compare a run in one native buffer operation. Only skip contiguous trip
+// fields, including their lengths and intervening tags. A changed group
+// falls back to individual comparisons, so one edit decodes just one trip.
+const batchSize = 32
+const alignmentRadius = 8
+const entityLimit = 100_000
+
+// A changed varint or header can shift every following entity without
+// changing any of its bytes. Keep validated, normalized records in that
+// case too. Never move ranges in place before a whole feed is accepted.
+function shiftedRange(row, shift) {
+  if (!shift) return row
+  return { lengthStart: row.lengthStart + shift, start: row.start + shift, end: row.end + shift,
+    entity: row.entity, stops: row.stops, normalized: row.normalized }
+}
+
+// A trip entering or leaving the feed moves the following rows. A bounded
+// search near the last alignment avoids a second index over the entire feed.
+// Only an exact match of the complete payload permits reuse.
+function findTrip(pbf, index, start, end) {
+  const { ranges, bytes } = pbf.previous
+  const expected = index + pbf.tripOffset
+  const limit = Math.min(expected + alignmentRadius + 1, ranges.length)
+  // Advance monotonically. Duplicate payloads must never alias two output
+  // entities to the same cached object.
+  for (let i = Math.max(pbf.nextTrip, expected - alignmentRadius); i < limit; i++) {
+    const row = ranges[i]
+    if (row && row.end - row.start === end - start &&
+        bytes.compare(pbf.buf, start, end, row.start, row.end) === 0) {
+      pbf.tripOffset = i - index
+      pbf.nextTrip = i + 1
+      return row
+    }
   }
 }
 
-export function decodeGtfsRealtimeFeed(bytes) {
+function reuseTrips(pbf, entities) {
+  const { ranges, bytes } = pbf.previous
+  const first = entities.length + pbf.tripOffset
+  const limit = first + batchSize
+  const last = ranges[limit - 1]
+  const head = ranges[first]
+  if (!head || !last || entities.length + batchSize > entityLimit) return false
+  const shift = pbf.pos - head.lengthStart
+  if (last.end + shift > pbf.length) return false
+  let end = head.end
+  let stops = head.stops
+  for (let i = first + 1; i < limit; i++) {
+    const row = ranges[i]
+    if (!row || row.lengthStart !== end + 1 || bytes[end] !== 18) return false
+    stops += row.stops
+    end = row.end
+  }
+  if (bytes.compare(pbf.buf, pbf.pos, end + shift, head.lengthStart, end) !== 0) return false
+  countStops(pbf, stops)
+  for (let i = first; i < limit; i++) {
+    pbf.ranges.push(shiftedRange(ranges[i], shift))
+    entities.push(ranges[i].entity)
+  }
+  pbf.nextTrip = limit
+  pbf.pos = end + shift
+  return true
+}
+
+function readFeedMessage(tag, result, pbf) {
+  if (tag === 1) result.header = message(pbf, readFeedHeader, {})
+  else if (tag === 2) {
+    if (result.entity.length >= entityLimit) throw new Error('GTFS-RT feed exceeds 100,000 entities.')
+    if (!pbf.ranges) {
+      result.entity.push(message(pbf, readFeedEntity, {}))
+      return
+    }
+    if (pbf.previous && result.entity.length % batchSize === 0 && reuseTrips(pbf, result.entity)) return
+    const lengthStart = pbf.pos
+    // Reused records consume the same budget, including duplicate fields.
+    const end = pbf.readVarint() + pbf.pos
+    const start = pbf.pos
+    if (!Number.isSafeInteger(end) || end < start || end > pbf.length) throw new Error('Invalid GTFS-RT entity length')
+    const old = pbf.previous && findTrip(pbf, result.entity.length, start, end)
+    const before = pbf.vigoStopUpdates ?? 0
+    let entity
+    if (old) {
+      pbf.pos = end
+      countStops(pbf, old.stops)
+      if (old.start - old.lengthStart === start - lengthStart) {
+        pbf.ranges.push(shiftedRange(old, start - old.start))
+        result.entity.push(old.entity)
+        return
+      }
+      entity = old.entity
+    } else {
+      entity = pbf.readFields(readFeedEntity, {}, end)
+      if (pbf.pos !== end) throw new Error('Invalid GTFS-RT entity boundary')
+    }
+    pbf.ranges.push(entity.tripUpdate && !entity.alert && !entity.vehicle
+      ? { lengthStart, start, end, entity, stops: (pbf.vigoStopUpdates ?? 0) - before, normalized: undefined } : null)
+    result.entity.push(entity)
+  }
+}
+
+// The same range object follows a byte-identical entity into the next poll.
+// Its normalized row is private to the decoder and snapshot adapter.
+const rangesByFeed = new WeakMap()
+export function decodedTripRanges(feed) { return rangesByFeed.get(feed) }
+
+export function decodeGtfsRealtimeFeed(bytes, cache) {
   const input = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
-  const feed = new PbfReader(input).readFields(readFeedMessage, { entity: [] })
+  const reader = new PbfReader(input)
+  if (cache) {
+    reader.tripOffset = 0
+    reader.nextTrip = 0
+    reader.previous = cache.previous
+    reader.ranges = []
+  }
+  const feed = reader.readFields(readFeedMessage, { entity: [] })
   if (!feed.header?.gtfsRealtimeVersion) {
     throw new Error('missing required FeedHeader.gtfs_realtime_version')
   }
@@ -253,5 +361,12 @@ export function decodeGtfsRealtimeFeed(bytes) {
     throw new Error('unsupported GTFS-Realtime DIFFERENTIAL incrementality; configure a FULL_DATASET feed')
   }
   if (feed.entity.some(entity => entity.isDeleted)) throw new Error('FeedEntity.is_deleted requires unsupported DIFFERENTIAL updates; use TripDescriptor.CANCELED or DELETED in a FULL_DATASET feed.')
+  if (cache) {
+    // Keep a private copy, recycling its storage only after validation.
+    const saved = reader.previous?.bytes
+    if (saved?.length === input.length) saved.set(input)
+    rangesByFeed.set(feed, reader.ranges)
+    cache.previous = { bytes: saved?.length === input.length ? saved : Buffer.from(input), ranges: reader.ranges }
+  }
   return feed
 }

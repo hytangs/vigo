@@ -8,6 +8,7 @@ compile_error!(
 mod basemap_tiles;
 mod bike;
 mod bike_time;
+mod cache_files;
 pub(crate) mod deadline;
 mod decimal_rounding;
 mod drive_attachment;
@@ -1645,7 +1646,20 @@ fn snapshot_u64(bytes: &[u8], offset: usize) -> Option<u64> {
     ))
 }
 
-fn snapshot_slice_bytes<T>(values: &[T]) -> &[u8] {
+/// # Safety
+/// Every byte of a snapshot word must be initialized, with no padding.
+unsafe trait SnapshotWord: Copy {}
+// SAFETY: The primitive words occupy their full width. The repr(C) entry
+// consists of two adjacent u32s, with no padding between or after them.
+unsafe impl SnapshotWord for u32 {}
+unsafe impl SnapshotWord for i64 {}
+unsafe impl SnapshotWord for f64 {}
+unsafe impl SnapshotWord for CchBucketEntry {}
+const _: () = assert!(size_of::<CchBucketEntry>() == 2 * size_of::<u32>());
+
+fn snapshot_slice_bytes<T: SnapshotWord>(values: &[T]) -> &[u8] {
+    // SAFETY: SnapshotWord rules out uninitialized bytes. A byte slice
+    // needs no extra alignment and borrows only for the source lifetime.
     unsafe {
         std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
     }
@@ -3593,20 +3607,30 @@ impl CoordinateKernel {
                 };
                 let length = mmap.len();
                 let (origin, destination) = buckets(Arc::new(mmap))?;
-                origin
-                    .validate(
-                        node_count,
-                        profile.target_nodes.len(),
-                        expected_maximum_distance,
-                    )
-                    .map_err(Error::from_reason)?;
-                destination
-                    .validate(
-                        node_count,
-                        profile.target_nodes.len(),
-                        expected_maximum_distance,
-                    )
-                    .map_err(Error::from_reason)?;
+                let target_count = profile.target_nodes.len();
+                let validate = |b: &CchTargetBuckets| {
+                    b.validate(node_count, target_count, expected_maximum_distance)
+                };
+                // Independent directions can validate concurrently. Both
+                // must pass before the serving mapping is installed.
+                if length >= 8 * 1024 * 1024
+                    && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+                {
+                    std::thread::scope(|scope| {
+                        let worker = std::thread::Builder::new()
+                            .spawn_scoped(scope, || validate(&destination))
+                            .ok();
+                        let first = validate(&origin);
+                        let second = worker.map_or_else(
+                            || validate(&destination),
+                            |w| w.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
+                        );
+                        first.and(second)
+                    })
+                } else {
+                    validate(&origin).and_then(|()| validate(&destination))
+                }
+                .map_err(Error::from_reason)?;
                 // Decoding and validation read the whole file through that
                 // mapping. Serve the buckets from a fresh one, so the process
                 // keeps resident only the bucket pages its searches touch.
@@ -3825,82 +3849,98 @@ impl CoordinateKernel {
                 destination_buckets,
                 ..
             } = index;
-            join_endpoint_access(
-                || {
-                    let result = cached_cch_frontier_search(
-                        snapshot,
-                        self.terminal_access.as_deref(),
-                        self.snapshot.reciprocal_edge_flags(),
-                        &mut self.origin_workspace,
-                        &mut self.origin_snap_workspace,
-                        profile,
-                        structure,
-                        metric,
-                        forward_query,
-                        origin_member_workspace,
-                        origin_buckets.as_ref(),
-                        &mut self.origin_cache,
-                        &mut self.origin_cache_order,
-                        &mut self.origin_cache_bytes,
-                        self.endpoint_cache_budget,
-                        input.origin_lon,
-                        input.origin_lat,
-                        input.maximum_walk_m,
-                        false,
-                        disable_cache,
-                    )?;
-                    let access = reduce_access_frontier(
-                        profile,
-                        access_timing,
-                        &result.frontier,
-                        &mut self.origin_access_reduction_workspace,
-                        AccessEndpoint {
-                            longitude: input.origin_lon,
-                            latitude: input.origin_lat,
-                            maximum_walk_m: input.maximum_walk_m,
-                            origin_role: true,
-                        },
-                    );
-                    Ok::<_, napi::Error>((result, access))
-                },
-                || {
-                    let result = cached_cch_frontier_search(
-                        snapshot,
-                        self.terminal_access.as_deref(),
-                        self.snapshot.reciprocal_edge_flags(),
-                        &mut self.destination_workspace,
-                        &mut self.destination_snap_workspace,
-                        profile,
-                        structure,
-                        metric,
-                        reverse_query,
-                        destination_member_workspace,
-                        destination_buckets.as_ref(),
-                        &mut self.destination_cache,
-                        &mut self.destination_cache_order,
-                        &mut self.destination_cache_bytes,
-                        self.endpoint_cache_budget,
-                        input.destination_lon,
-                        input.destination_lat,
-                        input.maximum_walk_m,
-                        true,
-                        disable_cache,
-                    )?;
-                    let access = reduce_access_frontier(
-                        profile,
-                        access_timing,
-                        &result.frontier,
-                        &mut self.destination_access_reduction_workspace,
-                        AccessEndpoint {
-                            longitude: input.destination_lon,
-                            latitude: input.destination_lat,
-                            maximum_walk_m: input.maximum_walk_m,
-                            origin_role: false,
-                        },
-                    );
-                    Ok::<_, napi::Error>((result, access))
-                },
-            )
+            // Scheduling a second worker to retrieve a cached frontier can
+            // cost more than both reductions under contention. Only split
+            // when both endpoints actually need a street search.
+            let parallel = disable_cache
+                || (!self.origin_cache.contains_key(&EndpointCacheKey::new(
+                    input.origin_lon,
+                    input.origin_lat,
+                    input.maximum_walk_m,
+                )) && !self.destination_cache.contains_key(&EndpointCacheKey::new(
+                    input.destination_lon,
+                    input.destination_lat,
+                    input.maximum_walk_m,
+                )));
+            let mut origin = || {
+                let result = cached_cch_frontier_search(
+                    snapshot,
+                    self.terminal_access.as_deref(),
+                    self.snapshot.reciprocal_edge_flags(),
+                    &mut self.origin_workspace,
+                    &mut self.origin_snap_workspace,
+                    profile,
+                    structure,
+                    metric,
+                    forward_query,
+                    origin_member_workspace,
+                    origin_buckets.as_ref(),
+                    &mut self.origin_cache,
+                    &mut self.origin_cache_order,
+                    &mut self.origin_cache_bytes,
+                    self.endpoint_cache_budget,
+                    input.origin_lon,
+                    input.origin_lat,
+                    input.maximum_walk_m,
+                    false,
+                    disable_cache,
+                )?;
+                let access = reduce_access_frontier(
+                    profile,
+                    access_timing,
+                    &result.frontier,
+                    &mut self.origin_access_reduction_workspace,
+                    AccessEndpoint {
+                        longitude: input.origin_lon,
+                        latitude: input.origin_lat,
+                        maximum_walk_m: input.maximum_walk_m,
+                        origin_role: true,
+                    },
+                );
+                Ok::<_, napi::Error>((result, access))
+            };
+            let mut destination = || {
+                let result = cached_cch_frontier_search(
+                    snapshot,
+                    self.terminal_access.as_deref(),
+                    self.snapshot.reciprocal_edge_flags(),
+                    &mut self.destination_workspace,
+                    &mut self.destination_snap_workspace,
+                    profile,
+                    structure,
+                    metric,
+                    reverse_query,
+                    destination_member_workspace,
+                    destination_buckets.as_ref(),
+                    &mut self.destination_cache,
+                    &mut self.destination_cache_order,
+                    &mut self.destination_cache_bytes,
+                    self.endpoint_cache_budget,
+                    input.destination_lon,
+                    input.destination_lat,
+                    input.maximum_walk_m,
+                    true,
+                    disable_cache,
+                )?;
+                let access = reduce_access_frontier(
+                    profile,
+                    access_timing,
+                    &result.frontier,
+                    &mut self.destination_access_reduction_workspace,
+                    AccessEndpoint {
+                        longitude: input.destination_lon,
+                        latitude: input.destination_lat,
+                        maximum_walk_m: input.maximum_walk_m,
+                        origin_role: false,
+                    },
+                );
+                Ok::<_, napi::Error>((result, access))
+            };
+            if parallel {
+                join_endpoint_access(origin, destination)
+            } else {
+                (origin(), destination())
+            }
         } else {
             let origin_result = (|| {
                 let result = cached_frontier_search(

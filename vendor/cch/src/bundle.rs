@@ -314,62 +314,89 @@ impl CchBundle {
             }
             seen_ranks[word] |= mask;
         }
-        if view
-            .elimination_tree_parent
-            .iter()
-            .enumerate()
-            .any(|(node, parent)| {
-                *parent != INVALID_ID && (*parent >= node_count_u32 || *parent as usize <= node)
-            })
-        {
-            return Err(invalid_data(
-                "CCH elimination tree contains an invalid or cyclic parent",
-            ));
-        }
-        for (label, offsets, heads) in [
-            ("up", view.up_first_out, view.up_head),
-            ("down", view.down_first_out, view.down_head),
-        ] {
+        // Prove the ranges before any worker indexes an adjacency slice.
+        for (label, offsets) in [("up", view.up_first_out), ("down", view.down_first_out)] {
             if offsets.first() != Some(&0)
                 || offsets.last().copied() != Some(arc_count_u32)
-                || !offsets.windows(2).fold(true, |valid, range| valid & (range[0] <= range[1]))
-                || !heads.iter().fold(true, |valid, head| valid & (*head < node_count_u32))
+                || !offsets
+                    .windows(2)
+                    .fold(true, |valid, pair| valid & (pair[0] <= pair[1]))
             {
                 return Err(invalid_data(format!(
                     "CCH {label} adjacency is inconsistent"
                 )));
             }
         }
-        if !view.down_to_up.iter().fold(true, |valid, arc| valid & (*arc < arc_count_u32)) {
-            return Err(invalid_data(
-                "CCH down_to_up references an out-of-range arc",
-            ));
-        }
-        for node in 0..self.node_count {
-            let up = &view.up_head[view.up_first_out[node] as usize..view.up_first_out[node + 1] as usize];
-            if up.iter().any(|&head| head as usize <= node)
+        // Check the tree, order and reverse mapping together while each
+        // adjacency list is hot. Strictly increasing upward heads bound the
+        // entire list by its endpoints. The parent is exactly its first head.
+        let check = |node: usize| {
+            let up = &view.up_head
+                [view.up_first_out[node] as usize..view.up_first_out[node + 1] as usize];
+            if up.first().is_some_and(|&head| head as usize <= node)
+                || up.last().is_some_and(|&head| head >= node_count_u32)
                 || up.windows(2).any(|pair| pair[0] >= pair[1])
                 || view.elimination_tree_parent[node] != up.first().copied().unwrap_or(INVALID_ID)
             {
-                return Err(invalid_data("CCH upward adjacency or elimination parent is inconsistent"));
+                return Err(invalid_data(
+                    "CCH upward adjacency or elimination parent is inconsistent",
+                ));
             }
             let range = view.down_first_out[node] as usize..view.down_first_out[node + 1] as usize;
-            let down = &view.down_head[range.clone()];
-            if down.windows(2).any(|pair| pair[0] >= pair[1]) {
-                return Err(invalid_data("CCH downward adjacency is not sorted"));
-            }
+            let mut previous = None;
             for arc in range {
                 let tail = view.down_head[arc] as usize;
                 let up_arc = view.down_to_up[arc];
-                if tail >= node || up_arc < view.up_first_out[tail]
+                // Bounds on tail and the verified offsets imply that up_arc
+                // is in range before we dereference it.
+                if tail >= node
+                    || previous.is_some_and(|last| tail <= last)
+                    || up_arc < view.up_first_out[tail]
                     || up_arc >= view.up_first_out[tail + 1]
                     || view.up_head[up_arc as usize] as usize != node
                 {
-                    return Err(invalid_data("CCH downward adjacency disagrees with upward arcs"));
+                    return Err(invalid_data(
+                        "CCH downward adjacency disagrees with upward arcs",
+                    ));
                 }
+                previous = Some(tail);
             }
+            Ok(())
+        };
+
+        // An opening caller may hold a shared-bundle admission lock. Use
+        // scoped readers, never a global pool whose threads could be waiting
+        // for that lock. A denied spawn just leaves more work for the caller.
+        if self.node_count < 100_000 {
+            return (0..self.node_count).try_for_each(check);
         }
-        Ok(())
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const BATCH: usize = 16_384;
+        let next = AtomicUsize::new(0);
+        let validate = || loop {
+            let start = next.fetch_add(BATCH, Ordering::Relaxed);
+            if start >= self.node_count {
+                return Ok::<_, std::io::Error>(());
+            }
+            (start..self.node_count.min(start + BATCH)).try_for_each(check)?;
+        };
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = (1..workers)
+                .filter_map(|_| {
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, validate)
+                        .ok()
+                })
+                .collect();
+            validate()?;
+            for reader in readers {
+                reader
+                    .join()
+                    .map_err(|_| invalid_data("CCH validation worker panicked"))??;
+            }
+            Ok(())
+        })
     }
 }
 

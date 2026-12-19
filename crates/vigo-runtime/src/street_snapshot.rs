@@ -160,7 +160,7 @@ impl Snapshot {
             fixed_heap_bytes: 0,
         };
         snapshot.validate()?;
-        snapshot.index_long_edges()?;
+        snapshot.prepare_long_edges(snapshot_path)?;
         snapshot.fixed_heap_bytes = snapshot.measure_fixed_heap_bytes();
         // Validation and the long-edge index read every array through this
         // mapping. Serve from a fresh one, so the process keeps resident only
@@ -179,6 +179,44 @@ impl Snapshot {
         Ok(snapshot)
     }
 
+    #[cfg(not(feature = "standalone"))]
+    fn prepare_long_edges(&mut self, _path: &str) -> napi::Result<()> {
+        self.index_long_edges()
+    }
+
+    #[cfg(feature = "standalone")]
+    fn prepare_long_edges(&mut self, path: &str) -> napi::Result<()> {
+        // The street graph itself is always mapped and validated. Only the
+        // derived spatial lookup for long reciprocal edges is reusable.
+        let Some(cache) =
+            crate::standalone::live_cache::Cache::for_store(std::path::Path::new(path))
+        else {
+            return self.index_long_edges();
+        };
+        type Edges = (
+            HashMap<(i32, i32), Vec<[u32; 2]>>,
+            Vec<([u32; 2], [f64; 4])>,
+        );
+        if let Some((cells, extra)) =
+            cache.load::<Edges>(crate::standalone::live_cache::Slot::Edges)
+            && cells
+                .values()
+                .flatten()
+                .chain(extra.iter().map(|(pair, _)| pair))
+                .all(|pair| pair[0] < pair[1] && (pair[1] as usize) < self.header.node_count)
+        {
+            self.long_edges_by_cell = cells;
+            self.unindexed_long_edges = extra;
+            return Ok(());
+        }
+        self.index_long_edges()?;
+        cache.save(
+            crate::standalone::live_cache::Slot::Edges,
+            (&self.long_edges_by_cell, &self.unindexed_long_edges),
+        );
+        Ok(())
+    }
+
     fn index_long_edges(&mut self) -> napi::Result<()> {
         let lats = self.f64_array("nodeLats")?;
         let lons = self.f64_array("nodeLons")?;
@@ -190,15 +228,12 @@ impl Snapshot {
         for left in 0..lats.len() {
             for edge in offsets[left] as usize..offsets[left + 1] as usize {
                 let right = targets[edge] as usize;
-                if left >= right || reciprocal[edge] == 0 {
-                    continue;
-                }
                 // A conservative coordinate-span filter: short segments are
                 // already discoverable from the 160 m vertex search. Use
                 // geometry rather than an edge's possibly customized weight.
-                if (lats[left] - lats[right]).abs() * 111_320.0 < 160.0
-                    && (lons[left] - lons[right]).abs() * 111_320.0 < 160.0
-                {
+                let long = ((lats[left] - lats[right]).abs() * 111_320.0 >= 160.0)
+                    | ((lons[left] - lons[right]).abs() * 111_320.0 >= 160.0);
+                if !((left < right) & (reciprocal[edge] != 0) & long) {
                     continue;
                 }
                 let bounds = [

@@ -203,7 +203,7 @@ export function CityDataControl({
         </div>
       ) : preview ? (
         <>
-          <div className="city-data-overview" aria-label="City cleanup impact">
+          <div role="group" className="city-data-overview" aria-label="City cleanup impact">
             <div>
               <span>Managed data</span>
               <strong>{formatBytes(preview.managedBytes)}</strong>

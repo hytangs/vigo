@@ -112,6 +112,7 @@ pub fn prepare_timetable_indexes_view(
 /// Walking transfers between retained stops: the part of
 /// [`prepare_timetable_indexes_view`] that does not depend on departures, so
 /// views with the same stops, transfers and walking speed can share it.
+#[derive(Clone)]
 pub struct TransferIndex {
     pub transfer_offset: U32Buffer,
     pub transfer_to: U32Buffer,
@@ -229,14 +230,34 @@ fn transfer_index(input: &TimetablePreparationView<'_>) -> Result<TransferIndex>
         .copied()
         .zip(input.forbidden_to.iter().copied())
         .collect();
+    let mut restricted = vec![false; stops];
+    for &from in input.forbidden_from {
+        restricted[from as usize] = true;
+    }
+    let blocked = |from: u32, to| {
+        from != u32::MAX && restricted[from as usize] && forbidden.contains(&(from, to))
+    };
     let mut adjacency: Vec<Vec<(u32, f64)>> = vec![Vec::new(); stops];
-    let mut positions: HashMap<(u32, u32), usize> = HashMap::new();
+    // A stop typically has just a few neighbours. Find those directly in
+    // insertion order. Index only the overflow of a large interchange.
+    let mut overflow = HashMap::new();
+    let mut position = |row: &[(u32, f64)], from: u32, to: u32| {
+        const DIRECT: usize = 12;
+        if let Some(i) = row.iter().take(DIRECT).position(|&(id, _)| id == to) {
+            return Some(i);
+        }
+        if row.len() >= DIRECT {
+            let i = *overflow.entry((from, to)).or_insert(row.len());
+            return (i < row.len()).then_some(i);
+        }
+        None
+    };
     let mut source_edges = 0_u64;
     let mut excluded_edges = 0_u64;
     let mut excluded_members = 0_u64;
     for index in 0..edges {
         let (from, to) = (input.transfer_from[index], input.transfer_to[index]);
-        if forbidden.contains(&(from, to)) {
+        if blocked(from, to) {
             continue;
         }
         source_edges += 1;
@@ -250,10 +271,9 @@ fn transfer_index(input: &TimetablePreparationView<'_>) -> Result<TransferIndex>
         let raw = input.transfer_seconds[index];
         let duration = if raw.is_finite() { raw.max(0.0) } else { 0.0 };
         let row = &mut adjacency[from as usize];
-        if let Some(&position) = positions.get(&(from, to)) {
-            row[position].1 = row[position].1.min(duration);
+        if let Some(i) = position(row, from, to) {
+            row[i].1 = row[i].1.min(duration);
         } else {
-            positions.insert((from, to), row.len());
             row.push((to, duration));
         }
     }
@@ -272,14 +292,10 @@ fn transfer_index(input: &TimetablePreparationView<'_>) -> Result<TransferIndex>
         }
         for &from in &members {
             for &to in &members {
-                if from == to
-                    || forbidden.contains(&(from, to))
-                    || positions.contains_key(&(from, to))
-                {
+                let row = &mut adjacency[from as usize];
+                if from == to || blocked(from, to) || position(row, from, to).is_some() {
                     continue;
                 }
-                let row = &mut adjacency[from as usize];
-                positions.insert((from, to), row.len());
                 row.push((
                     to,
                     fallback_seconds(
@@ -408,6 +424,43 @@ mod index_reuse_tests {
                 let range = offsets[stop] as usize..offsets[stop + 1] as usize;
                 assert_eq!(&order[range], list.as_slice());
             }
+        }
+    }
+
+    #[test]
+    fn wide_transfer_rows_preserve_order_and_only_lower_explicit_durations() {
+        let mut targets: Vec<u32> = (1..24).rev().collect();
+        targets.extend([1, 23, 12, 10]);
+        let mut durations = vec![90.; 23];
+        durations.extend([64., 75., 3., 105.]);
+        let index = prepare_transfer_index_view(&TimetablePreparationView {
+            departure_seconds: &[],
+            from_stop: &[],
+            can_board: &[],
+            retained_stops: &[1; 25],
+            coordinates: &[0.; 50],
+            transfer_from: &vec![0; targets.len()],
+            transfer_to: &targets,
+            transfer_seconds: &durations,
+            forbidden_from: &[0],
+            forbidden_to: &[5],
+            station_offset: &[0, 4, 7],
+            station_members: &[0, 1, 5, 24, 0, 24, 23],
+            walking_speed_kph: 4.8,
+        })
+        .unwrap();
+        let len = index.transfer_offset[1] as usize;
+        let mut want: Vec<_> = (1..24).rev().filter(|&i| i != 5).collect();
+        want.push(24);
+        assert_eq!(&index.transfer_to[..len], &want);
+        for (i, &to) in want[..len - 1].iter().enumerate() {
+            let duration = match to {
+                1 => 64,
+                23 => 75,
+                12 => 3,
+                _ => 90,
+            };
+            assert_eq!(index.transfer_duration[i], duration);
         }
     }
 

@@ -169,7 +169,7 @@ impl TimetableKernel {
         }
         let transfer_buffer_seconds = self.minimum_transfer_buffer_seconds;
         let Self {
-            stop_count: _,
+            stop_count,
             run_count: _,
             departure_seconds: _,
             arrival_seconds: _,
@@ -220,6 +220,7 @@ impl TimetableKernel {
         forward_workspace.scalar_runs.fill(0);
         forward_workspace.scalar_first_boarding.fill(u32::MAX);
         let epoch = workspace.begin_query();
+        workspace.ride_arrival[..*stop_count].fill([f32::INFINITY; 2]);
         workspace.allow_post_ride_transfers = input.allow_post_ride_transfers.unwrap_or(true);
         let destination_seed_started = Instant::now();
         let mut destination_seeds = 0_u32;
@@ -563,12 +564,7 @@ impl TimetableKernel {
                         if bounds.is_none_or(|b| bridge_arrival <= b.exit[bridge_stop])
                             && bridge_arrival <= input.horizon
                             && bridge_arrival <= best.arrival
-                            && !workspace.ride_candidate_later(
-                                epoch,
-                                bridge_stop,
-                                1,
-                                bridge_arrival,
-                            )
+                            && !workspace.ride_candidate_later(bridge_stop, 1, bridge_arrival)
                         {
                             let bridge_state = relax_connection_scan::<RETAIN_JOURNEY>(
                                 workspace,
@@ -616,7 +612,7 @@ impl TimetableKernel {
                     // A feasible run can have many unusable exits. Staying on
                     // board is still legal when a particular exit misses its deadline.
                     if bounds.is_some_and(|b| connection_arrival > b.exit[alight_stop])
-                        || workspace.ride_candidate_later(epoch, alight_stop, 1, connection_arrival)
+                        || workspace.ride_candidate_later(alight_stop, 1, connection_arrival)
                     {
                         continue;
                     }

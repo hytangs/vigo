@@ -17,6 +17,7 @@ export async function inspectRealtimeFeed(request, context = {}) {
   if (activeInspections >= 2) throw Object.assign(new Error('Live feed refresh capacity is busy. Retry shortly.'), { statusCode: 503 })
   activeInspections++
   const records = new Array(sources.length)
+  let cachedBytes = 0
   let next = 0, retainedBytes = 0, retainedEntities = 0, retainedStops = 0
   // At most four sockets across all inspections, with no unbounded queue.
   // A shared deadline covers queued endpoints as well as active downloads.
@@ -38,13 +39,22 @@ export async function inspectRealtimeFeed(request, context = {}) {
             signal: controller.signal, headers: { accept: 'application/x-protobuf, application/octet-stream', 'user-agent': 'VIGO GTFS-RT inspector' } })
           retainedBytes += fetched.body.byteLength
           if (retainedBytes > maximumBatchBytes) throw new Error('Combined live feeds exceed the 40 MB refresh limit.')
-          const feed = decodeGtfsRealtimeFeed(fetched.body)
+          // One poll generation per connected project. Discard old entries
+          // on failure, source replacement or a batch above the cache budget.
+          const cache = context.decoderCache && cachedBytes + fetched.body.byteLength <= 8 * 1024 * 1024
+            ? context.decoderCache[index] ?? {} : undefined
+          if (cache) cachedBytes += fetched.body.byteLength
+          const feed = decodeGtfsRealtimeFeed(fetched.body, cache)
+          if (context.decoderCache) context.decoderCache[index] = cache
           retainedEntities += feed.entity.length
           retainedStops += feed.entity.reduce((total, entity) => total + (entity.tripUpdate?.stopTimeUpdate?.length ?? 0), 0)
           if (retainedEntities > 200_000 || retainedStops > 500_000) throw new Error('Combined live feeds exceed 200,000 entities or 500,000 stop predictions.')
           record.fetchedAt = new Date().toISOString()
           record.snapshot = realtimeSnapshotFromFeed(feed, source.url, record.fetchedAt, fetched.contentType, sourceScope, source.nonRevenueTripIdPrefixes)
-        } catch (error) { record.error = error.message }
+        } catch (error) {
+          if (context.decoderCache) context.decoderCache[index] = undefined
+          record.error = error.message
+        }
       }
     }))
     return realtimeSnapshotFromFeeds(records)

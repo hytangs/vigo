@@ -17,6 +17,8 @@ mod flex_transfers;
 mod health;
 mod http;
 mod linked_trips;
+pub(crate) mod live_cache;
+mod live_window;
 mod materialize;
 pub(crate) mod memory;
 mod monte_carlo;
@@ -24,6 +26,7 @@ mod ordered;
 mod planned_flex;
 mod planner;
 mod point;
+mod predictions;
 mod prepared;
 mod project;
 mod query;
@@ -229,4 +232,24 @@ pub fn compare(before: &Value, after: &Value) -> Result<Value> {
     Ok(
         json!({"schemaVersion":"vigo.standalone.comparison.v1","kind":"compare","commonCells":common,"newlyReachableCells":newly,"noLongerReachableCells":lost,"meanChangeMinutes":if common>0 {Some(sum/common as f64)}else{None},"deltaMinutes":deltas,"sign":"after-minus-before","bounds":a["bounds"],"width":a["width"],"height":a["height"]}),
     )
+}
+
+// Keep disposable cache writes off the interactive request's priority class.
+#[cfg(target_os = "macos")]
+#[repr(u32)]
+enum ThreadClass {
+    Interactive = 0x19,
+    Utility = 0x11,
+}
+
+#[cfg(target_os = "macos")]
+fn thread_qos(class: ThreadClass) {
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
+    }
+    // SAFETY: pthread/qos.h accepts QOS_CLASS_USER_INITIATED and
+    // QOS_CLASS_UTILITY with offset 0. A denied hint is nonfatal.
+    unsafe {
+        pthread_set_qos_class_self_np(class as u32, 0);
+    }
 }

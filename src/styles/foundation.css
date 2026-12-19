@@ -74,10 +74,12 @@ body,
   --line-1: rgba(190, 210, 240, 0.07);
   --line-2: rgba(190, 210, 240, 0.12);
   --line-3: rgba(190, 210, 240, 0.2);
+  /* Text keeps 4.5:1 on every ink and panel fill; --text-4 is for icons,
+     separators and disabled controls at 3:1 (test/check-ui-accessibility.mjs). */
   --text-1: #eef2f8;
   --text-2: #c0cad8;
-  --text-3: #8592a6;
-  --text-4: #5a6679;
+  --text-3: #8f9cae;
+  --text-4: #717d8e;
   --signal: #cde67c;
   --signal-strong: #dcf292;
   --signal-text: #cde67c;
@@ -107,11 +109,11 @@ body,
   --line-3: rgba(15, 23, 42, 0.17);
   --text-1: #0d1117;
   --text-2: #363f4b;
-  --text-3: #66707e;
-  --text-4: #9aa3af;
+  --text-3: #5a6370;
+  --text-4: #787f88;
   --signal: #c8ec3f;
   --signal-strong: #b8de2a;
-  --signal-text: #4f6c00;
+  --signal-text: #4f6b00;
   --signal-ink: #10150a;
   --signal-soft: rgba(124, 168, 0, 0.11);
   --signal-line: rgba(96, 132, 0, 0.42);
@@ -124,10 +126,10 @@ body,
   --elev-1: 0 1px 2px rgba(15, 23, 42, 0.06);
   --elev-2: 0 0 0 1px var(--line-2), 0 18px 44px -16px rgba(15, 23, 42, 0.26), 0 2px 8px rgba(15, 23, 42, 0.07);
   --elev-3: 0 0 0 1px var(--line-2), 0 28px 72px -20px rgba(15, 23, 42, 0.32), 0 6px 16px rgba(15, 23, 42, 0.08);
-  --good: #12925a;
-  --watch: #b06d00;
-  --alert: #d63c3c;
-  --info: #1f6fd1;
+  --good: #0e7045;
+  --watch: #8b5600;
+  --alert: #b43232;
+  --info: #1b61b7;
   color-scheme: light;
 }
 

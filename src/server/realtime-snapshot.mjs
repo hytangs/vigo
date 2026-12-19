@@ -1,4 +1,4 @@
-import { gtfsRealtimeEnums as gtfsRealtime } from './gtfs-realtime-decoder.mjs'
+import { decodedTripRanges, gtfsRealtimeEnums as gtfsRealtime } from './gtfs-realtime-decoder.mjs'
 
 const numeric = (value) => typeof value === 'number' && Number.isFinite(value) ? value : undefined
 const enumLabels = new WeakMap()
@@ -77,28 +77,82 @@ function vehiclePositionToRecord(entity) {
   })
 }
 
+// Build stop predictions directly. Freezing each level as it is produced
+// avoids walking the entire stop list again to freeze the trip.
 function stopTimeEventToRecord(event) {
-  if (!event) return undefined
-  return compactObject({
-    delay: numeric(event.delay),
-    time: numeric(event.time),
-    uncertainty: numeric(event.uncertainty),
-    scheduledTime: numeric(event.scheduledTime),
-  })
+  const row = {}
+  if (Number.isFinite(event.delay)) row.delay = event.delay
+  if (Number.isFinite(event.time)) row.time = event.time
+  if (Number.isFinite(event.uncertainty)) row.uncertainty = event.uncertainty
+  if (Number.isFinite(event.scheduledTime)) row.scheduledTime = event.scheduledTime
+  return Object.freeze(row)
 }
 
 function stopTimeUpdateToRecord(update) {
-  return compactObject({
-    stopSequence: numeric(update?.stopSequence),
-    stopTimeProperties: update?.stopTimeProperties,
-    stopId: update?.stopId,
-    scheduleRelationship: enumLabel(
-      gtfsRealtime.StopTimeUpdate.ScheduleRelationship,
-      update?.scheduleRelationship,
-    ),
-    arrival: stopTimeEventToRecord(update?.arrival),
-    departure: stopTimeEventToRecord(update?.departure),
+  const row = {}
+  if (Number.isFinite(update?.stopSequence)) row.stopSequence = update.stopSequence
+  if (update?.stopTimeProperties != null && update.stopTimeProperties !== '') {
+    row.stopTimeProperties = freezeRecord(update.stopTimeProperties)
+  }
+  if (update?.stopId != null && update.stopId !== '') row.stopId = freezeRecord(update.stopId)
+  if (update?.scheduleRelationship != null) {
+    row.scheduleRelationship = enumLabel(gtfsRealtime.StopTimeUpdate.ScheduleRelationship, update.scheduleRelationship)
+  }
+  if (update?.arrival) row.arrival = stopTimeEventToRecord(update.arrival)
+  if (update?.departure) row.departure = stopTimeEventToRecord(update.departure)
+  return Object.freeze(row)
+}
+
+// A decoder cache hit returns the same validated entity. Keep the immutable
+// predictions independent from the header clock, which advances on each poll.
+const decodedTrips = new WeakMap()
+const inherited = new WeakMap()
+// One lookup per publication. A new header clock replaces the observation
+// on the existing entry without re-indexing thousands of short-lived keys.
+export function inheritedTrips(records) { return inherited.get(records) }
+
+// A routing-only consumer needs the feed clock once. Avoid allocating a
+// timestamped copy of every prediction until a caller reads the public array.
+// Reading, replacing or redefining the array disables this shortcut.
+const pendingTrips = new WeakMap()
+export function unreadTrips(snapshot) {
+  const pending = pendingTrips.get(snapshot)
+  if (pending && pending.clock === snapshot.feedTimestamp &&
+      Object.getOwnPropertyDescriptor(snapshot, 'tripUpdates')?.get === pending.read) return pending.entries
+}
+
+function withTrips(snapshot, entries) {
+  const clock = snapshot.feedTimestamp
+  let records
+  const read = () => {
+    if (pendingTrips.delete(snapshot)) {
+      records = entries.map(entry => {
+        if (!entry.observation || entry.observation.sourceFeedTimestamp !== clock) {
+          entry.observation = Object.freeze({ ...entry.row, sourceFeedTimestamp: clock })
+        }
+        return entry.observation
+      })
+      inherited.set(records, entries)
+    }
+    return records
+  }
+  pendingTrips.set(snapshot, { clock, entries, read })
+  return Object.defineProperty(snapshot, 'tripUpdates', {
+    configurable: true, enumerable: true, get: read,
+    set(value) {
+      if (Object.isFrozen(snapshot)) throw new TypeError('Cannot replace trip updates on a frozen snapshot')
+      pendingTrips.delete(snapshot)
+      records = value
+    },
   })
+}
+
+function freezeRecord(value) {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    for (const child of Object.values(value)) freezeRecord(child)
+    Object.freeze(value)
+  }
+  return value
 }
 
 function tripUpdateToRecord(entity) {
@@ -115,7 +169,7 @@ function tripUpdateToRecord(entity) {
     stopUpdateCount: tripUpdate?.stopTimeUpdate?.length ?? 0,
     nextStopId: firstUpcoming?.stopId,
     nextStopSequence: firstUpcoming?.stopSequence,
-    stopTimeUpdates: (tripUpdate?.stopTimeUpdate ?? []).map(stopTimeUpdateToRecord),
+    stopTimeUpdates: Object.freeze((tripUpdate?.stopTimeUpdate ?? []).map(stopTimeUpdateToRecord)),
   })
 }
 
@@ -144,25 +198,44 @@ export function realtimeSnapshotFromFeed(feed, sourceUrl, fetchedAt, contentType
   const feedTimestamp = numeric(feed.header?.timestamp)
   const identity = (record) => ({ ...record, ...(sourceScope ? { sourceScope } : {}), sourceUrl, sourceFeedTimestamp: feedTimestamp })
   // Routing leaves out the trip updates of vehicles that carry no passengers.
-  const nonRevenue = (record) => typeof record.tripId === 'string' && nonRevenueTripIdPrefixes.some(prefix => record.tripId.startsWith(prefix))
-    ? { ...record, nonRevenue: true } : record
-  const vehicles = [], tripUpdates = [], alerts = []
+  const excluded = id => nonRevenueTripIdPrefixes.length > 0 && typeof id === 'string' &&
+    nonRevenueTripIdPrefixes.some(prefix => id.startsWith(prefix))
+  const nonRevenue = record => excluded(record.tripId) ? { ...record, nonRevenue: true } : record
+  const vehicles = [], alerts = [], entries = []
   let entityCount = 0
-  for (const entity of feed.entity ?? []) {
+  const ranges = decodedTripRanges(feed)
+  const entities = feed.entity ?? []
+  for (let i = 0; i < entities.length; i++) {
+    const entity = entities[i]
     if (entity.isDeleted) continue
     entityCount++
     // Retain each supported record, even if a source supplies multiple kinds
     // in one entity; unknown kinds still contribute to the entity count.
     if (entity.vehicle) vehicles.push(identity(vehiclePositionToRecord(entity)))
-    if (entity.tripUpdate) tripUpdates.push(nonRevenue(identity(tripUpdateToRecord(entity))))
+    if (entity.tripUpdate) {
+      const range = ranges?.[i]
+      const aligned = range?.entity === entity
+      const cached = aligned ? range.normalized : decodedTrips.get(entity)
+      let row = cached?.row
+      if (!row || row.sourceUrl !== sourceUrl || row.sourceScope !== sourceScope ||
+          Boolean(row.nonRevenue) !== excluded(row.tripId)) {
+        row = freezeRecord(nonRevenue({ ...tripUpdateToRecord(entity), ...(sourceScope ? { sourceScope } : {}), sourceUrl }))
+      }
+      const entry = cached?.row === row ? cached : { row }
+      if (entry !== cached) {
+        if (aligned) range.normalized = entry
+        else decodedTrips.set(entity, entry)
+      }
+      entries.push(entry)
+    }
     if (entity.alert) alerts.push(identity(alertToRecord(entity)))
   }
-  const classified = vehicles.length + tripUpdates.length + alerts.length
+  const classified = vehicles.length + entries.length + alerts.length
   const ageSeconds = Number.isFinite(feedTimestamp)
     ? Date.parse(fetchedAt) / 1000 - feedTimestamp
     : undefined
 
-  return {
+  return withTrips({
     sourceUrl,
     fetchedAt,
     feedTimestamp,
@@ -178,14 +251,14 @@ export function realtimeSnapshotFromFeed(feed, sourceUrl, fetchedAt, contentType
     entityCount,
     counts: {
       vehicles: vehicles.length,
-      tripUpdates: tripUpdates.length,
+      tripUpdates: entries.length,
       alerts: alerts.length,
       other: Math.max(0, entityCount - classified),
     },
     vehicles,
-    tripUpdates,
+    tripUpdates: undefined,
     alerts,
-  }
+  }, entries)
 }
 
 export function realtimeSnapshotFromFeeds(records) {
@@ -201,10 +274,15 @@ export function realtimeSnapshotFromFeeds(records) {
   const first = snapshots[0] ?? { fetchedAt: new Date().toISOString() }
   const sourceUrls = snapshots.map((snapshot) => snapshot.sourceUrl).filter(Boolean)
   const vehicles = snapshots.flatMap((snapshot) => snapshot.vehicles)
-  const tripUpdates = snapshots.flatMap((snapshot) => snapshot.tripUpdates)
+  const unread = snapshots.length === 1 ? unreadTrips(first) : undefined
+  const tripUpdates = unread ? undefined : snapshots.length === 1 ? first.tripUpdates.slice() : snapshots.flatMap((snapshot) => snapshot.tripUpdates)
+  if (!unread && snapshots.length && snapshots.every(snapshot => inherited.has(snapshot.tripUpdates))) {
+    inherited.set(tripUpdates, snapshots.length === 1 ? inherited.get(first.tripUpdates)
+      : snapshots.flatMap(snapshot => inherited.get(snapshot.tripUpdates)))
+  }
   const alerts = snapshots.flatMap((snapshot) => snapshot.alerts)
   const other = snapshots.reduce((total, snapshot) => total + snapshot.counts.other, 0)
-  return {
+  const combined = {
     sourceUrl: sourceUrls.length === 1 ? sourceUrls[0] : undefined,
     sourceUrls,
     feeds: records.map((record) => {
@@ -232,7 +310,7 @@ export function realtimeSnapshotFromFeeds(records) {
     entityCount: snapshots.reduce((total, snapshot) => total + snapshot.entityCount, 0),
     counts: {
       vehicles: vehicles.length,
-      tripUpdates: tripUpdates.length,
+      tripUpdates: (unread ?? tripUpdates).length,
       alerts: alerts.length,
       other,
     },
@@ -240,4 +318,5 @@ export function realtimeSnapshotFromFeeds(records) {
     tripUpdates,
     alerts,
   }
+  return unread ? withTrips(combined, unread) : combined
 }

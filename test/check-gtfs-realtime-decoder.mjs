@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { PbfWriter } from 'pbf'
-import { realtimeSnapshotFromFeed } from '../src/server/realtime-snapshot.mjs'
+import { realtimeSnapshotFromFeed, realtimeSnapshotFromFeeds } from '../src/server/realtime-snapshot.mjs'
 import { decodeGtfsRealtimeFeed, gtfsRealtimeEnums } from '../src/server/gtfs-realtime-decoder.mjs'
 
 function writeHeader(value, pbf) {
@@ -199,4 +199,155 @@ deletedWriter.writeMessage(1, writeHeader, { version: '2.0', incrementality: 0, 
 deletedWriter.writeMessage(2, (_, out) => { out.writeStringField(1, 'deleted'); out.writeBooleanField(2, true) })
 assert.throws(() => decodeGtfsRealtimeFeed(deletedWriter.finish()), /is_deleted requires unsupported DIFFERENTIAL/)
 
-assert.deepEqual(realtimeSnapshotFromFeed(feed, 'fixture', Date.now(), 'application/x-protobuf').tripUpdates[0].stopTimeUpdates[0].stopTimeProperties, { pickupType: 1, dropOffType: 2 })
+{
+  const records = realtimeSnapshotFromFeed(feed, 'fixture', Date.now(), 'application/x-protobuf').tripUpdates[0].stopTimeUpdates
+  const [stop] = records
+  assert.deepEqual(stop.stopTimeProperties, { pickupType: 1, dropOffType: 2 })
+  for (const value of [records, stop, stop.stopTimeProperties, stop.arrival, stop.departure]) assert(Object.isFrozen(value))
+  const calls = [{ stopSequence: 0, stopId: '', scheduleRelationship: 0,
+    arrival: { delay: -1, time: 0, uncertainty: 0, scheduledTime: 17 }, departure: { delay: NaN, time: Infinity } }]
+  const raw = { entity: [{ tripUpdate: { stopTimeUpdate: calls } }] }
+  const [row] = realtimeSnapshotFromFeed(raw, 'fixture', Date.now(), 'application/x-protobuf').tripUpdates
+  calls[0].arrival.delay = 42
+  assert.deepEqual(row.stopTimeUpdates, [{ stopSequence: 0, scheduleRelationship: 'SCHEDULED',
+    arrival: { delay: -1, time: 0, uncertainty: 0, scheduledTime: 17 }, departure: {} }])
+}
+
+// Only unchanged, byte-identical trip entities can share validated data.
+{
+  const cache = {}
+  const encode = (time, delay, swapped = false) => {
+    const p = new PbfWriter()
+    p.writeMessage(1, writeHeader, { version: '2.0', incrementality: 0, timestamp: time, feedVersion: 'v' })
+    for (const id of swapped ? ['b', 'a'] : ['a', 'b']) {
+      p.writeMessage(2, (_, entity) => {
+        entity.writeStringField(1, id)
+        entity.writeMessage(3, (_, update) => {
+          update.writeMessage(1, (_, trip) => trip.writeStringField(1, id), {})
+          update.writeVarintField(5, id === 'a' ? delay : 30)
+        }, {})
+      }, {})
+    }
+    return p.finish()
+  }
+  const initial = decodeGtfsRealtimeFeed(encode(100, 10), cache)
+  const changed = decodeGtfsRealtimeFeed(encode(101, 11), cache)
+  assert.notEqual(changed.entity[0], initial.entity[0])
+  assert.equal(changed.entity[1], initial.entity[1])
+  assert.deepEqual(changed, decodeGtfsRealtimeFeed(encode(101, 11)))
+  assert.throws(() => decodeGtfsRealtimeFeed(encode(101, 11).slice(0, -1), cache))
+  assert.equal(decodeGtfsRealtimeFeed(encode(101, 11), cache).entity[1], changed.entity[1])
+  assert.deepEqual(decodeGtfsRealtimeFeed(encode(102, 11, true), cache), decodeGtfsRealtimeFeed(encode(102, 11, true)))
+  const { routingPublication } = await import('../src/server/runtime/live-publication.mjs')
+  const publish = (feed, previous) => routingPublication(realtimeSnapshotFromFeed(feed, 'fixture', Date.now(), 'application/x-protobuf'), previous)
+  const first = publish(initial)
+  const next = publish(changed, first)
+  const { delta } = JSON.parse(next.delta.line(1))
+  assert.equal(delta.feedTimestamp, 101)
+  assert.deepEqual(delta.rows.map(([i]) => i), [0])
+  assert.equal(delta.rows[0][1].delaySeconds, 11)
+  assert.deepEqual(JSON.parse(next.line).snapshot, JSON.parse(publish(changed).line).snapshot)
+  // Later polls cannot change an older observation. Caller edits or a new
+  // order must bypass the previous position's cached wire row.
+  const snapshot = () => realtimeSnapshotFromFeed(changed, 'fixture', new Date().toISOString(), 'application/x-protobuf')
+  const delayed = Object.freeze(snapshot())
+  const single = realtimeSnapshotFromFeeds([{ snapshot: delayed }])
+  assert.deepEqual(JSON.parse(routingPublication(single).line).snapshot.tripUpdates, JSON.parse(next.line).snapshot.tripUpdates)
+  const override = snapshot()
+  override.tripUpdates = [{ tripId: 'override' }]
+  assert.deepEqual(JSON.parse(routingPublication(override).line).snapshot.tripUpdates, override.tripUpdates)
+  const redefined = snapshot()
+  Object.defineProperty(redefined, 'tripUpdates', { value: [] })
+  assert.deepEqual(JSON.parse(routingPublication(redefined).line).snapshot.tripUpdates, [])
+  const newHeader = snapshot()
+  newHeader.feedTimestamp = 999
+  assert.equal(JSON.parse(routingPublication(newHeader).line).snapshot.tripUpdates[0].sourceFeedTimestamp, 101)
+  assert.equal(delayed.tripUpdates[0].sourceFeedTimestamp, 101)
+  assert.notEqual(delayed.tripUpdates, single.tripUpdates)
+  assert.deepEqual(delayed.tripUpdates, single.tripUpdates)
+  const prior = realtimeSnapshotFromFeed(changed, 'fixture', Date.now(), 'application/x-protobuf')
+  const later = realtimeSnapshotFromFeed({ ...changed, header: { ...changed.header, timestamp: 103 } }, 'fixture', Date.now(), 'application/x-protobuf')
+  assert.equal(prior.tripUpdates[1].sourceFeedTimestamp, 101)
+  assert.equal(later.tripUpdates[1].sourceFeedTimestamp, 103)
+  assert.deepEqual(JSON.parse(routingPublication(prior).line).snapshot, JSON.parse(next.line).snapshot)
+  const merged = realtimeSnapshotFromFeeds([{ snapshot: later }])
+  merged.tripUpdates.reverse()
+  merged.tripUpdates[1] = { ...merged.tripUpdates[1], delaySeconds: 45 }
+  const serialized = JSON.parse(routingPublication(merged).line).snapshot
+  assert.equal(serialized.tripUpdates[0].tripId, 'b')
+  assert.equal(serialized.tripUpdates[1].delaySeconds, 45)
+}
+
+// Runs may span neither a new header nor a changed length-delimited entity.
+{
+  const cache = {}
+  const order = Array.from({ length: 96 }, (_, i) => i)
+  const encode = (change, delay, header, ids = order) => {
+    const p = new PbfWriter()
+    const write = incrementality => p.writeMessage(1, writeHeader, { version: '2.0', incrementality, timestamp: 100, feedVersion: 'v' })
+    write(0)
+    for (const i of ids) {
+      if (i === 12 && header != null) write(header)
+      p.writeMessage(2, (_, entity) => {
+        entity.writeStringField(1, String(i))
+        entity.writeMessage(3, (_, update) => {
+          update.writeMessage(1, (_, trip) => trip.writeStringField(1, String(i)), {})
+          update.writeVarintField(5, i === change ? delay : 1)
+        }, {})
+      }, {})
+    }
+    return p.finish()
+  }
+  const { routingPublication } = await import('../src/server/runtime/live-publication.mjs')
+  const project = (value, scope, prefixes) => realtimeSnapshotFromFeed(value, 'fixture', 100000, 'application/x-protobuf', scope, prefixes)
+  let previous = decodeGtfsRealtimeFeed(encode(), cache)
+  const initial = project(previous)
+  const published = routingPublication(initial)
+  const same = project(decodeGtfsRealtimeFeed(encode(), cache))
+  assert.equal(initial.tripUpdates[32], same.tripUpdates[32])
+  assert.deepEqual(JSON.parse(routingPublication(same, published).delta.line(1)).delta.rows, [])
+  const scoped = project(previous, 'agency', ['32'])
+  const changed = JSON.parse(routingPublication(scoped, published).line).snapshot.tripUpdates[32]
+  assert.equal(changed.sourceScope, 'agency')
+  assert.equal(changed.nonRevenue, true)
+  assert.equal(initial.tripUpdates[32].nonRevenue, undefined)
+  assert.deepEqual(JSON.parse(routingPublication(project(previous)).line).snapshot, JSON.parse(published.line).snapshot)
+  // A growing or shrinking varint changes all later byte offsets. Both
+  // individual and batched matches retain their normalized observations.
+  const stable = project(previous).tripUpdates
+  for (const delay of [200, 1]) {
+    const bytes = encode(0, delay)
+    const shifted = decodeGtfsRealtimeFeed(bytes, cache)
+    assert.deepEqual(shifted, decodeGtfsRealtimeFeed(bytes))
+    const now = project(shifted)
+    for (const i of [1, 31, 32, 95]) assert.equal(now.tripUpdates[i], stable[i])
+    assert.throws(() => decodeGtfsRealtimeFeed(bytes.slice(0, -1), cache))
+    assert.deepEqual(decodeGtfsRealtimeFeed(bytes, cache), shifted)
+  }
+  for (const [index, delay] of [[51, 2], [51, 200], [95, 3], [0, 5]]) {
+    const bytes = encode(index, delay)
+    const current = decodeGtfsRealtimeFeed(bytes, cache)
+    assert.deepEqual(current, decodeGtfsRealtimeFeed(bytes))
+    assert.equal(current.entity[32], previous.entity[32])
+    assert.notEqual(current.entity[index], previous.entity[index])
+    assert.throws(() => decodeGtfsRealtimeFeed(bytes.slice(0, -1), cache))
+    previous = current
+  }
+  decodeGtfsRealtimeFeed(encode(0, 5, 0), cache)
+  assert.throws(() => decodeGtfsRealtimeFeed(encode(0, 5, 1), cache), /DIFFERENTIAL/)
+  // Insertions, removals and duplicates can move a whole run without
+  // changing the predictions. Compare the entire wire output with a fresh read.
+  const base = decodeGtfsRealtimeFeed(encode(), cache)
+  const stableRows = project(base).tripUpdates
+  for (const ids of [[100, ...order], order, order.slice(2), order, [0, ...order]]) {
+    const bytes = encode(47, 3, undefined, ids)
+    const current = decodeGtfsRealtimeFeed(bytes, cache)
+    const fresh = decodeGtfsRealtimeFeed(bytes)
+    assert.deepEqual(current, fresh)
+    assert.equal(new Set(current.entity).size, ids.length)
+    const snapshot = project(current)
+    assert.deepEqual(JSON.parse(routingPublication(snapshot).line).snapshot, JSON.parse(routingPublication(project(fresh)).line).snapshot)
+    for (const id of [3, 32, 48, 65, 95]) assert.equal(snapshot.tripUpdates[ids.indexOf(id)], stableRows[id])
+    assert.throws(() => decodeGtfsRealtimeFeed(bytes.slice(0, -1), cache))
+  }
+}

@@ -39,11 +39,7 @@ pub(super) fn depart_now(city: &City, request: &Value) -> Result<Option<Value>> 
     let zone: chrono_tz::Tz = zone
         .parse()
         .map_err(|_| "The City's agency timezone is invalid; rebuild it before using Depart now")?;
-    let seconds = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs_f64();
-    let minute = (seconds / 60.).ceil() as i64 * 60;
-    let (date, minutes) = service_clock_at(minute, zone)?;
+    let (date, minutes) = next_minute(zone)?;
     let service_day = match date.weekday() {
         chrono::Weekday::Sat => "saturday",
         chrono::Weekday::Sun => "sunday",
@@ -60,6 +56,14 @@ pub(super) fn depart_now(city: &City, request: &Value) -> Result<Option<Value>> 
     object.insert("timePreference".into(), json!("depart_at"));
     object.insert("serviceDay".into(), json!(service_day));
     Ok(Some(resolved))
+}
+
+pub(super) fn next_minute(zone: chrono_tz::Tz) -> Result<(NaiveDate, i64)> {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs_f64();
+    let minute = (seconds / 60.).ceil() as i64 * 60;
+    service_clock_at(minute, zone)
 }
 
 /// Convert an absolute minute to GTFS elapsed time, preserving repeated hours.

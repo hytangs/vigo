@@ -134,7 +134,7 @@ export function ProjectsPage({
         </div>
       ) : null}
       {visibleProjects.length ? (
-        <div className="city-library-list" aria-label="City library">
+        <div role="group" className="city-library-list" aria-label="City library">
           {visibleProjects.map((project) => {
             const isSelected = project.id === selectedProject.id
             const readiness = cityReadiness(project)
@@ -156,13 +156,13 @@ export function ProjectsPage({
                   {project.id === featuredId && project.summary.routes ? <span className="city-card-facts">{formatNumber(project.summary.routes)} routes · {formatNumber(project.summary.stops)} stops</span> : null}
                   <span className="city-card-enter">{readiness.detail}<ArrowUpRight size={17} /></span>
                 </button>
-                <div className="city-card-sources" aria-label="Prepared sources">
+                <div role="group" className="city-card-sources" aria-label="Prepared sources">
                   <span data-ready={readiness.transitReady}><span aria-hidden="true" />Timetables {readiness.transitReady ? 'ready' : project.routingStore?.status === 'building' ? 'preparing' : project.routingStore?.status === 'failed' ? 'failed' : 'needed'}</span>
                   <span data-ready={readiness.streetsReady}><span aria-hidden="true" />Streets {readiness.streetsReady ? 'ready' : project.osmStreetIndex?.status === 'building' ? 'preparing' : project.osmStreetIndex?.status === 'failed' ? 'failed' : 'needed'}</span>
                 </div>
                 <footer className="city-card-footer">
                   <small>{[`${formatNumber(project.summary.feeds)} feed${project.summary.feeds === 1 ? '' : 's'}`, updatedLabel(project.updatedAt)].filter(Boolean).join(' · ')}</small>
-                <div className="city-card-actions" aria-label={`Manage ${project.name}`}>
+                <div role="group" className="city-card-actions" aria-label={`Manage ${project.name}`}>
                   <IconButton label={`Data for ${project.name}`} onClick={() => onOpenProjectData(project.id)}><Database size={15} /></IconButton>
                   <IconButton label={`Rename ${project.name}`} onClick={() => onRenameProject(project.id)}>
                     <Pencil size={14} />

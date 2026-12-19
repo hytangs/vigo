@@ -1,3 +1,4 @@
+import { routingPublication, correctPublication } from '../src/server/runtime/live-publication.mjs'
 // The native runtime's process management, against fake `vigo stream`
 // children: least-busy dispatch, a second process under load, Reach
 // baseline affinity, replacement of a process that dies, and the failures
@@ -49,6 +50,7 @@ function fakeSpawn(_executable, args, options) {
   child.killed = false
   child.served = []
   child.requests = []
+  child.generation = 0
   child.stdout = new EventEmitter()
   child.stderr = new EventEmitter()
   let queue = Promise.resolve()
@@ -70,6 +72,10 @@ function fakeSpawn(_executable, args, options) {
     on() {},
     end() {},
     write(line) {
+      if (line.trimEnd().includes('\n')) {
+        for (const part of line.trimEnd().split('\n')) child.stdin.write(part)
+        return
+      }
       const request = JSON.parse(line)
       child.requests.push(request)
       queue = queue.then(() => new Promise(resolve => setTimeout(resolve, request.delayMs ?? 1))).then(() => {
@@ -87,6 +93,13 @@ function fakeSpawn(_executable, args, options) {
           }
           return
         }
+        if (request.kind === 'realtimeInstall') {
+          const reply = request.snapshot?.invalid || (request.delta && child.rejectDelta)
+            ? { status: 'error', error: { message: 'Invalid live feed' } }
+            : { installed: true, generation: ++child.generation, id: request.id }
+          child.stdout.emit('data', Buffer.from(JSON.stringify(reply) + '\n'))
+          return
+        }
         child.served.push(request.id)
         child.stdout.emit('data', Buffer.from(`${JSON.stringify({ status: 'ok', trace: request.trace ?? { id: request.id, process: child.id } })}\n`))
       })
@@ -94,6 +107,126 @@ function fakeSpawn(_executable, args, options) {
   }
   spawned.push(child)
   return child
+}
+
+// Live generations are local to the worker. Install once, preserve a
+// rejected feed's predecessor and never send its route under an old ID.
+{
+  const pool = new NativeRuntime({ executable: '/fake/vigo', spawnProcess: fakeSpawn, maxProcesses: 1 })
+  const layout = nativeLayout('/cities/live')
+  const route = { kind: 'route', routingDataMode: 'realtime', departNow: true }
+  const send = (id, invalid = false) => {
+    const line = JSON.stringify({ kind: 'realtimeInstall', id, snapshot: { invalid } }) + '\n'
+    return pool.query(layout, route, undefined, { publication: { id, line, bytes: line.length } })
+  }
+  try {
+    await send('a')
+    assert.equal(spawned.at(-1).env.VIGO_PREPARE, process.env.VIGO_PREPARE || 'none')
+    await send('a')
+    await assert.rejects(send('bad', true), /Invalid live feed/)
+    await send('a')
+    await send('b')
+    await pool.query(layout, { kind: 'route', routingDataMode: 'scheduled' })
+    assert.deepEqual(spawned[0].requests.map(r => r.kind === 'realtimeInstall' ? r.id : r.realtimeGeneration),
+      ['a', 1, 1, 'bad', 1, 'b', 2, undefined])
+  } finally { pool.closeAll() }
+  spawned.length = 0
+}
+
+// Missing bases and workers that reject corrections receive one full retry.
+// A subsequent query is always pinned to the acknowledged generation.
+{
+  const pool = new NativeRuntime({ executable: '/fake/vigo', spawnProcess: fakeSpawn, maxProcesses: 1 })
+  const layout = nativeLayout('/cities/live-corrections')
+  const send = publication => pool.query(layout, { kind: 'route', routingDataMode: 'realtime', serviceDate: '2026-07-15', time: '07:12', horizonMinutes: 90 }, undefined, { publication })
+  const update = delaySeconds => ({ tripId: '街', delaySeconds })
+  const initial = routingPublication({ feedTimestamp: 100, tripUpdates: [update(1), { tripId: 'B' }] })
+  const next = correctPublication(initial, [[0, update(2)]], 101)
+  const skipped = correctPublication(next, [[0, update(3)]])
+  const last = correctPublication(skipped, [[0, update(4)]])
+  assert.equal(next.bytes, Buffer.byteLength(next.line))
+  assert.equal(JSON.parse(initial.line).snapshot.tripUpdates[0].delaySeconds, 1)
+  assert.throws(() => correctPublication(next, [[0, update(3)], [0, update(4)]]))
+  try {
+    await send(initial)
+    const child = spawned.at(-1)
+    if (!process.env.VIGO_PREPARE) {
+      assert.equal(child.env.VIGO_LIVE_START, '2026-07-15')
+      assert.deepEqual(JSON.parse(child.env.VIGO_LIVE_CLOCK), { time: '07:12', horizonMinutes: 90 })
+    }
+    await send(next)
+    assert.deepEqual(child.requests[2].delta, { baseId: initial.id, baseGeneration: 1, feedTimestamp: 101, rows: [[0, update(2)]] })
+    assert.equal(child.requests[3].realtimeGeneration, 2)
+    await send(last)
+    assert.deepEqual(child.requests[4], JSON.parse(last.line))
+    child.rejectDelta = true
+    const retry = correctPublication(last, [[0, update(5)]])
+    await send(retry)
+    assert.equal(child.requests[6].delta.baseId, last.id)
+    assert.equal(child.requests[7].realtimeGeneration, 4)
+    assert.deepEqual(child.requests[8], JSON.parse(retry.line))
+    assert.equal(child.requests[9].realtimeGeneration, 4)
+    // Wrong acknowledgement must never release a pipelined result.
+    child.rejectDelta = false
+    child.generation++
+    await assert.rejects(send(correctPublication(retry, [[0, update(6)]])), /did not acknowledge/)
+    assert.ok(child.killed)
+  } finally { pool.closeAll() }
+  spawned.length = 0
+}
+
+// Each stream can keep its own feed. When both become idle, an OD for
+// the second feed should go straight back to that process.
+{
+  const pool = new NativeRuntime({ executable: '/fake/vigo', spawnProcess: fakeSpawn, maxProcesses: 2 })
+  const layout = nativeLayout('/cities/two-live')
+  const send = (id, delayMs = 1) => {
+    const line = JSON.stringify({ kind: 'realtimeInstall', id, snapshot: {} }) + '\n'
+    return pool.query(layout, { kind: 'route', routingDataMode: 'realtime', serviceDate: '2026-07-15',
+      timeMinutes: 475, delayMs, realtimeGeneration: 99 }, undefined, { publication: { id, line, bytes: line.length } })
+  }
+  try {
+    const first = await send('a')
+    const busy = send('a', 100)
+    const second = await send('b')
+    await busy
+    assert.notEqual(first.process, second.process)
+    assert.equal((await send('b')).process, second.process)
+    assert.equal((await send('a')).process, first.process)
+    for (const child of spawned) {
+      assert.equal(child.requests.filter(r => r.kind === 'realtimeInstall').length, 1)
+      assert(child.requests.filter(r => r.kind === 'route').every(r => r.realtimeGeneration === 1))
+    }
+  } finally { pool.closeAll() }
+  spawned.length = 0
+}
+
+// Keep dependent publications in order when a spare scheduled worker
+// could otherwise take a full feed before its base is acknowledged.
+{
+  const pool = new NativeRuntime({ executable: '/fake/vigo', spawnProcess: fakeSpawn, maxProcesses: 2,
+    limits: { liveAffinityMs: 5, affinityWaitMs: 500 } })
+  const layout = nativeLayout('/cities/mixed-transit')
+  const request = { kind: 'route', mode: 'transit', serviceDate: '2026-07-15', timeMinutes: 480 }
+  const live = (publication, delayMs) => pool.query(layout, { ...request, routingDataMode: 'realtime', delayMs }, undefined, { publication })
+  const scheduled = () => pool.query(layout, request)
+  const row = delaySeconds => ({ tripId: 'T', delaySeconds })
+  const initial = routingPublication({ feedTimestamp: 120, tripUpdates: [row(1)] })
+  const next = correctPublication(initial, [[0, row(2)]])
+  const last = correctPublication(next, [[0, row(3)]])
+  try {
+    const first = await live(initial)
+    const [, other] = await Promise.all([live(initial, 100), scheduled()])
+    assert.notEqual(first.process, other.process)
+    assert.equal((await scheduled()).process, other.process)
+    // A brief event-loop stall can exceed the ordinary load-balancing wait.
+    const answers = await Promise.all([live(initial, 40), live(next), live(last), scheduled()])
+    assert.deepEqual(answers.map(a => a.process), [first.process, first.process, first.process, other.process])
+    assert.deepEqual(spawned[first.process].requests.filter(r => r.kind === 'realtimeInstall')
+      .map(r => r.delta?.baseGeneration), [undefined, 1, 2])
+    assert(!spawned[other.process].requests.some(r => r.kind === 'realtimeInstall'))
+  } finally { pool.closeAll() }
+  spawned.length = 0
 }
 
 // Completed and fragmented lines obey the same per-response byte budget.
@@ -137,6 +270,18 @@ spawned.length = 0
         await pool.query(nativeLayout(`/cities/prepare-${expected}`), { id: `prepare-${expected}` })
         assert.equal(spawned.at(-1).env.VIGO_PREPARE, expected)
         assert.equal(spawned.at(-1).env.PATH, process.env.PATH, 'The stream keeps the rest of the environment')
+      } finally { pool.closeAll() }
+    }
+    delete process.env.VIGO_PREPARE
+    for (const mode of ['transit', 'walk', 'bike', 'drive']) {
+      const pool = new NativeRuntime({ executable: '/fake/vigo', spawnProcess: fakeSpawn })
+      try {
+        const dated = { kind: 'route', mode, serviceDate: '2026-12-15' }
+        await pool.query(nativeLayout(`/cities/${mode}-first`), dated)
+        const { env } = spawned.at(-1)
+        assert.equal(env.VIGO_PREPARE, 'none')
+        assert.equal(env.VIGO_TRANSIT_START, mode === 'transit' ? dated.serviceDate : undefined)
+        assert.equal(env.VIGO_LIVE_START, undefined)
       } finally { pool.closeAll() }
     }
   } finally {

@@ -107,7 +107,7 @@
   display: grid;
   height: 100%;
   place-items: center;
-  color: var(--text-4);
+  color: var(--text-3);
 }
 
 .city-surface-panel {

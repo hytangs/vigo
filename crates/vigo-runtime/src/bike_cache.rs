@@ -3,13 +3,21 @@
 //! This stores graph representation only: no coordinates from queries, routes,
 //! profiles, departure times, or surface answers are retained.
 use super::*;
+#[cfg(any(feature = "standalone", test))]
+pub(super) use crate::cache_files::sweep_abandoned;
+#[cfg(test)]
+use {
+    crate::cache_files::{ABANDONED_AFTER, NEXT},
+    std::{sync::atomic::Ordering, time::SystemTime},
+};
+pub(super) fn directory() -> Option<PathBuf> {
+    Some(crate::cache_files::root()?.join("bicycle-v1"))
+}
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{BufWriter, Read, Seek, SeekFrom, Write},
+    fs::{self, File},
+    io::{Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-    time::SystemTime,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -19,53 +27,6 @@ const MAGIC: &[u8; 8] = b"VIGOBK01";
 const HEADER: usize = 80;
 const MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
 const MIN_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
-static NEXT: AtomicU64 = AtomicU64::new(0);
-/// A write unfinished for this long was interrupted: no write takes minutes.
-const ABANDONED_AFTER: std::time::Duration = std::time::Duration::from_secs(60 * 60);
-
-/// Remove temporary files that an interrupted process left in a cache
-/// directory, once per directory and process. Completed files are published
-/// by rename, so only `.tmp` names can be partial; recent ones may belong to a
-/// running writer and are kept.
-pub(super) fn sweep_abandoned(directory: &Path) {
-    static SWEPT: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
-    let Ok(mut swept) = SWEPT.lock() else {
-        return;
-    };
-    if swept.iter().any(|done| done == directory) {
-        return;
-    }
-    swept.push(directory.to_owned());
-    drop(swept);
-    let Ok(entries) = fs::read_dir(directory) else {
-        return;
-    };
-    let now = SystemTime::now();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().is_some_and(|e| e == "tmp")
-            && let Ok(meta) = entry.metadata()
-            && meta.is_file()
-            && meta
-                .modified()
-                .ok()
-                .and_then(|m| now.duration_since(m).ok())
-                .is_some_and(|age| age >= ABANDONED_AFTER)
-        {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct FileStamp {
-    bytes: u64,
-    modified: SystemTime,
-    created: Option<SystemTime>,
-    #[cfg(unix)]
-    identity: (u64, u64, i64, i64),
-}
-
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Binding {
     pub(super) key: String,
@@ -84,25 +45,7 @@ impl Binding {
         // timestamp has not changed. The walking join belongs to its exact
         // pedestrian snapshot, including atomic replacement at the same path.
         for suffix in ["", "-wal", "-journal", ".street-accelerator-v7.bin"] {
-            let file = format!("{path}{suffix}");
-            let stamp = match fs::metadata(&file) {
-                Ok(m) => Some(FileStamp {
-                    bytes: m.len(),
-                    modified: m.modified()?,
-                    created: m.created().ok(),
-                    #[cfg(unix)]
-                    identity: {
-                        use std::os::unix::fs::MetadataExt;
-                        (m.dev(), m.ino(), m.ctime(), m.ctime_nsec())
-                    },
-                }),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error.into()),
-            };
-            digest.update(bincode::serde::encode_to_vec(
-                stamp,
-                bincode::config::legacy(),
-            )?);
+            crate::cache_files::stamp(&mut digest, Path::new(&format!("{path}{suffix}")))?;
         }
         let mut header = [0u8; 100];
         File::open(path)?.read_exact(&mut header)?;
@@ -134,28 +77,6 @@ struct StoredTail {
     destination_components: Vec<u32>,
     unsupported_restrictions: u64,
     walking: Option<walk::WalkLinks>,
-}
-
-pub(super) fn directory() -> Option<PathBuf> {
-    let root = if cfg!(target_os = "windows") {
-        std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .map(|p| p.join("VIGO/Cache"))
-    } else if cfg!(target_os = "macos") {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .map(|p| p.join("Library/Caches/VIGO"))
-    } else {
-        std::env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .map(|p| p.join(".cache"))
-            })
-            .map(|p| p.join("vigo"))
-    }?;
-    Some(root.join("bicycle-v1"))
 }
 
 pub(super) fn read(path: &str) -> Result<BikeKernel> {
@@ -345,87 +266,25 @@ fn valid(k: &BikeKernel) -> bool {
         })
 }
 
-struct HashedWriter<W> {
-    writer: W,
-    digest: Sha256,
-    bytes: u64,
-}
-impl<W: Write> Write for HashedWriter<W> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if self.bytes.saturating_add(bytes.len() as u64) > (MAX_BYTES - HEADER) as u64 {
-            return Err(std::io::Error::other(
-                "Compiled bicycle data exceeds its size bound",
-            ));
-        }
-        let written = self.writer.write(bytes)?;
-        self.digest.update(&bytes[..written]);
-        self.bytes += written as u64;
-        Ok(written)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.writer.flush()
-    }
-}
-
 fn store(path: &Path, binding: &Binding, kernel: &BikeKernel) -> Result<()> {
-    let parent = path.parent().ok_or("Missing compiled bicycle directory")?;
-    let mut directories = fs::DirBuilder::new();
-    directories.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        directories.mode(0o700);
-    }
-    directories.create(parent)?;
-    sweep_abandoned(parent);
-    let temporary = path.with_extension(format!(
-        "{}-{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = options.open(&temporary)?;
-    let outcome = (|| -> Result<()> {
-        let mut buffered = BufWriter::with_capacity(1024 * 1024, file);
-        buffered.write_all(&[0u8; HEADER])?;
-        let mut writer = HashedWriter {
-            writer: buffered,
-            digest: Sha256::new(),
-            bytes: 0,
-        };
-        bincode::serde::encode_into_std_write(
-            StoredRef {
-                kernel,
-                walking: kernel
-                    .walking
-                    .as_ref()
-                    .map(walk::WalkNetwork::prepared_links),
-            },
-            &mut writer,
-            bincode::config::legacy(),
-        )?;
-        writer.flush()?;
-        let mut buffered = writer.writer;
-        buffered.seek(SeekFrom::Start(0))?;
-        buffered.write_all(MAGIC)?;
-        buffered.write_all(&binding.digest)?;
-        buffered.write_all(&writer.digest.finalize())?;
-        buffered.write_all(&writer.bytes.to_le_bytes())?;
-        buffered.flush()?;
-        drop(buffered);
-        fs::rename(&temporary, path)?;
-        Ok(())
-    })();
-    if outcome.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    outcome
+    crate::cache_files::publish(
+        path,
+        StoredRef {
+            kernel,
+            walking: kernel
+                .walking
+                .as_ref()
+                .map(walk::WalkNetwork::prepared_links),
+        },
+        MAX_BYTES,
+        HEADER,
+        |file, checksum, bytes| {
+            file.write_all(MAGIC)?;
+            file.write_all(&binding.digest)?;
+            file.write_all(&checksum)?;
+            file.write_all(&bytes.to_le_bytes())
+        },
+    )
 }
 
 #[cfg(test)]

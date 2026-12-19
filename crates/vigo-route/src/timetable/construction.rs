@@ -1,5 +1,26 @@
 use super::*;
 
+/// Run the two independent index builds to completion. A runtime can
+/// supply its own bounded executor. The default constructors run inline.
+pub trait IndexExecutor {
+    fn join<A: Send, B: Send>(
+        &self,
+        forward: impl FnOnce() -> A + Send,
+        reverse: impl FnOnce() -> B + Send,
+    ) -> (A, B);
+}
+
+struct Inline;
+impl IndexExecutor for Inline {
+    fn join<A: Send, B: Send>(
+        &self,
+        forward: impl FnOnce() -> A + Send,
+        reverse: impl FnOnce() -> B + Send,
+    ) -> (A, B) {
+        (forward(), reverse())
+    }
+}
+
 impl TimetableKernel {
     pub fn new(input: TimetableKernelInput) -> Result<Self> {
         Self::with_query_workspace(input, None)
@@ -11,6 +32,35 @@ impl TimetableKernel {
         input: TimetableKernelInput,
         query: Option<TimetableQueryWorkspace>,
     ) -> Result<Self> {
+        Self::build(input, query, false, Inline)
+    }
+
+    /// Build stop departures directly from the chronological scan. Both
+    /// departure index arrays must be empty. Supplied indexes still go
+    /// through the ordinary constructor and its full validation.
+    pub fn from_unindexed_departures(
+        input: TimetableKernelInput,
+        query: Option<TimetableQueryWorkspace>,
+    ) -> Result<Self> {
+        Self::from_unindexed_departures_on(input, query, Inline)
+    }
+
+    /// As [`Self::from_unindexed_departures`], with caller-managed
+    /// parallelism for large forward and reverse indexes.
+    pub fn from_unindexed_departures_on(
+        input: TimetableKernelInput,
+        query: Option<TimetableQueryWorkspace>,
+        executor: impl IndexExecutor,
+    ) -> Result<Self> {
+        Self::build(input, query, true, executor)
+    }
+
+    fn build(
+        input: TimetableKernelInput,
+        query: Option<TimetableQueryWorkspace>,
+        derive_departures: bool,
+        executor: impl IndexExecutor,
+    ) -> Result<Self> {
         let stop_count = input.stop_count as usize;
         let run_count = input.run_count as usize;
         let segment_count = input.departure_seconds.len();
@@ -19,6 +69,7 @@ impl TimetableKernel {
             &input,
             SCAN_RUN_MASK,
             EXIT_TIME_MASK,
+            derive_departures,
         ) {
             return Err(Error::from_reason(
                 "Rust timetable kernel arrays are inconsistent.",
@@ -45,83 +96,30 @@ impl TimetableKernel {
             from_stop,
             to_stop,
         );
-        let scan_segments = departure_order(departure_seconds);
-        let mut scan_events = Vec::with_capacity(segment_count);
-        let mut scan_times = Vec::new();
-        let mut scan_time_offsets = Vec::new();
-        let mut scan_time_needs_closure = Vec::new();
-        let mut scan_arrivals = Vec::with_capacity(segment_count);
-        let mut prior_departure = None;
-        for &segment in &scan_segments {
-            let index = segment as usize;
-            let departure = departure_seconds[index];
-            if prior_departure != Some(departure) {
-                scan_times.push(departure);
-                scan_time_offsets.push(scan_events.len() as u32);
-                scan_time_needs_closure.push(false);
-                prior_departure = Some(departure);
-            }
-            let flags = segment_flags[index];
-            // Only zero-time arrivals and bridge exits can introduce another
-            // boarding at this timestamp. This exact dependency flag avoids
-            // revisiting buckets that cannot contain such a dependency.
-            if arrival_seconds[index] == departure || flags & SCAN_BRIDGE_EXIT != 0 {
-                *scan_time_needs_closure.last_mut().unwrap() = true;
-            }
-            let run_flags = segment_run[index] | u32::from(flags) << 29;
-            scan_events.push(ScanEvent(
-                u64::from(from_stop[index]) | u64::from(run_flags) << 32,
-            ));
-            scan_arrivals.push(ScanArrival {
-                arrival: arrival_seconds[index],
-                to: to_stop[index],
-            });
-        }
-        scan_time_offsets.push(scan_events.len() as u32);
-        let departure_events = input
-            .departure_order
-            .iter()
-            .map(|segment| {
-                let index = *segment as usize;
-                DepartureEvent {
-                    departure: departure_seconds[index],
-                    run: segment_run[index],
-                }
-            })
-            .collect();
-        let transfer_edges = input
-            .transfer_to
-            .iter()
-            .zip(input.transfer_duration.iter())
-            .map(|(target, duration)| TransferEdge::new(*target, *duration))
-            .collect();
+        // Check runs as they begin. A run seen twice in disjoint ranges is
+        // invalid even if the clock happens to be monotone across the gap.
         let mut run_start = vec![u32::MAX; run_count];
         let mut run_end = vec![0; run_count];
-        for (segment, &run) in segment_run.iter().enumerate() {
-            let run = run as usize;
-            run_start[run] = run_start[run].min(segment as u32);
-            run_end[run] = segment as u32 + 1;
+        for (i, &run) in segment_run.iter().enumerate() {
+            let r = run as usize;
+            if run_start[r] == u32::MAX {
+                run_start[r] = i as u32;
+            } else if run_end[r] != i as u32
+                || segment_trip[i] != segment_trip[i - 1]
+                || continuity_break[i] != 0
+                || sequence[i] <= sequence[i - 1]
+                || departure_seconds[i] < arrival_seconds[i - 1]
+            {
+                return Err(Error::from_reason(
+                    "Rust timetable runs must be contiguous, chronological segments of one trip.",
+                ));
+            }
+            run_end[r] = i as u32 + 1;
         }
         if run_start.contains(&u32::MAX) {
             return Err(Error::from_reason(
                 "Rust timetable kernel contains an empty run.",
             ));
-        }
-        for run in 0..run_count {
-            let start = run_start[run] as usize;
-            let end = run_end[run] as usize;
-            if (start..end).any(|c| {
-                segment_run[c] as usize != run
-                    || (c > start
-                        && (segment_trip[c] != segment_trip[c - 1]
-                            || continuity_break[c] != 0
-                            || sequence[c] <= sequence[c - 1]
-                            || departure_seconds[c] < arrival_seconds[c - 1]))
-            }) {
-                return Err(Error::from_reason(
-                    "Rust timetable runs must be contiguous, chronological segments of one trip.",
-                ));
-            }
         }
         if (0..run_count).any(|run| {
             run_end[run]
@@ -133,6 +131,30 @@ impl TimetableKernel {
                 "Rust timetable kernel contains a run with too many segments.",
             ));
         }
+        let exits = || {
+            exit_index(ExitSegments {
+                stop_count,
+                departure_seconds,
+                arrival_seconds,
+                from_stop,
+                to_stop,
+                segment_run,
+                flags: &segment_flags,
+                run_start: &run_start,
+            })
+        };
+        let scan = || forward_index(&input, &segment_flags, derive_departures);
+        let (forward, (exit_event_offset, exit_events)) = if segment_count >= 65_536 {
+            executor.join(scan, exits)
+        } else {
+            (scan(), exits())
+        };
+        let transfer_edges = input
+            .transfer_to
+            .iter()
+            .zip(input.transfer_duration.iter())
+            .map(|(target, duration)| TransferEdge::new(*target, *duration))
+            .collect();
         let mut reverse_transfer_counts = vec![0_u32; stop_count];
         for target in input.transfer_to.iter() {
             reverse_transfer_counts[*target as usize] += 1;
@@ -153,19 +175,6 @@ impl TimetableKernel {
                 reverse_transfer_cursor[target] += 1;
             }
         }
-        let (exit_event_offset, exit_events) = exit_index(ExitSegments {
-            stop_count,
-            departure_seconds,
-            arrival_seconds,
-            from_stop,
-            to_stop,
-            segment_run,
-            flags: &segment_flags,
-            run_start: &run_start,
-        });
-        scan_times.shrink_to_fit();
-        scan_time_offsets.shrink_to_fit();
-        scan_time_needs_closure.shrink_to_fit();
         Ok(Self {
             stop_count,
             run_count,
@@ -180,8 +189,8 @@ impl TimetableKernel {
             can_board: Arc::new(input.can_board.into()),
             can_alight: Arc::new(input.can_alight.into()),
             trip_start: Arc::new(input.trip_start.into()),
-            departure_offset: Arc::new(input.departure_offset.to_vec()),
-            departure_events: Arc::new(departure_events),
+            departure_offset: Arc::new(forward.departure_offset),
+            departure_events: Arc::new(forward.departure_events),
             transfer_offset: Arc::new(input.transfer_offset.to_vec()),
             transfer_edges: Arc::new(transfer_edges),
             forbidden_same_stop: Arc::new(input.forbidden_same_stop),
@@ -191,12 +200,12 @@ impl TimetableKernel {
                     .map_or_else(|| vec![0; stop_count], |values| values.to_vec()),
             ),
             minimum_transfer_buffer_seconds: input.minimum_transfer_buffer_seconds.unwrap_or(0),
-            scan_events: Arc::new(scan_events),
-            scan_times: Arc::new(scan_times),
-            scan_time_offsets: Arc::new(scan_time_offsets),
-            scan_time_needs_closure: Arc::new(scan_time_needs_closure),
-            scan_arrivals: Arc::new(scan_arrivals),
-            scan_segments: Arc::new(scan_segments),
+            scan_events: Arc::new(forward.scan_events),
+            scan_times: Arc::new(forward.scan_times),
+            scan_time_offsets: Arc::new(forward.scan_time_offsets),
+            scan_time_needs_closure: Arc::new(forward.scan_time_needs_closure),
+            scan_arrivals: Arc::new(forward.scan_arrivals),
+            scan_segments: Arc::new(forward.scan_segments),
             run_start: Arc::new(run_start),
             run_end: Arc::new(run_end),
             reverse_transfer_offset: Arc::new(reverse_transfer_offset),
@@ -208,13 +217,163 @@ impl TimetableKernel {
     }
 }
 
-/// Segment indexes in (departure, index) order. Departures are validated to
-/// the 20-bit exit time domain, so two stable 10-bit counting passes give the
-/// comparison-sort order in linear time; realtime views rebuild it for every
-/// snapshot.
+struct ForwardIndex {
+    scan_segments: Vec<u32>,
+    scan_events: Vec<ScanEvent>,
+    scan_times: Vec<u32>,
+    scan_time_offsets: Vec<u32>,
+    scan_time_needs_closure: Vec<bool>,
+    scan_arrivals: Vec<ScanArrival>,
+    departure_offset: Vec<u32>,
+    departure_events: Vec<DepartureEvent>,
+}
+
+fn forward_index(
+    input: &TimetableKernelInput,
+    segment_flags: &[u8],
+    derive_departures: bool,
+) -> ForwardIndex {
+    let stop_count = input.stop_count as usize;
+    let segment_count = input.departure_seconds.len();
+    let departure_seconds = input.departure_seconds.as_ref();
+    let arrival_seconds = input.arrival_seconds.as_ref();
+    let from_stop = input.from_stop.as_ref();
+    let to_stop = input.to_stop.as_ref();
+    let can_board = input.can_board.as_ref();
+    let segment_run = input.segment_run.as_ref();
+    let scan_segments = departure_order(departure_seconds);
+    let mut scan_events = Vec::with_capacity(segment_count);
+    let mut scan_times = Vec::new();
+    let mut scan_time_offsets = Vec::new();
+    let mut scan_time_needs_closure = Vec::new();
+    let mut scan_arrivals = Vec::with_capacity(segment_count);
+    let mut departures =
+        derive_departures.then(|| DepartureBuckets::new(stop_count, from_stop, can_board));
+    let mut prior_departure = None;
+    for &segment in &scan_segments {
+        let index = segment as usize;
+        let departure = departure_seconds[index];
+        if prior_departure != Some(departure) {
+            scan_times.push(departure);
+            scan_time_offsets.push(scan_events.len() as u32);
+            scan_time_needs_closure.push(false);
+            prior_departure = Some(departure);
+        }
+        let flags = segment_flags[index];
+        // Only zero-time arrivals and bridge exits can introduce another
+        // boarding at this timestamp. This exact dependency flag avoids
+        // revisiting buckets that cannot contain such a dependency.
+        if arrival_seconds[index] == departure || flags & SCAN_BRIDGE_EXIT != 0 {
+            *scan_time_needs_closure.last_mut().unwrap() = true;
+        }
+        if let Some(buckets) = &mut departures
+            && flags & SCAN_CAN_BOARD != 0
+        {
+            buckets.push(from_stop[index], departure, segment_run[index]);
+        }
+        let run_flags = segment_run[index] | u32::from(flags) << 29;
+        scan_events.push(ScanEvent(
+            u64::from(from_stop[index]) | u64::from(run_flags) << 32,
+        ));
+        scan_arrivals.push(ScanArrival {
+            arrival: arrival_seconds[index],
+            to: to_stop[index],
+        });
+    }
+    scan_time_offsets.push(scan_events.len() as u32);
+    let (departure_offset, departure_events) = if let Some(buckets) = departures {
+        (buckets.offsets, buckets.events)
+    } else {
+        let events = input
+            .departure_order
+            .iter()
+            .map(|&segment| {
+                let index = segment as usize;
+                DepartureEvent {
+                    departure: departure_seconds[index],
+                    run: segment_run[index],
+                }
+            })
+            .collect();
+        (input.departure_offset.to_vec(), events)
+    };
+    scan_times.shrink_to_fit();
+    scan_time_offsets.shrink_to_fit();
+    scan_time_needs_closure.shrink_to_fit();
+    ForwardIndex {
+        scan_segments,
+        scan_events,
+        scan_times,
+        scan_time_offsets,
+        scan_time_needs_closure,
+        scan_arrivals,
+        departure_offset,
+        departure_events,
+    }
+}
+
+/// Stable distribution preserves (time, segment) ties within each stop.
+/// The scan also contains pass-through segments that cannot be boarded.
+struct DepartureBuckets {
+    offsets: Vec<u32>,
+    cursor: Vec<u32>,
+    events: Vec<DepartureEvent>,
+}
+impl DepartureBuckets {
+    fn new(stops: usize, from: &[u32], board: &[u8]) -> Self {
+        let mut offsets = vec![0u32; stops + 1];
+        for (&stop, &allowed) in from.iter().zip(board) {
+            offsets[stop as usize + 1] += u32::from(allowed);
+        }
+        for stop in 0..stops {
+            offsets[stop + 1] += offsets[stop];
+        }
+        let cursor = offsets[..stops].to_vec();
+        let events = vec![
+            DepartureEvent {
+                departure: 0,
+                run: 0
+            };
+            offsets[stops] as usize
+        ];
+        Self {
+            offsets,
+            cursor,
+            events,
+        }
+    }
+    fn push(&mut self, stop: u32, departure: u32, run: u32) {
+        let next = &mut self.cursor[stop as usize];
+        self.events[*next as usize] = DepartureEvent { departure, run };
+        *next += 1;
+    }
+}
+
+/// Stable (departure, index) order. Dense service days fit a direct
+/// histogram in less space than a second segment array. Sparse clocks
+/// use two 10-bit passes over the validated 20-bit time domain.
 pub(super) fn departure_order(departures: &[u32]) -> Vec<u32> {
     const DIGIT: u32 = 10;
     const BUCKETS: usize = 1 << DIGIT;
+    if departures.len() >= BUCKETS {
+        let max = departures.iter().copied().max().unwrap() as usize;
+        if max < departures.len() {
+            let mut cursor = vec![0_u32; max + 2];
+            for &time in departures {
+                cursor[time as usize + 1] += 1;
+            }
+            for i in 0..=max {
+                cursor[i + 1] += cursor[i];
+            }
+            let mut order = vec![0; departures.len()];
+            for (i, &time) in departures.iter().enumerate() {
+                let at = &mut cursor[time as usize];
+                order[*at as usize] = i as u32;
+                *at += 1;
+            }
+            return order;
+        }
+    }
     let mut order: Vec<u32> = (0..departures.len() as u32).collect();
     if departures.len() < BUCKETS {
         order.sort_unstable_by_key(|&segment| (departures[segment as usize], segment));
@@ -310,7 +469,7 @@ impl ExitSegments<'_> {
 /// An exit's (time, run, through segment) order as one integer. Runs are
 /// contiguous, so the segment relative to its run start orders through
 /// segments within a run without looking the start up.
-fn exit_order(event: &ExitEvent) -> u64 {
+pub(super) fn exit_order(event: &ExitEvent) -> u64 {
     (event.0 << 44) | ((event.0 >> 20) & u64::from(SCAN_RUN_MASK)) << 15 | (event.0 >> 49)
 }
 
@@ -396,6 +555,68 @@ mod tests {
     }
 
     #[test]
+    fn derived_index_checks_run_boundaries_and_preserves_departure_ties() {
+        let input = || TimetableKernelInput {
+            stop_count: 2,
+            run_count: 2,
+            departure_seconds: vec![5, 6, 6].into(),
+            arrival_seconds: vec![6, 6, 7].into(),
+            from_stop: vec![0, 1, 1].into(),
+            to_stop: vec![1, 0, 0].into(),
+            segment_run: vec![1, 1, 0].into(),
+            segment_trip: vec![0, 0, 0].into(),
+            sequence: vec![1, 2, 3].into(),
+            continuity_break: vec![0, 0, 0].into(),
+            can_board: vec![0, 1, 1].into(),
+            can_alight: vec![1, 1, 1].into(),
+            trip_start: vec![0, 3].into(),
+            departure_offset: vec![].into(),
+            departure_order: vec![].into(),
+            transfer_offset: vec![0, 0, 0].into(),
+            transfer_to: vec![].into(),
+            transfer_duration: vec![].into(),
+            forbidden_same_stop: vec![0, 0].into(),
+            same_stop_transfer_minimum: None,
+            minimum_transfer_buffer_seconds: None,
+        };
+        let build = |i| TimetableKernel::from_unindexed_departures(i, None);
+        let kernel = build(input()).unwrap();
+        assert_eq!(kernel.departure_offset.as_slice(), &[0, 0, 2]);
+        assert_eq!(
+            kernel
+                .departure_events
+                .iter()
+                .map(|e| e.run)
+                .collect::<Vec<_>>(),
+            [1, 0]
+        );
+        for runs in [vec![1, 0, 1], vec![0, 0, 0]] {
+            let mut bad = input();
+            bad.segment_run = runs.into();
+            assert!(build(bad).is_err());
+        }
+        let mut broken = input();
+        broken.continuity_break[1] = 1;
+        assert!(build(broken).is_err());
+        let mut late = input();
+        late.arrival_seconds[0] = 7;
+        assert!(build(late).is_err());
+        let mut supplied = input();
+        supplied.departure_order = vec![2, 1].into();
+        supplied.departure_offset = vec![0, 0, 2].into();
+        // A supplied index can specify its own tie order, but still has
+        // to include every boardable segment exactly once.
+        assert_eq!(
+            TimetableKernel::new(supplied).unwrap().departure_events[0].run,
+            0
+        );
+        let mut duplicate = input();
+        duplicate.departure_order = vec![1, 1].into();
+        duplicate.departure_offset = vec![0, 0, 2].into();
+        assert!(TimetableKernel::new(duplicate).is_err());
+    }
+
+    #[test]
     fn linear_departure_order_matches_comparison_sort() {
         let mut random = Random(0x9e37_79b9_7f4a_7c15);
         for (count, range) in [
@@ -404,12 +625,44 @@ mod tests {
             (1023, 100),
             (1024, 1),
             (5000, 86_400),
+            (100_000, 86_400),
             (70_000, EXIT_TIME_MASK + 1),
         ] {
             let departures: Vec<u32> = (0..count).map(|_| random.next(range)).collect();
             let mut expected: Vec<u32> = (0..count as u32).collect();
             expected.sort_unstable_by_key(|&segment| (departures[segment as usize], segment));
             assert_eq!(departure_order(&departures), expected, "{count} segments");
+        }
+    }
+
+    #[test]
+    fn derived_events_match_supplied_index_with_ties_and_pass_throughs() {
+        let mut random = Random(0x5aa5);
+        for n in [0, 1, 30, 4096] {
+            let times: Vec<_> = (0..n).map(|_| random.next(10)).collect();
+            let from: Vec<_> = (0..n).map(|_| random.next(7)).collect();
+            let board: Vec<_> = (0..n).map(|_| random.next(2) as u8).collect();
+            let runs: Vec<_> = (0..n).rev().collect();
+            let mut buckets = DepartureBuckets::new(9, &from, &board);
+            for segment in departure_order(&times) {
+                let i = segment as usize;
+                if board[i] != 0 {
+                    buckets.push(from[i], times[i], runs[i]);
+                }
+            }
+            let DepartureBuckets {
+                offsets, events, ..
+            } = buckets;
+            let (expected, order) =
+                super::super::preparation::departure_index(9, &from, &times, &board).unwrap();
+            assert_eq!(offsets, expected);
+            assert_eq!(events.len(), order.len());
+            for (event, index) in events.iter().zip(order) {
+                assert_eq!(
+                    (event.departure, event.run),
+                    (times[index as usize], runs[index as usize])
+                );
+            }
         }
     }
 

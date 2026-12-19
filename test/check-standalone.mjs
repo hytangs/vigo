@@ -360,6 +360,21 @@ try {
   assert(results[1].error)
   assert.deepEqual(results.filter(r => !r.error).map(r => [r.id, r.journey.arrivalTime]), [[1, "08:40:00"], [2, "08:30:00"]])
   count++
+  // Every sample sees the same inline feed. The next window has its own
+  // predictions, even after a rejected request in the same stream.
+  const windowQuery = { kind: 'route', ...base, windowMinutes: 3, realtimeSnapshot }
+  const windowStream = spawnSync(binary, ['stream', '--city', city], { input: [
+    windowQuery,
+    { ...windowQuery, realtimeSnapshot: { tripUpdates: 'invalid' } },
+    { ...windowQuery, windowChoices: 'supported', includeEarliestTransit: true,
+      realtimeSnapshot: { feedTimestamp, tripUpdates: [{ tripId: 'T2', delaySeconds: 300 }] } },
+    { kind: 'route', ...base },
+  ].map(q => JSON.stringify(q)).join('\n') + '\n', env, encoding: 'utf8' })
+  assert.equal(windowStream.status, 0, windowStream.stderr)
+  const windows = windowStream.stdout.trim().split('\n').map(s => JSON.parse(s))
+  assert(windows[1].error)
+  assert.deepEqual(windows.filter(r => !r.error).map(r => r.journey.arrivalTime), ['08:40:00', '08:35:00', '08:30:00'])
+  count++
   // A snapshot with no fresh trip update changes no trip: the scheduled view
   // answers it, and the realtime diagnostics say what was received.
   for (const [snapshot, status] of [[{ feedTimestamp, tripUpdates: [] }, 'no_matches'],
@@ -422,6 +437,148 @@ try {
   assert.equal(answers[8].journey.arrivalTime, '08:40:00')
   assert.equal(answers[9].journey.arrivalTime, '08:35:00')
   count++
+  // A rejected correction (including a bad second index) cannot mutate the
+  // installed publication. Re-resolve only changed trips while clocks agree.
+  {
+    const row = delaySeconds => ({ tripId: 'T2', delaySeconds })
+    const initial = { feedTimestamp, tripUpdates: [row(300), { tripId: 'unknown' }] }
+    const install = { kind: 'realtimeInstall', id: 'start', warm: false, snapshot: initial }
+    const change = (id, baseId, baseGeneration, rows, stamp) => ({
+      kind: 'realtimeInstall', id, warm: false, delta: { baseId, baseGeneration, rows, feedTimestamp: stamp },
+    })
+    const profile = { ...ask, diagnostics: 'profile' }
+    const updates = [
+      change('b', 'start', 1, [[0, row(600)]], feedTimestamp + 1),
+      change('c', 'b', 2, [[0, row(30)]]),
+      change('d', 'c', 3, [[0, row(35)]]),
+      change('e', 'd', 4, [[0, row(40)]]),
+    ]
+    const messages = [
+      install, profile,
+      change('bad', 'start', 1, [[0, row(1)], [2, row(500)]]), profile,
+      change('bad', 'start', 1, [[0, row(1)], [0, row(2)]]),
+      change('bad', 'start', 1, [[0, { tripId: 'T1' }]]),
+      updates[0], profile,
+      change('bad', 'start', 1, [[0, row(100)]]),
+      change('bad', 'b', 1, [[0, row(100)]]),
+      updates[1], { ...profile, timePreference: 'arrive_by', time: '08:45' },
+      updates[2], updates[3], profile,
+      change('expired', 'e', 5, [], feedTimestamp - 600), profile,
+      change('fresh', 'expired', 6, [[0, row(120)]], feedTimestamp), profile,
+    ]
+    const result = spawnSync(binary, ['stream', '--city', city, '--stream-output=detailed'], {
+      env, encoding: 'utf8', input: messages.map(q => JSON.stringify(q)).join('\n') + '\n' })
+    assert.equal(result.status, 0, result.stderr)
+    const lines = result.stdout.trim().split('\n').map(line => JSON.parse(line))
+    // Studio pipelines a delta and its generation-pinned query. Preserve
+    // both responses even when the next line is stale, malformed or absent.
+    const pipeline = spawnSync(binary, ['stream', '--city', city, '--stream-output=detailed'], {
+      env: { ...env, VIGO_LIVE_START: base.serviceDate }, encoding: 'utf8', timeout: 15000,
+      input: [install, updates[0], { ...profile, realtimeGeneration: 2 },
+        updates[1], { ...profile, realtimeGeneration: 2 },
+        updates[2], '{', updates[3]].map(q => typeof q === 'string' ? q : JSON.stringify(q)).join('\n') + '\n',
+    })
+    assert.equal(pipeline.status, 0, pipeline.stderr)
+    const replies = pipeline.stdout.trim().split('\n').map(line => JSON.parse(line))
+    assert.deepEqual(replies.map(r => r.sequence), [1, 2, 3, 4, 5, 6, 7, 8])
+    assert.deepEqual([0, 1, 3, 5, 7].map(i => replies[i].generation), [1, 2, 3, 4, 5])
+    assert.equal(replies[2].trace.diagnostics.realtime.snapshot.generation, 2)
+    assert.deepEqual(replies[2].trace.legs, lines[7].trace.legs)
+    assert.equal(replies[4].status, 'error')
+    assert.equal(replies[6].status, 'error')
+    for (const i of [2, 4, 5, 8, 9]) assert.equal(lines[i].status, 'error', JSON.stringify(lines[i]))
+    for (const [i, delay, generation, stamp] of [
+      [1, 300, 1], [3, 300, 1], [7, 600, 2, feedTimestamp + 1], [11, 30, 3, feedTimestamp + 1],
+      [14, 40, 5, feedTimestamp + 1], [16, 40, 6, feedTimestamp - 600], [18, 120, 7],
+    ]) {
+      const answer = lines[i].trace
+      assert.ok(answer, JSON.stringify(lines[i]))
+      assert.equal(answer.diagnostics.realtime.snapshot.generation, generation)
+      assert.equal(answer.timing.timetablePreparation?.resolvedUpdates, [7, 11].includes(i) ? 1 : undefined, JSON.stringify(answer.timing))
+      const { kind, ...q } = messages[i]
+      const fresh = run(kind, { ...q, realtimeSnapshot: { feedTimestamp: stamp ?? feedTimestamp, tripUpdates: [row(delay), initial.tripUpdates[1]] } })
+      const signature = r => [r.status, r.departureMinutes, r.arrivalMinutes, r.legs,
+        r.diagnostics.realtime.appliedTrips, r.diagnostics.realtime.staleTrips, r.diagnostics.realtime.unmatchedTrips]
+      assert.deepEqual(signature(answer), signature(fresh))
+    }
+    // A scheduled query may borrow the worker between publications. When
+    // the base fits in the cache its next correction still visits one row.
+    for (const budget of [0, 128 * 1024 * 1024]) {
+      const scheduled = { ...profile, routingDataMode: 'scheduled' }
+      const mixed = spawnSync(binary, ['stream', '--city', city, '--stream-output=detailed'], {
+        env: { ...env, VIGO_TIMETABLE_CACHE_BYTES: String(budget) }, encoding: 'utf8',
+        input: [install, profile, scheduled, updates[0], profile, scheduled].map(q => JSON.stringify(q)).join('\n') + '\n',
+      })
+      assert.equal(mixed.status, 0, mixed.stderr)
+      const replies = mixed.stdout.trim().split('\n').map(line => JSON.parse(line))
+      assert.deepEqual(replies[2].trace.legs, replies[5].trace.legs)
+      assert.deepEqual(replies[4].trace.legs, lines[7].trace.legs)
+      assert.equal(replies[4].trace.diagnostics.realtime.snapshot.generation, 2)
+      assert.equal(replies[4].trace.timing.timetablePreparation?.resolvedUpdates, budget ? 1 : undefined)
+    }
+    // An extra service can win after a scheduled train is delayed. Retiming
+    // the train must preserve that service until the feed changes it.
+    const extra = minute => ({
+      tripId: 'extra', routeId: 'R1', scheduleRelationship: 'ADDED',
+      stopTimeUpdates: [
+        { stopId: 'A', departure: { time: Date.parse('2026-07-15T08:05:00-04:00') / 1000 } },
+        { stopId: 'B', arrival: { time: Date.parse('2026-07-15T08:00:00-04:00') / 1000 + minute * 60 } },
+      ],
+    })
+    const full = tripUpdates => ({ feedTimestamp, tripUpdates })
+    const states = [[row(300), extra(37)], [row(600), extra(37)], [row(600), extra(42)], [row(600)]]
+    const mixed = spawnSync(binary, ['stream', '--city', city, '--stream-output=detailed'], {
+      env, encoding: 'utf8', input: [
+        { ...install, snapshot: full(states[0]) }, profile,
+        change('later', 'start', 1, [[0, row(600)]]), profile,
+        change('extra-later', 'later', 2, [[1, extra(42)]]), profile,
+        { ...install, id: 'removed', snapshot: full(states[3]) }, profile,
+      ].map(q => JSON.stringify(q)).join('\n') + '\n',
+    })
+    assert.equal(mixed.status, 0, mixed.stderr)
+    const answers = mixed.stdout.trim().split('\n').map(line => JSON.parse(line))
+    assert.equal(answers.length, 8)
+    assert.ok(answers.every(r => r.installed || r.trace), mixed.stdout)
+    const traces = answers.filter(r => r.trace).map(r => r.trace)
+    assert.deepEqual(traces.map(t => t.diagnostics.realtime.addedTrips), [1, 1, 1, 0])
+    assert.deepEqual(traces.map(t => t.arrivalMinutes), [515, 517, 520, 520])
+    assert.deepEqual(traces.map(t => t.timing.timetablePreparation?.resolvedUpdates), [undefined, 1, undefined, undefined])
+    assert.deepEqual(traces.map(t => t.timing.timetablePreparation?.incremental === true), [false, true, false, false])
+    for (const [i, tripUpdates] of states.entries()) {
+      const fresh = run('route', { ...base, realtimeSnapshot: full(tripUpdates) })
+      assert.deepEqual(traces[i].legs, fresh.legs)
+    }
+  }
+  // Each installed prediction replaces the preceding full observation.
+  // Check the fast path itself and compare both clock directions with
+  // independent full builds. A canceled trip must leave the fast path.
+  const corrections = [600, 300, 1, 0, 65, null, 120, 121]
+  const corrected = corrections.flatMap((delaySeconds, i) => {
+    const tripUpdates = [delaySeconds == null
+      ? { tripId: 'T2', scheduleRelationship: 'CANCELED' } : { tripId: 'T2', delaySeconds }]
+    const snapshot = { feedTimestamp, tripUpdates, alerts: [] }
+    return [{ ...replace, id: 'correction-' + i, generation: i + 1, snapshot },
+      { ...ask, diagnostics: 'profile', realtimeGeneration: i + 1 },
+      { ...ask, timePreference: 'arrive_by', time: '08:45', realtimeGeneration: i + 1 }]
+  })
+  const correctionRun = spawnSync(binary, ['stream', '--city', city, '--stream-output=detailed'], {
+    env, encoding: 'utf8', input: corrected.map(q => JSON.stringify(q)).join('\n') + '\n' })
+  assert.equal(correctionRun.status, 0, correctionRun.stderr)
+  const replies = correctionRun.stdout.trim().split('\n').map(line => JSON.parse(line))
+  for (const [i, delay] of corrections.entries()) {
+    const trace = replies[3 * i + 1].trace
+    const incremental = i > 0 && delay != null && corrections[i - 1] != null
+    assert.equal(trace.timing.timetablePreparation?.incremental === true, incremental, JSON.stringify(trace.timing))
+    for (const direction of [1, 2]) {
+      const { kind, realtimeGeneration, ...request } = corrected[3 * i + direction]
+      const fresh = run(kind, { ...request, realtimeSnapshot: corrected[3 * i].snapshot })
+      const answer = replies[3 * i + direction].trace
+      assert.equal(answer.diagnostics.realtime.snapshot.generation, realtimeGeneration)
+      assert.deepEqual([answer.status, answer.departureMinutes, answer.arrivalMinutes, answer.legs],
+        [fresh.status, fresh.departureMinutes, fresh.arrivalMinutes, fresh.legs])
+      count++
+    }
+  }
   // A reader that goes away ends the stream quietly, also when the response
   // is larger than the stream's write buffer and reaches the pipe directly.
   const large = JSON.stringify({ kind: 'matrix', ...base, origin: undefined, destination: undefined, includeJourneys: true,

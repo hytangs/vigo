@@ -6,7 +6,7 @@ use super::{Result, fail};
 use crate::TimetableKernelInput;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 
 const SCHEMA: &str = "vigo.routing.active-service-kernel.v15-portable";
 const TRANSFERS: &str = "single_edge_service_ingress.v7-station-chain";
@@ -129,7 +129,7 @@ impl City {
             same_stop_transfer_minimum: Some(image.u32("sameStopTransferMinimum")?.into()),
             minimum_transfer_buffer_seconds: Some(buffer),
         })?;
-        let index: HashMap<_, _> = saved
+        let index: vigo_format::IdMap<_, _> = saved
             .stop_ids
             .iter()
             .enumerate()
@@ -147,6 +147,7 @@ impl City {
             key,
             realtime: Value::Null,
             reuse_fingerprint: None,
+            predictions: None,
             realtime_trips: std::sync::Arc::new([]),
             alerts: None,
             realtime_validity: None,

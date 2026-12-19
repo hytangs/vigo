@@ -1,3 +1,4 @@
+import type { RealtimeSnapshot } from '../domain'
 import { realtimeSources, type RealtimeSource } from '../shared/realtime-sources.mjs'
 export { realtimeSources, maximumRealtimeSources, type RealtimeSource } from '../shared/realtime-sources.mjs'
 
@@ -13,4 +14,12 @@ export const mbtaRealtimeSources: RealtimeSource[] = [
 
 export function realtimeRequestFromSources(sources: RealtimeSource[]): RealtimeInspectRequest {
   return { sources: realtimeSources({ sources }) }
+}
+
+// Positions are for the map. Route needs the observations, alerts and feed
+// metadata, including per-source timestamps, but never the vehicle layer.
+export function routingSnapshot(snapshot: RealtimeSnapshot | null) {
+  if (!snapshot) return undefined
+  const { vehicles: _vehicles, routingSnapshotId: _id, ...routing } = snapshot
+  return routing
 }

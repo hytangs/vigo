@@ -69,14 +69,38 @@ const responseBudgetBytes = boundedInteger(process.env.VIGO_NATIVE_RESPONSE_BUDG
 // How long a request waits for a process with its travel mode loaded before
 // taking an idle process that must load it first.
 const affinityWaitMs = boundedInteger(process.env.VIGO_NATIVE_AFFINITY_WAIT_MS, 500, 1, 60_000)
+// Let short point queries finish before copying a full observation or
+// displacing a live timetable. Long analyses must not monopolize the feed.
+const liveAffinityMs = 16
 // An analysis may be passed over by this many point routes, then goes next.
 const maximumAnalysisBypasses = 4
-// Each process loads a mode when it is first asked for it (modePreparation), so
-// an opening process activates only the timetable. The engine default, all
-// modes, adds the bicycle hierarchy and street networks to every process:
-// about 1 GB more per Boston process, with up to two processes per City.
-// An explicit VIGO_PREPARE still applies.
-const streamEnvironment = environment => environment.VIGO_PREPARE ? environment : { ...environment, VIGO_PREPARE: 'transit' }
+const generationSuffix = generation => `,"realtimeGeneration":${generation}}\n`
+const generationSuffixBytes = Buffer.byteLength(generationSuffix(Number.MAX_SAFE_INTEGER))
+// An idle open prepares transit. When work is already queued the stream
+// opens that mode itself. Warming today's timetable in a second City would
+// duplicate graph and access data and compete with the requested date.
+function streamEnvironment(environment, request, live) {
+  if (environment.VIGO_PREPARE) return environment
+  const mode = routeMode(request)
+  if (!mode) return { ...environment, VIGO_PREPARE: 'transit' }
+  const env = { ...environment, VIGO_PREPARE: 'none' }
+  if (mode === 'transit' && !request.sourceScopes) {
+    const date = request.serviceDate
+    const dated = !request.departNow && typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date)
+    if (live || dated || request.departNow) env[live ? 'VIGO_LIVE_START' : 'VIGO_TRANSIT_START'] = dated ? date : 'now'
+    if (live) {
+      // Pass only the bounded clock fields. Rust resolves the City timezone,
+      // service-day offsets and search horizon using its normal query parser.
+      const clock = {}
+      for (const field of ['time', 'timeMinutes', 'timePreference', 'horizonMinutes']) {
+        const value = request[field]
+        if (Number.isFinite(value) || (typeof value === 'string' && value.length <= 16)) clock[field] = value
+      }
+      env.VIGO_LIVE_CLOCK = JSON.stringify(clock)
+    }
+  }
+  return env
+}
 const moduleDirectory = path.dirname(fileURLToPath(import.meta.url))
 const preparationRequest = request => request?.kind === 'info'
   || request?.kind === 'native' && request.operation?.endsWith('.prepare')
@@ -199,7 +223,7 @@ export function nativeLayout(root, routingStore = null) {
  * time (`current`); the runtime decides what it is given next.
  */
 class StreamProcess {
-  constructor({ executable, layout, spawnProcess, responseLimitBytes, events }) {
+  constructor({ executable, layout, spawnProcess, responseLimitBytes, events, environment }) {
     this.layout = layout
     this.current = null
     this.lastUsed = Date.now()
@@ -209,6 +233,7 @@ class StreamProcess {
     this.ready = true
     this.paused = false
     this.routeModes = new Set()
+    this.liveTransit = false
     this.stderr = ''
     this.chunks = []
     this.bufferedBytes = 0
@@ -219,7 +244,7 @@ class StreamProcess {
     this.exited = new Promise(resolve => { this.markExited = resolve })
     const args = ['stream', '--stream-output=detailed', `--city=${layout.root}`]
     if (layout.routingStore) args.push(`--routing-store=${path.basename(layout.routingStore)}`)
-    this.child = spawnProcess(executable, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: streamEnvironment(process.env) })
+    this.child = spawnProcess(executable, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: environment })
     // A closed parent closes stdin, and the stream exits on end of input.
     this.child.unref?.()
     this.child.stdout.on('data', chunk => this.receive(chunk))
@@ -259,10 +284,28 @@ class StreamProcess {
   /** Write `job`; the process answers it next. */
   send(job) {
     this.current = job
+    if (job.mode === 'transit') this.liveTransit = Boolean(job.publication)
     this.lastUsed = Date.now()
     job.state = 'sent'
     job.stream = this
-    this.child.stdin.write(job.line)
+    // Keep the install and query in the same dispatch slot. A second OD
+    // sends only the generation. Replacement processes start without one.
+    if (job.publication && job.publication.id !== this.liveId) {
+      const delta = job.publication.delta
+      this.installing = delta && delta.baseId === this.liveId ? 'correction' : 'full'
+      // A correction names the exact base. Pipeline its generation-pinned
+      // route on the ordered stream and verify both replies in sequence.
+      this.child.stdin.write(this.installing === 'correction'
+        ? delta.line(this.liveGeneration) + job.line + generationSuffix(this.liveGeneration + 1)
+        : job.publication.line)
+    } else this.writeQuery(job)
+  }
+
+  writeQuery(job) {
+    if (!job.publication) return this.child.stdin.write(job.line)
+    // The request was serialized at admission. Only the generation is
+    // worker-local and may change when a job is retried on another process.
+    this.child.stdin.write(job.line + generationSuffix(this.liveGeneration))
   }
 
   receive(chunk) {
@@ -316,6 +359,38 @@ class StreamProcess {
     }
     this.answered = true
     const job = this.current
+    if (this.installing && job) {
+      const correcting = this.installing === 'correction'
+      if (this.installing === 'drain') {
+        // Discard the speculative route after a rejected correction. Only
+        // the full checkpoint and a newly pinned query can answer this job.
+        this.installing = 'full'
+        if (!job.done) {
+          this.child.stdin.write(job.publication.line)
+          return
+        }
+        response = { status: 'error' }
+      }
+      if (correcting && response.status === 'error') {
+        this.installing = 'drain'
+        return
+      }
+      this.installing = false
+      if (response.installed === true && response.id === job.publication.id
+        && Number.isSafeInteger(response.generation) && response.generation >= 0
+        && (!correcting || response.generation === this.liveGeneration + 1)) {
+        this.liveId = response.id
+        this.liveGeneration = response.generation
+        if (correcting) return
+        if (!job.done) {
+          this.writeQuery(job)
+          return
+        }
+      } else if (response.status !== 'error') {
+        this.stop(new NativeCityUnavailableError('The runtime did not acknowledge the live observation.'))
+        return
+      }
+    }
     this.current = null
     this.lastUsed = Date.now()
     if (!job) return
@@ -475,6 +550,7 @@ export class NativeRuntime {
       cityMaxPendingBytes: maxCityPendingBytes,
       responseBudgetBytes: Math.max(responseLimitBytes, responseBudgetBytes),
       affinityWaitMs,
+      liveAffinityMs,
       restartBudget,
       retireHoldMs,
       ...limits,
@@ -516,11 +592,11 @@ export class NativeRuntime {
    * fresh process, within its original deadline. `timeoutMs` shortens that
    * deadline for a caller with less time to spend.
    */
-  async query(layout, request, signal, { timeoutMs } = {}) {
-    return this.#submit(layout, request, signal, { internal: false, timeoutMs })
+  async query(layout, request, signal, { timeoutMs, publication } = {}) {
+    return this.#submit(layout, request, signal, { internal: false, timeoutMs, publication })
   }
 
-  #submit(layout, request, signal, { internal, pinned = null, timeoutMs }) {
+  #submit(layout, request, signal, { internal, pinned = null, timeoutMs, publication }) {
     if (this.shut) return Promise.reject(new NativeCityUnavailableError('The VIGO runtime has shut down.'))
     if (!this.executable) {
       return Promise.reject(new NativeCityUnavailableError('The VIGO executable is missing. Run npm run build:standalone.'))
@@ -543,11 +619,17 @@ export class NativeRuntime {
     if (retiring && !hold) return Promise.reject(beingUpdated())
     let line
     try {
-      line = `${JSON.stringify(request)}\n`
+      if (publication) {
+        // Hold an open JSON object until the selected worker acknowledges
+        // the install. Strip any caller-supplied generation before pinning.
+        const encoded = JSON.stringify({ ...request, realtimeGeneration: undefined })
+        if (!encoded.startsWith('{') || encoded === '{}') throw new TypeError('A live observation requires a query object.')
+        line = encoded.slice(0, -1)
+      } else line = `${JSON.stringify(request)}\n`
     } catch (error) {
       return Promise.reject(error)
     }
-    const bytes = Buffer.byteLength(line)
+    const bytes = Buffer.byteLength(line) + (publication ? publication.bytes + generationSuffixBytes : 0)
     const existing = this.cities.get(layout.key)
     if (!internal) {
       const cityCount = existing?.pendingCount ?? 0
@@ -572,7 +654,7 @@ export class NativeRuntime {
     return new Promise((resolve, reject) => {
       const now = performance.now()
       const job = {
-        seq: (this.sequence += 1), request, line, bytes, internal, pinned, city: null, layout, root,
+        seq: (this.sequence += 1), request, line, bytes, publication, internal, pinned, city: null, layout, root,
         mode: routeMode(request), analysis: analysisRequest(request), preparing: preparationRequest(request),
         epoch: this.epoch, generation: this.#generation(root), admittedAt: now, queuedAt: now,
         deadline: now + budgetMs, budgetMs, attempts: 0, bypasses: 0, state: 'queued', stream: null,
@@ -755,7 +837,7 @@ export class NativeRuntime {
             stream.routeModes.add(job.mode)
             // A replacement process loads the mode without replaying a journey.
             const request = job.request
-            if (!job.internal && this.leases.has(city.layout.key) && !request.scenario && !request.realtimeSnapshot) {
+            if (!job.internal && this.leases.has(city.layout.key) && !request.scenario && !request.realtimeSnapshot && !job.publication) {
               const known = this.warmRoutes.get(city.layout.key) ?? new Map()
               known.set(job.mode, modePreparation({ ...request, serviceDate: outcome.value.serviceDate ?? request.serviceDate }))
               this.warmRoutes.set(city.layout.key, known)
@@ -881,12 +963,14 @@ export class NativeRuntime {
   #start(city, warm, request) {
     city.starts.push(Date.now())
     this.counters.processStarts += 1
+    const first = warm ? request : city.queue[0]?.request
     const stream = new StreamProcess({
       executable: this.executable,
       layout: city.layout,
       spawnProcess: this.spawnProcess,
       responseLimitBytes: this.responseLimitBytes,
       events: this.#events(city),
+      environment: streamEnvironment(process.env, first, !warm && city.queue[0]?.publication),
     })
     city.processes.push(stream)
     // An added process takes requests once it has opened the City and loaded
@@ -896,7 +980,7 @@ export class NativeRuntime {
       const preparation = modePreparation(request)
       void (async () => {
         await this.#submit(city.layout, { kind: 'info' }, null, { internal: true, pinned: stream })
-        if (preparation) await this.#submit(city.layout, preparation, null, { internal: true, pinned: stream })
+        if (preparation && preparation.kind !== 'info') await this.#submit(city.layout, preparation, null, { internal: true, pinned: stream })
         stream.ready = true
         this.#dispatch(city)
       })().catch(error => stream.stop(error))
@@ -911,18 +995,49 @@ export class NativeRuntime {
     return [...city.queue].sort((left, right) => rank(left) - rank(right) || left.seq - right.seq)
   }
 
-  // The idle process `job` should run on now, or null to keep waiting.
+  // Return an idle process, a bounded affinity delay or null when only a
+  // worker state change can make this job runnable.
   #target(city, job, idle) {
     if (job.pinned) return idle.includes(job.pinned) ? job.pinned : null
     const ready = idle.filter(stream => stream.ready)
     if (!ready.length || !job.mode) return ready[0] ?? null
+    const delay = limit => Math.min(limit, this.limits.affinityWaitMs) - (performance.now() - job.queuedAt)
+    if (job.publication) {
+      const id = job.publication.id
+      const resident = ready.find(stream => stream.liveId === id)
+      if (resident) return resident
+      const base = job.publication.delta?.baseId
+      const compatible = base && ready.find(stream => stream.liveId === base)
+      if (compatible) return compatible
+      // Give a correction the full affinity budget while a point query
+      // installs its base. Splitting this chain forces every following
+      // correction to catch up with a full feed after a scheduler pause.
+      const owner = city.processes.find(stream => {
+        if (stream.closed || !stream.busy) return false
+        const next = stream.current.publication?.id ?? stream.liveId
+        return next === id || (base && next === base)
+      })
+      const predecessor = base && (owner?.current.publication?.id === base
+        ? owner.current
+        : city.queue.find(other => !other.done && other.seq < job.seq && other.publication?.id === base))
+      if (owner || predecessor) {
+        const wait = delay(predecessor && !predecessor.analysis ? this.limits.affinityWaitMs : this.limits.liveAffinityMs)
+        if (wait > 0) return { wait }
+      }
+    } else if (job.mode === 'transit' && ready.some(stream => stream.liveTransit)) {
+      const scheduled = stream => !stream.liveTransit && stream.routeModes.has(job.mode)
+      const available = ready.find(scheduled)
+      if (available) return available
+      const wait = delay(this.limits.liveAffinityMs)
+      if (wait > 0 && city.processes.some(stream => !stream.closed && stream.busy && scheduled(stream))) return { wait }
+    }
     const loaded = ready.find(stream => stream.routeModes.has(job.mode))
     if (loaded) return loaded
     // A process ready for one mode may still be cold for another. Wait a
     // little for one that has the mode loaded, then pay the load instead.
     const warmElsewhere = city.processes.some(stream => !stream.closed && stream.routeModes.has(job.mode))
-    if (!warmElsewhere || performance.now() - job.queuedAt >= this.limits.affinityWaitMs) return ready[0]
-    return null
+    const wait = delay(this.limits.affinityWaitMs)
+    return warmElsewhere && wait > 0 ? { wait } : ready[0]
   }
 
   #dispatch(city) {
@@ -942,8 +1057,9 @@ export class NativeRuntime {
       for (const job of this.#ordered(city)) {
         if (job.done) continue
         const stream = this.#target(city, job, idle)
-        if (!stream) {
-          if (!job.pinned && job.mode) affinityWait = Math.min(affinityWait, this.limits.affinityWaitMs - (performance.now() - job.queuedAt))
+        if (!stream) continue
+        if (stream.wait !== undefined) {
+          affinityWait = Math.min(affinityWait, stream.wait)
           continue
         }
         city.queue.splice(city.queue.indexOf(job), 1)

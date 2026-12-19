@@ -1,3 +1,5 @@
+use super::live_cache::Slot;
+use super::predictions::Predictions;
 use super::{Result, access::AccessContext, fail, flag, number};
 use crate::realtime::{self, TimetableNames};
 use crate::*;
@@ -12,6 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
+use vigo_format::IdMap;
 
 pub(crate) fn routing_source_identity(metadata: &Value) -> Value {
     let mut identity = json!({"identityVersion":"vigo.routing.static-topology-source.v3"});
@@ -147,7 +150,7 @@ fn access_profile_path(layout: &super::project::Layout, key: &str) -> PathBuf {
     layout.sidecar(&format!(".native-access-profile.{suffix}.bin"))
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Stop {
     pub id: String,
     pub name: String,
@@ -160,7 +163,7 @@ pub(crate) struct Timetable {
     pub kernel: TimetableKernel,
     pub links: super::linked_trips::Links,
     pub stop_ids: Arc<[String]>,
-    pub index: Arc<HashMap<String, u32>>,
+    pub index: Arc<IdMap<String, u32>>,
     pub trip_ids: Arc<[String]>,
     pub route_ids: Arc<[String]>,
     pub trip_service_dates: Arc<[String]>,
@@ -171,6 +174,9 @@ pub(crate) struct Timetable {
     pub preparation: &'static str,
     pub complete_service_coverage: bool,
     pub coverage_end: Option<u32>,
+    /// The resolved calls belong to this exact kernel, including when
+    /// a scheduled query temporarily moves it to the timetable cache.
+    pub(super) predictions: Option<Predictions>,
     /// Trips whose calls carry realtime predictions, ascending.
     pub realtime_trips: Arc<[u32]>,
     pub alerts: Option<Arc<crate::realtime::alerts::Alerts>>,
@@ -222,8 +228,9 @@ pub(crate) fn realtime_grace_seconds() -> f64 {
 /// Stop-domain inputs of timetable index preparation. They depend only on the
 /// City's stops and access context, never on the active service, so every
 /// scheduled and realtime view of the City shares them.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct TransferInputs {
-    pub index: Arc<HashMap<String, u32>>,
+    pub index: Arc<IdMap<String, u32>>,
     // Stops kept for direct service even when no trip in the view serves them.
     pub direct: Vec<u8>,
     pub coords: Vec<f64>,
@@ -241,8 +248,10 @@ pub(crate) struct TransferInputs {
 }
 /// One SQLite read of a service-day view. It is retained so that each new
 /// realtime snapshot derives its view without reading the schedule again.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ScheduleSource {
     pub key: String,
+    #[serde(with = "super::live_cache::columns")]
     pub arrays: ServiceTimetableResult,
     pub names: TimetableNames,
 }
@@ -299,8 +308,7 @@ impl ScheduleSource {
             + n.route_ids.heap_bytes()
             + n.direction_ids.heap_bytes()
             + n.trip_service_dates.heap_bytes()
-            // The two trip index orders, once built.
-            + 8 * n.trip_ids.len()
+            + n.trip_index_bytes()
     }
 }
 /// The scalar options and source scopes timetable activation reads, without
@@ -390,7 +398,171 @@ struct SharedTransferIndex {
     index: Arc<vigo_route::timetable::TransferIndex>,
 }
 
+impl TransferInputs {
+    fn retained(&self, source: &ServiceTimetableResult) -> Vec<u8> {
+        let mut retained = self.direct.clone();
+        for &s in source.from_stop.iter().chain(&source.to_stop) {
+            retained[s as usize] = 1;
+        }
+        retained
+    }
+}
+impl SharedTransferIndex {
+    fn build(
+        transfers: Arc<TransferInputs>,
+        source: &ServiceTimetableResult,
+        speed: f64,
+        retained: Vec<u8>,
+    ) -> Result<Self> {
+        let view = crate::TimetablePreparationView {
+            departure_seconds: &source.departure_seconds,
+            from_stop: &source.from_stop,
+            can_board: &source.can_board,
+            retained_stops: &retained,
+            coordinates: &transfers.coords,
+            transfer_from: &transfers.transfer_from,
+            transfer_to: &transfers.transfer_to,
+            transfer_seconds: &transfers.transfer_seconds,
+            forbidden_from: &transfers.forbidden_from,
+            forbidden_to: &transfers.forbidden_to,
+            station_offset: &transfers.station_offset,
+            station_members: &transfers.station_members,
+            walking_speed_kph: speed,
+        };
+
+        let index = Arc::new(vigo_route::timetable::prepare_transfer_index_view(&view)?);
+        Ok(Self {
+            inputs: transfers,
+            retained,
+            speed: speed.to_bits(),
+            index,
+        })
+    }
+}
+
+// Reuse the bounded endpoint pool. Index construction finishes before
+// endpoint searches start, and the caller computes the forward scan.
+struct TimetableExecutor;
+impl vigo_route::timetable::IndexExecutor for TimetableExecutor {
+    fn join<A: Send, B: Send>(
+        &self,
+        forward: impl FnOnce() -> A + Send,
+        reverse: impl FnOnce() -> B + Send,
+    ) -> (A, B) {
+        crate::join_endpoint_access(forward, reverse)
+    }
+}
+
+/// An opening worker can either restore a projection or build it from
+/// SQLite before the access context supplies the definitive stop order.
+struct OpeningSchedule {
+    source: ScheduleSource,
+    persisted: bool,
+}
+
+// The default scheduled view runs through 06:00 on the following day.
+// Keep a longer requested horizon in the same six-hour bands.
+fn scheduled_horizon(end: f64) -> u32 {
+    ((end.max(108_000.) / 21_600.).ceil() * 21_600.) as u32
+}
+
+/// A through service depends on every trip in its active calendars, including
+/// trips beyond the query horizon and ones that a prediction cancels.
+fn active_calendars(
+    services: &BTreeSet<String>,
+    instances: Option<&[ServiceInstance]>,
+) -> Vec<String> {
+    match instances {
+        None => services.iter().cloned().collect(),
+        Some(items) => items
+            .iter()
+            .map(|i| &i.service_id)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .cloned()
+            .collect(),
+    }
+}
+
+impl OpeningSchedule {
+    fn key(day: NaiveDate, coverage: Option<u32>, instances: Option<&[ServiceInstance]>) -> String {
+        let days = instances.map(City::instance_days);
+        match coverage {
+            Some(end) => format!("{day}:scheduled:{end}:{days:?}"),
+            None => format!("{day}:{days:?}"),
+        }
+    }
+
+    fn new(source: ScheduleSource, live: bool, persisted: bool) -> Self {
+        if live {
+            source.names.trip_index();
+        }
+        Self { source, persisted }
+    }
+
+    fn hint(
+        hint: &str,
+        zones: &super::zones::ServiceZones,
+        live: bool,
+    ) -> Option<(NaiveDate, f64)> {
+        let mut clock = std::env::var("VIGO_LIVE_CLOCK")
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        let day = if hint == "now" {
+            let (day, minutes) = super::clock::next_minute(zones.clock().ok()?).ok()?;
+            clock.as_object_mut()?.remove("time");
+            clock["timeMinutes"] = json!(minutes);
+            clock["timePreference"] = json!("depart_at");
+            day
+        } else {
+            NaiveDate::parse_from_str(hint, "%Y-%m-%d").ok()?
+        };
+        let end = if live {
+            super::query::Options::parse(&clock).map_or(108000., |o| o.end)
+        } else {
+            f64::from(scheduled_horizon(0.))
+        };
+        Some((day, end))
+    }
+
+    fn build(mut input: ServiceTimetableInput, expected: u64, key: String) -> Option<Self> {
+        let db = Connection::open_with_flags(&input.store_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()?;
+        input.stop_ids = db
+            .prepare("SELECT stop_id FROM stops ORDER BY stop_id")
+            .ok()?
+            .query_map([], |r| r.get(0))
+            .ok()?
+            .collect::<rusqlite::Result<_>>()
+            .ok()?;
+        if input.stop_ids.len() as u64 != expected {
+            return None;
+        }
+        let live = input.maximum_departure_seconds.is_none();
+        let arrays = vigo_format::read_city_service_timetable(input).ok()?;
+        let source = ScheduleSource::new(key, arrays);
+        Some(Self::new(source, live, false))
+    }
+
+    fn matches(&self, key: &str, stops: &[Stop]) -> bool {
+        self.source.key == key
+            && self
+                .source
+                .names
+                .stop_ids
+                .iter()
+                .eq(stops.iter().map(|s| &s.id))
+    }
+}
+
+type Opening<T> = Option<std::thread::JoinHandle<Option<T>>>;
+type PedestrianBundles = (Arc<cch::CchBundle>, Arc<cch::MetricBundle>);
 pub struct City {
+    live_cache: Option<super::live_cache::Cache>,
+    opening_source: Opening<OpeningSchedule>,
+    opening_hierarchy: Opening<PedestrianBundles>,
     pub(crate) path: PathBuf,
     /// The routing store; a City's is `routing/project.sqlite`.
     pub(crate) routing_db: PathBuf,
@@ -402,7 +574,7 @@ pub struct City {
     pub(crate) street_bounds: Value,
     pub(crate) street_directory: PathBuf,
     pub(crate) context: Image,
-    pub(crate) access: AccessContext,
+    pub(crate) access: Arc<AccessContext>,
     pub(crate) stops: Vec<Stop>,
     pub(crate) stop_index: HashMap<String, usize>,
     pub(crate) members: Vec<String>,
@@ -459,6 +631,9 @@ pub struct City {
     pub(crate) query_live: Option<Arc<super::realtime_poll::LiveSnapshot>>,
     pub(crate) live_request: Option<(Value, Option<String>)>,
     pub(crate) query_start_date: Option<String>,
+    /// Inline feed shared only within one composed route and its fixed start date.
+    pub(super) query_inline: Option<Arc<Value>>,
+    pub(super) query_inline_key: Option<String>,
     /// The realtime diagnostics of the last activation when they are not its
     /// view's own: an inert snapshot answered by the scheduled view, or a view
     /// kept within its grace while its snapshot's freshness has changed.
@@ -495,47 +670,133 @@ impl City {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_shared(path.as_ref(), &[])
     }
+    /// Opens one routing store of a Studio project.
+    pub fn open_project(path: impl AsRef<Path>, store: Option<&Path>) -> Result<Self> {
+        let path = fs::canonicalize(path)?;
+        Self::open_layout(super::project::Layout::project(&path, store)?, &[], None)
+    }
     pub(crate) fn open_shared(
         path: &Path,
         residents: &[(&Path, &CoordinateKernel)],
     ) -> Result<Self> {
         let path = fs::canonicalize(path)?;
-        Self::open_layout(super::project::Layout::city(&path)?, residents)
+        Self::open_layout(super::project::Layout::city(&path)?, residents, None)
     }
-    /// Opens one routing store of a Studio project; see `project`.
-    pub fn open_project(path: impl AsRef<Path>, store: Option<&Path>) -> Result<Self> {
-        let path = fs::canonicalize(path)?;
-        Self::open_layout(super::project::Layout::project(&path, store)?, &[])
+    /// On a cold live query the street hierarchy and timetable source are
+    /// independent. Start the source read while loading pedestrian access.
+    /// Activation rechecks the exact slice, including freshness and scopes.
+    pub(super) fn ensure_route_streets(&mut self, request: &Value) -> Result<()> {
+        if self.pending_pedestrian_profile.is_none()
+            || self.timetable.is_some()
+            || (request.get("realtimeSnapshot").is_none()
+                && request["routingDataMode"] != "realtime"
+                && request["dataMode"] != "realtime")
+            || request.get("sourceScopes").is_some()
+        {
+            return self.ensure_pedestrian_hierarchy();
+        }
+        let date = Self::validated_service_date(request)?;
+        let services: BTreeSet<String> = match self.service_instances(request, date, None)? {
+            Some(items) => items.into_iter().map(|i| i.service_id).collect(),
+            None => self.services_on(date)?,
+        };
+        let services: Vec<_> = services.into_iter().collect();
+        let permissions: bool = Self::connection_permissions(&self.db)?;
+        let path = str_path(&self.routing_db)?;
+        std::thread::scope(|scope| {
+            let _ = std::thread::Builder::new()
+                .name("vigo-live-source".into())
+                .spawn_scoped(scope, || {
+                    vigo_format::preload_city_services(&path, permissions, &services);
+                });
+            self.ensure_pedestrian_hierarchy()
+        })
     }
+
+    /// The timetable needs service and transfer metadata but never
+    /// touches the pedestrian graph. Validate and load that graph while the
+    /// caller builds the entire first timetable, including its search indexes.
+    pub(super) fn activate_with_streets(&mut self, request: &Value) -> Result<()> {
+        if self.pending_pedestrian_profile.is_none()
+            || self.timetable.is_some()
+            || !std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+        {
+            self.ensure_pedestrian_hierarchy()?;
+            return self.activate(request);
+        }
+        let directory = self.path.clone();
+        let member_count = self.members.len();
+        let placeholder = CoordinateKernel::from_shared_snapshot(self.street.snapshot.clone());
+        let mut street = std::mem::replace(&mut self.street, placeholder);
+        let mut pending = self.pending_pedestrian_profile.take();
+        let opening = self.opening_hierarchy.take();
+        let (streets, timetable) = std::thread::scope(|scope| {
+            let load = || {
+                Self::load_pedestrian(&mut street, &directory, &mut pending, member_count, opening)
+            };
+            let worker = std::thread::Builder::new()
+                .name("vigo-pedestrian".into())
+                .spawn_scoped(scope, load)
+                .ok();
+            let timetable = self.activate(request);
+            (
+                worker.map(|w| w.join().unwrap_or_else(|e| std::panic::resume_unwind(e))),
+                timetable,
+            )
+        });
+        self.street = street;
+        self.pending_pedestrian_profile = pending;
+        match streets {
+            Some(result) => result?,
+            None => self.ensure_pedestrian_hierarchy()?,
+        }
+        timetable
+    }
+
     pub(crate) fn ensure_pedestrian_hierarchy(&mut self) -> Result<()> {
-        if self.street.street_cch_load_diagnostics().is_none() {
-            let snapshot = self
-                .path
-                .join("osm/street-index.sqlite.street-accelerator-v7.bin");
+        Self::load_pedestrian(
+            &mut self.street,
+            &self.path,
+            &mut self.pending_pedestrian_profile,
+            self.members.len(),
+            self.opening_hierarchy.take(),
+        )
+    }
+    fn load_pedestrian(
+        street: &mut CoordinateKernel,
+        directory: &Path,
+        pending: &mut Option<(PathBuf, String)>,
+        member_count: usize,
+        opening: Opening<PedestrianBundles>,
+    ) -> Result<()> {
+        if let Some((structure, metric)) = opening.and_then(|h| h.join().ok().flatten()) {
+            street.install_shared_street_cch(structure, metric)?;
+        }
+        if street.street_cch_load_diagnostics().is_none() {
+            let snapshot = directory.join("osm/street-index.sqlite.street-accelerator-v7.bin");
             let (structure_path, metric_path, _) = cch_files(&snapshot, "street")?;
-            self.street.load_street_cch_index(StreetCchLoadInput {
+            street.load_street_cch_index(StreetCchLoadInput {
                 structure_path,
                 metric_path,
             })?;
         }
-        if let Some((path, key)) = &self.pending_pedestrian_profile {
-            self.street
-                .load_access_profile_snapshot(str_path(path)?, key.clone())?;
-            if self
-                .street
+        if let Some((path, key)) = &*pending {
+            street.load_access_profile_snapshot(str_path(path)?, key.clone())?;
+            if street
                 .profile
                 .as_ref()
-                .is_none_or(|p| p.member_lons.len() != self.members.len())
+                .is_none_or(|p| p.member_lons.len() != member_count)
             {
                 return fail("Coordinate access member count mismatch");
             }
-            self.pending_pedestrian_profile = None;
+            *pending = None;
         }
         Ok(())
     }
-    fn open_layout(
+    pub(super) fn open_layout(
         layout: super::project::Layout,
         residents: &[(&Path, &CoordinateKernel)],
+        requested_day: Option<&OnceLock<String>>,
     ) -> Result<Self> {
         let path = layout.root.clone();
         // File-level links let each City keep its own terminal overlay while
@@ -553,6 +814,28 @@ impl City {
         // hierarchy and access profile are opened only for pedestrian queries;
         // Drive uses its own hierarchy and must not depend on those files.
         let street_path = path.join("osm/street-index.sqlite.street-accelerator-v7.bin");
+        let first_day = std::env::var("VIGO_LIVE_START")
+            .or_else(|_| std::env::var("VIGO_TRANSIT_START"))
+            .ok()
+            .or_else(|| requested_day.and_then(OnceLock::get).cloned())
+            .filter(|_| residents.is_empty());
+        let live_first = first_day.is_some() && std::env::var_os("VIGO_LIVE_START").is_some();
+        let opening_hierarchy = if first_day.is_some() {
+            let snapshot = street_path.clone();
+            std::thread::Builder::new()
+                .name("vigo-transit-hierarchy".into())
+                .spawn(move || {
+                    let (structure_path, metric_path, _) = cch_files(&snapshot, "street").ok()?;
+                    open_street_cch_bundles(&StreetCchLoadInput {
+                        structure_path,
+                        metric_path,
+                    })
+                    .ok()
+                })
+                .ok()
+        } else {
+            None
+        };
         let street_load = (!residents
             .iter()
             .any(|(directory, _)| *directory == street_directory))
@@ -564,6 +847,12 @@ impl City {
             })
         });
         let db_path = layout.routing.clone();
+        let live_cache = first_day
+            .as_ref()
+            .and_then(|_| super::live_cache::Cache::for_store(&db_path));
+        let mut opening_source = None;
+        let mut opening_links = live_cache.as_ref().and_then(|c| c.opening(Slot::Links));
+        let opening_transfers = live_cache.as_ref().and_then(|c| c.opening(Slot::Transfers));
         if db_path.with_extension("sqlite-wal").exists() {
             return fail("City must be immutable and checkpointed (unexpected SQLite WAL)");
         }
@@ -614,8 +903,98 @@ impl City {
             return fail("Rebuild City from GTFS; only exact-date service models are supported");
         }
         let zones = super::zones::ServiceZones::admit(&metadata)?;
-        let (context, mut access) =
-            Image::open_with_metadata::<AccessContext>(&layout.sidecar(".access-context.bin"))?;
+        let mut linked_candidates = super::linked_trips::CandidateCache::default();
+        let calendar = OnceLock::new();
+        // A first transit request can arrive while the routing store opens.
+        // Decode its likely service slice alongside the graph and stops.
+        // The actual query still selects its exact services. The store checks
+        // generation and coverage and reads any missing slice normally.
+        if let Some(hint) = first_day.or_else(|| requested_day.and_then(OnceLock::get).cloned())
+            && !zones.shifted()
+            && let Some((day, end)) = OpeningSchedule::hint(&hint, &zones, live_first)
+            && let Ok(index) = super::calendar::CalendarIndex::load(&db)
+            && let Ok(permissions) = Self::connection_permissions(&db)
+            && let Ok(store) = str_path(&db_path)
+        {
+            if opening_links.is_none() {
+                linked_candidates.prefetch(&db_path);
+            }
+            let maximum = metadata["maximumServiceTimeSeconds"]
+                .as_f64()
+                .unwrap_or_default();
+            let expected = metadata["stopCount"].as_u64().unwrap_or_default();
+            let minimum = if live_first {
+                0.
+            } else {
+                metadata["minimumServiceTimeSeconds"]
+                    .as_f64()
+                    .unwrap_or_default()
+            };
+            let instances = zones.clock().ok().and_then(|zone| {
+                Self::dated_instances(&index, zone, day, minimum, maximum, end)
+                    .ok()
+                    .flatten()
+            });
+            let coverage = (!live_first).then_some(end as u32);
+            let key = OpeningSchedule::key(day, coverage, instances.as_deref());
+            if let Some(cache) = &live_cache {
+                // A horizon-limited prefix is never a complete feed base.
+                let slot = if live_first {
+                    Slot::schedule(&key)
+                } else {
+                    Slot::prefix(&key)
+                };
+                opening_source = cache.open_with(slot, move |source| {
+                    OpeningSchedule::new(source, live_first, true)
+                });
+            }
+            if opening_source.is_some() && opening_links.is_none() {
+                // A restored timetable skips the connection scan that normally
+                // supplies block boundaries. Recover missing links alongside
+                // City loading. Activation still checks the requested services.
+                let ids = active_calendars(&index.services_on(day), instances.as_deref());
+                opening_links = linked_candidates.prepare_first(&db_path, &ids, live_cache.clone());
+            }
+            if opening_source.is_none() {
+                let services = index.services_on(day);
+                opening_source = std::thread::Builder::new()
+                    .name("vigo-transit-prefetch".into())
+                    .spawn(move || {
+                        // A single scheduled day can use the prepared City
+                        // timetable directly. Avoid expanding a duplicate.
+                        if expected < 1000 || (!live_first && instances.is_none()) {
+                            let ids = active_calendars(&services, instances.as_deref());
+                            vigo_format::preload_city_services(&store, permissions, &ids);
+                            return None;
+                        }
+                        OpeningSchedule::build(
+                            ServiceTimetableInput {
+                                store_path: store,
+                                stop_ids: vec![],
+                                service_ids: services.into_iter().collect(),
+                                has_connection_permissions: permissions,
+                                segment_count: None,
+                                service_instances: instances,
+                                maximum_departure_seconds: coverage,
+                            },
+                            expected,
+                            key,
+                        )
+                    })
+                    .ok();
+            }
+            let _ = calendar.set(index);
+        }
+        let access_path = layout.sidecar(".access-context.bin");
+        let (context, mut access, cached_stops) =
+            match live_cache.as_ref().and_then(|c| c.access(&access_path)) {
+                Some((context, access, stops)) => (context, access, Some(stops)),
+                None => {
+                    let (context, access) =
+                        Image::open_with_metadata::<AccessContext>(&access_path)?;
+                    (context, access, None)
+                }
+            };
         if access.schema_version != "vigo.routing.access-context.v2"
             || !access.materialized.stop_access_index.ready
         {
@@ -662,28 +1041,41 @@ impl City {
         let speed = number(&policy, "walkingSpeedKph", 4.8, 1., 8.)?;
         let padding = number(&policy, "accessPaddingFactor", 1., 0.75, 3.)?;
         let overhead = number(&policy, "accessOverheadSeconds", 0., 0., 900.)?;
-        let records = std::mem::take(&mut access.materialized.stop_records);
-        let mut stops = Vec::with_capacity(records.len());
-        for (id, s) in records {
-            let location = s.location_type.as_u64().unwrap_or(0) as u32;
-            let coordinate = |value: &Value| -> Result<f64> {
-                match value.as_f64() {
-                    Some(value) => Ok(value),
-                    None if value.is_null() && [3, 4].contains(&location) => Ok(f64::NAN),
-                    _ => fail("Invalid stop coordinate"),
-                }
-            };
-            stops.push(Stop {
-                id,
-                name: s.name.as_str().unwrap_or("").to_owned(),
-                lon: coordinate(&s.lon)?,
-                lat: coordinate(&s.lat)?,
-                parent: s.parent_station.as_str().unwrap_or("").to_owned(),
-                location,
-            });
-        }
+        let save_access = cached_stops.is_none();
+        let stops = if let Some(stops) = cached_stops {
+            stops
+        } else {
+            let records = std::mem::take(&mut access.materialized.stop_records);
+            let mut stops = Vec::with_capacity(records.len());
+            for (id, s) in records {
+                let location = s.location_type.as_u64().unwrap_or(0) as u32;
+                let coordinate = |value: &Value| -> Result<f64> {
+                    match value.as_f64() {
+                        Some(value) => Ok(value),
+                        None if value.is_null() && [3, 4].contains(&location) => Ok(f64::NAN),
+                        _ => fail("Invalid stop coordinate"),
+                    }
+                };
+                stops.push(Stop {
+                    id,
+                    name: s.name.as_str().unwrap_or("").to_owned(),
+                    lon: coordinate(&s.lon)?,
+                    lat: coordinate(&s.lat)?,
+                    parent: s.parent_station.as_str().unwrap_or("").to_owned(),
+                    location,
+                });
+            }
+            stops
+        };
         if Some(stops.len() as u64) != metadata["stopCount"].as_u64() {
             return fail("Prepared stop count mismatch");
+        }
+        let access = Arc::new(access);
+        if save_access
+            && let Some(cache) = &live_cache
+            && let Ok(header) = serde_json::to_vec(&context.header)
+        {
+            cache.save_background(Slot::Access, (header, access.clone(), stops.clone()));
         }
         let stop_index: HashMap<_, _> = stops
             .iter()
@@ -828,7 +1220,17 @@ impl City {
             .enumerate()
             .map(|(i, (id, _))| (id.clone(), i))
             .collect();
+        let transfer_inputs = OnceLock::new();
+        if let Some(inputs) = opening_transfers.and_then(|h| h.join().ok().flatten()) {
+            let _ = transfer_inputs.set(Arc::new(inputs));
+        }
+        if let Some(links) = opening_links.and_then(|h| h.join().ok().flatten()) {
+            linked_candidates = links;
+        }
         Ok(Self {
+            live_cache,
+            opening_source,
+            opening_hierarchy,
             shapes: ShapeGeometrySource::new(str_path(&db_path)?)?,
             shape_cache: super::materialize::ShapeCache::default(),
             route_metadata: HashMap::new(),
@@ -862,7 +1264,7 @@ impl City {
             pinned_timetable: false,
             frequency_sample: None,
             scenario_random_runs: false,
-            linked_candidates: Default::default(),
+            linked_candidates,
             static_heap_bytes: OnceLock::new(),
             served_stop_indices: OnceLock::new(),
             timetable_cache: super::timetable_cache::TimetableCache::from_env()?,
@@ -876,14 +1278,16 @@ impl City {
             flex_overlay: None,
             flex_witness: None,
             window_shared_legs: None,
-            calendar: Default::default(),
-            transfer_inputs: OnceLock::new(),
+            calendar,
+            transfer_inputs,
             transfer_index: None,
             route_types: OnceLock::new(),
             live: None,
             query_live: None,
             live_request: None,
             query_start_date: None,
+            query_inline: None,
+            query_inline_key: None,
             realtime_report: None,
             realtime_target: None,
             realtime_exact: false,
@@ -970,8 +1374,6 @@ impl City {
         }
         let opt = super::query::Options::parse(request)?;
         let zone = self.zones.clock()?;
-        let epoch = |day: NaiveDate| super::calendar::service_epoch(zone, day);
-        let origin = epoch(date)?;
         let maximum = self.metadata["maximumServiceTimeSeconds"]
             .as_f64()
             .unwrap_or(0.);
@@ -986,6 +1388,24 @@ impl City {
         if self.zones.shifted() {
             return self.feed_service_instances(date, Some((minimum, maximum, end)));
         }
+        Self::dated_instances(self.calendar()?, zone, date, minimum, maximum, end)
+    }
+    fn instance_days(instances: &[ServiceInstance]) -> BTreeSet<(&String, i32)> {
+        instances
+            .iter()
+            .map(|v| (&v.service_date, v.offset_seconds))
+            .collect()
+    }
+    fn dated_instances(
+        index: &super::calendar::CalendarIndex,
+        zone: chrono_tz::Tz,
+        date: NaiveDate,
+        minimum: f64,
+        maximum: f64,
+        end: f64,
+    ) -> Result<Option<Vec<ServiceInstance>>> {
+        let epoch = |day: NaiveDate| super::calendar::service_epoch(zone, day);
+        let origin = epoch(date)?;
         let mut days = vec![];
         for delta in -3..=5 {
             let Some(day) = date.checked_add_signed(chrono::Duration::days(delta)) else {
@@ -1005,7 +1425,7 @@ impl City {
         }
         let mut instances = vec![];
         for (day, offset_seconds) in days {
-            for service_id in self.services_on(day)? {
+            for service_id in index.services_on(day) {
                 instances.push(ServiceInstance {
                     service_id,
                     offset_seconds,
@@ -1060,7 +1480,7 @@ impl City {
     /// Route- and trip-scoped rules are not applied.
     fn resolve_stop_transfer_rules(
         &self,
-        index: &HashMap<String, u32>,
+        index: &IdMap<String, u32>,
         forbidden_same_stop: &mut [u8],
         same_stop_transfer_minimum: &mut [u32],
     ) {
@@ -1122,7 +1542,7 @@ impl City {
         }
     }
     fn transfer_inputs_for(&self, stop_ids: &[String]) -> TransferInputs {
-        let index: HashMap<String, u32> = stop_ids
+        let index: IdMap<String, u32> = stop_ids
             .iter()
             .enumerate()
             .map(|(i, s)| (s.clone(), i as u32))
@@ -1167,21 +1587,34 @@ impl City {
                 }
             }
         }
-        let mut transfer_from = vec![];
-        let mut transfer_to = vec![];
-        let mut transfer_seconds = vec![];
+        let edges = saved
+            .transfers
+            .iter()
+            .map(|(_, rows)| rows.len())
+            .sum::<usize>()
+            + saved
+                .transfer_shortcuts
+                .iter()
+                .map(|(_, rows)| rows.len())
+                .sum::<usize>();
+        let mut transfer_from = Vec::with_capacity(edges);
+        let mut transfer_to = Vec::with_capacity(edges);
+        let mut transfer_seconds = Vec::with_capacity(edges);
         for (from, edges) in &saved.transfers {
+            let Some(&a) = index.get(from) else {
+                continue;
+            };
             for edge in edges {
-                let to = &edge.to_stop_id;
-                if forbidden.contains(format!("{from}\0{to}").as_str()) {
-                    continue;
-                }
-                if let (Some(&a), Some(&b)) = (index.get(from), index.get(&**to)) {
+                if let Some(&b) = index.get(&*edge.to_stop_id) {
+                    // The shared transfer index applies forbidden pairs to
+                    // all edges, including station shortcuts and fallbacks.
                     let duration = edge.min_transfer_time.unwrap_or(0.);
                     // Staying at a stop is governed by its minimum. A self-loop
                     // walk would let a cheaper inherited rule bypass it.
                     if a == b {
-                        same_stop_transfer_minimum[a as usize] = duration.max(0.) as u32;
+                        if forbidden_same_stop[a as usize] == 0 {
+                            same_stop_transfer_minimum[a as usize] = duration.max(0.) as u32;
+                        }
                         continue;
                     }
                     transfer_from.push(a);
@@ -1198,8 +1631,11 @@ impl City {
         let mut station_offset = vec![0];
         let mut station_members = vec![];
         for (from, shortcuts) in &saved.transfer_shortcuts {
+            let Some(&a) = index.get(from) else {
+                continue;
+            };
             for edge in shortcuts {
-                if let (Some(&a), Some(&b)) = (index.get(from), index.get(&*edge.to_stop_id)) {
+                if let Some(&b) = index.get(&*edge.to_stop_id) {
                     transfer_from.push(a);
                     transfer_to.push(b);
                     transfer_seconds.push(edge.min_transfer_time);
@@ -1243,28 +1679,57 @@ impl City {
             station_members,
         }
     }
+    fn connection_permissions(db: &Connection) -> Result<bool> {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='connection_permissions')",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+    /// Consume the speculative read only for the actual service days and
+    /// stop order. On a miss, rebuild from the City and repair the slot.
     fn read_schedule(
         &mut self,
         services: BTreeSet<String>,
         instances: Option<Vec<ServiceInstance>>,
         coverage_end: Option<u32>,
-    ) -> Result<ServiceTimetableResult> {
-        // The reader keeps the whole store compacted after its first read, so
-        // another date or horizon replays memory instead of SQLite.
-        let has_permissions: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='connection_permissions')",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(read_service_timetable(ServiceTimetableInput {
-            store_path: str_path(&self.routing_db)?,
-            stop_ids: self.stops.iter().map(|s| s.id.clone()).collect(),
-            service_ids: services.into_iter().collect(),
-            has_connection_permissions: has_permissions,
-            segment_count: None,
-            service_instances: instances,
-            maximum_departure_seconds: coverage_end,
-        })?)
+        key: String,
+        publish: Option<Slot>,
+    ) -> Result<ScheduleSource> {
+        let prepared = self
+            .opening_source
+            .take()
+            .and_then(|job| job.join().ok().flatten())
+            .filter(|entry| entry.matches(&key, &self.stops));
+        let persisted = prepared.as_ref().is_some_and(|entry| entry.persisted);
+        let mut source = match prepared {
+            Some(entry) => entry.source,
+            None => {
+                // The reader retains complete trips for these service IDs. Another
+                // horizon can replay them without reopening SQLite.
+                let has_permissions: bool = Self::connection_permissions(&self.db)?;
+                let arrays = vigo_format::read_city_service_timetable(ServiceTimetableInput {
+                    store_path: str_path(&self.routing_db)?,
+                    stop_ids: self.stops.iter().map(|s| s.id.clone()).collect(),
+                    service_ids: services.into_iter().collect(),
+                    has_connection_permissions: has_permissions,
+                    segment_count: None,
+                    service_instances: instances,
+                    maximum_departure_seconds: coverage_end,
+                })?;
+                ScheduleSource::new(key, arrays)
+            }
+        };
+        let writer = publish.filter(|_| !persisted).zip(self.live_cache.as_ref());
+        // Live views retain the immutable source. A scheduled prefix only
+        // needs shared columns while a writer is taking a snapshot.
+        if coverage_end.is_none() || writer.is_some() {
+            source = source.share_columns();
+        }
+        if let Some((slot, cache)) = writer {
+            cache.save_background(slot, source.clone());
+        }
+        Ok(source)
     }
     /// The transfer buffer is a search parameter, not part of the timetable:
     /// every buffer reuses the same resident, cached or scenario timetable.
@@ -1308,7 +1773,13 @@ impl City {
         if self.pinned_timetable {
             return Ok(());
         }
-        self.adopt_prepared_timetable(request["serviceDate"].as_str());
+        // A scheduled warm-up cannot answer a live request. Its compacted
+        // source is shared independently, without waiting for a second kernel.
+        if self.query_live.is_some() || request.get("realtimeSnapshot").is_some() {
+            self.timetable_opening = None;
+        } else {
+            self.adopt_prepared_timetable(request["serviceDate"].as_str());
+        }
         let started = std::time::Instant::now();
         let result = self
             .activate_inner(request)
@@ -1340,9 +1811,11 @@ impl City {
         // A supplied snapshot overrides the server's live one for this query.
         let live = self.query_live.clone();
         let start_date = self.query_start_date.clone();
-        let snapshot = request
+        let shared = self.query_inline.clone();
+        let inline_snapshot = request
             .get("realtimeSnapshot")
-            .or(live.as_deref().map(|l| &l.snapshot));
+            .map(|s| shared.as_deref().unwrap_or(s));
+        let snapshot = inline_snapshot.or(live.as_deref().map(|l| &l.snapshot));
         self.realtime_report = None;
         // A snapshot with no fresh update and no alert changes no trip: the
         // scheduled view answers for it, with the realtime diagnostics it
@@ -1362,10 +1835,9 @@ impl City {
         let snapshot = snapshot.filter(|_| inert.is_none());
         let live = live.as_ref().filter(|_| inert.is_none());
         let coverage_end = if clocked && snapshot.is_none() {
-            Some(
-                ((super::query::Options::parse(request)?.end.max(108_000.) / 21_600.).ceil()
-                    * 21_600.) as u32,
-            )
+            Some(scheduled_horizon(
+                super::query::Options::parse(request)?.end,
+            ))
         } else {
             None
         };
@@ -1387,6 +1859,17 @@ impl City {
                 s.iter().cloned().collect::<Vec<_>>().join("\u{1f}")
             )
         });
+        // Limit the search index, never the scheduled source or feed resolution.
+        // Both the view key and correction context include these bounds.
+        let live_bounds = if clocked
+            && snapshot.is_some()
+            && inline_snapshot.is_none()
+            && self.stops.len() >= 1000
+        {
+            super::live_window::bounds(request)
+        } else {
+            None
+        };
         let (key, instances, source_key) = if coverage_end.is_some() {
             (
                 format!("{date_text}:{allow}:scheduled{scope_key}"),
@@ -1399,17 +1882,13 @@ impl City {
                     .filter(|v| scoped(&v.service_id))
                     .collect::<Vec<_>>()
             });
-            let days_key = instances.as_ref().map(|a| {
-                a.iter()
-                    .map(|v| (&v.service_date, v.offset_seconds))
-                    .collect::<BTreeSet<_>>()
-            });
+            let days_key = instances.as_deref().map(Self::instance_days);
             // A live snapshot is named by its content identifier, so a large
             // feed is not serialized again for every query. Freshness, which
             // changes with the clock, is not part of the key: the view records
             // the reading it was built with.
             let inline = if snapshot.is_some() {
-                &request["realtimeSnapshot"]
+                inline_snapshot.unwrap_or(&Value::Null)
             } else {
                 &Value::Null
             };
@@ -1417,19 +1896,34 @@ impl City {
                 .as_ref()
                 .filter(|_| inline.is_null())
                 .map(|l| &l.cache_key);
-            let realtime_key = format!(
-                "{:x}",
-                Sha256::digest(serde_json::to_vec(&(
-                    realtime::routing_identity(inline),
-                    live_id,
-                    &start_date
-                ))?)
-            );
+            let realtime_key = match self
+                .query_inline_key
+                .as_ref()
+                .filter(|_| inline.is_object())
+            {
+                Some(key) => key.clone(),
+                None => {
+                    let key = format!(
+                        "{:x}",
+                        Sha256::digest(serde_json::to_vec(&(
+                            realtime::routing_identity(inline),
+                            live_id,
+                            &start_date
+                        ))?)
+                    );
+                    if shared.is_some() && inline.is_object() {
+                        self.query_inline_key = Some(key.clone());
+                    }
+                    key
+                }
+            };
             let source_key = snapshot
                 .is_some()
                 .then(|| format!("{date_text}:{days_key:?}{scope_key}"));
             (
-                format!("{date_text}:{allow}:{realtime_key}:{days_key:?}{scope_key}"),
+                format!(
+                    "{date_text}:{allow}:{realtime_key}:{days_key:?}{scope_key}:{live_bounds:?}"
+                ),
                 instances,
                 source_key,
             )
@@ -1439,6 +1933,19 @@ impl City {
         // Within the immutable snapshot's next clock boundary there is
         // no need to walk every record again. A backwards clock or an
         // elapsed boundary always requires an independent reading.
+        let publication = live.filter(|_| inline_snapshot.is_none());
+        // A scheduled query can intervene between two live observations.
+        // Bring back the exact base, subject to the same validity and context
+        // checks as a correction of the active view.
+        if let Some(delta) = publication.and_then(|l| l.correction.as_ref())
+            && self
+                .timetable
+                .as_ref()
+                .is_none_or(|t| t.realtime_validity.is_none())
+            && let Some(index) = self.timetable_cache.find_publication(delta.previous)
+        {
+            self.restore_timetable(index);
+        }
         let saved = snapshot.and_then(|_| {
             self.timetable
                 .iter()
@@ -1447,6 +1954,28 @@ impl City {
                 .and_then(|t| t.realtime_validity)
                 .filter(|saved| saved.covers(now))
         });
+        // Only a correction of the resident publication can inherit its
+        // freshness reading. A clock boundary, skipped generation or a
+        // different service view goes through normal resolution.
+        let correction = publication.and_then(|l| {
+            let d = l.correction.as_ref()?;
+            let active = self.timetable.as_ref()?;
+            let mut reading = active.realtime_validity?;
+            if active.predictions.as_ref()?.publication != Some(d.previous) || !reading.covers(now)
+            {
+                return None;
+            }
+            if let Some(clock) = &d.old_clock {
+                let new = &l.snapshot["feedTimestamp"];
+                if !realtime::fresh(clock, now) || !realtime::fresh(new, now) {
+                    return None;
+                }
+                let expiry = (new.as_f64()? + 180.).next_up();
+                reading.next_change = Some(reading.next_change.map_or(expiry, |v| v.min(expiry)));
+            }
+            Some((d, reading))
+        });
+        let saved = saved.or_else(|| correction.map(|(_, v)| v));
         let validity = snapshot.map(|s| {
             saved.map_or_else(
                 || Sha256::digest(realtime::validity(s, now)).into(),
@@ -1507,9 +2036,7 @@ impl City {
                     "Incomplete service coverage across source feeds on the requested date",
                 );
             }
-            let timetable = self.timetable_cache.take(index);
-            self.retire_timetable();
-            self.timetable = Some(timetable);
+            self.restore_timetable(index);
             self.install_query_workspace();
             self.report_lag(validity, now);
             return Ok(());
@@ -1583,31 +2110,37 @@ impl City {
                 complete_service_coverage,
             )
         {
+            self.opening_source.take();
             timetable.coverage_end = coverage_end;
             timetable.reuse_fingerprint = reuse_fingerprint;
             self.timetable = Some(timetable);
             self.install_query_workspace();
             return Ok(());
         }
-        // Block adjacency is defined within a service_id. Read every static
-        // trip in those calendars, not every calendar stored in the City and
-        // not just the trips surviving realtime or the query horizon.
-        let linked_services: Vec<String> = instances
-            .as_ref()
-            .map_or_else(
-                || services.iter().cloned().collect::<BTreeSet<_>>(),
-                |items| items.iter().map(|i| i.service_id.clone()).collect(),
-            )
-            .into_iter()
-            .collect();
+        let linked_services = active_calendars(&services, instances.as_deref());
         let calendar_ms = started.elapsed().as_secs_f64() * 1000.;
         let source_started = std::time::Instant::now();
+        // Construct the shared transfer inputs while the first service read is
+        // still in flight. A schedule with extra stops builds its own inputs.
+        if self.transfer_inputs.get().is_none()
+            && self
+                .opening_source
+                .as_ref()
+                .is_some_and(|job| !job.is_finished())
+        {
+            let ids: Vec<_> = self.stops.iter().map(|stop| stop.id.clone()).collect();
+            self.transfers_for(&ids);
+        }
         let mut source_reused = false;
-        let mut source_read_ms = 0.;
+        let source_read_ms;
         let mut realtime_overlay_ms = 0.;
         let mut realtime_alerts_ms = 0.;
         let mut realtime_trips: Arc<[u32]> = Arc::new([]);
         let mut alerts = None;
+        let mut predictions = None;
+        let mut pending_transfers = None;
+        let mut pending_dates = None;
+        let mut pending_links = None;
         let (mut source, mut names, realtime) = if let Some(source_key) = source_key {
             let base = match self.timetable_cache.source(&source_key) {
                 Some(base) => {
@@ -1615,8 +2148,12 @@ impl City {
                     base
                 }
                 None => {
-                    let read = self.read_schedule(services, instances, coverage_end)?;
-                    let base = Arc::new(ScheduleSource::new(source_key, read));
+                    let slot =
+                        (scopes.is_none() && self.timetable.is_none() && self.live_cache.is_some())
+                            .then(|| Slot::schedule(&source_key));
+                    let source =
+                        self.read_schedule(services, instances, coverage_end, source_key, slot)?;
+                    let base = Arc::new(source);
                     if self.timetable_cache.insert_source(base.clone())
                         && let Some(pool) = &mut self.timetable_blocks
                     {
@@ -1628,33 +2165,51 @@ impl City {
             source_read_ms = source_started.elapsed().as_secs_f64() * 1000.;
             let overlay_started = std::time::Instant::now();
             let stations = self.transfers_for(&base.names.stop_ids);
-            let route_types = self.route_types()?;
-            let routes: Vec<&str> = route_types.keys().map(String::as_str).collect();
+            // Predictions usually preserve the scheduled stop set. Overlap walking
+            // preparation with the first overlay and check the exact final inputs below.
+            if self.transfer_index.is_none()
+                && self.timetable.is_none()
+                && base.arrays.stop_count >= 1000
+                && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+            {
+                pending_links = self.linked_candidates.prepare_first(
+                    &self.routing_db,
+                    &linked_services,
+                    self.live_cache.clone(),
+                );
+                if live_bounds.is_some() {
+                    let schedule = base.clone();
+                    pending_dates = std::thread::Builder::new()
+                        .name("vigo-live-dates".into())
+                        .spawn(move || {
+                            super::linked_trips::DatedTrips::new(&schedule.arrays, &schedule.names)
+                        })
+                        .ok();
+                }
+                let base = base.clone();
+                let inputs = stations.clone();
+                let speed = self.speed;
+                pending_transfers = std::thread::Builder::new()
+                    .name("vigo-live-transfers".into())
+                    .spawn(move || {
+                        let retained = inputs.retained(&base.arrays);
+                        SharedTransferIndex::build(inputs, &base.arrays, speed, retained).ok()
+                    })
+                    .ok();
+            }
             let input = realtime::Input {
                 snapshot: snapshot.ok_or("Realtime view requires a snapshot")?,
                 start_date: start_date.as_deref(),
                 stations: &stations.parents,
-                routes: &routes,
+                routes: &[],
             };
             let clock = realtime_clock(input.snapshot, request, &self.metadata, self.zones.name())?;
-            let headways: Vec<String> = self
-                .db
-                .prepare("SELECT DISTINCT trip_id FROM frequencies WHERE exact_times=0")?
-                .query_map([], |r| r.get(0))?
-                .collect::<std::result::Result<_, _>>()?;
-            let changes =
-                realtime::resolve_updates(&base.schedule(), &input, clock, now, &headways)?;
-            let mut diagnostics =
-                realtime::Counts::of(&changes.outcomes).diagnostics(input.snapshot);
-            diagnostics["observedAt"] = json!(now.floor() as i64);
-            if let Some(live) = live.filter(|_| request.get("realtimeSnapshot").is_none()) {
-                diagnostics["snapshot"] = json!({"source":"server","id":live.id,"generation":live.generation,
-                    "feeds":input.snapshot["feeds"]});
-            }
             let mut hash = Sha256::new();
             hash.update(serde_json::to_vec(&(
                 "realtime",
+                live_bounds,
                 &base.key,
+                &start_date,
                 allow,
                 clock.zone.map(|zone| zone.name()),
                 (
@@ -1663,29 +2218,115 @@ impl City {
                 ),
                 realtime::alert_validity(input.snapshot, now),
             ))?);
+            let context: [u8; 32] = hash.clone().finalize().into();
+            let publication_key = publication.map(|l| l.cache_key);
+            if let Some((delta, reading)) = correction
+                && let (Some(active), Some(pool)) =
+                    (&mut self.timetable, &mut self.timetable_blocks)
+                && let Some(n) = active.with_predictions(|previous, view| {
+                    let n = previous.correct(
+                        context,
+                        (delta, &input, clock),
+                        &base.schedule(),
+                        view,
+                        pool,
+                    )?;
+                    previous.publication = publication_key;
+                    Some(n)
+                })
+            {
+                if active.kernel.source_block_references() > 0 {
+                    pool.prune();
+                }
+                active.key = key;
+                active.realtime_validity = Some(RealtimeValidity {
+                    observed_at: now,
+                    ..reading
+                });
+                active.realtime["observedAt"] = json!(now.floor() as i64);
+                let live = publication.unwrap();
+                active.realtime["snapshot"] = json!({"source":"server","id":live.id,"generation":live.generation,"feeds":input.snapshot["feeds"]});
+                active.heap.take();
+                self.timetable_preparation_profile = json!({"incremental":true,"resolvedUpdates":delta.indices.len(),"retimedSegments":n,"sourceReused":source_reused,"realtimeOverlayMs":overlay_started.elapsed().as_secs_f64()*1000.});
+                self.install_query_workspace();
+                return Ok(());
+            }
+            let route_types = self.route_types()?;
+            let routes: Vec<&str> = route_types.keys().map(String::as_str).collect();
+            let input = realtime::Input {
+                routes: &routes,
+                ..input
+            };
+            let headways: Vec<String> = self
+                .db
+                .prepare("SELECT DISTINCT trip_id FROM frequencies WHERE exact_times=0")?
+                .query_map([], |r| r.get(0))?
+                .collect::<std::result::Result<_, _>>()?;
+            let mut changes =
+                realtime::resolve_updates(&base.schedule(), &input, clock, now, &headways)?;
+            // Compiled replacement trips are indexed in schedule order.
+            changes.replacements.sort_unstable_by_key(|r| r.trip);
+            let mut diagnostics =
+                realtime::Counts::of(&changes.outcomes).diagnostics(input.snapshot);
+            diagnostics["observedAt"] = json!(now.floor() as i64);
+            if let Some(live) = live.filter(|_| request.get("realtimeSnapshot").is_none()) {
+                diagnostics["snapshot"] = json!({"source":"server","id":live.id,"generation":live.generation,
+                    "feeds":input.snapshot["feeds"]});
+            }
             changes.fingerprint(&mut hash);
             let fingerprint = hash.finalize().into();
             reuse_fingerprint = Some(fingerprint);
-            if let Some(resident) = self.equivalent_timetable(fingerprint) {
+            let eligible = input
+                .snapshot
+                .get("alerts")
+                .is_none_or(|a| a.as_array().is_some_and(Vec::is_empty));
+            let reused = self.equivalent_timetable(fingerprint).is_some();
+            let mut patched = None;
+            if !reused
+                && eligible
+                && let (Some(active), Some(pool)) =
+                    (&mut self.timetable, &mut self.timetable_blocks)
+            {
+                patched = active.with_predictions(|previous, view| {
+                    previous.patch(context, &changes, &base.schedule(), view, pool)
+                });
+                if patched.is_some() && active.kernel.source_block_references() > 0 {
+                    pool.prune();
+                }
+            }
+            if reused || patched.is_some() {
+                let resident = self.timetable.as_mut().unwrap();
                 if let Some(alerts) = resident.realtime.get("alerts") {
                     diagnostics["alerts"] = alerts.clone();
                 }
                 resident.key = key;
+                resident.reuse_fingerprint = Some(fingerprint);
                 resident.realtime = diagnostics;
-                // Identical resolved changes: the view is exact at this reading.
                 resident.realtime_validity = validity.map(|digest| RealtimeValidity {
                     digest,
                     observed_at: now,
                     next_change: snapshot.and_then(|s| realtime::next_validity_change(s, now)),
                 });
                 resident.heap.take();
+                resident.predictions = if eligible {
+                    Predictions::retain(context, fingerprint, changes, publication_key)
+                } else {
+                    None
+                };
+                if let Some(n) = patched {
+                    self.timetable_preparation_profile = json!({"incremental":true,"retimedSegments":n,"sourceReused":source_reused,"realtimeOverlayMs":overlay_started.elapsed().as_secs_f64()*1000.});
+                }
                 self.install_query_workspace();
                 return Ok(());
             }
-            self.retire_timetable();
-            self.timetable_preparations += 1;
-            let mut compiled = changes.compile(&base.schedule())?;
+            let mut compiled = match base.retimed(&changes) {
+                Some(view) => view,
+                None => changes.compile(&base.schedule())?,
+            };
             let names = changes.names(&base.names);
+            if eligible {
+                predictions = Predictions::retain(context, fingerprint, changes, publication_key);
+            }
             realtime_overlay_ms = overlay_started.elapsed().as_secs_f64() * 1000.;
             // A replacement may introduce calls absent from the scheduled trip.
             // Reapply the prepared accessibility profile to those new calls.
@@ -1725,44 +2366,68 @@ impl City {
             let arrays = realtime_arrays(compiled, base.arrays.stop_count);
             (arrays, names, diagnostics)
         } else {
-            let read = self.read_schedule(services, instances, coverage_end)?;
-            let ScheduleSource { arrays, names, .. } = ScheduleSource::new(String::new(), read);
+            // A scoped query or an unbounded read cannot use a prefix.
+            let prefix =
+                (self.opening_source.is_some() && scopes.is_none() && coverage_end.is_some())
+                    .then(|| OpeningSchedule::key(date, coverage_end, instances.as_deref()));
+            let slot = prefix.as_deref().map(Slot::prefix);
+            let ScheduleSource { arrays, names, .. } = self.read_schedule(
+                services,
+                instances,
+                coverage_end,
+                prefix.unwrap_or_default(),
+                slot,
+            )?;
+            source_read_ms = source_started.elapsed().as_secs_f64() * 1000.;
+            if self.timetable.is_none() && arrays.stop_count >= 1000 {
+                pending_links = self.linked_candidates.prepare_first(
+                    &self.routing_db,
+                    &linked_services,
+                    self.live_cache.clone(),
+                );
+                self.transfers_for(&names.stop_ids);
+            }
             (arrays, names, Value::Null)
         };
         let linked_started = std::time::Instant::now();
+        if let Some(links) = pending_links.and_then(|worker| worker.join().ok().flatten()) {
+            self.linked_candidates = links;
+        }
         let (candidates, linked_candidates_reused) = self.linked_candidates.candidates(
             &self.db,
             &str_path(&self.routing_db)?,
             &linked_services,
         )?;
+        if !linked_candidates_reused && let Some(cache) = &self.live_cache {
+            self.linked_candidates.save_background(cache);
+        }
         let linked_candidates_ms = linked_started.elapsed().as_secs_f64() * 1000.;
-        let links = super::linked_trips::compile(&candidates, &mut source, &mut names)?;
+        // Retained transfer stops must come from the complete service. Every
+        // physical trip appears in at least one run before window filtering.
+        let transfers = self.transfers_for(&names.stop_ids);
+        let retained = transfers.retained(&source);
+        let selected =
+            live_bounds.map(|span| super::live_window::selected(&source, &realtime_trips, span));
+        let links = super::linked_trips::compile_with_previous(
+            &candidates,
+            &mut source,
+            &mut names,
+            self.timetable.as_ref(),
+            predictions.is_some(),
+            selected.as_deref(),
+            pending_dates.and_then(|job| job.join().ok()),
+        )?;
+        if snapshot.is_some() {
+            self.retire_timetable();
+            self.timetable_preparations += 1;
+        }
         let linked_ms = linked_started.elapsed().as_secs_f64() * 1000.;
         let source_ms = source_started.elapsed().as_secs_f64() * 1000.;
         let index_started = std::time::Instant::now();
-        // Sources normally use exactly the City's stops; a source that adds a
-        // stop absent from them derives its own inputs.
-        let transfers = self.transfers_for(&names.stop_ids);
         let n = source.stop_count as usize;
-        let mut retained = transfers.direct.clone();
-        for &s in source.from_stop.iter().chain(&source.to_stop) {
-            retained[s as usize] = 1;
+        if let Some(task) = pending_transfers {
+            self.transfer_index = task.join().ok().flatten();
         }
-        let view = crate::TimetablePreparationView {
-            departure_seconds: &source.departure_seconds,
-            from_stop: &source.from_stop,
-            can_board: &source.can_board,
-            retained_stops: &retained,
-            coordinates: &transfers.coords,
-            transfer_from: &transfers.transfer_from,
-            transfer_to: &transfers.transfer_to,
-            transfer_seconds: &transfers.transfer_seconds,
-            forbidden_from: &transfers.forbidden_from,
-            forbidden_to: &transfers.forbidden_to,
-            station_offset: &transfers.station_offset,
-            station_members: &transfers.station_members,
-            walking_speed_kph: self.speed,
-        };
         let speed = self.speed.to_bits();
         let walking = match &self.transfer_index {
             Some(shared)
@@ -1773,17 +2438,12 @@ impl City {
                 shared.index.clone()
             }
             _ => {
-                let index = Arc::new(vigo_route::timetable::prepare_transfer_index_view(&view)?);
-                self.transfer_index = Some(SharedTransferIndex {
-                    inputs: transfers.clone(),
-                    retained: retained.clone(),
-                    speed,
-                    index: index.clone(),
-                });
-                index
+                let shared =
+                    SharedTransferIndex::build(transfers.clone(), &source, self.speed, retained)?;
+                self.transfer_index.insert(shared).index.clone()
             }
         };
-        let mut p = vigo_route::timetable::prepare_departure_indexes_view(&view, &walking)?;
+        let mut p = (*walking).clone();
         if !allow {
             let group = |id: &String| {
                 let mut id = id.clone();
@@ -1818,7 +2478,7 @@ impl City {
         let index_ms = index_started.elapsed().as_secs_f64() * 1000.;
         let kernel_started = std::time::Instant::now();
         // The retired timetable's workspace serves this one.
-        let kernel = TimetableKernel::with_query_workspace(
+        let kernel = TimetableKernel::from_unindexed_departures_on(
             TimetableKernelInput {
                 stop_count: source.stop_count,
                 run_count: source.run_count,
@@ -1833,8 +2493,8 @@ impl City {
                 can_board: source.can_board,
                 can_alight: source.can_alight,
                 trip_start: source.trip_start,
-                departure_offset: p.departure_offset,
-                departure_order: p.departure_order,
+                departure_offset: Vec::new().into(),
+                departure_order: Vec::new().into(),
                 transfer_offset: p.transfer_offset,
                 transfer_to: p.transfer_to,
                 transfer_duration: p.transfer_duration,
@@ -1845,12 +2505,14 @@ impl City {
                 minimum_transfer_buffer_seconds: Some(buffer as u32 * 60),
             },
             self.query_workspace.take(),
+            TimetableExecutor,
         )?;
         self.timetable_preparation_profile = json!({"setupMs":calendar_ms,"sourceAndRealtimeMs":source_ms,"sourceReused":source_reused,
             "sourceReadMs":source_read_ms,"realtimeOverlayMs":realtime_overlay_ms,"realtimeAlertsMs":realtime_alerts_ms,
             "linkedCandidatesReused":linked_candidates_reused,"linkedCandidatesMs":linked_candidates_ms,"linkedTripsMs":linked_ms,
             "indexMs":index_ms,"kernelMs":kernel_started.elapsed().as_secs_f64()*1000.});
         self.timetable = Some(Timetable {
+            predictions,
             heap: Default::default(),
             kernel,
             links,
@@ -2002,7 +2664,14 @@ impl City {
     fn transfers_for(&self, stop_ids: &[String]) -> Arc<TransferInputs> {
         if stop_ids.len() == self.stops.len() {
             self.transfer_inputs
-                .get_or_init(|| Arc::new(self.transfer_inputs_for(stop_ids)))
+                .get_or_init(|| {
+                    let inputs = self.transfer_inputs_for(stop_ids);
+                    let inputs = Arc::new(inputs);
+                    if let Some(cache) = &self.live_cache {
+                        cache.save_background(Slot::Transfers, inputs.clone());
+                    }
+                    inputs
+                })
                 .clone()
         } else {
             Arc::new(self.transfer_inputs_for(stop_ids))
@@ -2030,14 +2699,24 @@ impl City {
             .is_some_and(|t| t.reuse_fingerprint == Some(fingerprint))
         {
             let index = self.timetable_cache.find_fingerprint(fingerprint)?;
-            let timetable = self.timetable_cache.take(index);
-            self.retire_timetable();
-            self.timetable = Some(timetable);
+            self.restore_timetable(index);
         }
         self.timetable.as_mut()
     }
+    pub(super) fn restore_timetable(&mut self, index: usize) {
+        let view = self.timetable_cache.take(index);
+        self.retire_timetable();
+        self.timetable = Some(view);
+    }
     pub(super) fn retire_timetable(&mut self) {
         if let Some(mut timetable) = self.timetable.take() {
+            // Only an installed base can receive another indexed correction.
+            if timetable.predictions.as_ref().is_some_and(|p| {
+                p.publication.is_none() || p.publication != self.live.as_ref().map(|l| l.cache_key)
+            }) {
+                timetable.predictions = None;
+                timetable.heap.take();
+            }
             let workspace = timetable.kernel.take_query_workspace();
             if self.query_workspace.is_none() {
                 self.query_workspace = Some(workspace);
@@ -2259,7 +2938,7 @@ impl City {
     /// worker prepares the timetable when it opens; none without stops.
     pub(crate) fn preparation_request(&self) -> Option<Value> {
         use chrono::Timelike;
-        if self.stops.is_empty() {
+        if self.stops.is_empty() || self.timetable.is_some() || self.timetable_opening.is_some() {
             return None;
         }
         let zone = self.zones.clock().unwrap_or(chrono_tz::UTC);
@@ -2277,15 +2956,6 @@ impl City {
         self.ensure_pedestrian_hierarchy()?;
         self.street.prepare_street_path_query();
         Ok(())
-    }
-    /// Reads the pedestrian hierarchy's mapped files into the file cache.
-    pub(crate) fn prefetch_streets(&self) {
-        let snapshot = self
-            .path
-            .join("osm/street-index.sqlite.street-accelerator-v7.bin");
-        if let Ok((structure, metric, _)) = cch_files(&snapshot, "street") {
-            prefetch([snapshot.to_string_lossy().into_owned(), structure, metric]);
-        }
     }
 }
 

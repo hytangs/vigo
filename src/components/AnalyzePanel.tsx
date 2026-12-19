@@ -255,7 +255,7 @@ export function ReachMetricCards({
   const stops = transitStopsForSelectedCutoff(analysis, surface, cutoffMinutes)
   const arriveBy = reachArrivesBy(analysis.request)
   return (
-    <div className="reach-metric-grid" aria-label={`${surface === 'baseline' ? 'Baseline' : 'Scenario'} network reach metrics`}>
+    <div role="group" className="reach-metric-grid" aria-label={`${surface === 'baseline' ? 'Baseline' : 'Scenario'} network reach metrics`}>
       <ResultMetric value={`${reachDecimal(areaKm2, 2)} km²`} label={arriveBy ? `sampled area to leave ≤ ${cutoffMinutes} min before` : `sampled area reached by ${cutoffMinutes} min`} />
       {(analysis.request.mode ?? 'transit') === 'transit' && !analysis.request.monteCarlo ? <ResultMetric value={stops === null ? 'Unavailable' : formatNumber(stops)} label={arriveBy ? `stops to board ≤ ${cutoffMinutes} min before` : `stops reached by ${cutoffMinutes} min`} detail={stops === null ? 'Update Reach to compute this cutoff.' : undefined} /> : null}
     </div>

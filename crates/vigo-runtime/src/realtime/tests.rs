@@ -1443,3 +1443,115 @@ fn non_revenue_records_are_left_out() {
     );
     assert_eq!(Counts::of(&overlay.outcomes).non_revenue, 2);
 }
+
+#[cfg(feature = "standalone")]
+#[test]
+fn correction_reuses_the_matched_trip_and_rechecks_each_changed_call() {
+    let names = names(&["A", "B", "C"], 2);
+    let columns = Columns::new([
+        vec![100, 200, 500, 600],
+        vec![200, 300, 600, 700],
+        vec![0, 1, 0, 1],
+        vec![1, 2, 1, 2],
+        vec![1, 2, 1, 2],
+        vec![0, 0, 1, 1],
+        vec![0, 2, 4],
+    ]);
+    let schedule = columns.schedule(&names);
+    let clock = Clock {
+        date: NaiveDate::from_ymd_opt(2026, 9, 15).unwrap(),
+        zone: None,
+    };
+    let mut snapshot = json!({"feedTimestamp":1000,"tripUpdates":[
+        {"tripId":"missing"}, {"tripId":"T1","stopTimeUpdates":[{"stopSequence":1, "departure":{"delay":20}}]}, {"tripId":"T0","delaySeconds":20}
+    ]});
+    let resolve = |s: &Value| resolve_updates(&schedule, &input_of(s), clock, 1000., &[]).unwrap();
+    let base = resolve(&snapshot);
+    snapshot["tripUpdates"][1]["stopTimeUpdates"][0]["departure"]["delay"] = json!(30);
+    let changed =
+        corrected_calls(&base.outcomes, &schedule, &input_of(&snapshot), clock, &[1]).unwrap();
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0].trip, 1);
+    assert_eq!(changed[0].stops[0].departure, 530.);
+    let rebuilt = resolve(&snapshot);
+    let full = rebuilt.replacements.iter().find(|r| r.trip == 1).unwrap();
+    assert_eq!(full.stops.len(), changed[0].stops.len());
+    for (left, right) in full.stops.iter().zip(&changed[0].stops) {
+        assert_eq!(
+            (left.stop, left.arrival, left.departure),
+            (right.stop, right.arrival, right.departure)
+        );
+    }
+    assert!(
+        corrected_calls(&base.outcomes, &schedule, &input_of(&snapshot), clock, &[0]).is_none()
+    );
+    snapshot["tripUpdates"][1]["stopTimeUpdates"][0]["stopSequence"] = json!(999);
+    assert!(
+        corrected_calls(&base.outcomes, &schedule, &input_of(&snapshot), clock, &[1]).is_none()
+    );
+}
+
+#[test]
+fn large_snapshot_preserves_feed_order_and_global_duplicate_checks() {
+    let n = 512;
+    let names = names(&["A", "B"], n);
+    let columns = Columns::new([
+        vec![100; n],
+        vec![150; n],
+        vec![0; n],
+        vec![1; n],
+        vec![1; n],
+        (0..n as u32).collect(),
+        (0..=n as u32).collect(),
+    ]);
+    let schedule = columns.schedule(&names);
+    let clock = Clock {
+        date: NaiveDate::from_ymd_opt(2026, 9, 15).unwrap(),
+        zone: None,
+    };
+    let mut rows: Vec<Value> = (0..n)
+        .map(|i| {
+            json!({
+                "tripId":format!("T{i}"), "delaySeconds":i, "startDate":"20260915",
+            })
+        })
+        .collect();
+    rows[n - 1] = rows[0].clone();
+    rows[127]["startDate"] = json!("2026-09-14");
+    rows[128]["scheduleRelationship"] = json!("CANCELED");
+    rows[257]["startDate"] = json!("2026-09-15");
+    let snapshot = json!({"feedTimestamp":1000, "tripUpdates":rows});
+    let result = resolve_updates(&schedule, &input_of(&snapshot), clock, 1000., &[]).unwrap();
+    let mut applied = result.replacements.iter();
+    assert_eq!(result.outcomes.len(), n);
+    for (i, outcome) in result.outcomes.iter().enumerate() {
+        match i {
+            0 | 511 => assert_eq!(*outcome, Outcome::Duplicate),
+            127 => assert_eq!(*outcome, Outcome::DateMismatch),
+            128 => assert_eq!(*outcome, Outcome::Canceled { trip: 128 }),
+            _ => {
+                assert_eq!(
+                    *outcome,
+                    Outcome::Applied {
+                        trip: i as u32,
+                        omitted: 0
+                    }
+                );
+                let replacement = applied.next().unwrap();
+                assert_eq!(replacement.trip, i as u32);
+                assert_eq!(replacement.stops[0].departure, 100. + i as f64);
+            }
+        }
+        assert_eq!(result.canceled[i], u8::from(i == 128));
+    }
+    assert!(applied.next().is_none());
+
+    // One malformed trip consumes the call budget. Even a later batch
+    // cannot apply another prediction after the shared budget is exceeded.
+    let mut excessive = snapshot;
+    excessive["tripUpdates"][1]["stopTimeUpdates"] =
+        Value::Array(vec![Value::Null; MAX_STOP_UPDATES + 1]);
+    let result = resolve_updates(&schedule, &input_of(&excessive), clock, 1000., &[]).unwrap();
+    assert_eq!(result.outcomes[510], Outcome::Invalid);
+    assert_eq!(result.canceled[128], 1);
+}
