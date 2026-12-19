@@ -248,7 +248,7 @@ pub(crate) struct TransferInputs {
 }
 /// One SQLite read of a service-day view. It is retained so that each new
 /// realtime snapshot derives its view without reading the schedule again.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ScheduleSource {
     pub key: String,
     #[serde(with = "super::live_cache::columns")]
@@ -475,12 +475,11 @@ impl OpeningSchedule {
         }
     }
 
-    fn restore(source: ScheduleSource) -> Self {
-        source.names.trip_index();
-        Self {
-            source,
-            persisted: true,
+    fn new(source: ScheduleSource, live: bool, persisted: bool) -> Self {
+        if live {
+            source.names.trip_index();
         }
+        Self { source, persisted }
     }
 
     fn hint(
@@ -526,13 +525,7 @@ impl OpeningSchedule {
         let live = input.maximum_departure_seconds.is_none();
         let arrays = vigo_format::read_city_service_timetable(input).ok()?;
         let source = ScheduleSource::new(key, arrays);
-        if live {
-            source.names.trip_index();
-        }
-        Some(Self {
-            source,
-            persisted: false,
-        })
+        Some(Self::new(source, live, false))
     }
 
     fn matches(&self, key: &str, stops: &[Stop]) -> bool {
@@ -926,8 +919,16 @@ impl City {
             });
             let coverage = (!live_first).then_some(end as u32);
             let key = OpeningSchedule::key(day, coverage, instances.as_deref());
-            if live_first && let Some(cache) = &live_cache {
-                opening_source = cache.open_with(Slot::schedule(&key), OpeningSchedule::restore);
+            if let Some(cache) = &live_cache {
+                // A horizon-limited prefix is never a complete feed base.
+                let slot = if live_first {
+                    Slot::schedule(&key)
+                } else {
+                    Slot::prefix(&key)
+                };
+                opening_source = cache.open_with(slot, move |source| {
+                    OpeningSchedule::new(source, live_first, true)
+                });
             }
             if opening_source.is_none() {
                 let services = index.services_on(day);
@@ -1053,14 +1054,10 @@ impl City {
         }
         let access = Arc::new(access);
         if save_access
-            && let Some(cache) = live_cache.clone()
+            && let Some(cache) = &live_cache
             && let Ok(header) = serde_json::to_vec(&context.header)
         {
-            let compiled = access.clone();
-            let records = stops.clone();
-            let _ = std::thread::Builder::new()
-                .name("vigo-save-access".into())
-                .spawn(move || cache.save(Slot::Access, (header, compiled, records)));
+            cache.save_background(Slot::Access, (header, access.clone(), stops.clone()));
         }
         let stop_index: HashMap<_, _> = stops
             .iter()
@@ -1671,26 +1668,50 @@ impl City {
             |r| r.get(0),
         )?)
     }
+    /// Consume the speculative read only for the actual service days and
+    /// stop order. On a miss, rebuild from the City and repair the slot.
     fn read_schedule(
         &mut self,
         services: BTreeSet<String>,
         instances: Option<Vec<ServiceInstance>>,
         coverage_end: Option<u32>,
-    ) -> Result<ServiceTimetableResult> {
-        // The reader retains complete trips for these service IDs. Another
-        // horizon can replay them without reopening SQLite.
-        let has_permissions: bool = Self::connection_permissions(&self.db)?;
-        Ok(vigo_format::read_city_service_timetable(
-            ServiceTimetableInput {
-                store_path: str_path(&self.routing_db)?,
-                stop_ids: self.stops.iter().map(|s| s.id.clone()).collect(),
-                service_ids: services.into_iter().collect(),
-                has_connection_permissions: has_permissions,
-                segment_count: None,
-                service_instances: instances,
-                maximum_departure_seconds: coverage_end,
-            },
-        )?)
+        key: String,
+        publish: Option<Slot>,
+    ) -> Result<ScheduleSource> {
+        let prepared = self
+            .opening_source
+            .take()
+            .and_then(|job| job.join().ok().flatten())
+            .filter(|entry| entry.matches(&key, &self.stops));
+        let persisted = prepared.as_ref().is_some_and(|entry| entry.persisted);
+        let mut source = match prepared {
+            Some(entry) => entry.source,
+            None => {
+                // The reader retains complete trips for these service IDs. Another
+                // horizon can replay them without reopening SQLite.
+                let has_permissions: bool = Self::connection_permissions(&self.db)?;
+                let arrays = vigo_format::read_city_service_timetable(ServiceTimetableInput {
+                    store_path: str_path(&self.routing_db)?,
+                    stop_ids: self.stops.iter().map(|s| s.id.clone()).collect(),
+                    service_ids: services.into_iter().collect(),
+                    has_connection_permissions: has_permissions,
+                    segment_count: None,
+                    service_instances: instances,
+                    maximum_departure_seconds: coverage_end,
+                })?;
+                ScheduleSource::new(key, arrays)
+            }
+        };
+        let writer = publish.filter(|_| !persisted).zip(self.live_cache.as_ref());
+        // Live views retain the immutable source. A scheduled prefix only
+        // needs shared columns while a writer is taking a snapshot.
+        if coverage_end.is_none() || writer.is_some() {
+            source = source.share_columns();
+        }
+        if let Some((slot, cache)) = writer {
+            cache.save_background(slot, source.clone());
+        }
+        Ok(source)
     }
     /// The transfer buffer is a search parameter, not part of the timetable:
     /// every buffer reuses the same resident, cached or scenario timetable.
@@ -2119,30 +2140,12 @@ impl City {
                     base
                 }
                 None => {
-                    let prepared = self
-                        .opening_source
-                        .take()
-                        .and_then(|h| h.join().ok().flatten())
-                        .filter(|entry| entry.matches(&source_key, &self.stops));
-                    let persisted = prepared.as_ref().is_some_and(|entry| entry.persisted);
-                    let source = match prepared {
-                        Some(entry) => entry.source,
-                        None => ScheduleSource::new(
-                            source_key,
-                            self.read_schedule(services, instances, coverage_end)?,
-                        ),
-                    };
-                    let base = Arc::new(source.share_topology());
-                    if !persisted
-                        && let Some(cache) = self.live_cache.clone()
-                        && scopes.is_none()
-                        && self.timetable.is_none()
-                    {
-                        let scheduled = base.clone();
-                        let _ = std::thread::Builder::new()
-                            .name("vigo-save-schedule".into())
-                            .spawn(move || cache.save(Slot::schedule(&scheduled.key), scheduled));
-                    }
+                    let slot =
+                        (scopes.is_none() && self.timetable.is_none() && self.live_cache.is_some())
+                            .then(|| Slot::schedule(&source_key));
+                    let source =
+                        self.read_schedule(services, instances, coverage_end, source_key, slot)?;
+                    let base = Arc::new(source);
                     if self.timetable_cache.insert_source(base.clone())
                         && let Some(pool) = &mut self.timetable_blocks
                     {
@@ -2355,25 +2358,18 @@ impl City {
             let arrays = realtime_arrays(compiled, base.arrays.stop_count);
             (arrays, names, diagnostics)
         } else {
-            let prepared = self
-                .opening_source
-                .take()
-                .and_then(|job| job.join().ok().flatten())
-                .filter(|entry| {
-                    scopes.is_none()
-                        && coverage_end.is_some()
-                        && entry.matches(
-                            &OpeningSchedule::key(date, coverage_end, instances.as_deref()),
-                            &self.stops,
-                        )
-                });
-            let ScheduleSource { arrays, names, .. } = match prepared {
-                Some(entry) => entry.source,
-                None => ScheduleSource::new(
-                    String::new(),
-                    self.read_schedule(services, instances, coverage_end)?,
-                ),
-            };
+            // A scoped query or an unbounded read cannot use a prefix.
+            let prefix =
+                (self.opening_source.is_some() && scopes.is_none() && coverage_end.is_some())
+                    .then(|| OpeningSchedule::key(date, coverage_end, instances.as_deref()));
+            let slot = prefix.as_deref().map(Slot::prefix);
+            let ScheduleSource { arrays, names, .. } = self.read_schedule(
+                services,
+                instances,
+                coverage_end,
+                prefix.unwrap_or_default(),
+                slot,
+            )?;
             source_read_ms = source_started.elapsed().as_secs_f64() * 1000.;
             if self.timetable.is_none() && arrays.stop_count >= 1000 {
                 pending_links = self.linked_candidates.prepare_first(
@@ -2663,11 +2659,8 @@ impl City {
                 .get_or_init(|| {
                     let inputs = self.transfer_inputs_for(stop_ids);
                     let inputs = Arc::new(inputs);
-                    if let Some(cache) = self.live_cache.clone() {
-                        let copy = inputs.clone();
-                        let _ = std::thread::Builder::new()
-                            .name("vigo-save-transfers".into())
-                            .spawn(move || cache.save(Slot::Transfers, copy));
+                    if let Some(cache) = &self.live_cache {
+                        cache.save_background(Slot::Transfers, inputs.clone());
                     }
                     inputs
                 })

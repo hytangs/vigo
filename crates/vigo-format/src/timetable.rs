@@ -23,7 +23,7 @@ pub struct ServiceTimetableInput {
     /// scheduled slices; realtime preparation needs the unfiltered source.
     pub maximum_departure_seconds: Option<u32>,
 }
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(test, derive(PartialEq))]
 pub struct ServiceTimetableResult {

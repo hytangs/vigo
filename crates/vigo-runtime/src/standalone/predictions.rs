@@ -12,13 +12,15 @@ use vigo_route::timetable::{
 impl ScheduleSource {
     /// Publish each immutable column independently. A live view can retain
     /// a column without pinning the entire source, and edits use copy on write.
-    pub(super) fn share_topology(mut self) -> Self {
+    pub(super) fn share_columns(mut self) -> Self {
         fn share<T: Send + Sync + 'static>(column: &mut Buffer<T>) {
             if let Buffer::Owned(values) = column {
                 *column = Buffer::from_owner(std::mem::take(values));
             }
         }
         let a = &mut self.arrays;
+        share(&mut a.departure_seconds);
+        share(&mut a.arrival_seconds);
         share(&mut a.from_stop);
         share(&mut a.to_stop);
         share(&mut a.sequence);

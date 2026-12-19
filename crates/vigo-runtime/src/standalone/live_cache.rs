@@ -26,10 +26,14 @@ pub(crate) enum Slot {
     Transfers,
     Links,
     Schedule([u8; 32]),
+    Prefix([u8; 32]),
 }
 impl Slot {
     pub(super) fn schedule(key: &str) -> Self {
         Self::Schedule(Sha256::digest(key.as_bytes()).into())
+    }
+    pub(super) fn prefix(key: &str) -> Self {
+        Self::Prefix(Sha256::digest(key.as_bytes()).into())
     }
     fn name(self) -> &'static str {
         match self {
@@ -38,6 +42,7 @@ impl Slot {
             Self::Transfers => "transfers",
             Self::Links => "links",
             Self::Schedule(_) => "schedule",
+            Self::Prefix(_) => "scheduled-prefix",
         }
     }
 }
@@ -92,7 +97,7 @@ impl Cache {
         let mut digest = Sha256::new()
             .chain_update(self.generation)
             .chain_update(slot.name());
-        if let Slot::Schedule(key) = slot {
+        if let Slot::Schedule(key) | Slot::Prefix(key) = slot {
             digest.update(b".columns.v2");
             digest.update(key);
         }
@@ -146,6 +151,13 @@ impl Cache {
             .name(format!("vigo-{}", slot.name()))
             .spawn(move || cache.load(slot).map(prepare))
             .ok()
+    }
+    /// Writing a snapshot must never delay a route or make a query fail.
+    pub(super) fn save_background(&self, slot: Slot, value: impl Serialize + Send + 'static) {
+        let cache = self.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("vigo-save-{}", slot.name()))
+            .spawn(move || cache.save(slot, value));
     }
     pub(crate) fn save(&self, slot: Slot, value: impl Serialize) {
         if Self::generation(&self.store) != Some(self.generation) {
@@ -315,7 +327,7 @@ mod tests {
         use crate::realtime::{Clock, Input, resolve_updates};
         use serde_json::json;
 
-        let source = schedule().share_topology();
+        let source = schedule().share_columns();
         let input = Input {
             snapshot: &json!({"feedTimestamp":1000,"tripUpdates":[{"tripId":"trip","delaySeconds":90}]}),
             start_date: None,
@@ -385,6 +397,10 @@ mod tests {
         let slot = directory.join("schedule");
         let day = Slot::schedule("day 1");
         original.save(day, "one");
+        let prefix = Slot::prefix("day 1");
+        original.save(prefix, "limited");
+        assert_eq!(open().load::<String>(prefix).unwrap(), "limited");
+        assert!(open().opening::<String>(Slot::prefix("day 2")).is_none());
         assert_eq!(original.load::<String>(day).as_deref(), Some("one"));
         assert!(
             original
