@@ -112,16 +112,17 @@
 .scenario-path-status.is-ready { color: var(--text-2); }
 .scenario-path-status.is-error { color: var(--alert); }
 
-/* Stops and zone corners */
+/* Timetable handoff */
 .scenario-handoff > summary { min-height: 32px; font-size: var(--type-sm); color: var(--text-2); }
 .scenario-handoff-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 2px 0 4px; overflow-wrap: anywhere; }
-.scenario-handoff-actions { display: flex; flex-wrap: wrap; gap: 6px; }
-.scenario-handoff-actions .kit-button { flex: 1 1 auto; min-height: 32px; height: auto; padding: 6px 10px; white-space: normal; line-height: 1.3; }
+.scenario-handoff-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 128px), 1fr)); gap: 6px; }
+.scenario-handoff-actions .kit-button { min-height: 32px; height: auto; padding: 6px 10px; white-space: normal; line-height: 1.3; }
 .scenario-handoff .kit-text-button { justify-self: start; min-height: 30px; gap: 6px; text-align: left; }
 .scenario-handoff .kit-text-button:disabled { opacity: 0.45; cursor: default; }
 .scenario-handoff svg { flex: none; }
 .scenario-handoff [role="status"]:empty { position: absolute; }
 
+/* Stops and zone corners */
 .scenario-timing, .scenario-timetables { display: grid; grid-column: 1 / -1; gap: 10px; min-width: 0; }
 .scenario-timetable-row { display: grid; gap: 8px; min-width: 0; margin: 0; padding: 10px; border: 1px solid var(--line-1); border-radius: 8px; }
 .scenario-timetable-row legend { padding: 0 4px; color: var(--text-2); font-size: var(--type-sm); }

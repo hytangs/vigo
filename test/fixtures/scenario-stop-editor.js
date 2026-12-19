@@ -114,6 +114,7 @@ window.runAssemblyTests = async () => {try {
   }
   check(buttons[0].getBoundingClientRect().bottom <= buttons[1].getBoundingClientRect().top, 'Narrow actions did not wrap');
   panel.style.width = '350px';
+  check(buttons[0].getBoundingClientRect().top === buttons[1].getBoundingClientRect().top, 'Wide actions should share a row');
   buttons[1].click();
   const zip = () => handoff.querySelector('input[accept=".zip"]');
   await until(zip);
