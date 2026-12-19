@@ -2299,18 +2299,19 @@ fn execute_marked_run_round(
     let mut transfer_sources: Vec<usize> = (round_label_start..direct_label_end)
         .filter(|index| workspace.labels[*index].active && workspace.labels[*index].kind == 2)
         .collect();
-    // Pruning changes how many unrelated stops are in this list. Give
-    // equal transfers a reproducible order independent of the list size.
-    // On the same trip, stay aboard to the last equivalent alighting stop.
-    transfer_sources.sort_unstable_by(|&left, &right| {
+    // Preserve scan order between different rides. Within a ride,
+    // prefer the last exit with the same arrival and walking cost.
+    for group in
+        transfer_sources.chunk_by_mut(|&a, &b| workspace.labels[a].trip == workspace.labels[b].trip)
+    {
+        group.reverse();
+    }
+    transfer_sources.sort_by(|&left, &right| {
         let a = &workspace.labels[left];
         let b = &workspace.labels[right];
         a.arrival
             .total_cmp(&b.arrival)
             .then_with(|| a.walking_seconds.total_cmp(&b.walking_seconds))
-            .then_with(|| a.trip.cmp(&b.trip))
-            .then_with(|| b.alight_sequence.total_cmp(&a.alight_sequence))
-            .then_with(|| left.cmp(&right))
     });
     for index in transfer_sources {
         let stop = workspace.labels[index].state as usize / STATE_STRIDE;
