@@ -689,6 +689,50 @@ try {
   assert.deepEqual([withinLimit(4).durationSeconds, withinLimit(4).distanceMeters], [9, 3])
   assert.equal(withinLimit(4).algorithm, 'rust_cch_candidate_exact_resource_constrained_fallback')
   assert.equal(withinLimit(2).status, 'blocked')
+  // The 10 m road is fastest but over budget. Matrix and Route must
+  // agree on the best open road within the limit, including after a
+  // traffic snapshot changes, goes away, or is reused.
+  const constrainedPair = (overrides, expected) => {
+    const input = {
+      originNodes: [0], originSnapMeters: [0], targetNodes: [1], targetSnapMeters: [0],
+      maximumDistanceMeters: 7, ...overrides,
+    }
+    const point = limitedDrive.routeExact(input)
+    const matrix = limitedDrive.routeMatrix({
+      ...input, originOffsets: [0, input.originNodes.length], targetOffsets: [0, input.targetNodes.length],
+    })
+    assert.equal(point.status, expected ? 'ready' : 'blocked')
+    assert.equal(matrix.readyPairs, expected ? 1 : 0)
+    assert.deepEqual([matrix.durationsS[0], matrix.distancesM[0]], expected ?? [Infinity, Infinity])
+    if (expected) assert.deepEqual([point.durationSeconds, point.distanceMeters], expected)
+    else assert.deepEqual(point.nodeIndices, [])
+  }
+  const closedRoads = (...edgeIndices) => ({
+    traffic: {
+      snapshotKey: 'closed-' + edgeIndices.join('-'), edgeIndices,
+      edgeTimeUnits: edgeIndices.map(() => 0x7fff_ffff),
+    },
+  })
+  constrainedPair({}, [3, 6])
+  constrainedPair(closedRoads(1, 2), null)
+  constrainedPair({}, [3, 6])
+  constrainedPair(closedRoads(1, 2), null)
+  constrainedPair(closedRoads(1), [9, 3])
+  constrainedPair(closedRoads(2), [3, 6])
+  // The slower 0 m connector at the same node permits the 6 m road.
+  constrainedPair({ targetNodes: [1, 1], targetSnapMeters: [2, 0], targetSnapSeconds: [0, 1] }, [4, 6])
+  constrainedPair({ originNodes: [0, 0], originSnapMeters: [2, 0], originSnapSeconds: [0, 1] }, [4, 6])
+  // Only a distance-limited path fits. Reusing a cell must account
+  // for both snap costs and keep genuinely infeasible cells empty.
+  const repeatedDrive = limitedDrive.routeMatrix({
+    originOffsets: [0, 1, 2], originNodes: [0, 0], originSnapMeters: [0, 0],
+    targetOffsets: [0, 1, 2, 3, 4], targetNodes: [1, 1, 1, 1],
+    targetSnapMeters: [0, 2, 5, 0], targetSnapSeconds: [1, 1, 1, 2],
+    maximumDistanceMeters: 7,
+  })
+  assert.equal(repeatedDrive.readyPairs, 6)
+  assert.deepEqual(repeatedDrive.durationsS, [4, 10, Infinity, 5, 4, 10, Infinity, 5])
+  assert.deepEqual(repeatedDrive.distancesM, [6, 5, Infinity, 6, 6, 5, Infinity, 6])
   const certifiedDrive = driveKernel.routeExact({
     originNodes: [0],
     originSnapMeters: [0],
@@ -729,6 +773,13 @@ try {
     cchDistanceMetricPath: driveCchDistanceMetricPath,
   })
   assert.equal(reloadedDriveKernel.diagnostics().cchSource, 'existing_mmap')
+  // A closure must also constrain the distance metric after reopening a City.
+  const reloadedQuery = {
+    originNodes: [0], originSnapMeters: [0], targetNodes: [2], targetSnapMeters: [0],
+    maximumDistanceMeters: 7,
+  }
+  assert.equal(reloadedDriveKernel.routeExact({ ...reloadedQuery, ...closedRoads(1) }).status, 'blocked')
+  assert.equal(reloadedDriveKernel.routeExact(reloadedQuery).durationSeconds, 6)
   const integerTimes = new Uint32Array([100, 500, 100])
   const integerDrive = new DriveKernel({
     nodeCount: 3, nodeLats: new Float64Array([38, 38, 38]), nodeLons: new Float64Array([0, .001, .002]),

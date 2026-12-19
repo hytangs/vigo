@@ -112,7 +112,8 @@ pub(crate) struct Attachment {
 }
 
 impl Attachment {
-    /// The cheapest candidate for each graph node, the form route queries take.
+    /// Offer the fastest way to each node in stable discovery order,
+    /// then any shorter approaches a distance limit could require.
     pub fn by_node(&self) -> Vec<RoadCandidate> {
         let mut best: Vec<RoadCandidate> = Vec::with_capacity(self.candidates.len());
         for candidate in &self.candidates {
@@ -125,6 +126,17 @@ impl Attachment {
                     }
                 }
                 None => best.push(*candidate),
+            }
+        }
+        if best.len() < self.candidates.len() {
+            for candidate in &self.candidates {
+                if !best.iter().any(|other| {
+                    other.node == candidate.node
+                        && other.seconds() <= candidate.seconds()
+                        && other.meters() <= candidate.meters()
+                }) {
+                    best.push(*candidate);
+                }
             }
         }
         best
