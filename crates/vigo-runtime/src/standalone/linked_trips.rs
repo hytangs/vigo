@@ -319,6 +319,20 @@ impl CandidateCache {
             .ok();
     }
 
+    /// The link tables are immutable and shared. Copy only the service
+    /// keys and their LRU order. A pending prefetch belongs to the reader.
+    fn save_first(&self, cache: &super::live_cache::Cache) {
+        let snapshot = Self {
+            opening: None,
+            explicit: self.explicit.clone(),
+            by_service: self.by_service.clone(),
+            recent: self.recent.clone(),
+            present: self.present,
+            has_blocks: self.has_blocks,
+        };
+        cache.save_background(super::live_cache::Slot::Links, snapshot);
+    }
+
     /// Once the service store is ready, resolve block adjacencies while
     /// live predictions are being applied. The normal lookup below still
     /// checks coverage, and retries any failed speculative read.
@@ -342,7 +356,7 @@ impl CandidateCache {
                         .ok()?;
                 let (_, reused) = pending.candidates(&db, store.to_str()?, &services).ok()?;
                 if !reused && let Some(cache) = cache {
-                    cache.save(super::live_cache::Slot::Links, &pending);
+                    pending.save_first(&cache);
                 }
                 Some(pending)
             })

@@ -125,20 +125,6 @@ pub fn main() -> i32 {
         }
     }
 }
-// A Studio live stream serves an interactive request. Let macOS distinguish
-// the two threads on its request path from concurrent batch work.
-#[cfg(target_os = "macos")]
-fn live_stream_qos() {
-    unsafe extern "C" {
-        fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
-    }
-    // SAFETY: pthread/qos.h accepts QOS_CLASS_USER_INITIATED with offset 0.
-    // A denied hint leaves the normal scheduler policy in effect.
-    unsafe {
-        pthread_set_qos_class_self_np(0x19, 0);
-    }
-}
-
 enum RequestLine {
     Bytes(Vec<u8>),
     Parsed(serde_json::Result<Value>),
@@ -388,8 +374,11 @@ fn run_stream(command: &str, city_path: &str, options: &HashMap<String, String>)
     // opening the City. Keep queued requests as bounded byte buffers.
     let early = command == "stream" && std::env::var_os("VIGO_LIVE_START").is_some();
     #[cfg(target_os = "macos")]
-    if early {
-        live_stream_qos();
+    let interactive =
+        early || (command == "stream" && std::env::var_os("VIGO_TRANSIT_START").is_some());
+    #[cfg(target_os = "macos")]
+    if interactive {
+        super::thread_qos(super::ThreadClass::Interactive);
     }
     let opened = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let start_reader = || {
@@ -401,8 +390,8 @@ fn run_stream(command: &str, city_path: &str, options: &HashMap<String, String>)
         read_requests(
             move || {
                 #[cfg(target_os = "macos")]
-                if early {
-                    live_stream_qos();
+                if interactive {
+                    super::thread_qos(super::ThreadClass::Interactive);
                 }
                 io::stdin().lock()
             },

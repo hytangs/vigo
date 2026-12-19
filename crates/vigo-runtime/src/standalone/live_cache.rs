@@ -157,7 +157,11 @@ impl Cache {
         let cache = self.clone();
         let _ = std::thread::Builder::new()
             .name(format!("vigo-save-{}", slot.name()))
-            .spawn(move || cache.save(slot, value));
+            .spawn(move || {
+                #[cfg(target_os = "macos")]
+                super::thread_qos(super::ThreadClass::Utility);
+                cache.save(slot, value);
+            });
     }
     pub(crate) fn save(&self, slot: Slot, value: impl Serialize) {
         if Self::generation(&self.store) != Some(self.generation) {
