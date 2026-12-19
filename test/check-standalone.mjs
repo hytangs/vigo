@@ -516,6 +516,38 @@ try {
       assert.equal(replies[4].trace.diagnostics.realtime.snapshot.generation, 2)
       assert.equal(replies[4].trace.timing.timetablePreparation?.resolvedUpdates, budget ? 1 : undefined)
     }
+    // An extra service can win after a scheduled train is delayed. Retiming
+    // the train must preserve that service until the feed changes it.
+    const extra = minute => ({
+      tripId: 'extra', routeId: 'R1', scheduleRelationship: 'ADDED',
+      stopTimeUpdates: [
+        { stopId: 'A', departure: { time: Date.parse('2026-07-15T08:05:00-04:00') / 1000 } },
+        { stopId: 'B', arrival: { time: Date.parse('2026-07-15T08:00:00-04:00') / 1000 + minute * 60 } },
+      ],
+    })
+    const full = tripUpdates => ({ feedTimestamp, tripUpdates })
+    const states = [[row(300), extra(37)], [row(600), extra(37)], [row(600), extra(42)], [row(600)]]
+    const mixed = spawnSync(binary, ['stream', '--city', city, '--stream-output=detailed'], {
+      env, encoding: 'utf8', input: [
+        { ...install, snapshot: full(states[0]) }, profile,
+        change('later', 'start', 1, [[0, row(600)]]), profile,
+        change('extra-later', 'later', 2, [[1, extra(42)]]), profile,
+        { ...install, id: 'removed', snapshot: full(states[3]) }, profile,
+      ].map(q => JSON.stringify(q)).join('\n') + '\n',
+    })
+    assert.equal(mixed.status, 0, mixed.stderr)
+    const answers = mixed.stdout.trim().split('\n').map(line => JSON.parse(line))
+    assert.equal(answers.length, 8)
+    assert.ok(answers.every(r => r.installed || r.trace), mixed.stdout)
+    const traces = answers.filter(r => r.trace).map(r => r.trace)
+    assert.deepEqual(traces.map(t => t.diagnostics.realtime.addedTrips), [1, 1, 1, 0])
+    assert.deepEqual(traces.map(t => t.arrivalMinutes), [515, 517, 520, 520])
+    assert.deepEqual(traces.map(t => t.timing.timetablePreparation?.resolvedUpdates), [undefined, 1, undefined, undefined])
+    assert.deepEqual(traces.map(t => t.timing.timetablePreparation?.incremental === true), [false, true, false, false])
+    for (const [i, tripUpdates] of states.entries()) {
+      const fresh = run('route', { ...base, realtimeSnapshot: full(tripUpdates) })
+      assert.deepEqual(traces[i].legs, fresh.legs)
+    }
   }
   // Each installed prediction replaces the preceding full observation.
   // Check the fast path itself and compare both clock directions with

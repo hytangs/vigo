@@ -668,47 +668,47 @@ fn resolve_calls(
     }
 }
 
-impl ResolvedUpdates {
-    /// The publisher checked identity, clocks and aggregate call counts, and
-    /// the caller checked the publication, service view and freshness. Resolve
-    /// only changed calls against their original trips. Any different outcome
-    /// requires full resolution before the resident view can be touched.
-    #[cfg(feature = "standalone")]
-    pub(crate) fn corrected_calls(
-        &self,
-        schedule: &Schedule,
-        input: &Input,
-        clock: Clock,
-        indices: &[usize],
-    ) -> Option<Vec<RealtimeTripInput>> {
-        let updates = input.snapshot["tripUpdates"].as_array()?;
-        let origin = clock
-            .zone
-            .and_then(|zone| service_epoch(zone, clock.date).ok());
-        let stations = Stations::new(input.stations, &schedule.names.stop_ids);
-        let mut total = 0;
-        let mut changed = Vec::with_capacity(indices.len());
-        for &index in indices {
-            let &Outcome::Applied { trip, omitted } = self.outcomes.get(index)? else {
-                return None;
-            };
-            let (stops, skipped) = resolve_calls(
-                schedule,
-                trip as usize,
-                &stations,
-                updates.get(index)?,
-                &|epoch| origin.map(|s| (epoch - s) as f64),
-                &mut total,
-            )
-            .ok()?;
-            if skipped != omitted as usize {
-                return None;
-            }
-            changed.push(RealtimeTripInput { trip, stops });
+/// The publisher checked identity, clocks and aggregate call counts, and
+/// the caller checked the publication, service view and freshness. Resolve
+/// only changed calls against their original trips. Any different outcome
+/// requires full resolution before the resident view can be touched.
+#[cfg(feature = "standalone")]
+pub(crate) fn corrected_calls(
+    outcomes: &[Outcome],
+    schedule: &Schedule,
+    input: &Input,
+    clock: Clock,
+    indices: &[usize],
+) -> Option<Vec<RealtimeTripInput>> {
+    let updates = input.snapshot["tripUpdates"].as_array()?;
+    let origin = clock
+        .zone
+        .and_then(|zone| service_epoch(zone, clock.date).ok());
+    let stations = Stations::new(input.stations, &schedule.names.stop_ids);
+    let mut total = 0;
+    let mut changed = Vec::with_capacity(indices.len());
+    for &index in indices {
+        let &Outcome::Applied { trip, omitted } = outcomes.get(index)? else {
+            return None;
+        };
+        let (stops, skipped) = resolve_calls(
+            schedule,
+            trip as usize,
+            &stations,
+            updates.get(index)?,
+            &|epoch| origin.map(|s| (epoch - s) as f64),
+            &mut total,
+        )
+        .ok()?;
+        if skipped != omitted as usize {
+            return None;
         }
-        Some(changed)
+        changed.push(RealtimeTripInput { trip, stops });
     }
+    Some(changed)
+}
 
+impl ResolvedUpdates {
     /// Hash the routing changes using bounded storage, without copying the
     /// scheduled timetable. A fresh rejection and its stale fallback have
     /// the same effective operations but different diagnostics.

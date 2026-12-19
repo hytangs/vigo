@@ -1468,9 +1468,8 @@ fn correction_reuses_the_matched_trip_and_rechecks_each_changed_call() {
     let resolve = |s: &Value| resolve_updates(&schedule, &input_of(s), clock, 1000., &[]).unwrap();
     let base = resolve(&snapshot);
     snapshot["tripUpdates"][1]["stopTimeUpdates"][0]["departure"]["delay"] = json!(30);
-    let changed = base
-        .corrected_calls(&schedule, &input_of(&snapshot), clock, &[1])
-        .unwrap();
+    let changed =
+        corrected_calls(&base.outcomes, &schedule, &input_of(&snapshot), clock, &[1]).unwrap();
     assert_eq!(changed.len(), 1);
     assert_eq!(changed[0].trip, 1);
     assert_eq!(changed[0].stops[0].departure, 530.);
@@ -1484,13 +1483,11 @@ fn correction_reuses_the_matched_trip_and_rechecks_each_changed_call() {
         );
     }
     assert!(
-        base.corrected_calls(&schedule, &input_of(&snapshot), clock, &[0])
-            .is_none()
+        corrected_calls(&base.outcomes, &schedule, &input_of(&snapshot), clock, &[0]).is_none()
     );
     snapshot["tripUpdates"][1]["stopTimeUpdates"][0]["stopSequence"] = json!(999);
     assert!(
-        base.corrected_calls(&schedule, &input_of(&snapshot), clock, &[1])
-            .is_none()
+        corrected_calls(&base.outcomes, &schedule, &input_of(&snapshot), clock, &[1]).is_none()
     );
 }
 

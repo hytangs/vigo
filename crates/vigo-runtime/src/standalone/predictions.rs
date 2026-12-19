@@ -2,7 +2,7 @@
 //! Reuse per-row outcomes only for an identity-preserving correction
 //! to the immediately preceding publication.
 use super::city::{ScheduleSource, Timetable};
-use crate::realtime::{Clock, Input, ResolvedUpdates, Schedule};
+use crate::realtime::{Clock, Input, Outcome, ResolvedUpdates, Schedule, corrected_calls};
 use std::collections::{HashMap, HashSet};
 use vigo_route::Buffer;
 use vigo_route::timetable::{
@@ -118,7 +118,10 @@ pub(super) struct Predictions {
     context: [u8; 32],
     fingerprint: Option<[u8; 32]>,
     pub(super) publication: Option<u64>,
-    changes: ResolvedUpdates,
+    outcomes: Vec<Outcome>,
+    canceled: Vec<u8>,
+    replacements: Vec<RealtimeTripInput>,
+    has_additions: bool,
 }
 impl Predictions {
     pub(super) fn retain(
@@ -127,23 +130,25 @@ impl Predictions {
         changes: ResolvedUpdates,
         publication: Option<u64>,
     ) -> Option<Self> {
-        if !changes.added.is_empty() {
-            return None;
-        }
+        // Extra trips have their own indices after the scheduled trips.
+        // Keep them in the compiled view only. A delta can retime a scheduled
+        // trip alongside them, but corrected_calls rejects any changed addition.
         let state = Self {
             context,
             fingerprint: Some(fingerprint),
             publication,
-            changes,
+            has_additions: !changes.added.is_empty(),
+            outcomes: changes.outcomes,
+            canceled: changes.canceled,
+            replacements: changes.replacements,
         };
         (state.bytes() <= 16 * 1024 * 1024).then_some(state)
     }
     pub(super) fn bytes(&self) -> usize {
-        self.changes.outcomes.capacity() * size_of::<crate::realtime::Outcome>()
-            + self.changes.canceled.capacity()
-            + self.changes.replacements.capacity() * size_of::<RealtimeTripInput>()
+        self.outcomes.capacity() * size_of::<Outcome>()
+            + self.canceled.capacity()
+            + self.replacements.capacity() * size_of::<RealtimeTripInput>()
             + self
-                .changes
                 .replacements
                 .iter()
                 .map(|r| r.stops.capacity() * size_of::<vigo_route::timetable::RealtimeCallInput>())
@@ -164,27 +169,21 @@ impl Predictions {
         {
             return None;
         }
-        let mut next = self
-            .changes
-            .corrected_calls(schedule, input, clock, &delta.indices)?;
+        let mut next = corrected_calls(&self.outcomes, schedule, input, clock, &delta.indices)?;
         next.sort_unstable_by_key(|r| r.trip);
         let positions = next
             .iter()
             .map(|r| {
-                self.changes
-                    .replacements
+                self.replacements
                     .binary_search_by_key(&r.trip, |b| b.trip)
                     .ok()
             })
             .collect::<Option<Vec<_>>>()?;
-        let pairs = positions
-            .iter()
-            .map(|&i| &self.changes.replacements[i])
-            .zip(&next);
+        let pairs = positions.iter().map(|&i| &self.replacements[i]).zip(&next);
         let n = self.repair(pairs, &next, schedule, timetable, pool)?;
         for (i, r) in positions.into_iter().zip(next) {
             // Reuse the original allocation. The shape check guarantees equal lengths.
-            let stops = &mut self.changes.replacements[i].stops;
+            let stops = &mut self.replacements[i].stops;
             stops.clear();
             stops.extend(r.stops);
         }
@@ -203,17 +202,17 @@ impl Predictions {
         timetable: &mut Timetable,
         pool: &mut TimetableBlockPool,
     ) -> Option<usize> {
-        let old = &self.changes;
         if self.context != context
             || timetable.reuse_fingerprint != self.fingerprint
+            || self.has_additions
             || !next.added.is_empty()
-            || old.canceled != next.canceled
-            || old.replacements.len() != next.replacements.len()
+            || self.canceled != next.canceled
+            || self.replacements.len() != next.replacements.len()
         {
             return None;
         }
         self.repair(
-            old.replacements.iter().zip(&next.replacements),
+            self.replacements.iter().zip(&next.replacements),
             &next.replacements,
             schedule,
             timetable,
@@ -229,7 +228,6 @@ impl Predictions {
         timetable: &mut Timetable,
         pool: &mut TimetableBlockPool,
     ) -> Option<usize> {
-        let old = &self.changes;
         let mut edits = HashMap::<u32, Vec<SegmentClock>>::new();
         let mut boundaries = HashSet::new();
         let mut total = 0;
@@ -275,7 +273,11 @@ impl Predictions {
                 });
             }
         }
-        if !boundaries.is_empty() && !links_unchanged(schedule, &boundaries, old, next) {
+        // The dependency check indexes the scheduled trips only. A terminal
+        // change on a linked trip with extra instances needs a full check.
+        if !boundaries.is_empty()
+            && (self.has_additions || !links_unchanged(schedule, &boundaries, self, next))
+        {
             return None;
         }
         // A physical trip may be carried in several through runs after a
@@ -313,7 +315,7 @@ impl Predictions {
 fn links_unchanged(
     schedule: &Schedule,
     touched: &HashSet<(u32, u32)>,
-    old: &ResolvedUpdates,
+    old: &Predictions,
     new: &[RealtimeTripInput],
 ) -> bool {
     let names = schedule.names;
