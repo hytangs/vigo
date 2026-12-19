@@ -234,6 +234,12 @@ struct OverlayPredecessor {
     kind: u8,
 }
 
+// Workspaces keep their allocation across service days and after a large
+// batch. Report the reserved elements, even if a later request uses fewer.
+fn column_bytes<T>(values: &Vec<T>) -> usize {
+    values.capacity() * std::mem::size_of::<T>()
+}
+
 struct ScalarWorkspace {
     allow_post_ride_transfers: bool,
     epoch: u32,
@@ -241,7 +247,6 @@ struct ScalarWorkspace {
     // A stale smaller value only prevents pruning; readiness is not required.
     minimum_stop_boardings: Vec<u16>,
     earliest_stop_arrival: Vec<f64>,
-    active_stop_generation: Vec<u32>,
     active_state_mask: Vec<u8>,
     labels: Vec<ScalarLabel>,
     predecessors: Vec<ScanStep>,
@@ -261,9 +266,9 @@ struct ScalarWorkspace {
     instant_time: f64,
     instant_labels: u32,
     /// Per stop, the arrivals of its two riding states (alighted, and walked
-    /// on after a ride), rounded up. Valid while the stop is active this
-    /// epoch. Most alight and transfer candidates are later than the retained
-    /// label; this dense copy rejects them without touching the label rows.
+    /// on after a ride), rounded up. A forward query resets this column
+    /// so it can reject late candidates without checking a second array
+    /// or fetching the full label.
     ride_arrival: Vec<[f32; 2]>,
     /// Revisits of a zero-time bucket. Every visit of an event takes a new
     /// tick; a stop records when it last gained a label arriving at the
@@ -295,7 +300,6 @@ impl ScalarWorkspace {
             epoch: 0,
             minimum_stop_boardings: vec![u16::MAX; stop_count],
             earliest_stop_arrival: vec![f64::INFINITY; stop_count],
-            active_stop_generation: vec![0; stop_count],
             active_state_mask: vec![0; stop_count],
             labels: vec![ScalarLabel::default(); state_count],
             predecessors: vec![ScanStep::default(); state_count],
@@ -320,21 +324,28 @@ impl ScalarWorkspace {
         }
     }
 
-    fn ensure_dimensions(&mut self, stops: usize, runs: usize) {
-        self.minimum_stop_boardings.resize(stops, u16::MAX);
-        self.earliest_stop_arrival.resize(stops, f64::INFINITY);
-        self.active_stop_generation.resize(stops, 0);
-        self.active_state_mask.resize(stops, 0);
+    // Only these columns need one entry per boarding layer in a reverse
+    // batch. Keep their high-water marks when a smaller query follows.
+    fn ensure_scan_storage(&mut self, stops: usize, runs: usize, labels: usize) {
+        let stops = stops.max(self.destination_generation.len());
+        let runs = runs.max(self.run_generation.len());
         self.labels
-            .resize(stops * STATE_STRIDE, ScalarLabel::default());
-        self.predecessors
-            .resize(stops * STATE_STRIDE, ScanStep::default());
+            .resize(labels.max(self.labels.len()), ScalarLabel::default());
         self.destination_generation.resize(stops, 0);
         self.destination_egress.resize(stops, f64::INFINITY);
-        self.destination_candidate.resize(stops, NO_STATE);
         self.expanded_run_start.resize(runs, NO_STATE);
-        self.run_predecessor_state.resize(runs, NO_STATE);
         self.run_generation.resize(runs, 0);
+    }
+
+    fn ensure_dimensions(&mut self, stops: usize, runs: usize) {
+        self.ensure_scan_storage(stops, runs, stops * STATE_STRIDE);
+        self.minimum_stop_boardings.resize(stops, u16::MAX);
+        self.earliest_stop_arrival.resize(stops, f64::INFINITY);
+        self.active_state_mask.resize(stops, 0);
+        self.predecessors
+            .resize(stops * STATE_STRIDE, ScanStep::default());
+        self.destination_candidate.resize(stops, NO_STATE);
+        self.run_predecessor_state.resize(runs, NO_STATE);
         self.reached_stop_bits.resize(stops.div_ceil(64), 0);
         self.ride_arrival.resize(stops, [f32::INFINITY; 2]);
         self.stop_closure_tick.resize(stops, 0);
@@ -342,13 +353,14 @@ impl ScalarWorkspace {
     }
 
     fn begin_query(&mut self) -> u32 {
+        // The forward scan uses this as its only per-stop validity tag.
+        // Reverse scans may reuse the same bits between forward queries.
         self.reached_stop_bits.fill(0);
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             for label in &mut self.labels {
                 label.generation = 0;
             }
-            self.active_stop_generation.fill(0);
             self.destination_generation.fill(0);
             self.reverse_reached_stops.fill(0);
             self.reverse_reached_runs.fill(0);
@@ -359,34 +371,31 @@ impl ScalarWorkspace {
     }
 
     fn byte_length(&self) -> usize {
-        self.minimum_stop_boardings.len() * std::mem::size_of::<u16>()
-            + self.earliest_stop_arrival.len() * std::mem::size_of::<f64>()
-            + self.reached_stop_bits.len() * std::mem::size_of::<u64>()
-            + self.active_stop_generation.len() * std::mem::size_of::<u32>()
-            + self.active_state_mask.len() * std::mem::size_of::<u8>()
-            + self.labels.len() * std::mem::size_of::<ScalarLabel>()
-            + self.predecessors.len() * std::mem::size_of::<ScanStep>()
-            + self.destination_generation.len() * std::mem::size_of::<u32>()
-            + self.destination_egress.len() * std::mem::size_of::<f64>()
-            + self.destination_candidate.len() * std::mem::size_of::<i32>()
-            + self.expanded_run_start.len() * std::mem::size_of::<i32>()
-            + self.run_predecessor_state.len() * std::mem::size_of::<i32>()
-            + self.run_generation.len() * std::mem::size_of::<u32>()
-            + self.reverse_reached_stops.len() * std::mem::size_of::<u32>()
-            + self.reverse_reached_runs.len() * std::mem::size_of::<u32>()
-            + self.ride_arrival.len() * std::mem::size_of::<[f32; 2]>()
-            + (self.stop_closure_tick.len()
-                + self.run_closure_tick.len()
-                + self.event_closure_tick.capacity())
-                * std::mem::size_of::<u64>()
+        column_bytes(&self.minimum_stop_boardings)
+            + column_bytes(&self.earliest_stop_arrival)
+            + column_bytes(&self.reached_stop_bits)
+            + column_bytes(&self.active_state_mask)
+            + column_bytes(&self.labels)
+            + column_bytes(&self.predecessors)
+            + column_bytes(&self.destination_generation)
+            + column_bytes(&self.destination_egress)
+            + column_bytes(&self.destination_candidate)
+            + column_bytes(&self.expanded_run_start)
+            + column_bytes(&self.run_predecessor_state)
+            + column_bytes(&self.run_generation)
+            + column_bytes(&self.reverse_reached_stops)
+            + column_bytes(&self.reverse_reached_runs)
+            + column_bytes(&self.ride_arrival)
+            + column_bytes(&self.stop_closure_tick)
+            + column_bytes(&self.run_closure_tick)
+            + column_bytes(&self.event_closure_tick)
     }
 
     /// Whether a riding-state candidate at `stop` is certainly later than the
     /// label it would have to replace. `slot` 0 walks on after a ride; 1 alights.
     #[inline(always)]
-    fn ride_candidate_later(&self, epoch: u32, stop: usize, slot: usize, arrival: f64) -> bool {
-        self.active_stop_generation[stop] == epoch
-            && arrival > f64::from(self.ride_arrival[stop][slot])
+    fn ride_candidate_later(&self, stop: usize, slot: usize, arrival: f64) -> bool {
+        arrival > f64::from(self.ride_arrival[stop][slot])
     }
 }
 
@@ -459,15 +468,15 @@ impl ManyWorkspace {
     }
 
     fn byte_length(&self) -> usize {
-        self.stop_generation.len() * std::mem::size_of::<u32>()
-            + self.active_state_mask.len() * std::mem::size_of::<u8>()
-            + self.state_generation.len() * std::mem::size_of::<u32>()
-            + self.labels.len() * std::mem::size_of::<f64>()
-            + self.predecessors.len() * std::mem::size_of::<OverlayPredecessor>()
-            + self.run_generation.len() * std::mem::size_of::<u32>()
-            + self.run_boarding_connection.len() * std::mem::size_of::<u32>()
-            + self.run_boarding_state.len() * std::mem::size_of::<i32>()
-            + self.excluded_trip_generation.len() * std::mem::size_of::<u32>()
+        column_bytes(&self.stop_generation)
+            + column_bytes(&self.active_state_mask)
+            + column_bytes(&self.state_generation)
+            + column_bytes(&self.labels)
+            + column_bytes(&self.predecessors)
+            + column_bytes(&self.run_generation)
+            + column_bytes(&self.run_boarding_connection)
+            + column_bytes(&self.run_boarding_state)
+            + column_bytes(&self.excluded_trip_generation)
     }
 }
 
@@ -766,16 +775,16 @@ impl ProfileWorkspace {
     }
 
     fn byte_length(&self) -> usize {
-        self.transfer_generation.len() * std::mem::size_of::<u32>()
-            + self.transfer_label.len() * std::mem::size_of::<i32>()
-            + self.frontier_generation.len() * std::mem::size_of::<u32>()
-            + self.frontier_head.len() * std::mem::size_of::<i32>()
-            + self.run_generation.len() * std::mem::size_of::<u32>()
-            + self.first_run_departure.len() * std::mem::size_of::<u32>()
-            + self.labels.capacity() * std::mem::size_of::<ProfileLabel>()
-            + self.terminals.capacity() * std::mem::size_of::<u32>()
-            + self.identity_transfer_edges.capacity() * std::mem::size_of::<bool>()
-            + self.stop_boarding.len() * std::mem::size_of::<StopBoarding>()
+        column_bytes(&self.transfer_generation)
+            + column_bytes(&self.transfer_label)
+            + column_bytes(&self.frontier_generation)
+            + column_bytes(&self.frontier_head)
+            + column_bytes(&self.run_generation)
+            + column_bytes(&self.first_run_departure)
+            + column_bytes(&self.labels)
+            + column_bytes(&self.terminals)
+            + column_bytes(&self.identity_transfer_edges)
+            + column_bytes(&self.stop_boarding)
     }
 }
 
@@ -911,13 +920,11 @@ fn relax_connection_scan<const RETAIN_JOURNEY: bool>(
     {
         return NO_STATE;
     }
-    if workspace.active_stop_generation[stop] != epoch {
-        workspace.active_stop_generation[stop] = epoch;
+    if !bit_is_set(&workspace.reached_stop_bits, stop) {
         set_bit(&mut workspace.reached_stop_bits, stop);
         workspace.active_state_mask[stop] = 0;
         workspace.minimum_stop_boardings[stop] = u16::MAX;
         workspace.earliest_stop_arrival[stop] = f64::INFINITY;
-        workspace.ride_arrival[stop] = [f32::INFINITY; 2];
     }
     workspace.active_state_mask[stop] |= 1 << (state & (STATE_STRIDE - 1));
     workspace.minimum_stop_boardings[stop] = workspace.minimum_stop_boardings[stop].min(boardings);
@@ -1142,7 +1149,7 @@ fn retain_reverse_origin_offset(
     stop: usize,
     offset: f64,
 ) {
-    let label = &mut workspace.labels[stop * STATE_STRIDE + (STATE_STRIDE - 2)];
+    let label = &mut workspace.labels[stop];
     if label.generation != epoch || offset < label.arrival {
         label.generation = epoch;
         label.arrival = offset;
@@ -1190,7 +1197,7 @@ fn relax_reverse_transfer_target_deadline(
     if deadline < earliest {
         return;
     }
-    let label = &mut workspace.labels[target * STATE_STRIDE];
+    let label = &mut workspace.labels[workspace.reverse_reached_stops.len() + target];
     if label.generation == epoch && deadline <= label.arrival {
         return;
     }
@@ -1237,8 +1244,7 @@ fn expand_connection_scan_transfer_edges<const RETAIN_JOURNEY: bool>(
         let target = edge.stop();
         let duration = edge.duration();
         if bounds.is_some_and(|b| arrival + f64::from(duration) > b.transfer[target])
-            || (has_ride
-                && workspace.ride_candidate_later(epoch, target, 0, arrival + duration as f64))
+            || (has_ride && workspace.ride_candidate_later(target, 0, arrival + duration as f64))
         {
             continue;
         }
@@ -3472,8 +3478,8 @@ impl TimetableQueryWorkspace {
         // same dimensions. Scalar continuation belongs to one request only.
         let w = &mut self.workspace;
         w.ensure_dimensions(
-            stops.max(w.active_stop_generation.len()),
-            runs.max(w.run_generation.len()),
+            stops.max(w.active_state_mask.len()),
+            runs.max(w.run_predecessor_state.len()),
         );
         // These tags index physical stops/runs, not the expanded boarding
         // layers retained in the other arrays. Reverse pruning uses their

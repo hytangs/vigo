@@ -66,9 +66,14 @@ impl TimetableKernel {
         let maximum_layer = boarding_layers(input.maximum_boardings)?;
         let first_layer = usize::from(input.maximum_boardings.is_some());
         let workspace = &mut self.query.workspace;
-        workspace.ensure_dimensions(
-            self.stop_count * (maximum_layer + 1),
+        // Reverse offsets occupy the first physical stop range. A single
+        // transfer deadline per layered stop follows it. No forward state
+        // or journey predecessor is needed for each of these layers.
+        let layered_stops = self.stop_count * (maximum_layer + 1);
+        workspace.ensure_scan_storage(
+            layered_stops,
             self.run_count * (maximum_layer + 1),
+            self.stop_count + layered_stops,
         );
         let epoch = workspace.begin_query();
         let excluded_epoch = self.query.many_workspace.begin_query();
@@ -214,8 +219,7 @@ impl TimetableKernel {
                         if flags & SCAN_CAN_BOARD != 0 && (run_was_feasible || direct_exit_feasible)
                         {
                             if ENDPOINTS {
-                                let access =
-                                    workspace.labels[base_stop * STATE_STRIDE + (STATE_STRIDE - 2)];
+                                let access = workspace.labels[base_stop];
                                 if access.generation == epoch {
                                     if let Some(targets) = &mut terminals {
                                         targets.reach(base_stop, -departure);
@@ -1236,6 +1240,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn deep_reverse_batches_keep_forward_storage_at_physical_dimensions() {
+        let mut k = kernel(&[(0, 1, 100, 110), (1, 2, 150, 160)], false, 0);
+        let mut input = request();
+        let expected = k
+            .route_arrive_by_many_csa_impl(&input)
+            .unwrap()
+            .latest_departures;
+        assert!(expected[0].is_finite());
+        input.maximum_boardings = Some(32);
+        assert_eq!(
+            k.route_arrive_by_many_csa_impl(&input)
+                .unwrap()
+                .latest_departures,
+            expected
+        );
+        let w = &k.query.workspace;
+        assert_eq!(w.predecessors.len(), k.stop_count * STATE_STRIDE);
+        assert_eq!(w.ride_arrival.len(), k.stop_count);
+        assert_eq!(w.run_predecessor_state.len(), k.run_count);
+        assert_eq!(w.labels.len(), k.stop_count * 34);
+        k.query.workspace.epoch = u32::MAX;
+        input.maximum_boardings = None;
+        assert_eq!(
+            k.route_arrive_by_many_csa_impl(&input)
+                .unwrap()
+                .latest_departures,
+            expected
+        );
     }
 
     #[test]
