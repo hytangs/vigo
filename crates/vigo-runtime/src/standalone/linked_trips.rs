@@ -47,6 +47,10 @@ impl Part {
 pub(crate) struct Links {
     runs: HashMap<u32, Vec<Part>>,
     physical: HashMap<u32, (u32, usize)>,
+    copies: HashMap<u32, Vec<(u32, usize)>>,
+    // Physical trip -> (source, target) representatives. Keep potential
+    // continuations too, even when the last prediction missed the link.
+    dependencies: Option<Vec<(u32, (u32, u32))>>,
     /// Segment numbers of the physical trips that skip some.
     numbers: Vec<u32>,
 }
@@ -68,24 +72,51 @@ impl<'a> IntoIterator for &'a Links {
 
 impl super::memory::Heap for Links {
     fn heap_bytes(&self) -> usize {
-        self.runs.heap_bytes() + self.physical.heap_bytes() + self.numbers.heap_bytes()
+        self.runs.heap_bytes()
+            + self.physical.heap_bytes()
+            + self.copies.heap_bytes()
+            + self.dependencies.heap_bytes()
+            + self.numbers.heap_bytes()
     }
 }
 
 impl Links {
-    pub(super) fn contains_physical(&self, trip: u32) -> bool {
-        self.physical.contains_key(&trip)
+    pub(super) fn dependencies(&self, trip: u32) -> Option<impl Iterator<Item = (u32, u32)> + '_> {
+        let entries = self.dependencies.as_ref()?;
+        let first = entries.partition_point(|&(i, _)| i < trip);
+        Some(
+            entries[first..]
+                .iter()
+                .take_while(move |&&(i, _)| i == trip)
+                .map(|&(_, pair)| pair),
+        )
+    }
+
+    pub(super) fn occurrences(&self, trip: u32) -> impl Iterator<Item = (u32, &Part)> {
+        self.physical
+            .get(&trip)
+            .into_iter()
+            .chain(self.copies.get(&trip).into_iter().flatten())
+            .map(|&(run, i)| (run, &self.runs[&run][i]))
     }
     pub(super) fn new(runs: HashMap<u32, Vec<Part>>, numbers: Vec<u32>) -> Self {
         let mut physical = HashMap::new();
+        let mut copies = HashMap::<u32, Vec<_>>::new();
         for (&run, parts) in &runs {
             for (index, part) in parts.iter().enumerate() {
-                physical.entry(part.trip).or_insert((run, index));
+                if let std::collections::hash_map::Entry::Vacant(entry) = physical.entry(part.trip)
+                {
+                    entry.insert((run, index));
+                } else {
+                    copies.entry(part.trip).or_default().push((run, index));
+                }
             }
         }
         Self {
             runs,
             physical,
+            copies,
+            dependencies: None,
             numbers,
         }
     }
@@ -387,9 +418,6 @@ impl Explicit {
 }
 
 impl Candidates {
-    pub(super) fn pairs(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.all().map(|c| (c.from.as_str(), c.to.as_str()))
-    }
     fn all(&self) -> impl Iterator<Item = &Candidate> {
         self.explicit
             .links
@@ -599,7 +627,7 @@ fn compile(
     a: &mut ServiceTimetableResult,
     names: &mut TimetableNames,
 ) -> Result<Links> {
-    compile_with_previous(candidates, a, names, None)
+    compile_with_previous(candidates, a, names, None, false)
 }
 
 pub(super) fn compile_with_previous(
@@ -607,9 +635,14 @@ pub(super) fn compile_with_previous(
     a: &mut ServiceTimetableResult,
     names: &mut TimetableNames,
     previous: Option<&super::city::Timetable>,
+    live: bool,
 ) -> Result<Links> {
+    let mut dependencies = live.then(Vec::new);
     if candidates.all().next().is_none() {
-        return Ok(Links::default());
+        return Ok(Links {
+            dependencies,
+            ..Default::default()
+        });
     }
     let mut instances: IdMap<&str, Vec<usize>> = IdMap::default();
     for (i, id) in names.trip_ids.iter().enumerate() {
@@ -660,6 +693,17 @@ pub(super) fn compile_with_previous(
         else {
             continue;
         };
+        // One pair of IDs suffices to recover all service dates via the
+        // schedule index. If the index exceeds its budget, rebuild on a
+        // terminal change instead of risking an incomplete dependency set.
+        if let Some(index) = &mut dependencies {
+            if index.len() + sources.len() + targets.len() > 524_288 {
+                dependencies = None;
+            } else {
+                let pair = (sources[0] as u32, targets[0] as u32);
+                index.extend(sources.iter().chain(targets).map(|&i| (i as u32, pair)));
+            }
+        }
         for &source in sources {
             let end = a.trip_start[source + 1] as usize - 1;
             // A truncated horizon or canceled tail is not the end of a trip.
@@ -690,6 +734,9 @@ pub(super) fn compile_with_previous(
             }
         }
     }
+    if let Some(index) = &mut dependencies {
+        index.sort_unstable();
+    }
     // Explicit splitting/coupling is represented by complete through paths.
     // Refuse pathological input instead of silently dropping continuations.
     let mut chains = Vec::new();
@@ -713,7 +760,10 @@ pub(super) fn compile_with_previous(
         return fail("GTFS linked trips contain a cycle");
     }
     if chains.is_empty() {
-        return Ok(Links::default());
+        return Ok(Links {
+            dependencies,
+            ..Default::default()
+        });
     }
     let added: usize = chains
         .iter()
@@ -881,7 +931,10 @@ pub(super) fn compile_with_previous(
     );
     *names = TimetableNames::new(names.stop_ids.clone(), trips, routes, directions, dates);
     numbers.shrink_to_fit();
-    Ok(Links::new(links, numbers))
+    Ok(Links {
+        dependencies,
+        ..Links::new(links, numbers)
+    })
 }
 
 #[cfg(test)]

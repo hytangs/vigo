@@ -437,6 +437,49 @@ try {
   assert.equal(answers[8].journey.arrivalTime, '08:40:00')
   assert.equal(answers[9].journey.arrivalTime, '08:35:00')
   count++
+  // A rejected correction (including a bad second index) cannot mutate the
+  // installed publication. Re-resolve only changed trips while clocks agree.
+  {
+    const row = delaySeconds => ({ tripId: 'T2', delaySeconds })
+    const initial = { feedTimestamp, tripUpdates: [row(300), { tripId: 'unknown' }] }
+    const install = { kind: 'realtimeInstall', id: 'start', warm: false, snapshot: initial }
+    const change = (id, baseId, baseGeneration, rows, stamp) => ({
+      kind: 'realtimeInstall', id, warm: false, delta: { baseId, baseGeneration, rows, feedTimestamp: stamp },
+    })
+    const profile = { ...ask, diagnostics: 'profile' }
+    const messages = [
+      install, profile,
+      change('bad', 'start', 1, [[0, row(1)], [2, row(500)]]), profile,
+      change('bad', 'start', 1, [[0, row(1)], [0, row(2)]]),
+      change('bad', 'start', 1, [[0, { tripId: 'T1' }]]),
+      change('b', 'start', 1, [[0, row(600)]], feedTimestamp + 1), profile,
+      change('bad', 'start', 1, [[0, row(100)]]),
+      change('bad', 'b', 1, [[0, row(100)]]),
+      change('c', 'b', 2, [[0, row(30)]]), { ...profile, timePreference: 'arrive_by', time: '08:45' },
+      change('d', 'c', 3, [[0, row(35)]]), change('e', 'd', 4, [[0, row(40)]]), profile,
+      change('expired', 'e', 5, [], feedTimestamp - 600), profile,
+      change('fresh', 'expired', 6, [[0, row(120)]], feedTimestamp), profile,
+    ]
+    const result = spawnSync(binary, ['stream', '--city', city, '--stream-output=detailed'], {
+      env, encoding: 'utf8', input: messages.map(q => JSON.stringify(q)).join('\n') + '\n' })
+    assert.equal(result.status, 0, result.stderr)
+    const lines = result.stdout.trim().split('\n').map(line => JSON.parse(line))
+    for (const i of [2, 4, 5, 8, 9]) assert.equal(lines[i].status, 'error', JSON.stringify(lines[i]))
+    for (const [i, delay, generation, stamp] of [
+      [1, 300, 1], [3, 300, 1], [7, 600, 2, feedTimestamp + 1], [11, 30, 3, feedTimestamp + 1],
+      [14, 40, 5, feedTimestamp + 1], [16, 40, 6, feedTimestamp - 600], [18, 120, 7],
+    ]) {
+      const answer = lines[i].trace
+      assert.ok(answer, JSON.stringify(lines[i]))
+      assert.equal(answer.diagnostics.realtime.snapshot.generation, generation)
+      assert.equal(answer.timing.timetablePreparation?.resolvedUpdates, [7, 11].includes(i) ? 1 : undefined, JSON.stringify(answer.timing))
+      const { kind, ...q } = messages[i]
+      const fresh = run(kind, { ...q, realtimeSnapshot: { feedTimestamp: stamp ?? feedTimestamp, tripUpdates: [row(delay), initial.tripUpdates[1]] } })
+      const signature = r => [r.status, r.departureMinutes, r.arrivalMinutes, r.legs,
+        r.diagnostics.realtime.appliedTrips, r.diagnostics.realtime.staleTrips, r.diagnostics.realtime.unmatchedTrips]
+      assert.deepEqual(signature(answer), signature(fresh))
+    }
+  }
   // Each installed prediction replaces the preceding full observation.
   // Check the fast path itself and compare both clock directions with
   // independent full builds. A canceled trip must leave the fast path.

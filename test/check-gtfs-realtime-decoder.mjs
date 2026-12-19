@@ -200,3 +200,39 @@ deletedWriter.writeMessage(2, (_, out) => { out.writeStringField(1, 'deleted'); 
 assert.throws(() => decodeGtfsRealtimeFeed(deletedWriter.finish()), /is_deleted requires unsupported DIFFERENTIAL/)
 
 assert.deepEqual(realtimeSnapshotFromFeed(feed, 'fixture', Date.now(), 'application/x-protobuf').tripUpdates[0].stopTimeUpdates[0].stopTimeProperties, { pickupType: 1, dropOffType: 2 })
+
+// Only unchanged, byte-identical trip entities can share validated data.
+{
+  const cache = {}
+  const encode = (time, delay, swapped = false) => {
+    const p = new PbfWriter()
+    p.writeMessage(1, writeHeader, { version: '2.0', incrementality: 0, timestamp: time, feedVersion: 'v' })
+    for (const id of swapped ? ['b', 'a'] : ['a', 'b']) {
+      p.writeMessage(2, (_, entity) => {
+        entity.writeStringField(1, id)
+        entity.writeMessage(3, (_, update) => {
+          update.writeMessage(1, (_, trip) => trip.writeStringField(1, id), {})
+          update.writeVarintField(5, id === 'a' ? delay : 30)
+        }, {})
+      }, {})
+    }
+    return p.finish()
+  }
+  const initial = decodeGtfsRealtimeFeed(encode(100, 10), cache)
+  const changed = decodeGtfsRealtimeFeed(encode(101, 11), cache)
+  assert.notEqual(changed.entity[0], initial.entity[0])
+  assert.equal(changed.entity[1], initial.entity[1])
+  assert.deepEqual(changed, decodeGtfsRealtimeFeed(encode(101, 11)))
+  assert.throws(() => decodeGtfsRealtimeFeed(encode(101, 11).slice(0, -1), cache))
+  assert.equal(decodeGtfsRealtimeFeed(encode(101, 11), cache).entity[1], changed.entity[1])
+  assert.deepEqual(decodeGtfsRealtimeFeed(encode(102, 11, true), cache), decodeGtfsRealtimeFeed(encode(102, 11, true)))
+  const { routingPublication } = await import('../src/server/runtime/live-publication.mjs')
+  const publish = (feed, previous) => routingPublication(realtimeSnapshotFromFeed(feed, 'fixture', Date.now(), 'application/x-protobuf'), previous)
+  const first = publish(initial)
+  const next = publish(changed, first)
+  const { delta } = JSON.parse(next.delta.line(1))
+  assert.equal(delta.feedTimestamp, 101)
+  assert.deepEqual(delta.rows.map(([i]) => i), [0])
+  assert.equal(delta.rows[0][1].delaySeconds, 11)
+  assert.deepEqual(JSON.parse(next.line).snapshot, JSON.parse(publish(changed).line).snapshot)
+}

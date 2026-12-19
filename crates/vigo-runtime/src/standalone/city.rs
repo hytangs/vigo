@@ -531,7 +531,7 @@ impl City {
             None => self.services_on(date)?,
         };
         let services: Vec<_> = services.into_iter().collect();
-        let permissions: bool = self.has_connection_permissions()?;
+        let permissions: bool = Self::connection_permissions(&self.db)?;
         let path = str_path(&self.routing_db)?;
         std::thread::scope(|scope| {
             let _ = std::thread::Builder::new()
@@ -698,6 +698,49 @@ impl City {
             return fail("Rebuild City from GTFS; only exact-date service models are supported");
         }
         let zones = super::zones::ServiceZones::admit(&metadata)?;
+        let calendar = OnceLock::new();
+        // Studio knows the first live OD before spawning the stream. Start
+        // decoding the likely service slice alongside the graph and stops.
+        // The actual query still selects its exact services. The store checks
+        // generation and coverage and reads any missing slice normally.
+        if let Ok(hint) = std::env::var("VIGO_LIVE_START")
+            && residents.is_empty()
+            && !zones.shifted()
+            && let Some(day) = if hint == "now" {
+                zones.clock().ok().and_then(|zone| {
+                    let seconds = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()?
+                        .as_secs();
+                    super::clock::service_clock_at(seconds as i64, zone)
+                        .ok()
+                        .map(|(day, _)| day)
+                })
+            } else {
+                NaiveDate::parse_from_str(&hint, "%Y-%m-%d").ok()
+            }
+            && let Ok(index) = super::calendar::CalendarIndex::load(&db)
+            && let Ok(permissions) = Self::connection_permissions(&db)
+            && let Ok(store) = str_path(&db_path)
+        {
+            let mut services = index.services_on(day);
+            if let Some(prev) = day.pred_opt() {
+                services.extend(index.services_on(prev));
+            }
+            if let Some(next) = day.succ_opt() {
+                services.extend(index.services_on(next));
+            }
+            let _ = calendar.set(index);
+            let _ = std::thread::Builder::new()
+                .name("vigo-live-prefetch".into())
+                .spawn(move || {
+                    vigo_format::preload_city_services(
+                        &store,
+                        permissions,
+                        &services.into_iter().collect::<Vec<_>>(),
+                    );
+                });
+        }
         let (context, mut access) =
             Image::open_with_metadata::<AccessContext>(&layout.sidecar(".access-context.bin"))?;
         if access.schema_version != "vigo.routing.access-context.v2"
@@ -961,7 +1004,7 @@ impl City {
             flex_overlay: None,
             flex_witness: None,
             window_shared_legs: None,
-            calendar: Default::default(),
+            calendar,
             transfer_inputs: OnceLock::new(),
             transfer_index: None,
             route_types: OnceLock::new(),
@@ -1330,8 +1373,8 @@ impl City {
             station_members,
         }
     }
-    fn has_connection_permissions(&self) -> Result<bool> {
-        Ok(self.db.query_row(
+    fn connection_permissions(db: &Connection) -> Result<bool> {
+        Ok(db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='connection_permissions')",
             [],
             |r| r.get(0),
@@ -1345,7 +1388,7 @@ impl City {
     ) -> Result<ServiceTimetableResult> {
         // The reader retains complete trips for these service IDs. Another
         // horizon can replay them without reopening SQLite.
-        let has_permissions: bool = self.has_connection_permissions()?;
+        let has_permissions: bool = Self::connection_permissions(&self.db)?;
         Ok(vigo_format::read_city_service_timetable(
             ServiceTimetableInput {
                 store_path: str_path(&self.routing_db)?,
@@ -1560,6 +1603,27 @@ impl City {
                 .and_then(|t| t.realtime_validity)
                 .filter(|saved| saved.covers(now))
         });
+        // Only a correction of the resident publication can inherit its
+        // freshness reading. A clock boundary, skipped generation or a
+        // different service view goes through normal resolution.
+        let publication = live.filter(|_| inline_snapshot.is_none());
+        let correction = publication.and_then(|l| {
+            let d = l.correction.as_ref()?;
+            let mut reading = self.timetable.as_ref()?.realtime_validity?;
+            if self.predictions.as_ref()?.publication != Some(d.previous) || !reading.covers(now) {
+                return None;
+            }
+            if let Some(clock) = &d.old_clock {
+                let new = &l.snapshot["feedTimestamp"];
+                if !realtime::fresh(clock, now) || !realtime::fresh(new, now) {
+                    return None;
+                }
+                let expiry = (new.as_f64()? + 180.).next_up();
+                reading.next_change = Some(reading.next_change.map_or(expiry, |v| v.min(expiry)));
+            }
+            Some((d, reading))
+        });
+        let saved = saved.or_else(|| correction.map(|(_, v)| v));
         let validity = snapshot.map(|s| {
             saved.map_or_else(
                 || Sha256::digest(realtime::validity(s, now)).into(),
@@ -1756,6 +1820,60 @@ impl City {
                 .prepare("SELECT DISTINCT trip_id FROM frequencies WHERE exact_times=0")?
                 .query_map([], |r| r.get(0))?
                 .collect::<std::result::Result<_, _>>()?;
+            let mut hash = Sha256::new();
+            hash.update(serde_json::to_vec(&(
+                "realtime",
+                &base.key,
+                &start_date,
+                allow,
+                clock.zone.map(|zone| zone.name()),
+                (
+                    input.snapshot.get("alerts").is_some(),
+                    &input.snapshot["alerts"],
+                ),
+                realtime::alert_validity(input.snapshot, now),
+            ))?);
+            let context: [u8; 32] = hash.clone().finalize().into();
+            let publication_key = publication.map(|l| l.cache_key);
+            if let Some((delta, reading)) = correction {
+                let rows = &input.snapshot["tripUpdates"];
+                let subset = json!({"feedTimestamp": input.snapshot["feedTimestamp"],
+                    "tripUpdates":delta.indices.iter().map(|&i|&rows[i]).collect::<Vec<_>>()});
+                let changed = realtime::resolve_updates(
+                    &base.schedule(),
+                    &realtime::Input {
+                        snapshot: &subset,
+                        ..input
+                    },
+                    clock,
+                    now,
+                    &headways,
+                )?;
+                if let (Some(previous), Some(active), Some(pool)) = (
+                    &mut self.predictions,
+                    &mut self.timetable,
+                    &mut self.timetable_blocks,
+                ) && let Some(n) =
+                    previous.correct(context, (delta, changed), &base.schedule(), active, pool)
+                {
+                    if active.kernel.source_block_references() > 0 {
+                        pool.prune();
+                    }
+                    previous.publication = publication_key;
+                    active.key = key;
+                    active.realtime_validity = Some(RealtimeValidity {
+                        observed_at: now,
+                        ..reading
+                    });
+                    active.realtime["observedAt"] = json!(now.floor() as i64);
+                    let live = publication.unwrap();
+                    active.realtime["snapshot"] = json!({"source":"server","id":live.id,"generation":live.generation,"feeds":input.snapshot["feeds"]});
+                    active.heap.take();
+                    self.timetable_preparation_profile = json!({"incremental":true,"resolvedUpdates":delta.indices.len(),"retimedSegments":n,"sourceReused":source_reused,"realtimeOverlayMs":overlay_started.elapsed().as_secs_f64()*1000.});
+                    self.install_query_workspace();
+                    return Ok(());
+                }
+            }
             let mut changes =
                 realtime::resolve_updates(&base.schedule(), &input, clock, now, &headways)?;
             // Compiled replacement trips are indexed in schedule order.
@@ -1767,19 +1885,6 @@ impl City {
                 diagnostics["snapshot"] = json!({"source":"server","id":live.id,"generation":live.generation,
                     "feeds":input.snapshot["feeds"]});
             }
-            let mut hash = Sha256::new();
-            hash.update(serde_json::to_vec(&(
-                "realtime",
-                &base.key,
-                allow,
-                clock.zone.map(|zone| zone.name()),
-                (
-                    input.snapshot.get("alerts").is_some(),
-                    &input.snapshot["alerts"],
-                ),
-                realtime::alert_validity(input.snapshot, now),
-            ))?);
-            let context: [u8; 32] = hash.clone().finalize().into();
             changes.fingerprint(&mut hash);
             let fingerprint = hash.finalize().into();
             reuse_fingerprint = Some(fingerprint);
@@ -1797,19 +1902,7 @@ impl City {
                     &mut self.timetable_blocks,
                 )
             {
-                let (candidates, _) = self.linked_candidates.candidates(
-                    &self.db,
-                    &str_path(&self.routing_db)?,
-                    &linked_services,
-                )?;
-                patched = previous.patch(
-                    context,
-                    &changes,
-                    &base.schedule(),
-                    &candidates,
-                    active,
-                    pool,
-                );
+                patched = previous.patch(context, &changes, &base.schedule(), active, pool);
                 if patched.is_some() && active.kernel.source_block_references() > 0 {
                     pool.prune();
                 }
@@ -1829,7 +1922,7 @@ impl City {
                 });
                 resident.heap.take();
                 self.predictions = if eligible {
-                    Predictions::retain(context, fingerprint, changes)
+                    Predictions::retain(context, fingerprint, changes, publication_key)
                 } else {
                     None
                 };
@@ -1842,7 +1935,7 @@ impl City {
             let mut compiled = changes.compile(&base.schedule())?;
             let names = changes.names(&base.names);
             if eligible {
-                predictions = Predictions::retain(context, fingerprint, changes);
+                predictions = Predictions::retain(context, fingerprint, changes, publication_key);
             }
             realtime_overlay_ms = overlay_started.elapsed().as_secs_f64() * 1000.;
             // A replacement may introduce calls absent from the scheduled trip.
@@ -1899,6 +1992,7 @@ impl City {
             &mut source,
             &mut names,
             self.timetable.as_ref(),
+            predictions.is_some(),
         )?;
         if snapshot.is_some() {
             self.retire_timetable();

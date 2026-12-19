@@ -1214,7 +1214,7 @@ fn date_matches(update: &Value, date: &NaiveDate, start_date: Option<&str>) -> b
         None => start_date.is_none_or(|s| same_day(s, date)),
     }
 }
-fn fresh(v: &Value, now: f64) -> bool {
+pub(crate) fn fresh(v: &Value, now: f64) -> bool {
     v.as_f64()
         .is_some_and(|t| t > 0. && t.fract() == 0. && now - t <= 180. && t - now <= 60.)
 }

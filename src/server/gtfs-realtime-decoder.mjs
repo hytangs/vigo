@@ -239,13 +239,43 @@ function readFeedMessage(tag, result, pbf) {
   if (tag === 1) result.header = message(pbf, readFeedHeader, {})
   else if (tag === 2) {
     if (result.entity.length >= 100_000) throw new Error('GTFS-RT feed exceeds 100,000 entities.')
-    result.entity.push(message(pbf, readFeedEntity, {}))
+    if (!pbf.ranges) {
+      result.entity.push(message(pbf, readFeedEntity, {}))
+      return
+    }
+    // Compare the exact length-delimited payload at this position. A reorder
+    // or any changed byte simply decodes that entity again. Reused records
+    // consume the same budget, including duplicate protobuf fields.
+    const end = pbf.readVarint() + pbf.pos
+    const start = pbf.pos
+    if (!Number.isSafeInteger(end) || end < start || end > pbf.length) throw new Error('Invalid GTFS-RT entity length')
+    const old = pbf.previous?.ranges[result.entity.length]
+    const before = pbf.vigoStopUpdates ?? 0
+    let entity
+    if (old && old.end - old.start === end - start &&
+        pbf.previous.bytes.compare(pbf.buf, start, end, old.start, old.end) === 0) {
+      pbf.pos = end
+      pbf.vigoStopUpdates = before + old.stops
+      if (pbf.vigoStopUpdates > 500_000) throw new Error('GTFS-RT feed exceeds 500,000 stop predictions.')
+      entity = old.entity
+    } else {
+      entity = pbf.readFields(readFeedEntity, {}, end)
+      if (pbf.pos !== end) throw new Error('Invalid GTFS-RT entity boundary')
+    }
+    pbf.ranges.push(entity.tripUpdate && !entity.alert && !entity.vehicle
+      ? { start, end, entity, stops: (pbf.vigoStopUpdates ?? 0) - before } : null)
+    result.entity.push(entity)
   }
 }
 
-export function decodeGtfsRealtimeFeed(bytes) {
+export function decodeGtfsRealtimeFeed(bytes, cache) {
   const input = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
-  const feed = new PbfReader(input).readFields(readFeedMessage, { entity: [] })
+  const reader = new PbfReader(input)
+  if (cache) {
+    reader.previous = cache.previous
+    reader.ranges = []
+  }
+  const feed = reader.readFields(readFeedMessage, { entity: [] })
   if (!feed.header?.gtfsRealtimeVersion) {
     throw new Error('missing required FeedHeader.gtfs_realtime_version')
   }
@@ -253,5 +283,6 @@ export function decodeGtfsRealtimeFeed(bytes) {
     throw new Error('unsupported GTFS-Realtime DIFFERENTIAL incrementality; configure a FULL_DATASET feed')
   }
   if (feed.entity.some(entity => entity.isDeleted)) throw new Error('FeedEntity.is_deleted requires unsupported DIFFERENTIAL updates; use TripDescriptor.CANCELED or DELETED in a FULL_DATASET feed.')
+  if (cache) cache.previous = { bytes: Buffer.from(input), ranges: reader.ranges }
   return feed
 }

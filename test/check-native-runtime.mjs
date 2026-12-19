@@ -1,3 +1,4 @@
+import { routingPublication, correctPublication } from '../src/server/runtime/live-publication.mjs'
 // The native runtime's process management, against fake `vigo stream`
 // children: least-busy dispatch, a second process under load, Reach
 // baseline affinity, replacement of a process that dies, and the failures
@@ -89,7 +90,7 @@ function fakeSpawn(_executable, args, options) {
           return
         }
         if (request.kind === 'realtimeInstall') {
-          const reply = request.snapshot.invalid
+          const reply = request.snapshot?.invalid || (request.delta && child.rejectDelta)
             ? { status: 'error', error: { message: 'Invalid live feed' } }
             : { installed: true, generation: ++child.generation, id: request.id }
           child.stdout.emit('data', Buffer.from(JSON.stringify(reply) + '\n'))
@@ -124,6 +125,39 @@ function fakeSpawn(_executable, args, options) {
     await pool.query(layout, { kind: 'route', routingDataMode: 'scheduled' })
     assert.deepEqual(spawned[0].requests.map(r => r.kind === 'realtimeInstall' ? r.id : r.realtimeGeneration),
       ['a', 1, 1, 'bad', 1, 'b', 2, undefined])
+  } finally { pool.closeAll() }
+  spawned.length = 0
+}
+
+// Missing bases and workers that reject corrections receive one full retry.
+// A subsequent query is always pinned to the acknowledged generation.
+{
+  const pool = new NativeRuntime({ executable: '/fake/vigo', spawnProcess: fakeSpawn, maxProcesses: 1 })
+  const layout = nativeLayout('/cities/live-corrections')
+  const send = publication => pool.query(layout, { kind: 'route', routingDataMode: 'realtime', serviceDate: '2026-07-15' }, undefined, { publication })
+  const update = delaySeconds => ({ tripId: '街', delaySeconds })
+  const initial = routingPublication({ feedTimestamp: 100, tripUpdates: [update(1), { tripId: 'B' }] })
+  const next = correctPublication(initial, [[0, update(2)]], 101)
+  const skipped = correctPublication(next, [[0, update(3)]])
+  const last = correctPublication(skipped, [[0, update(4)]])
+  assert.equal(next.bytes, Buffer.byteLength(next.line))
+  assert.equal(JSON.parse(initial.line).snapshot.tripUpdates[0].delaySeconds, 1)
+  assert.throws(() => correctPublication(next, [[0, update(3)], [0, update(4)]]))
+  try {
+    await send(initial)
+    const child = spawned.at(-1)
+    if (!process.env.VIGO_PREPARE) assert.equal(child.env.VIGO_LIVE_START, '2026-07-15')
+    await send(next)
+    assert.deepEqual(child.requests[2].delta, { baseId: initial.id, baseGeneration: 1, feedTimestamp: 101, rows: [[0, update(2)]] })
+    assert.equal(child.requests[3].realtimeGeneration, 2)
+    await send(last)
+    assert.deepEqual(child.requests[4], JSON.parse(last.line))
+    child.rejectDelta = true
+    const retry = correctPublication(last, [[0, update(5)]])
+    await send(retry)
+    assert.equal(child.requests[6].delta.baseId, last.id)
+    assert.deepEqual(child.requests[7], JSON.parse(retry.line))
+    assert.equal(child.requests[8].realtimeGeneration, 4)
   } finally { pool.closeAll() }
   spawned.length = 0
 }

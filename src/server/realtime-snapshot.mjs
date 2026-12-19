@@ -101,6 +101,20 @@ function stopTimeUpdateToRecord(update) {
   })
 }
 
+// A decoder cache hit returns the same validated entity. Keep the immutable
+// predictions independent from the header clock, which advances on each poll.
+const decodedTrips = new WeakMap()
+const inherited = new WeakMap()
+export function inheritedTrip(record) { return inherited.get(record) }
+
+function freezeRecord(value) {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    for (const child of Object.values(value)) freezeRecord(child)
+    Object.freeze(value)
+  }
+  return value
+}
+
 function tripUpdateToRecord(entity) {
   const tripUpdate = entity.tripUpdate
   const firstUpcoming = tripUpdate?.stopTimeUpdate?.find((update) => update.stopId || update.stopSequence)
@@ -154,7 +168,22 @@ export function realtimeSnapshotFromFeed(feed, sourceUrl, fetchedAt, contentType
     // Retain each supported record, even if a source supplies multiple kinds
     // in one entity; unknown kinds still contribute to the entity count.
     if (entity.vehicle) vehicles.push(identity(vehiclePositionToRecord(entity)))
-    if (entity.tripUpdate) tripUpdates.push(nonRevenue(identity(tripUpdateToRecord(entity))))
+    if (entity.tripUpdate) {
+      const cached = decodedTrips.get(entity)
+      let row = cached?.row
+      if (!row || row.sourceUrl !== sourceUrl || row.sourceScope !== sourceScope ||
+          Boolean(row.nonRevenue) !== nonRevenueTripIdPrefixes.some(prefix => row.tripId?.startsWith(prefix))) {
+        row = freezeRecord(nonRevenue({ ...tripUpdateToRecord(entity), ...(sourceScope ? { sourceScope } : {}), sourceUrl }))
+      }
+      if (cached?.row === row && cached.observation.sourceFeedTimestamp === feedTimestamp) {
+        tripUpdates.push(cached.observation)
+      } else {
+        const observation = Object.freeze({ ...row, sourceFeedTimestamp: feedTimestamp })
+        decodedTrips.set(entity, { row, observation })
+        inherited.set(observation, row)
+        tripUpdates.push(observation)
+      }
+    }
     if (entity.alert) alerts.push(identity(alertToRecord(entity)))
   }
   const classified = vehicles.length + tripUpdates.length + alerts.length

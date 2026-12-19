@@ -736,7 +736,16 @@ impl City {
     /// the view of the last live query, or of a departure now.
     pub(crate) fn install_live_snapshot(&mut self, message: &mut Value) -> Result<Value> {
         for key in message.as_object().into_iter().flatten().map(|(k, _)| k) {
-            if !["kind", "id", "generation", "snapshot", "warm", "sequence"].contains(&key.as_str())
+            if ![
+                "kind",
+                "id",
+                "generation",
+                "snapshot",
+                "delta",
+                "warm",
+                "sequence",
+            ]
+            .contains(&key.as_str())
             {
                 return fail(format!("Unknown realtimeInstall field: {key}"));
             }
@@ -763,17 +772,29 @@ impl City {
             Some(value) => value.as_bool().ok_or("warm must be boolean")?,
             None => true,
         };
-        if !message["snapshot"].is_object() || !message["snapshot"]["tripUpdates"].is_array() {
-            return fail("realtimeInstall requires a snapshot object with tripUpdates");
-        }
-        let snapshot = message["snapshot"].take();
-        let updates = snapshot["tripUpdates"].as_array().map_or(0, Vec::len);
-        super::realtime_poll::LiveSnapshot::install(
-            &mut self.live,
-            generation,
-            id.clone(),
-            snapshot,
-        )?;
+        let updates = if message.get("delta").is_some() {
+            if message.get("snapshot").is_some() {
+                return fail("Supply a snapshot or a delta");
+            }
+            self.live
+                .as_mut()
+                .and_then(std::sync::Arc::get_mut)
+                .ok_or("Install a full snapshot before corrections")?
+                .correct(generation, id.clone(), &mut message["delta"])?
+        } else {
+            if !message["snapshot"].is_object() || !message["snapshot"]["tripUpdates"].is_array() {
+                return fail("realtimeInstall requires a snapshot object with tripUpdates");
+            }
+            let snapshot = message["snapshot"].take();
+            let updates = snapshot["tripUpdates"].as_array().map_or(0, Vec::len);
+            super::realtime_poll::LiveSnapshot::install(
+                &mut self.live,
+                generation,
+                id.clone(),
+                snapshot,
+            )?;
+            updates
+        };
         if self
             .realtime_target
             .as_ref()

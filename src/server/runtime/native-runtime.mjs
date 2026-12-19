@@ -77,7 +77,8 @@ const generationSuffixBytes = Buffer.byteLength(generationSuffix(Number.MAX_SAFE
 // the first queued request already needs a live view. Explicit choices win.
 const streamEnvironment = (environment, liveFirst) => environment.VIGO_PREPARE
   ? environment
-  : { ...environment, VIGO_PREPARE: liveFirst ? 'none' : 'transit' }
+  : liveFirst ? { ...environment, VIGO_PREPARE: 'none', VIGO_LIVE_START: liveFirst }
+    : { ...environment, VIGO_PREPARE: 'transit' }
 const moduleDirectory = path.dirname(fileURLToPath(import.meta.url))
 const preparationRequest = request => request?.kind === 'info'
   || request?.kind === 'native' && request.operation?.endsWith('.prepare')
@@ -267,7 +268,9 @@ class StreamProcess {
     // sends only the generation. Replacement processes start without one.
     if (job.publication && job.publication.id !== this.liveId) {
       this.installing = true
-      this.child.stdin.write(job.publication.line)
+      const delta = job.publication.delta
+      this.correcting = Boolean(delta && delta.baseId === this.liveId)
+      this.child.stdin.write(this.correcting ? delta.line(this.liveGeneration) : job.publication.line)
     } else this.writeQuery(job)
   }
 
@@ -330,6 +333,13 @@ class StreamProcess {
     this.answered = true
     const job = this.current
     if (this.installing && job) {
+      // A previous engine or a stream requiring a fresh checkpoint may
+      // decline a correction. Retry once with the complete observation.
+      if (this.correcting && response.status === 'error' && !job.done) {
+        this.correcting = false
+        this.child.stdin.write(job.publication.line)
+        return
+      }
       this.installing = false
       if (response.installed === true && response.id === job.publication.id
         && Number.isSafeInteger(response.generation) && response.generation >= 0) {
@@ -915,13 +925,16 @@ export class NativeRuntime {
   #start(city, warm, request) {
     city.starts.push(Date.now())
     this.counters.processStarts += 1
+    const first = !warm && city.queue[0]?.publication ? city.queue[0].request : undefined
+    const date = first?.serviceDate
+    const dated = !first?.departNow && typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date)
     const stream = new StreamProcess({
       executable: this.executable,
       layout: city.layout,
       spawnProcess: this.spawnProcess,
       responseLimitBytes: this.responseLimitBytes,
       events: this.#events(city),
-      liveFirst: !warm && Boolean(city.queue[0]?.publication),
+      liveFirst: first && (dated ? date : 'now'),
     })
     city.processes.push(stream)
     // An added process takes requests once it has opened the City and loaded
@@ -956,6 +969,9 @@ export class NativeRuntime {
     if (job.publication) {
       const resident = ready.find(stream => stream.liveId === job.publication.id)
       if (resident) return resident
+      const base = job.publication.delta?.baseId
+      const compatible = base && ready.find(stream => stream.liveId === base)
+      if (compatible) return compatible
     }
     const loaded = ready.find(stream => stream.routeModes.has(job.mode))
     if (loaded) return loaded

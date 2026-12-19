@@ -1,0 +1,96 @@
+import { randomUUID } from 'node:crypto'
+import { inheritedTrip } from '../realtime-snapshot.mjs'
+
+// Immutable wire rows let an old, busy worker install the full observation
+// without making every resident worker receive it again. Keep no chain of
+// previous publications, even when a city stays connected for days.
+const contents = new WeakMap()
+const encoded = new WeakMap()
+const encodeRow = (row, clock) => {
+  const canonical = inheritedTrip(row)
+  if (canonical && row.sourceFeedTimestamp === clock) {
+    let text = encoded.get(canonical)
+    if (text === undefined) {
+      text = JSON.stringify(canonical)
+      encoded.set(canonical, text)
+    }
+    return text
+  }
+  // A single-source feed repeats its header clock on every trip. Inherit
+  // the header where equivalent, preserving distinct clocks in merged feeds.
+  if (clock != null && row?.sourceFeedTimestamp === clock) {
+    const { sourceFeedTimestamp, ...rest } = row
+    return JSON.stringify(rest)
+  }
+  return JSON.stringify(row) ?? 'null'
+}
+
+function publish(header, rows, rowBytes, previous, changes) {
+  const id = randomUUID()
+  const prefix = JSON.stringify({ kind: 'realtimeInstall', id, warm: false, snapshot: { ...header, tripUpdates: [] } }).slice(0, -3)
+  const suffix = ']}}\n'
+  const bytes = Buffer.byteLength(prefix) + rowBytes + Math.max(0, rows.length - 1) + suffix.length
+  let line
+  const base = contents.get(previous)
+  let delta
+  if (base && changes && changes.length <= 64) {
+    const clock = header.feedTimestamp
+    const changedClock = clock !== base.header.feedTimestamp
+    if (!changedClock || Number.isSafeInteger(clock)) {
+      const start = JSON.stringify({ kind: 'realtimeInstall', id, warm: false,
+        delta: { baseId: previous.id, feedTimestamp: changedClock ? clock : undefined } }).slice(0, -2)
+      const pairs = changes.map(i => `[${i},${rows[i]}]`).join(',')
+      delta = Object.freeze({ baseId: previous.id, line: generation =>
+        `${start},"rows":[${pairs}],"baseGeneration":${generation}}}\n` })
+    }
+  }
+  const publication = Object.freeze({ id, bytes, delta, get line() { return line ??= prefix + rows.join(',') + suffix } })
+  contents.set(publication, { header, rows, rowBytes })
+  return publication
+}
+
+// A producer with indexed corrections can publish directly without comparing,
+// parsing or serializing the other trips. A missed base still has a full line.
+export function correctPublication(previous, corrections, feedTimestamp) {
+  const base = contents.get(previous)
+  if (!base) throw new TypeError('A resident publication is required')
+  const header = { ...base.header, feedTimestamp: feedTimestamp ?? base.header.feedTimestamp }
+  const rows = base.rows.slice()
+  let rowBytes = base.rowBytes
+  const changes = []
+  for (const [i, record] of corrections) {
+    if (!Number.isSafeInteger(i) || i < 0 || i >= rows.length || i <= (changes.at(-1) ?? -1)) {
+      throw new RangeError('Expected increasing trip update indices')
+    }
+    const row = encodeRow(record, header.feedTimestamp)
+    rowBytes += Buffer.byteLength(row) - Buffer.byteLength(rows[i])
+    rows[i] = row
+    changes.push(i)
+  }
+  return publish(header, rows, rowBytes, previous, changes)
+}
+
+// The agency adapter receives FULL_DATASET observations. Compare their rows
+// at poll time, once per observation, outside routing and worker dispatch.
+export function routingPublication(snapshot, previous) {
+  const { tripUpdates, feedTimestamp, alerts, incrementality, timezone, failedFeeds } = snapshot
+  const header = JSON.parse(JSON.stringify({ feedTimestamp, alerts, incrementality, timezone, failedFeeds }))
+  const base = contents.get(previous)
+  const context = ({ feedTimestamp: _clock, ...fields }) => JSON.stringify(fields)
+  const compare = base && base.rows.length === tripUpdates.length && context(header) === context(base.header)
+  if (compare) {
+    const corrections = []
+    for (let i = 0; i < tripUpdates.length; i++) {
+      const record = tripUpdates[i]
+      if (encodeRow(record, feedTimestamp) !== base.rows[i]) {
+        corrections.push([i, record])
+        if (corrections.length > 64) break
+      }
+    }
+    if (corrections.length <= 64 && (feedTimestamp === base.header.feedTimestamp || Number.isSafeInteger(feedTimestamp))) {
+      return correctPublication(previous, corrections, feedTimestamp)
+    }
+  }
+  const rows = tripUpdates.map(record => encodeRow(record, feedTimestamp))
+  return publish(header, rows, rows.reduce((n, row) => n + Buffer.byteLength(row), 0))
+}
