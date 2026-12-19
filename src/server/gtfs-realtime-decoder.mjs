@@ -90,7 +90,15 @@ export const gtfsRealtimeEnums = Object.freeze({
 })
 
 function message(pbf, reader, initial) {
-  return pbf.readMessage(reader, initial)
+  const value = pbf.readMessage(reader, initial)
+  // Finish cached stop predictions from the leaves up. A trip can contain
+  // thousands of calls, so avoid another walk over the completed list.
+  if (pbf.ranges) {
+    if (reader === readStopTimeEvent || reader === readStopTimeProperties || reader === readStopTimeUpdate) {
+      Object.freeze(value)
+    } else if (reader === readTripUpdate) Object.freeze(value.stopTimeUpdate)
+  }
+  return value
 }
 
 function readTranslation(tag, result, pbf) {
@@ -246,6 +254,16 @@ const batchSize = 32
 const alignmentRadius = 8
 const entityLimit = 100_000
 
+// A shared trip can outlive the response that first exposed it. The cache
+// owns immutable records, while a decode without a cache remains editable.
+export function freezeRecord(value) {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    for (const child of Object.values(value)) freezeRecord(child)
+    Object.freeze(value)
+  }
+  return value
+}
+
 // A changed varint or header can shift every following entity without
 // changing any of its bytes. Keep validated, normalized records in that
 // case too. Never move ranges in place before a whole feed is accepted.
@@ -334,7 +352,7 @@ function readFeedMessage(tag, result, pbf) {
       if (pbf.pos !== end) throw new Error('Invalid GTFS-RT entity boundary')
     }
     pbf.ranges.push(entity.tripUpdate && !entity.alert && !entity.vehicle
-      ? { lengthStart, start, end, entity, stops: (pbf.vigoStopUpdates ?? 0) - before, normalized: undefined } : null)
+      ? { lengthStart, start, end, entity: freezeRecord(entity), stops: (pbf.vigoStopUpdates ?? 0) - before, normalized: undefined } : null)
     result.entity.push(entity)
   }
 }
@@ -365,8 +383,11 @@ export function decodeGtfsRealtimeFeed(bytes, cache) {
     // Keep a private copy, recycling its storage only after validation.
     const saved = reader.previous?.bytes
     if (saved?.length === input.length) saved.set(input)
-    rangesByFeed.set(feed, reader.ranges)
-    cache.previous = { bytes: saved?.length === input.length ? saved : Buffer.from(input), ranges: reader.ranges }
+    // Only the current poll is retained in the decoder cache. The snapshot
+    // adapter can identify its predecessor without retaining older feeds.
+    const key = {}
+    rangesByFeed.set(feed, { ranges: reader.ranges, key, previous: reader.previous?.key })
+    cache.previous = { key, bytes: saved?.length === input.length ? saved : Buffer.from(input), ranges: reader.ranges }
   }
   return feed
 }

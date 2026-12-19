@@ -231,6 +231,14 @@ assert.throws(() => decodeGtfsRealtimeFeed(deletedWriter.finish()), /is_deleted 
     return p.finish()
   }
   const initial = decodeGtfsRealtimeFeed(encode(100, 10), cache)
+  // A caller must not be able to poison a later poll through a shared
+  // validated record. Decoding without a cache keeps the normal editable API.
+  assert.throws(() => { initial.entity[1].tripUpdate.delay = 99 }, TypeError)
+  const editable = decodeGtfsRealtimeFeed(encode(100, 10))
+  const recorded = () => realtimeSnapshotFromFeed(editable, 'fixture', 100000).tripUpdates[1].delaySeconds
+  assert.equal(recorded(), 30)
+  editable.entity[1].tripUpdate.delay = 99
+  assert.equal(recorded(), 99)
   const changed = decodeGtfsRealtimeFeed(encode(101, 11), cache)
   assert.notEqual(changed.entity[0], initial.entity[0])
   assert.equal(changed.entity[1], initial.entity[1])
@@ -292,7 +300,8 @@ assert.throws(() => decodeGtfsRealtimeFeed(deletedWriter.finish()), /is_deleted 
         entity.writeStringField(1, String(i))
         entity.writeMessage(3, (_, update) => {
           update.writeMessage(1, (_, trip) => trip.writeStringField(1, String(i)), {})
-          update.writeVarintField(5, i === change ? delay : 1)
+          const changed = Array.isArray(change) ? change.includes(i) : i === change
+          update.writeVarintField(5, changed ? delay : 1)
         }, {})
       }, {})
     }
@@ -300,6 +309,45 @@ assert.throws(() => decodeGtfsRealtimeFeed(deletedWriter.finish()), /is_deleted 
   }
   const { routingPublication } = await import('../src/server/runtime/live-publication.mjs')
   const project = (value, scope, prefixes) => realtimeSnapshotFromFeed(value, 'fixture', 100000, 'application/x-protobuf', scope, prefixes)
+  // Check every partial publication against a fresh decode, including a
+  // skipped poll, an unrelated base, source changes and a moved suffix.
+  const stream = {}
+  const next = (bytes, base, scope, prefixes) => {
+    const input = project(decodeGtfsRealtimeFeed(bytes, stream), scope, prefixes)
+    const publication = routingPublication(input, base)
+    const fresh = routingPublication(project(decodeGtfsRealtimeFeed(bytes), scope, prefixes))
+    const expected = JSON.parse(fresh.line).snapshot
+    assert.deepEqual(JSON.parse(publication.line).snapshot, expected)
+    assert.equal(publication.bytes, Buffer.byteLength(publication.line))
+    if (publication.delta) {
+      const patch = JSON.parse(publication.delta.line(5)).delta
+      assert.equal(patch.baseId, base.id)
+      const applied = JSON.parse(base.line).snapshot
+      for (const [index, row] of patch.rows) applied.tripUpdates[index] = row
+      assert.deepEqual(applied, expected)
+    }
+    return publication
+  }
+  const a = next(encode())
+  const b = next(encode(32, 150), a)
+  assert.deepEqual(JSON.parse(b.delta.line(3)).delta.rows.map(([i]) => i), [32])
+  const c = next(encode(32, 150), a)
+  assert.deepEqual(JSON.parse(c.delta.line(3)).delta.rows.map(([i]) => i), [32])
+  const prefixes = ['32']
+  const d = next(encode(32, 150), c, 'one', prefixes)
+  assert.equal(d.delta, undefined)
+  prefixes[0] = '31'
+  const e = next(encode(32, 150), d, 'one', prefixes)
+  assert.deepEqual(JSON.parse(e.delta.line(3)).delta.rows.map(([i]) => i), [31, 32])
+  const f = next(encode(32, 150, undefined, order.toReversed()), e, 'one', prefixes)
+  assert.equal(f.delta, undefined)
+  next(encode(32, 160), routingPublication(project(decodeGtfsRealtimeFeed(encode(23, 100), {}))))
+  for (const count of [63, 64, 65, 96]) {
+    const original = next(encode())
+    const revised = next(encode(order.slice(0, count), 234), original)
+    if (count > 64) assert.equal(revised.delta, undefined)
+    else assert.equal(JSON.parse(revised.delta.line(3)).delta.rows.length, count)
+  }
   let previous = decodeGtfsRealtimeFeed(encode(), cache)
   const initial = project(previous)
   const published = routingPublication(initial)

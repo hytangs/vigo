@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { inheritedTrips, unreadTrips } from '../realtime-snapshot.mjs'
+import { inheritedTrips, maxTripCorrections, tripEdits, unreadTrips } from '../realtime-snapshot.mjs'
 
 // Immutable wire rows let an old, busy worker install the full observation
 // without making every resident worker receive it again. Keep no chain of
@@ -30,7 +30,7 @@ function publish(header, rows, rowBytes, previous, changes) {
   let line
   const base = contents.get(previous)
   let delta
-  if (base && changes && changes.length <= 64) {
+  if (base && changes && changes.length <= maxTripCorrections) {
     const clock = header.feedTimestamp
     const changedClock = clock !== base.header.feedTimestamp
     if (!changedClock || Number.isSafeInteger(clock)) {
@@ -70,8 +70,15 @@ export function correctPublication(previous, corrections, feedTimestamp) {
 // The agency adapter receives FULL_DATASET observations. Compare their rows
 // at poll time, once per observation, outside routing and worker dispatch.
 export function routingPublication(snapshot, previous) {
-  const { feedTimestamp, alerts, incrementality, timezone, failedFeeds } = snapshot
   const unread = unreadTrips(snapshot)
+  const edits = tripEdits(unread)
+  const publication = fromSnapshot(snapshot, previous, unread, edits)
+  if (edits) contents.get(publication).source = edits.id
+  return publication
+}
+
+function fromSnapshot(snapshot, previous, unread, edits) {
+  const { feedTimestamp, alerts, incrementality, timezone, failedFeeds } = snapshot
   const rowsIn = unread ?? snapshot.tripUpdates
   const entries = unread ? undefined : inheritedTrips(rowsIn)
   const wire = i => unread
@@ -83,13 +90,18 @@ export function routingPublication(snapshot, previous) {
   const compare = base && base.rows.length === rowsIn.length && context(header) === context(base.header)
   if (compare) {
     const corrections = []
-    for (let i = 0; i < rowsIn.length; i++) {
+    // A skipped poll, new source policy or caller-visible trip array
+    // requires the full comparison. The base must match this projection.
+    const changed = edits?.base === base.source ? edits?.changes : undefined
+    const count = changed ? changed.length : rowsIn.length
+    for (let j = 0; j < count; j++) {
+      const i = changed ? changed[j] : j
       if (wire(i) !== base.rows[i]) {
         corrections.push([i, unread ? unread[i].row : rowsIn[i]])
-        if (corrections.length > 64) break
+        if (corrections.length > maxTripCorrections) break
       }
     }
-    if (corrections.length <= 64 && (feedTimestamp === base.header.feedTimestamp || Number.isSafeInteger(feedTimestamp))) {
+    if (corrections.length <= maxTripCorrections && (feedTimestamp === base.header.feedTimestamp || Number.isSafeInteger(feedTimestamp))) {
       return correctPublication(previous, corrections, feedTimestamp)
     }
   }
