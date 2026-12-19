@@ -99,26 +99,20 @@ impl PointBounds {
     }
 }
 
-struct Sweeps<'a> {
-    prepared: &'a Prepared,
-    workspace: Option<Workspace>,
-}
-
-impl Sweeps<'_> {
-    fn costs<M: ArcCosts>(
-        &mut self,
+impl Prepared {
+    fn point_costs<M: ArcCosts>(
+        &self,
         sweep: Sweep,
         reverse: bool,
         seeds: &[(u32, f64)],
         metric: (M, M),
         divisor: f64,
     ) -> Arc<Vec<f64>> {
-        let hierarchy = &self.prepared.hierarchy;
+        let hierarchy = &self.hierarchy;
         let cacheable =
             hierarchy.graph.node_count() <= PointBounds::LIMIT / std::mem::size_of::<f64>();
         if cacheable
             && let Some(hit) = self
-                .prepared
                 .point_bounds
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -126,20 +120,13 @@ impl Sweeps<'_> {
         {
             return hit;
         }
-        let workspace = self
-            .workspace
-            .get_or_insert_with(|| Workspace::new(hierarchy.graph.node_count()));
-        hierarchy.solve(seeds, None, workspace, metric);
-        let costs = Arc::new(
-            workspace
-                .down_cost
-                .iter()
-                .map(|cost| cost / divisor * (1. - 1e-9))
-                .collect(),
-        );
+        let mut costs = hierarchy.column(seeds, metric);
+        for cost in &mut costs {
+            *cost = *cost / divisor * (1. - 1e-9);
+        }
+        let costs = Arc::new(costs);
         if cacheable {
-            self.prepared
-                .point_bounds
+            self.point_bounds
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .put(sweep, reverse, seeds, divisor, &costs);
@@ -518,33 +505,46 @@ impl Point<'_> {
         } else {
             (&forward_time, &forward_price, &backward_price)
         };
-        let physical = self.prepared.physical(k, opt);
-        let preferred = self.prepared.optimistic(k, opt);
-        let mut sweeps = Sweeps {
-            prepared: self.prepared,
-            workspace: None,
+        let prepared = self.prepared;
+        let physical = prepared.physical(k, opt);
+        let preferred = prepared.optimistic(k, opt);
+        let lower_start = || {
+            prepared.point_costs(
+                Sweep::StartTime,
+                self.reversed,
+                time,
+                physical.directions(self.reversed),
+                1.,
+            )
         };
-        let lower_start = sweeps.costs(
-            Sweep::StartTime,
-            self.reversed,
-            time,
-            physical.directions(self.reversed),
-            1.,
-        );
-        let lower_start_price = sweeps.costs(
-            Sweep::StartPrice,
-            self.reversed,
-            price,
-            preferred.directions(h, self.reversed),
-            1.,
-        );
-        let lower_remaining = sweeps.costs(
-            Sweep::EndPrice,
-            !self.reversed,
-            remaining,
-            preferred.directions(h, !self.reversed),
-            rate,
-        );
+        let lower_start_price = || {
+            prepared.point_costs(
+                Sweep::StartPrice,
+                self.reversed,
+                price,
+                preferred.directions(h, self.reversed),
+                1.,
+            )
+        };
+        let lower_remaining = || {
+            prepared.point_costs(
+                Sweep::EndPrice,
+                !self.reversed,
+                remaining,
+                preferred.directions(h, !self.reversed),
+                rate,
+            )
+        };
+        // Only large graphs repay the cost of waking the endpoint pool.
+        // Each task owns one final column, with no extra workspace per task.
+        let (lower_remaining, (lower_start, lower_start_price)) = if h.graph.node_count() >= 65_536
+        {
+            crate::join_endpoint_access(lower_remaining, || {
+                crate::join_endpoint_access(lower_start, lower_start_price)
+            })
+        } else {
+            (lower_remaining(), (lower_start(), lower_start_price()))
+        };
         let mut states: Vec<_> = remaining.iter().map(|&(state, _)| state).collect();
         let mut steady: Vec<_> = moves.dynamic.iter().map(|&dynamic| !dynamic).collect();
         let reverse = std::cell::OnceCell::new();
@@ -672,7 +672,7 @@ impl Point<'_> {
             let seeds = dated(0., &|rank| rate * lower_remaining[rank]);
             let reached = !seeds.is_empty();
             lower_through_gates = if reached {
-                sweeps.costs(
+                prepared.point_costs(
                     Sweep::GatePrice,
                     !self.reversed,
                     &seeds,
@@ -689,7 +689,7 @@ impl Point<'_> {
                 witness = query.point_within(&gates, &lower_remaining, &mut masks)?;
             }
             (lower_remaining_meters, priced) = if witness.is_none() && query.constrained() {
-                let meters = sweeps.costs(
+                let meters = prepared.point_costs(
                     Sweep::EndMeters,
                     !self.reversed,
                     &query.terminal_seeds(0., 1.),
@@ -703,7 +703,7 @@ impl Point<'_> {
                     .enumerate()
                     .map(|(index, (per_meter, bounds))| {
                         let directions = bounds.directions(!self.reversed);
-                        let remaining = sweeps.costs(
+                        let remaining = prepared.point_costs(
                             Sweep::ChargedEnd(index),
                             !self.reversed,
                             &query.terminal_seeds(1., *per_meter),
@@ -712,7 +712,7 @@ impl Point<'_> {
                         );
                         let through_gates = if reached {
                             let seeds = dated(*per_meter, &|rank| remaining[rank]);
-                            sweeps.costs(
+                            prepared.point_costs(
                                 Sweep::ChargedGate(index),
                                 !self.reversed,
                                 &seeds,

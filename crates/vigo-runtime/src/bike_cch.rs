@@ -567,7 +567,12 @@ impl Hierarchy {
     }
 
     fn search_space(&self, nodes: impl Iterator<Item = u32>) -> Vec<u32> {
-        self.rank_space(nodes).ranks.clone()
+        // Sweeps need ranks in order, but no inverse index. Avoid retaining
+        // another node-sized slot table on each endpoint worker.
+        let mut words = vec![0; self.graph.node_count().div_ceil(64)];
+        let mut ranks = Vec::new();
+        self.visit_ranks(nodes, &mut words, |rank| ranks.push(rank));
+        ranks
     }
 
     /// The union of the elimination-tree paths above `nodes`, ascending,
@@ -575,8 +580,20 @@ impl Hierarchy {
     /// City-sized marker and a comparison sort on every query.
     fn rank_space(&self, nodes: impl Iterator<Item = u32>) -> RankSpace {
         let mut space = RankSpace::take(self.graph.node_count());
+        self.visit_ranks(nodes, &mut space.words, |rank| {
+            space.slot[rank as usize] = space.ranks.len() as u32;
+            space.ranks.push(rank);
+        });
+        space
+    }
+
+    fn visit_ranks(
+        &self,
+        nodes: impl Iterator<Item = u32>,
+        words: &mut [u64],
+        mut visit: impl FnMut(u32),
+    ) {
         let parent = &*self.graph.elimination_tree_parent;
-        let words = &mut space.words;
         for node in nodes {
             let mut rank = self.graph.rank[node as usize];
             while rank != NONE {
@@ -590,43 +607,78 @@ impl Hierarchy {
         }
         // Reading the bitset in word order yields ranks in ascending order
         // and leaves the scratch cleared for the next query.
-        for (index, word) in space.words.iter_mut().enumerate() {
+        for (index, word) in words.iter_mut().enumerate() {
             let mut bits = std::mem::take(word);
             while bits != 0 {
                 let rank = index * 64 + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
-                space.slot[rank] = space.ranks.len() as u32;
-                space.ranks.push(rank as u32);
+                visit(rank as u32);
             }
         }
-        space
     }
 
-    fn ascend<M: ArcCosts>(&self, starts: &[(u32, f64)], work: &mut Workspace, costs: M) {
-        work.reset();
+    fn ascend_on<M: ArcCosts>(
+        &self,
+        starts: &[(u32, f64)],
+        values: &mut [f64],
+        costs: M,
+    ) -> Vec<u32> {
         let source_space = self.search_space(starts.iter().map(|&(node, _)| node));
         let first = &*self.graph.up_first_out;
         let heads = &*self.graph.up_head;
         for &(node, cost) in starts {
             let rank = self.graph.rank[node as usize] as usize;
-            if cost < work.up_cost[rank] {
-                work.up_cost[rank] = cost;
+            if cost < values[rank] {
+                values[rank] = cost;
             }
         }
         for &rank in &source_space {
-            let value = work.up_cost[rank as usize];
+            let value = values[rank as usize];
             if !value.is_finite() {
                 continue;
             }
             for arc in first[rank as usize]..first[rank as usize + 1] {
                 let to = heads[arc as usize] as usize;
                 let cost = value + costs.arc(arc as usize);
-                if cost < work.up_cost[to] {
-                    work.up_cost[to] = cost;
+                if cost < values[to] {
+                    values[to] = cost;
                 }
             }
         }
-        work.source_space = source_space;
+        source_space
+    }
+
+    #[inline]
+    fn descend<M: ArcCosts>(&self, node: usize, mut best: f64, values: &[f64], costs: M) -> f64 {
+        let first = &*self.graph.up_first_out;
+        let heads = &*self.graph.up_head;
+        for arc in first[node]..first[node + 1] {
+            let to = heads[arc as usize];
+            let candidate = values[to as usize] + costs.arc(arc as usize);
+            if candidate < best {
+                best = candidate;
+            }
+        }
+        best
+    }
+
+    /// A complete descending sweep reads only higher ranks, all final.
+    /// Overwrite each upward distance in place as soon as we consume it.
+    fn column<M: ArcCosts>(&self, starts: &[(u32, f64)], (up, down): (M, M)) -> Vec<f64> {
+        let mut values = vec![f64::INFINITY; self.graph.node_count()];
+        self.ascend_on(starts, &mut values, up);
+        for node in (0..values.len()).rev() {
+            values[node] = self.descend(node, values[node], &values, down);
+        }
+        values
+    }
+}
+
+#[cfg(any(feature = "standalone", test))]
+impl Hierarchy {
+    fn ascend<M: ArcCosts>(&self, starts: &[(u32, f64)], work: &mut Workspace, costs: M) {
+        work.reset();
+        work.source_space = self.ascend_on(starts, &mut work.up_cost, costs);
     }
 
     fn solve<M: ArcCosts>(
@@ -637,22 +689,12 @@ impl Hierarchy {
         costs: (M, M),
     ) {
         self.ascend(starts, work, costs.0);
-        let first = &*self.graph.up_first_out;
-        let heads = &*self.graph.up_head;
         // Every target's higher neighbours are ancestors, so this sweep
         // overwrites each slot before any later read. Keep the reusable
         // distance columns without clearing a whole City between bounds.
         let mut descend = |rank: u32| {
             let node = rank as usize;
-            let mut cost = work.up_cost[node];
-            for arc in first[node]..first[node + 1] {
-                let to = heads[arc as usize];
-                let candidate = work.down_cost[to as usize] + costs.1.arc(arc as usize);
-                if candidate < cost {
-                    cost = candidate;
-                }
-            }
-            work.down_cost[node] = cost;
+            work.down_cost[node] = self.descend(node, work.up_cost[node], &work.down_cost, costs.1);
         };
         if let Some(targets) = targets {
             let space = self.search_space(targets.iter().copied());
@@ -673,7 +715,6 @@ impl Hierarchy {
     // Only ranks within this budget can constrain a terminal or a timed
     // movement. Push down from finite ranks instead of pulling every arc in
     // the City. Nonnegative weights make an out-of-budget bound conclusive.
-    #[cfg(any(feature = "standalone", test))]
     fn bounds<M: ArcCosts>(
         &self,
         starts: &[(u32, f64)],
@@ -806,6 +847,7 @@ impl Drop for RankSpace {
     }
 }
 
+#[cfg(any(feature = "standalone", test))]
 struct Workspace {
     up_cost: Vec<f64>,
     down_cost: Vec<f64>,
@@ -816,6 +858,7 @@ struct Workspace {
     down_written: Option<Vec<u32>>,
 }
 
+#[cfg(any(feature = "standalone", test))]
 impl Workspace {
     fn new(nodes: usize) -> Self {
         Self {
@@ -3114,6 +3157,7 @@ mod tests {
             (vec![], 100.),
         ] {
             hierarchy.solve(&seeds, None, &mut work, weights);
+            assert_eq!(hierarchy.column(&seeds, weights), work.down_cost);
             let expected: Vec<_> = work
                 .down_cost
                 .iter()
