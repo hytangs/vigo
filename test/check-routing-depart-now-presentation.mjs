@@ -150,7 +150,7 @@ try {
   const centralDetails = renderConnection(central)
   assert.match(centralDetails, /<h2>38<small>min total<\/small><\/h2>/)
   assert.match(centralDetails, /Leave 4m after your requested time/)
-  assert.match(centralDetails, /aria-label="Arrive 08:10">08:10<\/time>/)
+  assert.match(centralDetails, /<time class="journey-clock"><span class="visually-hidden">Arrive <\/span>08:10<\/time>/)
   assert.match(centralDetails, /4m wait at Central · depart 08:14/)
   const centralCard = render({ routingPlan: { ...central, id: 'central' }, routingTimePreference: 'depart' })
   assert.match(centralCard, />38<small>min<\/small>/)

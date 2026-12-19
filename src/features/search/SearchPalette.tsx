@@ -176,7 +176,7 @@ export function SearchPalette({
             <X size={14} />
           </button>
         ) : (
-          <kbd aria-label={`Keyboard shortcut ${shortcut}`}>{shortcut}</kbd>
+          <kbd><span className="visually-hidden">Keyboard shortcut </span>{shortcut}</kbd>
         )}
       </div>
 
@@ -196,7 +196,8 @@ export function SearchPalette({
                 role="group"
                 aria-labelledby={`vigo-search-group-${group}`}
               >
-                <h2 id={`vigo-search-group-${group}`}>{searchGroupLabels[group]}</h2>
+                {/* Names the group; a listbox holds only options and groups. */}
+                <h2 id={`vigo-search-group-${group}`} aria-hidden="true">{searchGroupLabels[group]}</h2>
                 {items.map(({ result, index }) => {
                   const selected = index === activeIndex
                   return (

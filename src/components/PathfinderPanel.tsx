@@ -237,7 +237,7 @@ export function PathfinderRouteList({
                 </span>
                 <ChevronRight className="pathfinder-route-open" size={14} aria-hidden="true" />
               </button>
-              {departures.length > 1 ? <div className="pathfinder-group-departures" aria-label="Departures for this journey">
+              {departures.length > 1 ? <div role="group" className="pathfinder-group-departures" aria-label="Departures for this journey">
                 {departures.slice(0, 2).map(departureRow)}
                 {departures.length > 2 ? <details><summary>{departures.length - 2} later {departures.length === 3 ? 'departure' : 'departures'}</summary>
                   {departures.slice(2).map(departureRow)}
@@ -556,7 +556,7 @@ export function SidebarPathfinderBox({
             <small>{outsideServiceCoverage ? `Complete local coverage: ${serviceCoverageLabel}` : routingPlan?.detail}</small>
           </span>
           {canResolveServiceDate ? (
-            <div className="pathfinder-date-options" aria-label="Covered timetable date options">
+            <div role="group" className="pathfinder-date-options" aria-label="Covered timetable date options">
               {routingServiceDateOptions.map((option) => (
                 <button
                   key={option.date}

@@ -26,11 +26,16 @@ export function routingLegColor(leg: RoutingPlan['legs'][number]) {
   return leg.type === 'ride' && /^#?[\da-f]{6}$/i.test(leg.routeColor ?? '') ? `#${leg.routeColor!.replace('#', '')}` : undefined
 }
 
-/** Black or white, whichever reads better on a `#rrggbb` route colour. */
+/** Black or white text, whichever contrasts more with a route's own color:
+    at least 4.58:1 on any color, above WCAG's 4.5:1 for small text. */
 export function routingLegTextColor(color: string) {
-  const [red, green, blue] = [1, 3, 5].map((offset) => parseInt(color.slice(offset, offset + 2), 16) / 255)
-    .map((channel) => channel <= 0.03928 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4)
-  return 0.2126 * red + 0.7152 * green + 0.0722 * blue > 0.179 ? '#0b0f12' : '#ffffff'
+  const hex = /^#?([0-9a-f]{6})$/iu.exec(color.trim())?.[1]
+  if (!hex) return '#ffffff'
+  const [red, green, blue] = [0, 2, 4].map((offset) => Number.parseInt(hex.slice(offset, offset + 2), 16) / 255)
+    .map((channel) => channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4)
+  const luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue
+  // Black wins once (L + 0.05) / 0.05 exceeds 1.05 / (L + 0.05).
+  return (luminance + 0.05) ** 2 > 1.05 * 0.05 ? '#000000' : '#ffffff'
 }
 
 export function formatBytes(bytes: number) {

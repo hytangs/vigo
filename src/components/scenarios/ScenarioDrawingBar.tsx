@@ -36,7 +36,7 @@ export function ScenarioDrawingBar() {
   const count = change.stops.length
   const kind = scenarioChangeKind(change.kind)
   const instruction = !drawing
-    ? placement.mode === 'insert' ? `Click to insert stop ${placement.index + 1}` : `Click to move stop ${placement.index + 1}`
+    ? `Click to ${placement.mode === 'insert' ? 'insert' : 'move'} ${zone ? 'corner' : 'stop'} ${placement.index + 1}`
     : zone
       ? count < 3 ? `Click to place corner ${count + 1}` : 'Click to add a corner · click the first corner to close'
       : count < 2 ? `Click the map or a stop to place stop ${count + 1}` : 'Keep clicking to extend · click the last stop to finish'

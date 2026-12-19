@@ -12,7 +12,7 @@
   --text-strong: #111315;
   --text: #25292d;
   --text-soft: #48515c;
-  --text-muted: #697382;
+  --text-muted: #646e7c;
   --ink: #292e37;
   --lime: #bac06e;
   --accent: #526b42;
@@ -429,10 +429,10 @@ mark { padding: 0 1px; border-radius: 3px; background: var(--mark); color: inher
   --text-strong: #0d1117;
   --text: #363f4b;
   --text-soft: #4b5563;
-  --text-muted: #66707e;
+  --text-muted: #5a6370;
   --ink: #0d1117;
   --lime: #c8ec3f;
-  --accent: #4f6c00;
+  --accent: #4f6b00;
   --accent-soft: rgba(124, 168, 0, 0.11);
   --accent-ring: rgba(96, 132, 0, 0.42);
   --mark: rgba(124, 168, 0, 0.18);
@@ -448,7 +448,7 @@ mark { padding: 0 1px; border-radius: 3px; background: var(--mark); color: inher
   --text-strong: #eef2f8;
   --text: #c0cad8;
   --text-soft: #a7b2c2;
-  --text-muted: #8592a6;
+  --text-muted: #8f9cae;
   --ink: #eef2f8;
   --lime: #cde67c;
   --accent: #cde67c;
@@ -462,9 +462,9 @@ mark { padding: 0 1px; border-radius: 3px; background: var(--mark); color: inher
 
 /* Responsive */
 @media (max-width: 1100px) {
-  .header-links a span { display: none; }
   .header-links a:not(:has(svg)) { display: none; }
-  .header-links a:has(svg) span { display: none; }
+  /* The icon link keeps its label for screen readers. */
+  .header-links a:has(svg) span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
 }
 @media (max-width: 960px) {
   :root { --sidebar: 300px; }

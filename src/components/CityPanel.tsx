@@ -83,7 +83,7 @@ export function CityPanel({
       </header>
 
       {section === 'feeds' ? (
-        <div
+        <div role="group"
           id="data-panel-feeds"
           className="city-surface-panel"
           aria-label="City data sources"

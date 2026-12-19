@@ -140,7 +140,7 @@ function StopSequence({ change }: { change: ScenarioChangeDraft }) {
 
     {placement && placement.interventionId === change.id && !drawingHere ? <div className="scenario-placing" role="status" aria-live="polite">
       <MapPin size={14} aria-hidden="true" />
-      <span>Click a GTFS stop or the map to {placement.mode === 'insert' ? `insert stop ${placement.index + 1}` : `change stop ${placement.index + 1}`}.</span>
+      <span>Click {zone ? 'the map' : 'a GTFS stop or the map'} to {placement.mode === 'insert' ? 'insert' : 'change'} {noun} {placement.index + 1}.</span>
       <button type="button" className="kit-icon-button" onClick={cancelScenarioStopPlacement} aria-label="Cancel placement" title="Cancel"><X size={14} aria-hidden="true" /></button>
     </div> : null}
 
@@ -149,14 +149,15 @@ function StopSequence({ change }: { change: ScenarioChangeDraft }) {
         : change.routeId ? 'This route has no editable GTFS stop sequence.' : 'Choose a route to load its GTFS stops.'}
     </p> : null}
 
-    {stops.length && !zone ? <ol className="scenario-stop-list" aria-label={`${change.name} stops`}>
-      {stops.map((stop, index) => <li key={stop.id} draggable={change.kind === 'add-line'}
+    {/* Zone corners get the list too, so moving one needs no drag (WCAG 2.5.7). */}
+    {stops.length ? <ol className="scenario-stop-list" aria-label={`${change.name} ${noun}s`}>
+      {stops.map((stop, index) => { const name = zone ? `Corner ${index + 1}` : stop.label; return <li key={stop.id} draggable={change.kind === 'add-line'}
         onDragStart={event => { event.dataTransfer.setData('application/x-vigo-stop', stop.id); event.dataTransfer.effectAllowed = 'move' }}
         onDragOver={event => { if (change.kind === 'add-line' && event.dataTransfer.types.includes('application/x-vigo-stop')) { event.preventDefault(); event.dataTransfer.dropEffect = 'move' } }}
         onDrop={event => { if (change.kind === 'add-line') { event.preventDefault(); reorderScenarioStop(change.id, event.dataTransfer.getData('application/x-vigo-stop'), index) } }}
         className={classNames(placement?.mode === 'replace' && placement.index === index && 'is-placing', stop.editStatus && stop.editStatus !== 'baseline' && 'is-edited')}>
 
-        <span className="scenario-stop-name"><strong title={stop.label}>{stop.label}</strong></span>
+        <span className="scenario-stop-name"><strong title={name}>{name}</strong></span>
         {change.kind === 'add-line' ? <>
           <button type="button" className="kit-icon-button scenario-stop-action" disabled={index === 0}
             aria-label={`Move ${stop.label} earlier`} title="Move earlier" onClick={() => reorderScenarioStop(change.id, stop.id, index - 1)}><ArrowUp size={13} aria-hidden="true" /></button>
@@ -164,16 +165,16 @@ function StopSequence({ change }: { change: ScenarioChangeDraft }) {
             aria-label={`Move ${stop.label} later`} title="Move later" onClick={() => reorderScenarioStop(change.id, stop.id, index + 1)}><ArrowDown size={13} aria-hidden="true" /></button>
         </> : null}
         <button type="button" className="kit-icon-button scenario-stop-action" onClick={() => beginScenarioStopPlacement(change.id, 'replace', index)}
-          aria-pressed={placement?.mode === 'replace' && placement.index === index} aria-label={`Change stop ${index + 1}, ${stop.label}`} title="Move to another place"><Pencil size={13} aria-hidden="true" /></button>
+          aria-pressed={placement?.mode === 'replace' && placement.index === index} aria-label={zone ? `Change ${name.toLowerCase()}` : `Change stop ${index + 1}, ${name}`} title="Move to another place"><Pencil size={13} aria-hidden="true" /></button>
         <button type="button" className="kit-icon-button scenario-stop-action" onClick={() => removeScenarioStop(change.id, index)} disabled={stops.length <= minimum}
-          aria-label={`Remove stop ${index + 1}, ${stop.label}`} title={stops.length <= minimum ? 'A line needs at least two stops.' : 'Remove stop'}><Trash2 size={13} aria-hidden="true" /></button>
+          aria-label={zone ? `Remove ${name.toLowerCase()}` : `Remove stop ${index + 1}, ${name}`} title={stops.length <= minimum ? zone ? 'A zone needs at least three corners.' : 'A line needs at least two stops.' : `Remove ${noun}`}><Trash2 size={13} aria-hidden="true" /></button>
         {index < stops.length - 1 ? <button type="button" className="scenario-stop-insert" disabled={stops.length >= 256}
-          aria-label={`Insert stop between ${index + 1} and ${index + 2}`}
+          aria-label={`Insert ${noun} between ${index + 1} and ${index + 2}`}
           aria-pressed={placement?.mode === 'insert' && placement.index === index + 1}
           onClick={() => beginScenarioStopPlacement(change.id, 'insert', index + 1)}>
-          <Plus size={12} aria-hidden="true" /><span>Add stop</span>
+          <Plus size={12} aria-hidden="true" /><span>Add {noun}</span>
         </button> : null}
-      </li>)}
+      </li> })}
     </ol> : null}
   </div>
 }
