@@ -10,7 +10,7 @@ const harness = await readFile(path.join(root, 'test/fixtures/scenario-stop-edit
 
 const server = await createServer({ root, configFile: false, optimizeDeps: {include:['react','react-dom','react-dom/client']}, server: { host:'127.0.0.1', port:0 }, plugins:[{
   name:'scenario-stop-editor', configureServer(server) { server.middlewares.use((req,res,next) => {
-    if (req.url?.split('?')[0] === '/scenario-stop-editor.html') { res.setHeader('Content-Type','text/html'); res.end('<div id="root"></div><script type="module" src="/scenario-stop-editor.js"></script>'); }
+    if (req.url?.split('?')[0] === '/scenario-stop-editor.html') { res.setHeader('Content-Type','text/html'); res.end('<!doctype html><div id="root"></div><script type="module" src="/scenario-stop-editor.js"></script>'); }
     else if (req.url === '/scenario-stop-editor.js') { res.setHeader('Content-Type','text/javascript'); server.transformRequest('virtual:scenario-stop-editor').then(result=>res.end(result.code)).catch(next); }
     else next();
   }); }, resolveId(id) { if (id === 'virtual:scenario-stop-editor') return id; }, load(id) { if (id === 'virtual:scenario-stop-editor') return harness; }

@@ -39,7 +39,7 @@ function App() {
   useLayoutEffect(() => scenarios.set({projectId:project.id,library}));
   const change = library.scenarioDrafts[0]?.interventions[0];
   return React.createElement('div',{className:'app-shell appearance-light',style:{height:'100vh'}},
-    React.createElement('div',{className:'sidebar-panel',style:{width:'350px',height:'100vh',overflow:'auto',padding:'12px'}},
+    React.createElement('div',{className:'sidebar-panel',style:{width:'var(--test-panel-width, 350px)',height:'100vh',overflow:'auto',padding:'12px'}},
       assembly ? React.createElement(ScenarioPanel) : React.createElement(React.Fragment,null,React.createElement('h2',null,'Scenarios'), change ? React.createElement(ScenarioChangeEditor,{change}) : null)));
 }
 createRoot(document.getElementById('root')).render(React.createElement(App));
@@ -110,10 +110,12 @@ window.runAssemblyTests = async () => {try {
   const panel = document.querySelector('.sidebar-panel');
   await document.fonts.ready;
   for (const width of [250, 350]) {
-    panel.style.width = width + 'px';
+    document.documentElement.style.setProperty('--test-panel-width', width + 'px');
     await new Promise(requestAnimationFrame);
+    check(panel.offsetWidth === width, 'Expected a ' + width + 'px panel, got ' + panel.offsetWidth);
     for (const row of [handoff, document.querySelector('.scenario-switcher-row')]) {
-      check(row.scrollWidth <= row.clientWidth && row.clientWidth <= width, 'Scenario controls overflow at ' + width);
+      check(row.clientWidth > 0 && row.scrollWidth <= row.clientWidth && row.clientWidth <= width,
+        row.className + ' at ' + width + 'px: ' + JSON.stringify({content: row.scrollWidth, available: row.clientWidth}));
     }
     const [send, save] = Array.from(buttons, button => button.getBoundingClientRect());
     const stacked = send.bottom <= save.top && send.left === save.left;
