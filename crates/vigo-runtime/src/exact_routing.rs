@@ -1,10 +1,13 @@
+use crate::radix_queue::{Priority, RadixQueue};
 #[cfg(not(feature = "node"))]
 use crate::standalone_types as napi;
 use napi::bindgen_prelude::*;
 #[cfg(feature = "node")]
 use napi_derive::napi;
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+#[cfg(all(test, not(feature = "node")))]
+use std::collections::BinaryHeap;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -18,8 +21,6 @@ const EPSILON: f64 = 1e-9;
 const NO_INDEX: i32 = -1;
 const MAX_DRIVE_LABELS: usize = 8_000_000;
 const RETAINED_DRIVE_LABEL_CAPACITY: usize = 262_144;
-// A small search settles most nearby answers before preparing bounds.
-const FALLBACK_PROBE_LABELS: usize = 8_192;
 const DRIVE_TIME_UNITS_PER_SECOND: f64 = 100.0;
 const DRIVE_DISTANCE_UNITS_PER_METER: f64 = 100.0;
 
@@ -193,17 +194,6 @@ impl PersistedDriveCch {
         })
     }
 
-    fn costs_to_targets(&self, objective: Objective<'_>, targets: &[(u32, u32)]) -> Vec<u32> {
-        let metric = chosen_metric(
-            objective,
-            self.traffic_active,
-            self.time_metric.view(),
-            self.distance_metric.view(),
-            self.traffic_metric.as_ref(),
-        );
-        cch::distances_to_targets(&self.structure.view(), &metric, targets)
-    }
-
     fn query_and_metric<'a>(
         &'a mut self,
         objective: Objective<'a>,
@@ -346,6 +336,22 @@ impl InMemoryDriveCch {
     }
 }
 
+mod endpoints;
+mod remaining;
+use endpoints::Pair;
+use remaining::Bounds;
+
+type Frontier = RadixQueue<MinEntry>;
+
+impl Priority for MinEntry {
+    // Labels are enqueued in increasing index order.
+    const FIFO: bool = true;
+
+    fn priority(self) -> f64 {
+        self.key
+    }
+}
+
 enum DriveCch {
     InMemory(Box<InMemoryDriveCch>),
     Persisted(Box<PersistedDriveCch>),
@@ -384,17 +390,27 @@ impl DriveCch {
         }
     }
 
-    /// Candidate costs on the prepared path query, so no node-sized scratch
-    /// is allocated or validated per call.
-    /// Least cost from every node to the nearest `(node, start)` target.
-    fn costs_to_targets(&mut self, objective: Objective<'_>, targets: &[(u32, u32)]) -> Vec<u32> {
+    fn structure(&self) -> cch::CchView<'_> {
         match self {
-            Self::InMemory(index) => {
-                let (query, metric) = index.query_and_metric(objective);
-                cch::distances_to_targets(&query.structure().view(), &metric, targets)
-            }
-            Self::Persisted(index) => index.costs_to_targets(objective, targets),
+            Self::InMemory(i) => i.path_query.structure().view(),
+            Self::Persisted(i) => i.structure.view(),
         }
+    }
+
+    fn metric<'a>(&'a self, objective: Objective<'a>) -> cch::MetricView<'a> {
+        let (time, distance, traffic) = match self {
+            Self::InMemory(i) => (
+                i.time_metric.view(),
+                i.distance_metric.view(),
+                i.traffic_metric.as_ref(),
+            ),
+            Self::Persisted(i) => (
+                i.time_metric.view(),
+                i.distance_metric.view(),
+                i.traffic_metric.as_ref(),
+            ),
+        };
+        chosen_metric(objective, self.traffic_active(), time, distance, traffic)
     }
 
     fn distances(
@@ -761,23 +777,6 @@ pub struct DriveMatrixInput {
     pub durations_only: Option<bool>,
 }
 
-impl DriveMatrixInput {
-    fn pair(&self, row: usize, column: usize) -> DriveQueryInput {
-        let a = self.origin_offsets[row] as usize..self.origin_offsets[row + 1] as usize;
-        let b = self.target_offsets[column] as usize..self.target_offsets[column + 1] as usize;
-        DriveQueryInput {
-            origin_nodes: self.origin_nodes[a.clone()].to_vec(),
-            origin_snap_meters: self.origin_snap_meters[a.clone()].to_vec(),
-            origin_snap_seconds: self.origin_snap_seconds.as_ref().map(|s| s[a].to_vec()),
-            target_nodes: self.target_nodes[b.clone()].to_vec(),
-            target_snap_meters: self.target_snap_meters[b.clone()].to_vec(),
-            target_snap_seconds: self.target_snap_seconds.as_ref().map(|s| s[b].to_vec()),
-            maximum_distance_meters: self.maximum_distance_meters,
-            traffic: None,
-        }
-    }
-}
-
 /// A trip between two free coordinates. Each endpoint walks straight to its
 /// nearest drivable road, at most `maximum_walk_meters`, and drives from there.
 #[cfg_attr(feature = "node", napi(object))]
@@ -887,11 +886,43 @@ struct CchDrivePath {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct DriveMatrixCandidate {
+struct Candidate {
     node: u32,
+    // Matrix queries share a row or column between identical street nodes.
     source_index: usize,
     snap_distance_units: u32,
     snap_time_units: u32,
+}
+
+impl Candidate {
+    fn new(
+        node: u32,
+        source_index: usize,
+        meters: f64,
+        seconds: Option<f64>,
+        label: &str,
+    ) -> napi::Result<Self> {
+        let (distance, time) = snap_units(meters, seconds, label)?;
+        Ok(Self {
+            node,
+            source_index,
+            snap_distance_units: distance as u32,
+            snap_time_units: time as u32,
+        })
+    }
+
+    fn for_point(
+        nodes: &[u32],
+        meters: &[f64],
+        seconds: Option<&[f64]>,
+        label: &str,
+    ) -> napi::Result<smallvec::SmallVec<[Self; 4]>> {
+        nodes
+            .iter()
+            .enumerate()
+            .map(|(i, &node)| Self::new(node, i, meters[i], seconds.map(|s| s[i]), label))
+            .collect()
+    }
 }
 
 #[cfg_attr(feature = "node", napi(object))]
@@ -978,7 +1009,8 @@ pub struct DriveKernel {
     node_generation: Vec<u32>,
     generation: u32,
     labels: Vec<DriveLabel>,
-    queue: BinaryHeap<MinEntry>,
+    queue: Frontier,
+    endpoints: endpoints::Search,
     // Built lazily when a constrained drive needs bounds with closed roads.
     closed_edges: Vec<u32>,
     open_distance_metric: Option<cch::Metric>,
@@ -1054,7 +1086,8 @@ impl DriveKernel {
             + coordinates.iter().map(|c| c.mapped_bytes()).sum::<usize>();
         let mut workspace = (self.node_head.capacity() + self.node_generation.capacity()) * 4
             + self.labels.capacity() * std::mem::size_of::<DriveLabel>()
-            + self.queue.capacity() * std::mem::size_of::<MinEntry>();
+            + self.queue.bytes()
+            + self.endpoints.bytes();
         let mut traffic = (self.traffic_edge_time_units.capacity() + self.closed_edges.capacity())
             * 4
             + self.open_distance_metric.as_ref().map_or(0, metric);
@@ -1087,7 +1120,7 @@ impl DriveKernel {
             self.labels.clear();
         }
         if self.queue.capacity() > RETAINED_DRIVE_LABEL_CAPACITY {
-            self.queue = BinaryHeap::with_capacity(65_536);
+            self.queue = Frontier::new();
         } else {
             self.queue.clear();
         }
@@ -1241,121 +1274,67 @@ impl DriveKernel {
 
     fn cch_optimal_path(
         &mut self,
-        input: &DriveQueryInput,
-        maximum_distance_units: f64,
+        pair: Pair<'_>,
         minimize_distance: bool,
     ) -> napi::Result<(Option<CchDrivePath>, u32)> {
-        let candidates = |nodes: &[u32], meters: &[f64], seconds: Option<&Vec<f64>>, label| {
-            nodes
-                .iter()
-                .zip(meters)
-                .enumerate()
-                .map(|(index, (&node, &snap))| {
-                    let (distance, time) =
-                        snap_units(snap, seconds.map(|seconds| seconds[index]), label)?;
-                    Ok((node, distance, time))
-                })
-                .collect::<napi::Result<Vec<_>>>()
-        };
-        let origins = candidates(
-            &input.origin_nodes,
-            &input.origin_snap_meters,
-            input.origin_snap_seconds.as_ref(),
-            "Drive origin snap",
-        )?;
-        let targets = candidates(
-            &input.target_nodes,
-            &input.target_snap_meters,
-            input.target_snap_seconds.as_ref(),
-            "Drive target snap",
-        )?;
         let objective = if minimize_distance {
             self.prepare_open_distance();
             Objective::Distance(self.open_distance_metric.as_ref())
         } else {
             Objective::Time
         };
-        // Candidate costs share the CCH elimination-tree work. Unpack only
-        // primary-optimal ties, preserving the secondary objective and the
-        // distance-constrained fallback in route_exact. A single pair needs
-        // no preliminary matrix query.
-        let costs = (origins.len().saturating_mul(targets.len()) > 1).then(|| {
-            self.cch
-                .distances(objective, &input.origin_nodes, &input.target_nodes)
-        });
-        let mut minimum_cost = f64::INFINITY;
-        if let Some(costs) = &costs {
-            for (i, &(_, origin_distance, origin_time)) in origins.iter().enumerate() {
-                for (j, &(_, target_distance, target_time)) in targets.iter().enumerate() {
-                    let cost = costs[i * targets.len() + j];
-                    if cost == cch::INF_WEIGHT
-                        || origin_distance + target_distance > maximum_distance_units
-                    {
-                        continue;
-                    }
-                    let snap = if minimize_distance {
-                        origin_distance + target_distance
-                    } else {
-                        origin_time + target_time
-                    };
-                    minimum_cost = minimum_cost.min(f64::from(cost) + snap);
-                }
-            }
+        let winners = self.endpoints.select(&mut self.cch, objective, pair);
+        // These pairs were priced by the hierarchy, including a distance
+        // minimum that certifies infeasibility without unpacking a path.
+        let candidate_queries = winners.pairs.len().min(u32::MAX as usize) as u32;
+        // When even the shortest pair is over budget, its path cannot help.
+        if minimize_distance && winners.cost > u64::from(pair.limit) {
+            return Ok((None, candidate_queries));
         }
         let mut best: Option<CchDrivePath> = None;
-        let mut candidate_queries = 0_u32;
-        for (i, &(origin, origin_distance, origin_time)) in origins.iter().enumerate() {
-            if origin_distance > maximum_distance_units {
+        for (i, j) in winners.pairs {
+            let start = pair.origins[i];
+            let end = pair.targets[j];
+            let (origin, target) = (start.node, end.node);
+            let (origin_distance, target_distance) = (
+                f64::from(start.snap_distance_units),
+                f64::from(end.snap_distance_units),
+            );
+            let (origin_time, target_time) = (
+                f64::from(start.snap_time_units),
+                f64::from(end.snap_time_units),
+            );
+            let Some(nodes) = self.cch.path(objective, origin, target) else {
                 continue;
-            }
-            for (j, &(target, target_distance, target_time)) in targets.iter().enumerate() {
-                if origin_distance + target_distance > maximum_distance_units {
-                    continue;
+            };
+            let (path_time, path_distance) =
+                self.evaluate_cch_node_path(&nodes, minimize_distance)?;
+            let candidate = CchDrivePath {
+                distance_units: origin_distance + path_distance + target_distance,
+                time_units: origin_time + path_time + target_time,
+                origin_snap_units: origin_distance,
+                target_snap_units: target_distance,
+                nodes,
+            };
+            let better = best.as_ref().is_none_or(|current| {
+                if minimize_distance {
+                    drive_value_better(
+                        candidate.distance_units,
+                        candidate.time_units,
+                        current.distance_units,
+                        current.time_units,
+                    )
+                } else {
+                    drive_value_better(
+                        candidate.time_units,
+                        candidate.distance_units,
+                        current.time_units,
+                        current.distance_units,
+                    )
                 }
-                if let Some(costs) = &costs {
-                    let cost = costs[i * targets.len() + j];
-                    let snap = if minimize_distance {
-                        origin_distance + target_distance
-                    } else {
-                        origin_time + target_time
-                    };
-                    if cost == cch::INF_WEIGHT || f64::from(cost) + snap > minimum_cost + EPSILON {
-                        continue;
-                    }
-                }
-                candidate_queries = candidate_queries.saturating_add(1);
-                let Some(nodes) = self.cch.path(objective, origin, target) else {
-                    continue;
-                };
-                let (path_time, path_distance) =
-                    self.evaluate_cch_node_path(&nodes, minimize_distance)?;
-                let candidate = CchDrivePath {
-                    distance_units: origin_distance + path_distance + target_distance,
-                    time_units: origin_time + path_time + target_time,
-                    origin_snap_units: origin_distance,
-                    target_snap_units: target_distance,
-                    nodes,
-                };
-                let better = best.as_ref().is_none_or(|current| {
-                    if minimize_distance {
-                        drive_value_better(
-                            candidate.distance_units,
-                            candidate.time_units,
-                            current.distance_units,
-                            current.time_units,
-                        )
-                    } else {
-                        drive_value_better(
-                            candidate.time_units,
-                            candidate.distance_units,
-                            current.time_units,
-                            current.distance_units,
-                        )
-                    }
-                });
-                if better {
-                    best = Some(candidate);
-                }
+            });
+            if better {
+                best = Some(candidate);
             }
         }
         Ok((best, candidate_queries))
@@ -1371,61 +1350,6 @@ impl DriveKernel {
                 self.cch.customize_open_distance(&weights)
             });
         }
-    }
-
-    /// Exact remaining time and distance from every node to the nearest
-    /// target, within the bounds a useful label can still spend. Together they
-    /// are admissible and consistent bounds for the constrained search.
-    ///
-    /// The hierarchy's sweep gives the same least costs as a reverse search
-    /// over the resident edges. Speeds affect the time metric only. A live
-    /// closure also removes that edge from the distance metric used for
-    /// bounds, which can be shared by snapshots with the same closed roads.
-    fn remaining_bounds(
-        &mut self,
-        input: &DriveQueryInput,
-        maximum_time_units: f64,
-        maximum_distance_units: f64,
-    ) -> napi::Result<(Vec<f64>, Vec<f64>)> {
-        let mut time_seeds = Vec::with_capacity(input.target_nodes.len());
-        let mut distance_seeds = Vec::with_capacity(input.target_nodes.len());
-        for (index, (&node, &snap)) in input
-            .target_nodes
-            .iter()
-            .zip(&input.target_snap_meters)
-            .enumerate()
-        {
-            let (distance, time) = snap_units(
-                snap,
-                input.target_snap_seconds.as_ref().map(|s| s[index]),
-                "Drive target snap",
-            )?;
-            // Snap units are whole fixed-point values below INF_WEIGHT.
-            time_seeds.push((node, time as u32));
-            distance_seeds.push((node, distance as u32));
-        }
-        let bounded = |costs: Vec<u32>, limit: f64| -> Vec<f64> {
-            costs
-                .into_iter()
-                .map(|cost| {
-                    let cost = f64::from(cost);
-                    if cost < f64::from(cch::INF_WEIGHT) && cost <= limit + EPSILON {
-                        cost
-                    } else {
-                        f64::INFINITY
-                    }
-                })
-                .collect()
-        };
-        let time = bounded(
-            self.cch.costs_to_targets(Objective::Time, &time_seeds),
-            maximum_time_units,
-        );
-        self.prepare_open_distance();
-        let objective = Objective::Distance(self.open_distance_metric.as_ref());
-        let costs = self.cch.costs_to_targets(objective, &distance_seeds);
-        let distance = bounded(costs, maximum_distance_units);
-        Ok((time, distance))
     }
 
     /// Least time or distance to the targets over edges open under the
@@ -1530,9 +1454,6 @@ impl DriveKernel {
             return Err(Error::from_reason(
                 "Exact constrained drive search exceeded its native label budget.",
             ));
-        }
-        if self.labels.len() & 4095 == 0 && crate::deadline::expired() {
-            return Err(Error::from_reason(crate::deadline::MESSAGE));
         }
         let index = self.labels.len() as u32;
         self.labels.push(DriveLabel {
@@ -1679,7 +1600,8 @@ impl DriveKernel {
             node_generation: Vec::new(),
             generation: 0,
             labels: Vec::new(),
-            queue: BinaryHeap::new(),
+            queue: Frontier::new(),
+            endpoints: endpoints::Search::new(node_count),
             closed_edges: Vec::new(),
             open_distance_metric: None,
         })
@@ -1800,8 +1722,24 @@ impl DriveKernel {
         }
 
         let fast_path_started = Instant::now();
-        let (fastest, time_candidate_queries) =
-            self.cch_optimal_path(&input, maximum_distance_units, false)?;
+        let origins = Candidate::for_point(
+            &input.origin_nodes,
+            &input.origin_snap_meters,
+            input.origin_snap_seconds.as_deref(),
+            "Drive origin snap",
+        )?;
+        let targets = Candidate::for_point(
+            &input.target_nodes,
+            &input.target_snap_meters,
+            input.target_snap_seconds.as_deref(),
+            "Drive target snap",
+        )?;
+        let pair = Pair {
+            origins: &origins,
+            targets: &targets,
+            limit: maximum_distance_units as u32,
+        };
+        let (fastest, time_candidate_queries) = self.cch_optimal_path(pair, false)?;
         let fast_path_query_ns = fast_path_started.elapsed().as_nanos() as f64;
         let Some(fastest) = fastest else {
             return Ok(blocked_drive_result(
@@ -1857,8 +1795,7 @@ impl DriveKernel {
         }
 
         self.constrained_drive(
-            &input,
-            maximum_distance_units,
+            pair,
             traffic,
             started,
             fast_path_query_ns,
@@ -1870,8 +1807,7 @@ impl DriveKernel {
     // installed the active traffic metric and checked the endpoint arrays.
     fn constrained_drive(
         &mut self,
-        input: &DriveQueryInput,
-        maximum_distance_units: f64,
+        pair: Pair<'_>,
         traffic: DriveTrafficQuery,
         started: Instant,
         fast_path_query_ns: f64,
@@ -1879,12 +1815,13 @@ impl DriveKernel {
     ) -> napi::Result<DriveQueryResult> {
         let cch_source = self.cch.source().to_owned();
         let distance_path_started = Instant::now();
-        let (shortest, distance_candidate_queries) =
-            self.cch_optimal_path(input, maximum_distance_units, true)?;
+        let maximum_distance_units = f64::from(pair.limit);
+        let (shortest, distance_candidate_queries) = self.cch_optimal_path(pair, true)?;
         let distance_path_query_ns = distance_path_started.elapsed().as_nanos() as f64;
         let cch_candidate_queries =
             time_candidate_queries.saturating_add(distance_candidate_queries);
-        let Some(shortest) = shortest else {
+        let Some(shortest) = shortest.filter(|path| path.distance_units <= maximum_distance_units)
+        else {
             return Ok(blocked_drive_result(
                 &started,
                 "no_path",
@@ -1894,202 +1831,138 @@ impl DriveKernel {
                 0,
                 fast_path_query_ns,
                 distance_path_query_ns,
-                0.0,
-                false,
-                cch_candidate_queries,
-                &cch_source,
-                &traffic,
-                "rust_cch_distance_no_path",
-            ));
-        };
-        if shortest.distance_units > maximum_distance_units + EPSILON {
-            return Ok(blocked_drive_result(
-                &started,
-                "no_path",
-                0,
-                0,
-                0,
-                0,
-                fast_path_query_ns,
-                distance_path_query_ns,
-                0.0,
+                0.,
                 false,
                 cch_candidate_queries,
                 &cch_source,
                 &traffic,
                 "rust_cch_distance_infeasible",
             ));
-        }
+        };
 
-        // The shortest path is already a feasible answer, so the search only has
-        // to find a faster one. A nearby answer is settled by a small search.
-        // Otherwise, ordering by time plus remaining time and discarding labels
-        // that cannot beat it or reach the target within the distance limit
-        // keeps the result exact and the search small.
+        // The fastest path exceeds the cap, but the shortest path fits.
+        // Use it as the incumbent and prune only with lower bounds.
         let fallback_started = Instant::now();
-        let mut bounds: Option<(Vec<f64>, Vec<f64>)> = None;
-        let mut dominated_labels: u32;
-        let mut label_budget_exceeded;
-        let mut settled_labels: u32;
-        let mut relaxed_edges: u32;
-        let mut best_label;
-        let mut best_time;
-        let mut best_distance;
-        let mut best_target_snap;
         // A slower exit at the same node may be the only one within the
         // remaining distance. Store all exits, indexed only by target nodes.
-        let mut targets =
-            std::collections::BTreeMap::<u32, smallvec::SmallVec<[(f64, f64); 1]>>::new();
-        for (index, (&node, &snap)) in input
-            .target_nodes
-            .iter()
-            .zip(&input.target_snap_meters)
-            .enumerate()
-        {
-            let (snap_distance_units, snap_time_units) = snap_units(
-                snap,
-                input.target_snap_seconds.as_ref().map(|s| s[index]),
-                "Drive target snap",
-            )?;
-            if snap_distance_units > maximum_distance_units + EPSILON {
+        let mut targets = remaining::Exits::default();
+        for target in pair.targets {
+            if target.snap_distance_units <= pair.limit {
+                targets.entry(target.node).or_default().push((
+                    f64::from(target.snap_time_units),
+                    f64::from(target.snap_distance_units),
+                ));
+            }
+        }
+        let generation = self.next_generation();
+        let mut bounds = Bounds::new(self, &targets);
+        let mut priority = |kernel: &DriveKernel, node: usize, time: f64, distance: f64| {
+            let remaining = maximum_distance_units - distance;
+            if remaining < 0. {
+                return f64::INFINITY;
+            }
+            time + bounds.at(kernel, node).estimate(remaining)
+        };
+        let mut dominated_labels = 0u32;
+        let mut label_budget_exceeded = false;
+        for origin in pair.origins {
+            let node = origin.node;
+            let snap_distance_units = f64::from(origin.snap_distance_units);
+            let snap_time_units = f64::from(origin.snap_time_units);
+            let key = priority(self, node as usize, snap_time_units, snap_distance_units);
+            if key > shortest.time_units + EPSILON {
                 continue;
             }
-            targets
-                .entry(node)
-                .or_default()
-                .push((snap_time_units, snap_distance_units));
-        }
-        loop {
-            let generation = self.next_generation();
-            let remaining_time = |node: usize| {
-                bounds
-                    .as_ref()
-                    .map_or(0.0, |b: &(Vec<f64>, Vec<f64>)| b.0[node])
-            };
-            let remaining_distance = |node: usize| {
-                bounds
-                    .as_ref()
-                    .map_or(0.0, |b: &(Vec<f64>, Vec<f64>)| b.1[node])
-            };
-            dominated_labels = 0;
-            label_budget_exceeded = false;
-            for (index, (&node, &snap)) in input
-                .origin_nodes
-                .iter()
-                .zip(&input.origin_snap_meters)
-                .enumerate()
+            if self
+                .offer_label(
+                    generation,
+                    node as usize,
+                    snap_time_units,
+                    snap_distance_units,
+                    key,
+                    NO_INDEX,
+                    &mut dominated_labels,
+                )
+                .is_err()
             {
-                let (snap_distance_units, snap_time_units) = snap_units(
-                    snap,
-                    input.origin_snap_seconds.as_ref().map(|s| s[index]),
-                    "Drive origin snap",
-                )?;
-                let key = snap_time_units + remaining_time(node as usize);
-                if snap_distance_units + remaining_distance(node as usize)
-                    > maximum_distance_units + EPSILON
-                    || key > shortest.time_units + EPSILON
-                {
+                label_budget_exceeded = true;
+                break;
+            }
+        }
+
+        let mut settled_labels = 0u32;
+        let mut relaxed_edges = 0u32;
+        let mut best_label = NO_INDEX;
+        let mut best_time = shortest.time_units;
+        let mut best_distance = shortest.distance_units;
+        let mut best_target_snap = 0.;
+        'fallback_search: while !label_budget_exceeded {
+            // A client deadline cancels the request. Only the internal
+            // label budget may return an uncertified incumbent.
+            if settled_labels & 1023 == 0 && crate::deadline::expired() {
+                self.release_fallback_workspace();
+                return Err(Error::from_reason(crate::deadline::MESSAGE));
+            }
+            let Some(entry) = self.queue.pop() else {
+                break;
+            };
+            let label_index = entry.item as usize;
+            let label = self.labels[label_index];
+            if !label.active {
+                continue;
+            }
+            if entry.key > best_time + EPSILON {
+                break;
+            }
+            settled_labels = settled_labels.saturating_add(1);
+            let node = label.node as usize;
+            if let Some(exits) = targets.get(&label.node) {
+                for &(target_snap_time, target_snap_distance) in exits {
+                    let total_distance = label.distance + target_snap_distance;
+                    let total_time = label.time + target_snap_time;
+                    if total_distance <= maximum_distance_units + EPSILON
+                        && (total_time < best_time - EPSILON
+                            || ((total_time - best_time).abs() <= EPSILON
+                                && total_distance < best_distance))
+                    {
+                        best_label = label_index as i32;
+                        best_time = total_time;
+                        best_distance = total_distance;
+                        best_target_snap = target_snap_distance;
+                    }
+                }
+            }
+            let start = self.edge_offsets[node] as usize;
+            let end = self.edge_offsets[node + 1] as usize;
+            for edge in start..end {
+                relaxed_edges = relaxed_edges.saturating_add(1);
+                let edge_time_units = self.active_edge_time_units()[edge];
+                if edge_time_units == cch::INF_WEIGHT {
+                    continue;
+                }
+                let target = self.edge_targets[edge] as usize;
+                let distance = label.distance + f64::from(self.edge_distance_units[edge]);
+                let time = label.time + f64::from(edge_time_units);
+                let key = priority(self, target, time, distance);
+                if key > best_time + EPSILON {
                     continue;
                 }
                 if self
                     .offer_label(
                         generation,
-                        node as usize,
-                        snap_time_units,
-                        snap_distance_units,
+                        target,
+                        time,
+                        distance,
                         key,
-                        NO_INDEX,
+                        label_index as i32,
                         &mut dominated_labels,
                     )
                     .is_err()
                 {
                     label_budget_exceeded = true;
-                    break;
+                    break 'fallback_search;
                 }
             }
-
-            settled_labels = 0;
-            relaxed_edges = 0;
-            best_label = NO_INDEX;
-            best_time = shortest.time_units;
-            best_distance = shortest.distance_units;
-            best_target_snap = 0.0;
-            let mut probe_exhausted = false;
-            'fallback_search: while !label_budget_exceeded {
-                let Some(entry) = self.queue.pop() else {
-                    break;
-                };
-                let label_index = entry.item as usize;
-                let label = self.labels[label_index];
-                if !label.active {
-                    continue;
-                }
-                if entry.key > best_time + EPSILON {
-                    break;
-                }
-                if bounds.is_none() && self.labels.len() >= FALLBACK_PROBE_LABELS {
-                    probe_exhausted = true;
-                    break;
-                }
-                settled_labels = settled_labels.saturating_add(1);
-                let node = label.node as usize;
-                if let Some(exits) = targets.get(&label.node) {
-                    for &(target_snap_time, target_snap_distance) in exits {
-                        let total_distance = label.distance + target_snap_distance;
-                        let total_time = label.time + target_snap_time;
-                        if total_distance <= maximum_distance_units + EPSILON
-                            && (total_time < best_time - EPSILON
-                                || ((total_time - best_time).abs() <= EPSILON
-                                    && total_distance < best_distance))
-                        {
-                            best_label = label_index as i32;
-                            best_time = total_time;
-                            best_distance = total_distance;
-                            best_target_snap = target_snap_distance;
-                        }
-                    }
-                }
-                let start = self.edge_offsets[node] as usize;
-                let end = self.edge_offsets[node + 1] as usize;
-                for edge in start..end {
-                    relaxed_edges = relaxed_edges.saturating_add(1);
-                    let edge_time_units = self.active_edge_time_units()[edge];
-                    if edge_time_units == cch::INF_WEIGHT {
-                        continue;
-                    }
-                    let target = self.edge_targets[edge] as usize;
-                    let distance = label.distance + f64::from(self.edge_distance_units[edge]);
-                    if distance + remaining_distance(target) > maximum_distance_units + EPSILON {
-                        continue;
-                    }
-                    let time = label.time + f64::from(edge_time_units);
-                    let key = time + remaining_time(target);
-                    if key > best_time + EPSILON {
-                        continue;
-                    }
-                    if self
-                        .offer_label(
-                            generation,
-                            target,
-                            time,
-                            distance,
-                            key,
-                            label_index as i32,
-                            &mut dominated_labels,
-                        )
-                        .is_err()
-                    {
-                        label_budget_exceeded = true;
-                        break 'fallback_search;
-                    }
-                }
-            }
-            if !probe_exhausted {
-                break;
-            }
-            self.release_fallback_workspace();
-            bounds =
-                Some(self.remaining_bounds(input, shortest.time_units, maximum_distance_units)?);
         }
 
         let fallback_query_ns = fallback_started.elapsed().as_nanos() as f64;
@@ -2264,22 +2137,18 @@ impl DriveKernel {
                 let end = offsets[group + 1] as usize;
                 let mut candidates = Vec::with_capacity(end - start);
                 for index in start..end {
-                    let (snap_distance_units, snap_time_units) = snap_units(
-                        snaps[index],
-                        seconds.map(|seconds| seconds[index]),
-                        "Drive snap",
-                    )?;
                     let node = nodes[index];
                     let source_index = *lookup.entry(node).or_insert_with(|| {
                         unique_nodes.push(node);
                         unique_nodes.len() - 1
                     });
-                    candidates.push(DriveMatrixCandidate {
+                    candidates.push(Candidate::new(
                         node,
                         source_index,
-                        snap_distance_units: snap_distance_units as u32,
-                        snap_time_units: snap_time_units as u32,
-                    });
+                        snaps[index],
+                        seconds.map(|s| s[index]),
+                        "Drive snap",
+                    )?);
                 }
                 // Same-node candidates matter only while each additional
                 // second buys a strictly shorter approach.
@@ -2502,8 +2371,11 @@ impl DriveKernel {
             let prior = *solved.entry((sources, targets)).or_insert(cell);
             if prior == cell {
                 let result = self.constrained_drive(
-                    &input.pair(row, column),
-                    maximum_distance_units,
+                    Pair {
+                        origins: sources,
+                        targets,
+                        limit: maximum_distance_units as u32,
+                    },
                     DriveTrafficQuery::default(),
                     Instant::now(),
                     0.,
@@ -2511,7 +2383,11 @@ impl DriveKernel {
                 )?;
                 cch_candidate_queries =
                     cch_candidate_queries.saturating_add(result.cch_candidate_queries);
-                path_queries = path_queries.saturating_add(result.cch_candidate_queries);
+                // A single pair is unpacked directly. For multiple pairs the
+                // minimum distance can reject the cell before path extraction.
+                if result.distance_meters.is_some() || (sources.len() == 1 && targets.len() == 1) {
+                    path_queries = path_queries.saturating_add(result.cch_candidate_queries);
+                }
                 if let (Some(meters), Some(seconds)) =
                     (result.distance_meters, result.duration_seconds)
                 {
@@ -3174,6 +3050,125 @@ mod bound_tests {
     }
 
     #[test]
+    fn endpoint_ties_match_independent_searches_across_the_mask_boundary() {
+        let mut kernel = grid();
+        let candidate = |node, snap_distance_units, snap_time_units| Candidate {
+            node,
+            snap_distance_units,
+            snap_time_units,
+            source_index: 0,
+        };
+        let targets = [
+            candidate(899, 200, 30),
+            candidate(805, 500, 5),
+            candidate(899, 200, 30),
+        ];
+        let mut origins = vec![candidate(0, 400, 15); 33];
+        for (i, c) in origins[1..31].iter_mut().enumerate() {
+            c.node = (i * 91 % 450) as u32;
+        }
+        for distance in [false, true] {
+            let objective = if distance {
+                Objective::Distance(None)
+            } else {
+                Objective::Time
+            };
+            let offset = |c: &Candidate| {
+                if distance {
+                    c.snap_distance_units
+                } else {
+                    c.snap_time_units
+                }
+            };
+            let costs = targets.map(|target| {
+                kernel.reverse_bounds(&[(target.node, offset(&target))], 1e9, distance)
+            });
+            for n in [1, 2, 31, 32, 33] {
+                let origins = &origins[..n];
+                for limit in [500, 600, 1_000_000] {
+                    let pair = Pair {
+                        origins,
+                        targets: &targets,
+                        limit,
+                    };
+                    let result = kernel.endpoints.select(&mut kernel.cch, objective, pair);
+                    let mut reference = Vec::new();
+                    for (i, a) in origins.iter().enumerate() {
+                        for (j, b) in targets.iter().enumerate() {
+                            if a.snap_distance_units + b.snap_distance_units <= limit {
+                                reference.push((
+                                    costs[j][a.node as usize] as u64 + u64::from(offset(a)),
+                                    (i, j),
+                                ));
+                            }
+                        }
+                    }
+                    let minimum = reference.iter().map(|r| r.0).min().unwrap_or(u64::MAX);
+                    let tied: Vec<_> = reference
+                        .into_iter()
+                        .filter_map(|(cost, pair)| (cost == minimum).then_some(pair))
+                        .collect();
+                    assert_eq!(result.cost, minimum);
+                    assert_eq!(result.pairs.as_slice(), tied.as_slice());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn priced_bounds_respect_each_open_road_and_exit() {
+        let mut kernel = grid();
+        let closed: Vec<_> = (0..kernel.edge_offsets[1]).collect();
+        let traffic = DriveTrafficInput {
+            snapshot_key: "island".into(),
+            edge_time_units: vec![cch::INF_WEIGHT; closed.len()],
+            edge_indices: closed,
+        };
+        let mut exits = remaining::Exits::default();
+        exits
+            .entry(899)
+            .or_default()
+            .extend([(50., 4000.), (640., 0.)]);
+        exits.entry(170).or_default().push((50., 1200.));
+        for snapshot in [None, Some(&traffic), None] {
+            kernel.configure_traffic(snapshot).unwrap();
+            kernel.prepare_open_distance();
+            let mut bounds = Bounds::new(&kernel, &exits);
+            assert_eq!(
+                bounds.at(&kernel, 0).estimate(1e7).is_infinite(),
+                snapshot.is_some()
+            );
+            for (&node, options) in &exits {
+                for &(t, d) in options {
+                    assert!(bounds.at(&kernel, node as usize).estimate(d) <= t);
+                }
+            }
+            // Consistency along every open edge and at every exit implies
+            // admissibility along a complete path, including tied shortcuts.
+            for node in 0..kernel.node_count {
+                let start = bounds.at(&kernel, node);
+                for edge in
+                    kernel.edge_offsets[node] as usize..kernel.edge_offsets[node + 1] as usize
+                {
+                    let t = kernel.active_edge_time_units()[edge];
+                    if t == cch::INF_WEIGHT {
+                        continue;
+                    }
+                    let d = f64::from(kernel.edge_distance_units[edge]);
+                    let next = bounds.at(&kernel, kernel.edge_targets[edge] as usize);
+                    for extra in [0., 1., 5000., 100_000., 1e6] {
+                        let available = f64::from(next.distance) + extra;
+                        assert!(
+                            start.estimate(d + available)
+                                <= f64::from(t) + next.estimate(available)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn hierarchy_bounds_equal_reverse_searches() {
         let mut kernel = grid();
         let input = DriveQueryInput {
@@ -3232,9 +3227,29 @@ mod bound_tests {
             kernel.configure_traffic(snapshot).unwrap();
             assert!(kernel.open_distance_metric.is_none());
             for (time_limit, distance_limit) in [(1e9, 1e9), (25_000., 150_000.)] {
-                let (time, distance) = kernel
-                    .remaining_bounds(&input, time_limit, distance_limit)
-                    .unwrap();
+                let mut targets = remaining::Exits::default();
+                for ((node, time), (_, distance)) in seeds(false).into_iter().zip(seeds(true)) {
+                    targets
+                        .entry(node)
+                        .or_default()
+                        .push((time as f64, distance as f64));
+                }
+                kernel.prepare_open_distance();
+                let mut bounds = Bounds::new(&kernel, &targets);
+                let mut time = vec![f64::INFINITY; kernel.node_count];
+                let mut distance = time.clone();
+                let bounded = |value: u32, limit: f64| {
+                    if value < cch::INF_WEIGHT && f64::from(value) <= limit {
+                        f64::from(value)
+                    } else {
+                        f64::INFINITY
+                    }
+                };
+                for i in (0..kernel.node_count).rev().chain(0..kernel.node_count) {
+                    let cost = bounds.at(&kernel, i);
+                    time[i] = bounded(cost.time, time_limit);
+                    distance[i] = bounded(cost.distance, distance_limit);
+                }
                 assert_eq!(kernel.open_distance_metric.is_some(), has_closures);
                 // Every node reaches a target; the limited searches stop inside the grid.
                 let unreached = |values: &[f64]| values.iter().any(|v| v.is_infinite());
@@ -3245,6 +3260,38 @@ mod bound_tests {
                 assert_eq!(bits(&time), bits(&reverse_time));
                 assert_eq!(bits(&distance), bits(&reverse_distance));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_keys_reset_and_decreasing_insertions_preserve_order() {
+        let mut front = Frontier::new();
+        let mut reference = std::collections::BinaryHeap::new();
+        for pass in 0..3 {
+            for i in 0..1024 {
+                let w = if pass == 0 { i % 3 } else { (i * 107) % 237 };
+                let key = (w as f64) * 0.125 + if i % 101 == 5 { 1e13 } else { 0. };
+                front.push(MinEntry { item: i, key });
+                reference.push(std::cmp::Reverse((key.to_bits(), i)));
+                if i % 2 == 1 {
+                    let q = front.pop().unwrap();
+                    assert_eq!(reference.pop().unwrap().0, (q.key.to_bits(), q.item));
+                }
+            }
+            if pass != 1 {
+                while let Some(std::cmp::Reverse(expected)) = reference.pop() {
+                    let q = front.pop().unwrap();
+                    assert_eq!(expected, (q.key.to_bits(), q.item));
+                }
+                assert!(front.pop().is_none());
+            }
+            reference.clear();
+            front.clear();
         }
     }
 }

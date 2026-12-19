@@ -11,7 +11,9 @@ use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use rayon::prelude::*;
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+#[cfg(feature = "standalone")]
+use std::collections::BinaryHeap;
+use std::collections::{HashMap, VecDeque};
 
 /// Exact graph-only attachments, after scenario-specific station exits have
 /// been resolved. This cache can follow the shared immutable street graph.

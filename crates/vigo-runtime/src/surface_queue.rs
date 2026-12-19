@@ -1,98 +1,20 @@
-//! Monotone elapsed-time queue for street propagation. Float bits preserve the
-//! exact order of finite nonnegative times; no duration is rounded. Equal-time
-//! entries retain the original heap's walking, node, seed and witness order.
-use super::{BinaryHeap, LabelQueueEntry};
+//! Equal times retain walking, node, seed and witness order through
+//! LabelQueueEntry's secondary ordering.
+use super::LabelQueueEntry;
+use crate::radix_queue::{Priority, RadixQueue};
 
-pub(super) struct SurfaceQueue {
-    last: u64,
-    buckets: [Vec<LabelQueueEntry>; 64],
-    occupied: u64,
-    ready: BinaryHeap<LabelQueueEntry>,
-    fallback: Option<BinaryHeap<LabelQueueEntry>>,
-}
+pub(super) type SurfaceQueue = RadixQueue<LabelQueueEntry>;
 
-impl SurfaceQueue {
-    pub(super) fn new() -> Self {
-        Self {
-            last: 0,
-            buckets: std::array::from_fn(|_| Vec::new()),
-            occupied: 0,
-            ready: BinaryHeap::new(),
-            fallback: None,
-        }
-    }
-    fn key(entry: &LabelQueueEntry) -> u64 {
-        if entry.duration_minutes == 0. {
-            0
-        } else {
-            entry.duration_minutes.to_bits()
-        }
-    }
-    fn distribute(&mut self, entry: LabelQueueEntry, key: u64) {
-        let difference = key ^ self.last;
-        if difference == 0 {
-            self.ready.push(entry);
-        } else {
-            let index = 63 - difference.leading_zeros();
-            self.buckets[index as usize].push(entry);
-            self.occupied |= 1_u64 << index;
-        }
-    }
-    pub(super) fn push(&mut self, entry: LabelQueueEntry) {
-        if let Some(heap) = &mut self.fallback {
-            heap.push(entry);
-            return;
-        }
-        let key = Self::key(&entry);
-        // Defensive fallback keeps the old behavior if a caller ever supplies
-        // a nonmonotone priority, including numerical cancellation at an edge.
-        if key < self.last || !entry.duration_minutes.is_finite() || entry.duration_minutes < 0. {
-            let mut heap = std::mem::take(&mut self.ready);
-            for bucket in &mut self.buckets {
-                heap.extend(bucket.drain(..));
-            }
-            heap.push(entry);
-            self.fallback = Some(heap);
-        } else {
-            self.distribute(entry, key);
-        }
-    }
-    pub(super) fn pop(&mut self) -> Option<LabelQueueEntry> {
-        if let Some(heap) = &mut self.fallback {
-            return heap.pop();
-        }
-        if self.ready.is_empty() {
-            if self.occupied == 0 {
-                return None;
-            }
-            // Exact timestamps often occupy high radix buckets. Finding the
-            // next bucket must not scan dozens of empty vectors per label.
-            let index = self.occupied.trailing_zeros() as usize;
-            self.occupied &= !(1_u64 << index);
-            let mut entries = std::mem::take(&mut self.buckets[index]);
-            // Most low radix buckets hold one exact timestamp. Return its
-            // sole entry directly instead of redistributing through the heap.
-            if entries.len() == 1 {
-                let entry = entries.pop().unwrap();
-                self.last = Self::key(&entry);
-                self.buckets[index] = entries;
-                return Some(entry);
-            }
-            self.last = entries.iter().map(Self::key).min().unwrap();
-            for entry in entries.drain(..) {
-                self.distribute(entry, Self::key(&entry));
-            }
-            // Every redistributed key differs at a lower bit, so this bucket
-            // is empty and its capacity can be reused on the next timestamp.
-            self.buckets[index] = entries;
-        }
-        self.ready.pop()
+impl Priority for LabelQueueEntry {
+    fn priority(self) -> f64 {
+        self.duration_minutes
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BinaryHeap;
     #[test]
     fn matches_heap_for_monotone_float_priorities_and_all_ties() {
         let mut queue = SurfaceQueue::new();
@@ -121,7 +43,7 @@ mod tests {
             assert_eq!(queue.pop().unwrap().label_index, expected.label_index);
         }
         assert!(queue.pop().is_none());
-        assert!(queue.fallback.is_none());
+        assert!(queue.is_monotone());
     }
     #[test]
     fn preserves_heap_order_after_nonmonotone_input() {
