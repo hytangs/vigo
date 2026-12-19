@@ -1,5 +1,43 @@
 use super::*;
 
+impl ScalarWorkspace {
+    /// The preferred boarding up to and including this scan event. In a
+    /// zero-duration closure a later position can have fewer boardings.
+    #[inline(always)]
+    fn boarding_through(
+        &self,
+        run: usize,
+        connection: usize,
+        bucket_boardings: &RunMap<Vec<ScalarRunBoarding>>,
+    ) -> Option<(usize, i32)> {
+        let mut boarding = self.expanded_run_start[run];
+        let mut predecessor = self.run_predecessor_state[run];
+        // Only zero-time buckets retain alternative boardings; avoid
+        // hashing every active run when there are none.
+        if !bucket_boardings.is_empty()
+            && let Some(frontier) = bucket_boardings.get(&run)
+        {
+            let mut boardings = self.labels[predecessor as usize]
+                .boardings
+                .saturating_add(1);
+            for &candidate in frontier {
+                if candidate.connection <= connection as i32
+                    && (boarding > connection as i32
+                        || (candidate.boardings, candidate.connection) < (boardings, boarding))
+                {
+                    boarding = candidate.connection;
+                    predecessor = candidate.predecessor;
+                    boardings = candidate.boardings;
+                }
+            }
+        }
+        if boarding > connection as i32 {
+            return None;
+        }
+        Some((boarding as usize, predecessor))
+    }
+}
+
 impl TimetableKernel {
     pub fn route_scalar_csa(&mut self, input: TimetableQueryInput) -> Result<TimetableQueryResult> {
         self.route_scalar_csa_impl::<true>(&input, None)
@@ -46,61 +84,76 @@ impl TimetableKernel {
         if let Some(maximum) = input.maximum_boardings {
             boarding_layers(Some(maximum))?;
             self.query.forward_workspace.scalar_identity = None;
-            // The exact rounds below construct the final journey. This first
-            // scan needs only its arrival, boarding bound and run envelope;
-            // retain all label/tie semantics without writing unused predecessors.
-            let unrestricted = self.route_scalar_csa_impl::<false>(
-                &TimetableQueryInput {
-                    maximum_boardings: None,
-                    ..input.clone()
-                },
-                None,
-            )?;
-            if unrestricted.status == "blocked" {
-                return Ok(TimetableQueryResult {
-                    query_ns: started.elapsed().as_nanos() as f64,
-                    ..unrestricted
-                });
-            }
-            // A feasible unrestricted winner proves the capped arrival too.
-            // Its boarding count tightens the exact rounds; no transfer layer
-            // above that witnessed count can improve the lexicographic result.
-            let (arrival, boarding_bound, initial_query_ns, initial_scanned) = if unrestricted
-                .best_boardings
-                .is_some_and(|boardings| boardings <= maximum)
-                && let Some(arrival) = unrestricted.best_arrival
-            {
-                (
-                    arrival,
-                    unrestricted.best_boardings.unwrap(),
-                    unrestricted.query_ns,
-                    unrestricted.scanned_departures,
-                )
-            } else {
-                let times = self.route_many_csa(TimetableManyQueryInput {
-                    origin_stops: input.origin_stops.clone(),
-                    origin_walk_seconds: input.origin_walk_seconds.clone(),
-                    destination_offsets: vec![0, input.destination_stops.len() as u32],
-                    destination_stops: input.destination_stops.clone(),
-                    destination_walk_seconds: input.destination_walk_seconds.clone(),
-                    excluded_trips: Vec::new(),
-                    departure: input.departure,
-                    horizon: input.horizon,
-                    allow_pre_ride_transfers: input.allow_pre_ride_transfers,
-                    allow_post_ride_transfers: Some(vec![
-                        input.allow_post_ride_transfers.unwrap_or(true),
-                    ]),
-                    maximum_boardings: Some(maximum),
-                })?;
-                (
-                    times.best_arrivals[0],
-                    maximum,
-                    times.query_ns + unrestricted.query_ns,
-                    times
+            let proof = self.point_bound(input, maximum);
+            let bound = match proof {
+                Some(complete) if complete.arrival.is_finite() => complete,
+                proof => {
+                    // Distinguish no path at all from a binding boarding cap.
+                    // The unrestricted scan also provides an envelope when no
+                    // reusable window was available.
+                    let unrestricted = self.route_scalar_csa_impl::<false>(
+                        &TimetableQueryInput {
+                            maximum_boardings: None,
+                            ..input.clone()
+                        },
+                        None,
+                    )?;
+
+                    let scans = unrestricted
                         .scanned_departures
-                        .saturating_add(unrestricted.scanned_departures),
-                )
+                        .saturating_add(proof.as_ref().map_or(0, |b| b.scans));
+                    if unrestricted.status == "blocked" {
+                        return Ok(TimetableQueryResult {
+                            query_ns: started.elapsed().as_nanos() as f64,
+                            scanned_departures: scans,
+                            ..unrestricted
+                        });
+                    }
+                    if let (Some(arrival), Some(boardings)) =
+                        (unrestricted.best_arrival, unrestricted.best_boardings)
+                        && boardings <= maximum
+                    {
+                        patterns::Bound {
+                            arrival,
+                            boardings,
+                            scans,
+                            corridor: None,
+                        }
+                    } else if let Some(no_path) = proof {
+                        patterns::Bound { scans, ..no_path }
+                    } else {
+                        let times = self.route_many_csa(TimetableManyQueryInput {
+                            origin_stops: input.origin_stops.clone(),
+                            origin_walk_seconds: input.origin_walk_seconds.clone(),
+                            destination_offsets: vec![0, input.destination_stops.len() as u32],
+                            destination_stops: input.destination_stops.clone(),
+                            destination_walk_seconds: input.destination_walk_seconds.clone(),
+                            excluded_trips: Vec::new(),
+                            departure: input.departure,
+                            horizon: input.horizon,
+                            allow_pre_ride_transfers: input.allow_pre_ride_transfers,
+                            allow_post_ride_transfers: Some(vec![
+                                input.allow_post_ride_transfers.unwrap_or(true),
+                            ]),
+                            maximum_boardings: Some(maximum),
+                        })?;
+
+                        patterns::Bound {
+                            arrival: times.best_arrivals[0],
+                            boardings: maximum,
+                            scans: scans.saturating_add(times.scanned_departures),
+                            corridor: None,
+                        }
+                    }
+                }
             };
+            let patterns::Bound {
+                arrival,
+                boardings: boarding_bound,
+                scans: initial_scanned,
+                corridor,
+            } = bound;
+            let initial_query_ns = started.elapsed().as_nanos() as f64;
             if !arrival.is_finite() {
                 let mut result = empty_result(started, true, "no_path_within_transfer_limit");
                 result.status = "blocked".to_owned();
@@ -110,30 +163,34 @@ impl TimetableKernel {
             // The shared capped scan supplies a proven feasible arrival. Its
             // worst-case walking bound admits every witness at that arrival;
             // exact rounds recover the least-boardings/least-walking chain.
-            let result = self.route_pareto_round_csa(TimetableParetoQueryInput {
-                origin_stops: input.origin_stops.clone(),
-                origin_walk_seconds: input.origin_walk_seconds.clone(),
-                origin_candidate_indices: input.origin_candidate_indices.clone(),
-                destination_stops: input.destination_stops.clone(),
-                destination_walk_seconds: input.destination_walk_seconds.clone(),
-                destination_candidate_indices: input.destination_candidate_indices.clone(),
-                departure: input.departure,
-                horizon: input.horizon,
-                allow_pre_ride_transfers: input.allow_pre_ride_transfers,
-                allow_post_ride_transfers: input.allow_post_ride_transfers,
-                earliest_arrival: arrival,
-                boarding_upper_bound: boarding_bound,
-                candidate_destination_index: 0,
-                candidate_walking_seconds: f64::MAX,
-                arrival_slack_seconds: 0.0,
-                transfer_penalty_seconds: 0.0,
-                walk_reluctance: 0.0,
-                collect_alternatives: None,
-                alternative_ranking: None,
-                alternative_limit: None,
-                restriction_mode: None,
-                deadline_objective: None,
-            })?;
+            let result = self.point_rounds(
+                TimetableParetoQueryInput {
+                    origin_stops: input.origin_stops.clone(),
+                    origin_walk_seconds: input.origin_walk_seconds.clone(),
+                    origin_candidate_indices: input.origin_candidate_indices.clone(),
+                    destination_stops: input.destination_stops.clone(),
+                    destination_walk_seconds: input.destination_walk_seconds.clone(),
+                    destination_candidate_indices: input.destination_candidate_indices.clone(),
+                    departure: input.departure,
+                    horizon: input.horizon,
+                    allow_pre_ride_transfers: input.allow_pre_ride_transfers,
+                    allow_post_ride_transfers: input.allow_post_ride_transfers,
+                    earliest_arrival: arrival,
+                    boarding_upper_bound: boarding_bound,
+                    candidate_destination_index: 0,
+                    candidate_walking_seconds: f64::MAX,
+                    arrival_slack_seconds: 0.0,
+                    transfer_penalty_seconds: 0.0,
+                    walk_reluctance: 0.0,
+                    collect_alternatives: None,
+                    alternative_ranking: None,
+                    alternative_limit: None,
+                    restriction_mode: None,
+                    deadline_objective: None,
+                },
+                None,
+                corridor,
+            )?;
             if !result.improved_candidate {
                 return Err(Error::from_reason(
                     "Capped timetable arrival has no matching exact journey witness.",
@@ -468,6 +525,54 @@ impl TimetableKernel {
                     } else {
                         NO_STATE
                     };
+                    // The bridge belongs to the incoming ride. Process it before
+                    // an access label at this stop can displace that ride.
+                    if run_active
+                        && scan_flags & SCAN_BRIDGE_EXIT != 0
+                        && let Some((boarding, predecessor)) =
+                            workspace.boarding_through(run, connection - 1, &bucket_boardings)
+                    {
+                        let bridge_arrival = connection_departure;
+                        let bridge_stop = event.source_stop();
+                        if bounds.is_none_or(|b| bridge_arrival <= b.exit[bridge_stop])
+                            && bridge_arrival <= input.horizon
+                            && bridge_arrival <= best.arrival
+                            && !workspace.ride_candidate_later(bridge_stop, 1, bridge_arrival)
+                        {
+                            let bridge_state = relax_connection_scan::<RETAIN_JOURNEY>(
+                                workspace,
+                                epoch,
+                                &mut best,
+                                &mut stats,
+                                bridge_stop,
+                                bridge_arrival,
+                                true,
+                                true,
+                                true,
+                                ScanStep::Ride {
+                                    state: predecessor,
+                                    board: scan_segments[boarding],
+                                    alight: segment - 1,
+                                    bridge: true,
+                                },
+                            );
+                            if bridge_state >= 0 {
+                                expand_connection_scan_transfer_edges::<RETAIN_JOURNEY>(
+                                    workspace,
+                                    epoch,
+                                    &mut best,
+                                    &mut stats,
+                                    transfer_offset,
+                                    transfer_edges,
+                                    bridge_stop,
+                                    bridge_arrival,
+                                    bounds,
+                                    true,
+                                    bridge_state,
+                                );
+                            }
+                        }
+                    }
                     if boarding_state >= 0 {
                         if segment < forward_workspace.scalar_first_boarding[run] {
                             forward_workspace.scalar_first_boarding[run] = segment;
@@ -532,74 +637,11 @@ impl TimetableKernel {
                     if !run_active {
                         continue;
                     }
-                    let mut boarding = workspace.expanded_run_start[run];
-                    let mut predecessor = workspace.run_predecessor_state[run];
-                    // Only zero-time buckets retain alternative boardings; avoid
-                    // hashing every active run when there are none.
-                    if !bucket_boardings.is_empty()
-                        && let Some(frontier) = bucket_boardings.get(&run)
-                    {
-                        let mut boardings = workspace.labels[predecessor as usize]
-                            .boardings
-                            .saturating_add(1);
-                        for &candidate in frontier {
-                            if candidate.connection <= connection as i32
-                                && (boarding > connection as i32
-                                    || (candidate.boardings, candidate.connection)
-                                        < (boardings, boarding))
-                            {
-                                boarding = candidate.connection;
-                                predecessor = candidate.predecessor;
-                                boardings = candidate.boardings;
-                            }
-                        }
-                    }
-                    if boarding > connection as i32 {
+                    let Some((boarding, predecessor)) =
+                        workspace.boarding_through(run, connection, &bucket_boardings)
+                    else {
                         continue;
-                    }
-                    let boarding = boarding as usize;
-                    if connection > boarding && scan_flags & SCAN_BRIDGE_EXIT != 0 {
-                        let bridge_arrival = connection_departure;
-                        let bridge_stop = event.source_stop();
-                        if bounds.is_none_or(|b| bridge_arrival <= b.exit[bridge_stop])
-                            && bridge_arrival <= input.horizon
-                            && bridge_arrival <= best.arrival
-                            && !workspace.ride_candidate_later(bridge_stop, 1, bridge_arrival)
-                        {
-                            let bridge_state = relax_connection_scan::<RETAIN_JOURNEY>(
-                                workspace,
-                                epoch,
-                                &mut best,
-                                &mut stats,
-                                bridge_stop,
-                                bridge_arrival,
-                                true,
-                                true,
-                                true,
-                                ScanStep::Ride {
-                                    state: predecessor,
-                                    board: scan_segments[boarding],
-                                    alight: segment - 1,
-                                    bridge: true,
-                                },
-                            );
-                            if bridge_state >= 0 {
-                                expand_connection_scan_transfer_edges::<RETAIN_JOURNEY>(
-                                    workspace,
-                                    epoch,
-                                    &mut best,
-                                    &mut stats,
-                                    transfer_offset,
-                                    transfer_edges,
-                                    bridge_stop,
-                                    bridge_arrival,
-                                    bounds,
-                                    true,
-                                    bridge_state,
-                                );
-                            }
-                        }
-                    }
+                    };
                     let arrival = bucket_arrivals[offset];
                     let connection_arrival = arrival.arrival as f64;
                     if scan_flags & SCAN_CAN_ALIGHT == 0
@@ -789,14 +831,12 @@ impl TimetableKernel {
 mod tests {
     use super::*;
 
-    #[test]
-    fn reconstructs_full_width_sequences_and_bridges_in_source_order() {
-        // A different run departs between the two segments of the first run.
-        let mut kernel = TimetableKernel::new(TimetableKernelInput {
+    fn bridged_run(feeder: u32) -> TimetableKernel {
+        TimetableKernel::new(TimetableKernelInput {
             stop_count: 4,
             run_count: 2,
-            departure_seconds: vec![10, 30, 20].into(),
-            arrival_seconds: vec![15, 40, 25].into(),
+            departure_seconds: vec![10, 30, feeder].into(),
+            arrival_seconds: vec![15, 40, feeder + 5].into(),
             from_stop: vec![0, 2, 3].into(),
             to_stop: vec![1, 3, 0].into(),
             sequence: vec![3_000_000_000, 3_000_000_009, 1].into(),
@@ -815,7 +855,41 @@ mod tests {
             same_stop_transfer_minimum: None,
             minimum_transfer_buffer_seconds: None,
         })
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn alight_before_a_new_boarding_can_replace_the_incoming_ride() {
+        // Stops 0 and 1 precede a gap. The vehicle resumes at 2 at t=30.
+        // Reaching stop 2 directly does not count as a ride to stop 2.
+        let mut kernel = bridged_run(2);
+        for (start, cap, expected) in [(0, Some(1), 1), (3, Some(2), 2), (3, None, 2)] {
+            let result = kernel
+                .route_scalar_csa(TimetableQueryInput {
+                    origin_stops: vec![start, 2],
+                    origin_walk_seconds: vec![1., 0.],
+                    origin_candidate_indices: vec![5, 6],
+                    destination_stops: vec![2],
+                    destination_walk_seconds: vec![0.5],
+                    destination_candidate_indices: vec![7],
+                    departure: 0.,
+                    horizon: 30.,
+                    allow_pre_ride_transfers: false,
+                    allow_post_ride_transfers: Some(false),
+                    maximum_boardings: cap,
+                })
+                .unwrap();
+            assert_eq!(result.best_arrival, Some(30.5));
+            assert_eq!(result.best_boardings, Some(expected));
+            assert_eq!(result.chain_alight_sequences.last(), Some(&3_000_000_000.5));
+            assert_eq!(result.chain_trip_or_candidate[0], 5);
+        }
+    }
+
+    #[test]
+    fn reconstructs_full_width_sequences_and_bridges_in_source_order() {
+        // A different run departs between the two segments of the first run.
+        let mut kernel = bridged_run(20);
         for (stop, exit) in [(2, 3_000_000_000.5), (3, 3_000_000_009.)] {
             let route = kernel
                 .route_scalar_csa(TimetableQueryInput {

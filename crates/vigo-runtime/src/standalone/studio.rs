@@ -40,8 +40,20 @@ pub(crate) struct Presented {
 }
 
 /// Studio's plans for the detailed `trace`, or `None` when the server must
-/// present it. `inputs` is the JSON the server sends as `studio`.
+/// present it. The CLI prefixes the same inputs with `plan:` for one
+/// ready plan. Everything else keeps the ordinary detailed response.
 pub(crate) fn present(trace: &Value, inputs: &str) -> Option<Presented> {
+    let plan = inputs.strip_prefix("plan:");
+    let single = plan.is_some();
+    let inputs = plan.unwrap_or(inputs);
+    if single
+        && (trace["status"] != "ready"
+            || ["choices", "alternativeSearch", "window", "clockDate"]
+                .iter()
+                .any(|key| trace.get(key).is_some()))
+    {
+        return None;
+    }
     let inputs: Inputs = serde_json::from_str(inputs).ok()?;
     let studio = Studio {
         body: Fields::new(&inputs.body)?,
@@ -53,8 +65,24 @@ pub(crate) fn present(trace: &Value, inputs: &str) -> Option<Presented> {
         connectors: RefCell::default(),
     };
     let response = studio.response(trace)?;
-    let mut body = Vec::with_capacity(256 << 10);
-    write_object(&mut body, &response);
+    // A detailed CLI point has one plan. Forward its original bytes so the
+    // adapter need not decode and re-encode every geometry coordinate.
+    let value = if single {
+        let J::Arr(choices) = response.get("choices") else {
+            return None;
+        };
+        let [J::Obj(plan)] = choices.as_slice() else {
+            return None;
+        };
+        if !plan.get("status").is("ready") {
+            return None;
+        }
+        plan
+    } else {
+        &response
+    };
+    let mut body = Vec::with_capacity(if single { 48 << 10 } else { 256 << 10 });
+    write_object(&mut body, value);
     Some(Presented {
         body,
         connectors: studio.connectors.into_inner(),
