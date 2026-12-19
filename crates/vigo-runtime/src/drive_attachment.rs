@@ -14,6 +14,7 @@ const CELL_DEGREES: f64 = 0.004;
 pub(crate) const ALTERNATIVE_TOLERANCE_M: f64 = 25.0;
 /// Segments at the nearest distance, within numerical noise, are the same road.
 const SAME_ROAD_TOLERANCE_M: f64 = 0.5;
+const EDGE_BLOCK: usize = 64;
 const FIRST_SEARCH_RADIUS_M: f64 = 100.0;
 type Projection = (f64, u32, f64, [f64; 2]);
 
@@ -227,6 +228,10 @@ pub(crate) struct RoadIndex {
     cell_degrees: f64,
     cell_offsets: Vec<u32>,
     cell_edges: Vec<u32>,
+    // One source per block narrows the offset search for every projected
+    // edge. A restored bicycle index can use the original offsets directly.
+    #[serde(skip)]
+    source_blocks: Vec<u32>,
     component: Vec<u32>,
     largest_component: u32,
 }
@@ -278,6 +283,11 @@ impl RoadIndex {
             cell_degrees,
             cell_offsets: Vec::new(),
             cell_edges: Vec::new(),
+            source_blocks: (0..graph.edge_targets.len())
+                .step_by(EDGE_BLOCK)
+                .map(|edge| graph.edge_source(edge) as u32)
+                .chain(std::iter::once(node_count as u32))
+                .collect(),
             component: Vec::new(),
             largest_component: 0,
         };
@@ -335,7 +345,10 @@ impl RoadIndex {
 
     #[cfg_attr(feature = "node", allow(dead_code))]
     pub fn byte_length(&self) -> usize {
-        (self.cell_offsets.capacity() + self.cell_edges.capacity() + self.component.capacity())
+        (self.cell_offsets.capacity()
+            + self.cell_edges.capacity()
+            + self.component.capacity()
+            + self.source_blocks.capacity())
             * std::mem::size_of::<u32>()
     }
 
@@ -423,6 +436,20 @@ impl RoadIndex {
         Some(found)
     }
 
+    #[inline]
+    fn source(&self, graph: &DriveGraph<'_>, edge: u32) -> usize {
+        if self.source_blocks.is_empty() {
+            return graph.edge_source(edge as usize);
+        }
+        // The first offset in this block is already known to be at or
+        // below the edge. Include the next block's source: a node can
+        // span several blocks, and nodes with no edges repeat an offset.
+        let block = edge as usize / EDGE_BLOCK;
+        let from = self.source_blocks[block] as usize;
+        let to = self.source_blocks[block + 1] as usize;
+        from + graph.edge_offsets[from + 1..to + 1].partition_point(|&offset| offset <= edge)
+    }
+
     pub(crate) fn visit_segments(
         &self,
         graph: &DriveGraph<'_>,
@@ -450,7 +477,7 @@ impl RoadIndex {
                     if !eligible(edge) {
                         continue;
                     }
-                    let source = graph.edge_source(edge as usize);
+                    let source = self.source(graph, edge);
                     let target = graph.edge_targets[edge as usize] as usize;
                     // Every edge occupies a rectangular range of index cells.
                     // Visit only the first cell shared with this query, avoiding
@@ -585,7 +612,7 @@ impl RoadIndex {
                 node: if origin {
                     graph.edge_targets[p.1 as usize]
                 } else {
-                    graph.edge_source(p.1 as usize) as u32
+                    self.source(graph, p.1) as u32
                 },
                 edge: p.1,
                 fraction: p.2,
@@ -682,7 +709,7 @@ impl RoadIndex {
         // A nearest road cut off from the main network (a parking aisle, a
         // fragment at the extract boundary) cannot be the only way in or out.
         let connected = |edge: u32| {
-            let source = graph.edge_source(edge as usize);
+            let source = self.source(graph, edge);
             self.component[source] == self.largest_component
         };
         if !nearest_road_only && !chosen.iter().any(|segment| connected(segment.1)) {
@@ -800,6 +827,24 @@ mod tests {
             closed_time_units: u32::MAX,
             distance_units_per_meter: 100.0,
             time_units_per_second: 100.0,
+        }
+    }
+
+    #[test]
+    fn source_blocks_cover_empty_nodes_and_spanning_adjacencies() {
+        let mut parts = graph();
+        let n = 3 * EDGE_BLOCK + 1;
+        parts.2 = vec![0, 0, 1, (n - 1) as u32, n as u32];
+        parts.3 = vec![0; n];
+        parts.4 = vec![100; n];
+        parts.5 = vec![10; n];
+        let graph = view(&parts);
+        let mut index = RoadIndex::build(&graph);
+        for _ in 0..2 {
+            for edge in 0..n {
+                assert_eq!(index.source(&graph, edge as u32), graph.edge_source(edge));
+            }
+            index.source_blocks.clear();
         }
     }
 
