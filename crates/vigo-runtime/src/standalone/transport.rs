@@ -300,8 +300,44 @@ fn run() -> Result<()> {
     if command == "traffic-import" {
         return output(&super::traffic::import(&city_path, &options)?, &options);
     }
+    // The server's own worker also receives live snapshots on this pipe.
+    let line_limit = if command == "_worker" {
+        super::http::WORKER_INSTALL_BYTES
+    } else {
+        8 * 1024 * 1024
+    };
+    // Requests read but not yet answered; ending input with none
+    // outstanding ends the process (see `read_requests`).
+    let outstanding = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // Let the live stream receive and decode its first publication while
+    // opening the City. Keep queued requests as bounded byte buffers.
+    let early = command == "stream" && std::env::var_os("VIGO_LIVE_START").is_some();
+    let opened = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let start_reader = || {
+        let ready = opened.clone();
+        let mut first = early;
+        read_requests(
+            || io::stdin().lock(),
+            line_limit,
+            outstanding.clone(),
+            move || {
+                if ready.load(std::sync::atomic::Ordering::Acquire) {
+                    std::process::exit(0)
+                }
+            },
+            move |bytes| {
+                if std::mem::take(&mut first) && bytes.len() <= line_limit {
+                    Ok(serde_json::from_slice::<Value>(&bytes))
+                } else {
+                    Err(bytes)
+                }
+            },
+        )
+    };
+    let prefetch = early.then(start_reader).transpose()?;
     let mut city =
         Runtime::open_store(&city_path, options.get("routing-store").map(String::as_str))?;
+    opened.store(true, std::sync::atomic::Ordering::Release);
     if command == "_worker" {
         print_out(&format!("{}\n", json!({"ready":true,"info":city.info()})))?;
     }
@@ -330,21 +366,10 @@ fn run() -> Result<()> {
         let mut stdout = io::BufWriter::with_capacity(64 * 1024, io::stdout().lock());
         // Like the Node stream, number each nonblank request line from one.
         let mut sequence = 0_u64;
-        // The server's own worker also receives live snapshots on this pipe.
-        let line_limit = if command == "_worker" {
-            super::http::WORKER_INSTALL_BYTES
-        } else {
-            8 * 1024 * 1024
+        let received = match prefetch {
+            Some(reader) => reader,
+            None => start_reader()?,
         };
-        // Requests read but not yet answered; ending input with none
-        // outstanding ends the process (see `read_requests`).
-        let outstanding = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let received = read_requests(
-            || io::stdin().lock(),
-            line_limit,
-            outstanding.clone(),
-            || std::process::exit(0),
-        )?;
         let idle = idle_release_after()?;
         let mut idle_released = false;
         let mut pending_line = None;
@@ -404,16 +429,15 @@ fn run() -> Result<()> {
             let Some(bytes) = next else {
                 break;
             };
-            let bytes = bytes?;
             idle_released = false;
-            if bytes.len() > line_limit {
-                return fail(format!("NDJSON line exceeds {} MiB", line_limit >> 20));
-            }
-            if bytes.iter().all(u8::is_ascii_whitespace) {
-                continue;
-            }
             sequence += 1;
-            let value: std::result::Result<Value, _> = serde_json::from_slice(&bytes);
+            let value = match bytes? {
+                Ok(parsed) => parsed,
+                Err(bytes) if bytes.len() > line_limit => {
+                    return fail(format!("NDJSON line exceeds {} MiB", line_limit >> 20));
+                }
+                Err(bytes) => serde_json::from_slice(&bytes),
+            };
             let result = match value {
                 Ok(mut q) => {
                     if command == "_worker" && q["kind"] == "_realtime_install" {
@@ -774,14 +798,15 @@ fn apply_flags(q: &mut Value, o: &HashMap<String, String>) -> Result<()> {
 /// `on_end` runs at once: a stream or server worker whose main thread is busy
 /// preparing the City never outlives its parent and keeps its files open.
 /// Requests already read are still answered before the stream ends.
-fn read_requests<R: io::BufRead>(
+fn read_requests<R: io::BufRead, T: Send + 'static>(
     open: impl FnOnce() -> R + Send + 'static,
     line_limit: usize,
     outstanding: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     on_end: impl FnOnce() + Send + 'static,
-) -> io::Result<mpsc::Receiver<io::Result<Vec<u8>>>> {
+    mut map: impl FnMut(Vec<u8>) -> T + Send + 'static,
+) -> io::Result<mpsc::Receiver<io::Result<T>>> {
     use std::sync::atomic::Ordering;
-    let (lines, received) = mpsc::sync_channel::<io::Result<Vec<u8>>>(1);
+    let (lines, received) = mpsc::sync_channel::<io::Result<T>>(1);
     std::thread::Builder::new()
         .name("vigo-stream-input".into())
         .spawn(move || {
@@ -807,7 +832,7 @@ fn read_requests<R: io::BufRead>(
                             continue;
                         }
                         outstanding.fetch_add(1, Ordering::AcqRel);
-                        if lines.send(Ok(bytes)).is_err() {
+                        if lines.send(Ok(map(bytes))).is_err() {
                             return;
                         }
                     }
@@ -842,6 +867,7 @@ mod tests {
             1024,
             outstanding.clone(),
             move || end.send(()).unwrap(),
+            std::convert::identity,
         )
         .unwrap();
         (

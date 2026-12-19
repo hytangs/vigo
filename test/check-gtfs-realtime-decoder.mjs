@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { PbfWriter } from 'pbf'
-import { realtimeSnapshotFromFeed } from '../src/server/realtime-snapshot.mjs'
+import { realtimeSnapshotFromFeed, realtimeSnapshotFromFeeds } from '../src/server/realtime-snapshot.mjs'
 import { decodeGtfsRealtimeFeed, gtfsRealtimeEnums } from '../src/server/gtfs-realtime-decoder.mjs'
 
 function writeHeader(value, pbf) {
@@ -235,4 +235,50 @@ assert.deepEqual(realtimeSnapshotFromFeed(feed, 'fixture', Date.now(), 'applicat
   assert.deepEqual(delta.rows.map(([i]) => i), [0])
   assert.equal(delta.rows[0][1].delaySeconds, 11)
   assert.deepEqual(JSON.parse(next.line).snapshot, JSON.parse(publish(changed).line).snapshot)
+  // Later polls cannot change an older observation. Caller edits or a new
+  // order must bypass the previous position's cached wire row.
+  const prior = realtimeSnapshotFromFeed(changed, 'fixture', Date.now(), 'application/x-protobuf')
+  const later = realtimeSnapshotFromFeed({ ...changed, header: { ...changed.header, timestamp: 103 } }, 'fixture', Date.now(), 'application/x-protobuf')
+  assert.equal(prior.tripUpdates[1].sourceFeedTimestamp, 101)
+  assert.equal(later.tripUpdates[1].sourceFeedTimestamp, 103)
+  assert.deepEqual(JSON.parse(routingPublication(prior).line).snapshot, JSON.parse(next.line).snapshot)
+  const merged = realtimeSnapshotFromFeeds([{ snapshot: later }])
+  merged.tripUpdates.reverse()
+  merged.tripUpdates[1] = { ...merged.tripUpdates[1], delaySeconds: 45 }
+  const serialized = JSON.parse(routingPublication(merged).line).snapshot
+  assert.equal(serialized.tripUpdates[0].tripId, 'b')
+  assert.equal(serialized.tripUpdates[1].delaySeconds, 45)
+}
+
+// Runs may span neither a new header nor a changed length-delimited entity.
+{
+  const cache = {}
+  const encode = (change, delay, header) => {
+    const p = new PbfWriter()
+    const write = incrementality => p.writeMessage(1, writeHeader, { version: '2.0', incrementality, timestamp: 100, feedVersion: 'v' })
+    write(0)
+    for (let i = 0; i < 96; i++) {
+      if (i === 12 && header != null) write(header)
+      p.writeMessage(2, (_, entity) => {
+        entity.writeStringField(1, String(i))
+        entity.writeMessage(3, (_, update) => {
+          update.writeMessage(1, (_, trip) => trip.writeStringField(1, String(i)), {})
+          update.writeVarintField(5, i === change ? delay : 1)
+        }, {})
+      }, {})
+    }
+    return p.finish()
+  }
+  let previous = decodeGtfsRealtimeFeed(encode(), cache)
+  for (const [index, delay] of [[51, 2], [51, 200], [95, 3], [0, 5]]) {
+    const bytes = encode(index, delay)
+    const current = decodeGtfsRealtimeFeed(bytes, cache)
+    assert.deepEqual(current, decodeGtfsRealtimeFeed(bytes))
+    assert.equal(current.entity[32], previous.entity[32])
+    assert.notEqual(current.entity[index], previous.entity[index])
+    assert.throws(() => decodeGtfsRealtimeFeed(bytes.slice(0, -1), cache))
+    previous = current
+  }
+  decodeGtfsRealtimeFeed(encode(0, 5, 0), cache)
+  assert.throws(() => decodeGtfsRealtimeFeed(encode(0, 5, 1), cache), /DIFFERENTIAL/)
 }

@@ -285,6 +285,7 @@ pub(super) struct Explicit {
 /// dropped; the services of the active timetable always stay.
 #[derive(Default)]
 pub(super) struct CandidateCache {
+    opening: Option<std::thread::JoinHandle<Option<Arc<Explicit>>>>,
     explicit: Option<Arc<Explicit>>,
     by_service: HashMap<String, Arc<Vec<Candidate>>>,
     /// Least recently used first.
@@ -297,6 +298,21 @@ pub(super) struct CandidateCache {
 const RETAINED_SERVICE_BYTES: usize = 8 * 1024 * 1024;
 
 impl CandidateCache {
+    // Read the immutable routing store alongside the graph. A failed speculative
+    // read leaves normal loading (including its error reporting) intact.
+    pub(super) fn prefetch(&mut self, path: &std::path::Path) {
+        let path = path.to_owned();
+        self.opening = std::thread::Builder::new()
+            .name("vigo-live-links".into())
+            .spawn(move || {
+                let db =
+                    Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .ok()?;
+                load_explicit(&db).ok().map(Arc::new)
+            })
+            .ok();
+    }
+
     /// Candidates for `services`, and whether every part was already cached.
     /// `store` names the routing store whose compacted rows, when retained,
     /// give the block trips and their first and last calls without a query.
@@ -318,6 +334,9 @@ impl CandidateCache {
                 },
                 true,
             ));
+        }
+        if let Some(opening) = self.opening.take() {
+            self.explicit = opening.join().ok().flatten();
         }
         let mut reused = true;
         let explicit = match &self.explicit {

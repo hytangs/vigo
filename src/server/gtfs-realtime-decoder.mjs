@@ -188,11 +188,15 @@ function readStopTimeUpdate(tag, result, pbf) {
   else if (tag === 6) result.stopTimeProperties = message(pbf, readStopTimeProperties, {})
 }
 
+function countStops(pbf, count) {
+  pbf.vigoStopUpdates = (pbf.vigoStopUpdates ?? 0) + count
+  if (pbf.vigoStopUpdates > 500_000) throw new Error('GTFS-RT feed exceeds 500,000 stop predictions.')
+}
+
 function readTripUpdate(tag, result, pbf) {
   if (tag === 1) result.trip = tripDescriptor(pbf)
   else if (tag === 2) {
-    pbf.vigoStopUpdates = (pbf.vigoStopUpdates ?? 0) + 1
-    if (pbf.vigoStopUpdates > 500_000) throw new Error('GTFS-RT feed exceeds 500,000 stop predictions.')
+    countStops(pbf, 1)
     result.stopTimeUpdate.push(message(pbf, readStopTimeUpdate, {}))
   }
   else if (tag === 3) result.vehicle = vehicleDescriptor(pbf)
@@ -235,6 +239,34 @@ function readFeedHeader(tag, result, pbf) {
   else if (tag === 4) result.feedVersion = pbf.readString()
 }
 
+// Compare a run in one native buffer operation. Only skip contiguous trip
+// fields, including their lengths and intervening tags. A changed group
+// falls back to individual comparisons, so one edit decodes just one trip.
+const batchSize = 32
+function reuseTrips(pbf, entities) {
+  const { ranges, bytes } = pbf.previous
+  const first = entities.length
+  const limit = first + batchSize
+  const last = ranges[limit - 1]
+  if (!last || last.end > pbf.length || ranges[first]?.lengthStart !== pbf.pos) return false
+  let end = ranges[first].end
+  let stops = ranges[first].stops
+  for (let i = first + 1; i < limit; i++) {
+    const row = ranges[i]
+    if (!row || row.lengthStart !== end + 1 || bytes[end] !== 18) return false
+    stops += row.stops
+    end = row.end
+  }
+  if (bytes.compare(pbf.buf, pbf.pos, end, pbf.pos, end) !== 0) return false
+  countStops(pbf, stops)
+  for (let i = first; i < limit; i++) {
+    pbf.ranges.push(ranges[i])
+    entities.push(ranges[i].entity)
+  }
+  pbf.pos = end
+  return true
+}
+
 function readFeedMessage(tag, result, pbf) {
   if (tag === 1) result.header = message(pbf, readFeedHeader, {})
   else if (tag === 2) {
@@ -243,6 +275,8 @@ function readFeedMessage(tag, result, pbf) {
       result.entity.push(message(pbf, readFeedEntity, {}))
       return
     }
+    if (pbf.previous && result.entity.length % batchSize === 0 && reuseTrips(pbf, result.entity)) return
+    const lengthStart = pbf.pos
     // Compare the exact length-delimited payload at this position. A reorder
     // or any changed byte simply decodes that entity again. Reused records
     // consume the same budget, including duplicate protobuf fields.
@@ -255,15 +289,19 @@ function readFeedMessage(tag, result, pbf) {
     if (old && old.end - old.start === end - start &&
         pbf.previous.bytes.compare(pbf.buf, start, end, old.start, old.end) === 0) {
       pbf.pos = end
-      pbf.vigoStopUpdates = before + old.stops
-      if (pbf.vigoStopUpdates > 500_000) throw new Error('GTFS-RT feed exceeds 500,000 stop predictions.')
+      countStops(pbf, old.stops)
+      if (old.lengthStart === lengthStart && old.start === start) {
+        pbf.ranges.push(old)
+        result.entity.push(old.entity)
+        return
+      }
       entity = old.entity
     } else {
       entity = pbf.readFields(readFeedEntity, {}, end)
       if (pbf.pos !== end) throw new Error('Invalid GTFS-RT entity boundary')
     }
     pbf.ranges.push(entity.tripUpdate && !entity.alert && !entity.vehicle
-      ? { start, end, entity, stops: (pbf.vigoStopUpdates ?? 0) - before } : null)
+      ? { lengthStart, start, end, entity, stops: (pbf.vigoStopUpdates ?? 0) - before } : null)
     result.entity.push(entity)
   }
 }
@@ -283,6 +321,11 @@ export function decodeGtfsRealtimeFeed(bytes, cache) {
     throw new Error('unsupported GTFS-Realtime DIFFERENTIAL incrementality; configure a FULL_DATASET feed')
   }
   if (feed.entity.some(entity => entity.isDeleted)) throw new Error('FeedEntity.is_deleted requires unsupported DIFFERENTIAL updates; use TripDescriptor.CANCELED or DELETED in a FULL_DATASET feed.')
-  if (cache) cache.previous = { bytes: Buffer.from(input), ranges: reader.ranges }
+  if (cache) {
+    // Keep a private copy, recycling its storage only after validation.
+    const saved = reader.previous?.bytes
+    if (saved?.length === input.length) saved.set(input)
+    cache.previous = { bytes: saved?.length === input.length ? saved : Buffer.from(input), ranges: reader.ranges }
+  }
   return feed
 }

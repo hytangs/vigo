@@ -267,10 +267,13 @@ class StreamProcess {
     // Keep the install and query in the same dispatch slot. A second OD
     // sends only the generation. Replacement processes start without one.
     if (job.publication && job.publication.id !== this.liveId) {
-      this.installing = true
       const delta = job.publication.delta
-      this.correcting = Boolean(delta && delta.baseId === this.liveId)
-      this.child.stdin.write(this.correcting ? delta.line(this.liveGeneration) : job.publication.line)
+      this.installing = delta && delta.baseId === this.liveId ? 'correction' : 'full'
+      // A correction names the exact base. Pipeline its generation-pinned
+      // route on the ordered stream and verify both replies in sequence.
+      this.child.stdin.write(this.installing === 'correction'
+        ? delta.line(this.liveGeneration) + job.line + generationSuffix(this.liveGeneration + 1)
+        : job.publication.line)
     } else this.writeQuery(job)
   }
 
@@ -333,18 +336,28 @@ class StreamProcess {
     this.answered = true
     const job = this.current
     if (this.installing && job) {
-      // A previous engine or a stream requiring a fresh checkpoint may
-      // decline a correction. Retry once with the complete observation.
-      if (this.correcting && response.status === 'error' && !job.done) {
-        this.correcting = false
-        this.child.stdin.write(job.publication.line)
+      const correcting = this.installing === 'correction'
+      if (this.installing === 'drain') {
+        // Discard the speculative route after a rejected correction. Only
+        // the full checkpoint and a newly pinned query can answer this job.
+        this.installing = 'full'
+        if (!job.done) {
+          this.child.stdin.write(job.publication.line)
+          return
+        }
+        response = { status: 'error' }
+      }
+      if (correcting && response.status === 'error') {
+        this.installing = 'drain'
         return
       }
       this.installing = false
       if (response.installed === true && response.id === job.publication.id
-        && Number.isSafeInteger(response.generation) && response.generation >= 0) {
+        && Number.isSafeInteger(response.generation) && response.generation >= 0
+        && (!correcting || response.generation === this.liveGeneration + 1)) {
         this.liveId = response.id
         this.liveGeneration = response.generation
+        if (correcting) return
         if (!job.done) {
           this.writeQuery(job)
           return

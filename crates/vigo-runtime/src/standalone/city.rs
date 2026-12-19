@@ -391,6 +391,48 @@ struct SharedTransferIndex {
     index: Arc<vigo_route::timetable::TransferIndex>,
 }
 
+impl TransferInputs {
+    fn retained(&self, source: &ServiceTimetableResult) -> Vec<u8> {
+        let mut retained = self.direct.clone();
+        for &s in source.from_stop.iter().chain(&source.to_stop) {
+            retained[s as usize] = 1;
+        }
+        retained
+    }
+}
+impl SharedTransferIndex {
+    fn build(
+        transfers: Arc<TransferInputs>,
+        source: &ServiceTimetableResult,
+        speed: f64,
+        retained: Vec<u8>,
+    ) -> Result<Self> {
+        let view = crate::TimetablePreparationView {
+            departure_seconds: &source.departure_seconds,
+            from_stop: &source.from_stop,
+            can_board: &source.can_board,
+            retained_stops: &retained,
+            coordinates: &transfers.coords,
+            transfer_from: &transfers.transfer_from,
+            transfer_to: &transfers.transfer_to,
+            transfer_seconds: &transfers.transfer_seconds,
+            forbidden_from: &transfers.forbidden_from,
+            forbidden_to: &transfers.forbidden_to,
+            station_offset: &transfers.station_offset,
+            station_members: &transfers.station_members,
+            walking_speed_kph: speed,
+        };
+
+        let index = Arc::new(vigo_route::timetable::prepare_transfer_index_view(&view)?);
+        Ok(Self {
+            inputs: transfers,
+            retained,
+            speed: speed.to_bits(),
+            index,
+        })
+    }
+}
+
 pub struct City {
     pub(crate) path: PathBuf,
     /// The routing store; a City's is `routing/project.sqlite`.
@@ -698,6 +740,7 @@ impl City {
             return fail("Rebuild City from GTFS; only exact-date service models are supported");
         }
         let zones = super::zones::ServiceZones::admit(&metadata)?;
+        let mut linked_candidates = super::linked_trips::CandidateCache::default();
         let calendar = OnceLock::new();
         // Studio knows the first live OD before spawning the stream. Start
         // decoding the likely service slice alongside the graph and stops.
@@ -730,6 +773,7 @@ impl City {
             if let Some(next) = day.succ_opt() {
                 services.extend(index.services_on(next));
             }
+            linked_candidates.prefetch(&db_path);
             let _ = calendar.set(index);
             let _ = std::thread::Builder::new()
                 .name("vigo-live-prefetch".into())
@@ -989,7 +1033,7 @@ impl City {
             pinned_timetable: false,
             frequency_sample: None,
             scenario_random_runs: false,
-            linked_candidates: Default::default(),
+            linked_candidates,
             static_heap_bytes: OnceLock::new(),
             served_stop_indices: OnceLock::new(),
             timetable_cache: super::timetable_cache::TimetableCache::from_env()?,
@@ -1786,6 +1830,7 @@ impl City {
         let mut realtime_trips: Arc<[u32]> = Arc::new([]);
         let mut alerts = None;
         let mut predictions = None;
+        let mut pending_transfers = None;
         let (mut source, mut names, realtime) = if let Some(source_key) = source_key {
             let base = match self.timetable_cache.source(&source_key) {
                 Some(base) => {
@@ -1806,6 +1851,24 @@ impl City {
             source_read_ms = source_started.elapsed().as_secs_f64() * 1000.;
             let overlay_started = std::time::Instant::now();
             let stations = self.transfers_for(&base.names.stop_ids);
+            // Predictions usually preserve the scheduled stop set. Overlap walking
+            // preparation with the first overlay and check the exact final inputs below.
+            if self.transfer_index.is_none()
+                && self.timetable.is_none()
+                && base.arrays.stop_count >= 1000
+                && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+            {
+                let base = base.clone();
+                let inputs = stations.clone();
+                let speed = self.speed;
+                pending_transfers = std::thread::Builder::new()
+                    .name("vigo-live-transfers".into())
+                    .spawn(move || {
+                        let retained = inputs.retained(&base.arrays);
+                        SharedTransferIndex::build(inputs, &base.arrays, speed, retained).ok()
+                    })
+                    .ok();
+            }
             let route_types = self.route_types()?;
             let routes: Vec<&str> = route_types.keys().map(String::as_str).collect();
             let input = realtime::Input {
@@ -2005,25 +2068,10 @@ impl City {
         // stop absent from them derives its own inputs.
         let transfers = self.transfers_for(&names.stop_ids);
         let n = source.stop_count as usize;
-        let mut retained = transfers.direct.clone();
-        for &s in source.from_stop.iter().chain(&source.to_stop) {
-            retained[s as usize] = 1;
+        let retained = transfers.retained(&source);
+        if let Some(task) = pending_transfers {
+            self.transfer_index = task.join().ok().flatten();
         }
-        let view = crate::TimetablePreparationView {
-            departure_seconds: &source.departure_seconds,
-            from_stop: &source.from_stop,
-            can_board: &source.can_board,
-            retained_stops: &retained,
-            coordinates: &transfers.coords,
-            transfer_from: &transfers.transfer_from,
-            transfer_to: &transfers.transfer_to,
-            transfer_seconds: &transfers.transfer_seconds,
-            forbidden_from: &transfers.forbidden_from,
-            forbidden_to: &transfers.forbidden_to,
-            station_offset: &transfers.station_offset,
-            station_members: &transfers.station_members,
-            walking_speed_kph: self.speed,
-        };
         let speed = self.speed.to_bits();
         let walking = match &self.transfer_index {
             Some(shared)
@@ -2034,14 +2082,9 @@ impl City {
                 shared.index.clone()
             }
             _ => {
-                let index = Arc::new(vigo_route::timetable::prepare_transfer_index_view(&view)?);
-                self.transfer_index = Some(SharedTransferIndex {
-                    inputs: transfers.clone(),
-                    retained: retained.clone(),
-                    speed,
-                    index: index.clone(),
-                });
-                index
+                let shared =
+                    SharedTransferIndex::build(transfers.clone(), &source, self.speed, retained)?;
+                self.transfer_index.insert(shared).index.clone()
             }
         };
         let mut p = (*walking).clone();

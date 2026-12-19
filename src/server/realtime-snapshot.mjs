@@ -105,7 +105,9 @@ function stopTimeUpdateToRecord(update) {
 // predictions independent from the header clock, which advances on each poll.
 const decodedTrips = new WeakMap()
 const inherited = new WeakMap()
-export function inheritedTrip(record) { return inherited.get(record) }
+// One lookup per publication. A new header clock replaces the observation
+// on the existing entry without re-indexing thousands of short-lived keys.
+export function inheritedTrips(records) { return inherited.get(records) }
 
 function freezeRecord(value) {
   if (value && typeof value === 'object' && !Object.isFrozen(value)) {
@@ -158,9 +160,10 @@ export function realtimeSnapshotFromFeed(feed, sourceUrl, fetchedAt, contentType
   const feedTimestamp = numeric(feed.header?.timestamp)
   const identity = (record) => ({ ...record, ...(sourceScope ? { sourceScope } : {}), sourceUrl, sourceFeedTimestamp: feedTimestamp })
   // Routing leaves out the trip updates of vehicles that carry no passengers.
-  const nonRevenue = (record) => typeof record.tripId === 'string' && nonRevenueTripIdPrefixes.some(prefix => record.tripId.startsWith(prefix))
-    ? { ...record, nonRevenue: true } : record
-  const vehicles = [], tripUpdates = [], alerts = []
+  const excluded = id => nonRevenueTripIdPrefixes.length > 0 && typeof id === 'string' &&
+    nonRevenueTripIdPrefixes.some(prefix => id.startsWith(prefix))
+  const nonRevenue = record => excluded(record.tripId) ? { ...record, nonRevenue: true } : record
+  const vehicles = [], tripUpdates = [], alerts = [], entries = []
   let entityCount = 0
   for (const entity of feed.entity ?? []) {
     if (entity.isDeleted) continue
@@ -172,20 +175,20 @@ export function realtimeSnapshotFromFeed(feed, sourceUrl, fetchedAt, contentType
       const cached = decodedTrips.get(entity)
       let row = cached?.row
       if (!row || row.sourceUrl !== sourceUrl || row.sourceScope !== sourceScope ||
-          Boolean(row.nonRevenue) !== nonRevenueTripIdPrefixes.some(prefix => row.tripId?.startsWith(prefix))) {
+          Boolean(row.nonRevenue) !== excluded(row.tripId)) {
         row = freezeRecord(nonRevenue({ ...tripUpdateToRecord(entity), ...(sourceScope ? { sourceScope } : {}), sourceUrl }))
       }
-      if (cached?.row === row && cached.observation.sourceFeedTimestamp === feedTimestamp) {
-        tripUpdates.push(cached.observation)
-      } else {
-        const observation = Object.freeze({ ...row, sourceFeedTimestamp: feedTimestamp })
-        decodedTrips.set(entity, { row, observation })
-        inherited.set(observation, row)
-        tripUpdates.push(observation)
+      const entry = cached?.row === row ? cached : { row }
+      if (entry !== cached) decodedTrips.set(entity, entry)
+      if (!entry.observation || entry.observation.sourceFeedTimestamp !== feedTimestamp) {
+        entry.observation = Object.freeze({ ...row, sourceFeedTimestamp: feedTimestamp })
       }
+      entries.push(entry)
+      tripUpdates.push(entry.observation)
     }
     if (entity.alert) alerts.push(identity(alertToRecord(entity)))
   }
+  inherited.set(tripUpdates, entries)
   const classified = vehicles.length + tripUpdates.length + alerts.length
   const ageSeconds = Number.isFinite(feedTimestamp)
     ? Date.parse(fetchedAt) / 1000 - feedTimestamp
@@ -230,7 +233,11 @@ export function realtimeSnapshotFromFeeds(records) {
   const first = snapshots[0] ?? { fetchedAt: new Date().toISOString() }
   const sourceUrls = snapshots.map((snapshot) => snapshot.sourceUrl).filter(Boolean)
   const vehicles = snapshots.flatMap((snapshot) => snapshot.vehicles)
-  const tripUpdates = snapshots.flatMap((snapshot) => snapshot.tripUpdates)
+  const tripUpdates = snapshots.length === 1 ? first.tripUpdates.slice() : snapshots.flatMap((snapshot) => snapshot.tripUpdates)
+  if (snapshots.length && snapshots.every(snapshot => inherited.has(snapshot.tripUpdates))) {
+    inherited.set(tripUpdates, snapshots.length === 1 ? inherited.get(first.tripUpdates)
+      : snapshots.flatMap(snapshot => inherited.get(snapshot.tripUpdates)))
+  }
   const alerts = snapshots.flatMap((snapshot) => snapshot.alerts)
   const other = snapshots.reduce((total, snapshot) => total + snapshot.counts.other, 0)
   return {

@@ -72,6 +72,10 @@ function fakeSpawn(_executable, args, options) {
     on() {},
     end() {},
     write(line) {
+      if (line.trimEnd().includes('\n')) {
+        for (const part of line.trimEnd().split('\n')) child.stdin.write(part)
+        return
+      }
       const request = JSON.parse(line)
       child.requests.push(request)
       queue = queue.then(() => new Promise(resolve => setTimeout(resolve, request.delayMs ?? 1))).then(() => {
@@ -156,8 +160,14 @@ function fakeSpawn(_executable, args, options) {
     const retry = correctPublication(last, [[0, update(5)]])
     await send(retry)
     assert.equal(child.requests[6].delta.baseId, last.id)
-    assert.deepEqual(child.requests[7], JSON.parse(retry.line))
-    assert.equal(child.requests[8].realtimeGeneration, 4)
+    assert.equal(child.requests[7].realtimeGeneration, 4)
+    assert.deepEqual(child.requests[8], JSON.parse(retry.line))
+    assert.equal(child.requests[9].realtimeGeneration, 4)
+    // Wrong acknowledgement must never release a pipelined result.
+    child.rejectDelta = false
+    child.generation++
+    await assert.rejects(send(correctPublication(retry, [[0, update(6)]])), /did not acknowledge/)
+    assert.ok(child.killed)
   } finally { pool.closeAll() }
   spawned.length = 0
 }

@@ -1,13 +1,15 @@
 import { randomUUID } from 'node:crypto'
-import { inheritedTrip } from '../realtime-snapshot.mjs'
+import { inheritedTrips } from '../realtime-snapshot.mjs'
 
 // Immutable wire rows let an old, busy worker install the full observation
 // without making every resident worker receive it again. Keep no chain of
 // previous publications, even when a city stays connected for days.
 const contents = new WeakMap()
 const encoded = new WeakMap()
-const encodeRow = (row, clock) => {
-  const canonical = inheritedTrip(row)
+const encodeRow = (row, clock, entry) => {
+  // Callers may replace or reorder observations. Only an exact immutable
+  // observation can inherit the corresponding cached wire row.
+  const canonical = entry?.observation === row ? entry?.row : undefined
   if (canonical && row.sourceFeedTimestamp === clock) {
     let text = encoded.get(canonical)
     if (text === undefined) {
@@ -74,6 +76,7 @@ export function correctPublication(previous, corrections, feedTimestamp) {
 // at poll time, once per observation, outside routing and worker dispatch.
 export function routingPublication(snapshot, previous) {
   const { tripUpdates, feedTimestamp, alerts, incrementality, timezone, failedFeeds } = snapshot
+  const entries = inheritedTrips(tripUpdates)
   const header = JSON.parse(JSON.stringify({ feedTimestamp, alerts, incrementality, timezone, failedFeeds }))
   const base = contents.get(previous)
   const context = ({ feedTimestamp: _clock, ...fields }) => JSON.stringify(fields)
@@ -82,7 +85,7 @@ export function routingPublication(snapshot, previous) {
     const corrections = []
     for (let i = 0; i < tripUpdates.length; i++) {
       const record = tripUpdates[i]
-      if (encodeRow(record, feedTimestamp) !== base.rows[i]) {
+      if (encodeRow(record, feedTimestamp, entries?.[i]) !== base.rows[i]) {
         corrections.push([i, record])
         if (corrections.length > 64) break
       }
@@ -91,6 +94,6 @@ export function routingPublication(snapshot, previous) {
       return correctPublication(previous, corrections, feedTimestamp)
     }
   }
-  const rows = tripUpdates.map(record => encodeRow(record, feedTimestamp))
+  const rows = tripUpdates.map((record, i) => encodeRow(record, feedTimestamp, entries?.[i]))
   return publish(header, rows, rows.reduce((n, row) => n + Buffer.byteLength(row), 0))
 }
