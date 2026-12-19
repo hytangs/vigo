@@ -488,8 +488,6 @@ impl<'a> Metric<'a> {
         let graph = &self.base.graph;
         let mut up = RankedLabels::new(self.base.rank_space(sources.iter().map(|&(node, _)| node)));
         let mut down = RankedLabels::new(self.base.rank_space(targets.iter().copied()));
-        let source_space = up.space.ranks.clone();
-        let target_space = down.space.ranks.clone();
         if self.up.values.is_empty() && self.down.values.is_empty() && scopes.is_empty() {
             // All permission lanes share the same scalar minima. Avoid
             // constructing temporary lane vectors at every arc. Every upward
@@ -510,7 +508,7 @@ impl<'a> Metric<'a> {
                 let slot = up.slot_of(graph.rank[node as usize]);
                 improve(&mut up.single[slot], cost, i as u32 | VIA, all);
             }
-            for (index, &rank) in source_space.iter().enumerate() {
+            for (index, &rank) in up.space.ranks.iter().enumerate() {
                 let value = up.single[index];
                 if value.scope == 0 {
                     continue;
@@ -527,7 +525,7 @@ impl<'a> Metric<'a> {
                     );
                 }
             }
-            for (index, &rank) in target_space.iter().enumerate().rev() {
+            for (index, &rank) in down.space.ranks.iter().enumerate().rev() {
                 let value = up.single_get(rank);
                 let mut best = if value.scope != 0 {
                     Choice {
@@ -565,7 +563,8 @@ impl<'a> Metric<'a> {
             );
             up.set(rank, next);
         }
-        for rank in source_space {
+        for slot in 0..up.space.ranks.len() {
+            let rank = up.space.ranks[slot];
             let first = up.get(rank);
             if first.is_empty() {
                 continue;
@@ -584,7 +583,8 @@ impl<'a> Metric<'a> {
                 up.set(to, values);
             }
         }
-        for rank in target_space.into_iter().rev() {
+        for slot in (0..down.space.ranks.len()).rev() {
+            let rank = down.space.ranks[slot];
             let mut choices = up.get(rank);
             for value in &mut choices {
                 value.witness = NONE;

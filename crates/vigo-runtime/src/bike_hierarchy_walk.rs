@@ -15,38 +15,55 @@ struct RankLabel {
     rank: u32,
 }
 
-// The rank column is direct-addressed, while distances and witnesses occupy
-// only visited slots. Reset exactly those slots between endpoint searches.
+// A point walk visits a small fraction of the City. Number its touched
+// rank pages from one and keep only their slots. Batches reuse these
+// allocations, clearing the visited labels before the next endpoint.
+const PAGE: usize = 256;
 #[derive(Default)]
 struct RankLabels {
-    slots: Vec<u16>,
+    directory: Vec<u32>,
+    pages: Vec<[u16; PAGE]>,
     labels: Vec<RankLabel>,
 }
 
 impl RankLabels {
     fn reset(&mut self, nodes: usize) {
-        if self.slots.len() != nodes {
-            self.slots = vec![0; nodes];
+        let count = nodes.div_ceil(PAGE);
+        if self.directory.len() != count {
+            self.directory = vec![0; count];
+            self.pages.clear();
             self.labels.clear();
             return;
         }
         for label in self.labels.drain(..) {
-            self.slots[label.rank as usize] = 0;
+            let rank = label.rank as usize;
+            let page = self.directory[rank / PAGE] as usize - 1;
+            self.pages[page][rank % PAGE] = 0;
         }
     }
 
     fn get(&self, rank: u32) -> Option<&RankLabel> {
-        let slot = self.slots[rank as usize];
+        let rank = rank as usize;
+        let page = self.directory[rank / PAGE];
+        if page == 0 {
+            return None;
+        }
+        let slot = self.pages[page as usize - 1][rank % PAGE];
         (slot != 0).then(|| &self.labels[slot as usize - 1])
     }
 
     fn at(&self, rank: u32) -> &RankLabel {
-        &self.labels[self.slots[rank as usize] as usize - 1]
+        self.get(rank).expect("queued rank has a label")
     }
 
     #[inline]
     fn improve(&mut self, rank: u32, meters: f64, parent: u32) -> Result<bool, &'static str> {
-        let slot = &mut self.slots[rank as usize];
+        let page = &mut self.directory[rank as usize / PAGE];
+        if *page == 0 {
+            self.pages.push([0; PAGE]);
+            *page = self.pages.len() as u32;
+        }
+        let slot = &mut self.pages[*page as usize - 1][rank as usize % PAGE];
         if *slot != 0 {
             let label = &mut self.labels[*slot as usize - 1];
             if meters < label.meters {
@@ -66,6 +83,36 @@ impl RankLabels {
         *slot = self.labels.len() as u16;
         Ok(true)
     }
+}
+
+#[test]
+fn walk_labels_reset_across_sparse_pages_and_reused_endpoints() {
+    let mut labels = RankLabels::default();
+    let nodes = 10 * PAGE + 1;
+    labels.reset(nodes);
+    let last = (nodes - 1) as u32;
+    let ranks = [last, 0, PAGE as u32 - 1, PAGE as u32];
+    for rank in ranks {
+        assert!(labels.improve(rank, 12., NONE).unwrap());
+        assert!(!labels.improve(rank, 13., 4).unwrap());
+        assert_eq!(labels.at(rank).parent, NONE);
+        assert!(!labels.improve(rank, 11., 5).unwrap());
+        assert_eq!(labels.at(rank).parent, 5);
+    }
+    assert_eq!(labels.pages.len(), 3);
+    assert!(labels.get(300).is_none());
+    assert!(labels.get(600).is_none());
+    labels.reset(nodes);
+    for rank in ranks {
+        assert!(labels.get(rank).is_none());
+    }
+    assert!(labels.improve(last, 20., NONE).unwrap());
+    assert_eq!(labels.pages.len(), 3);
+    labels.reset(PAGE);
+    assert!(labels.improve(0, 1., NONE).unwrap());
+    labels.reset(nodes);
+    assert!(labels.get(last).is_none());
+    assert!(labels.get(0).is_none());
 }
 
 struct Metric {
