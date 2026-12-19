@@ -82,7 +82,7 @@ export function ServiceStateControl({
       : 'Waiting for positions'
 
   return (
-    <div aria-label={mode === 'schedule' ? 'Schedule playback: estimated positions from GTFS stop times' : 'Live vehicle positions'} className={classNames('service-state-panel', mode === 'live' ? 'is-live' : 'is-schedule')}>
+    <div role="group" aria-label={mode === 'schedule' ? 'Schedule playback: estimated positions from GTFS stop times' : 'Live vehicle positions'} className={classNames('service-state-panel', mode === 'live' ? 'is-live' : 'is-schedule')}>
       <div className="studio-tabs service-mode-switch" role="group" aria-label="Vehicle source">
         {(['live', 'schedule'] as const).map((option) => (
           <button key={option} type="button" aria-pressed={mode === option} onClick={() => onModeChange(option)}>

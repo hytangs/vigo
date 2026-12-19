@@ -89,7 +89,7 @@ export function RoutingItinerary({ plan, destinationLabel }: { plan: RoutingPlan
         const via = viaStarts.get(index)
         const viaLabel = via === undefined ? '' : journeyPlace(plan.waypoints![via].label, `Via stop ${via + 1}`)
         return <li key={index} className={classNames('journey-leg', `is-${kind}`, nodeColor && 'has-station', via !== undefined && 'is-via')} style={style}>
-          <time className="journey-clock" aria-label={wait > 0 && index > 0 ? `Arrive ${formatScheduleClock(arrivalAtStop)}` : undefined}>{formatScheduleClock(wait > 0 && index > 0 ? arrivalAtStop : leg.startMinutes)}</time>
+          <time className="journey-clock">{wait > 0 && index > 0 ? <span className="visually-hidden">Arrive </span> : null}{formatScheduleClock(wait > 0 && index > 0 ? arrivalAtStop : leg.startMinutes)}</time>
           <span className="journey-node-mark" aria-hidden="true" />
           <strong className="journey-place">{index === 0 ? journeyPlace(leg.fromName, plan.origin.label && !coordinateLabel.test(plan.origin.label) ? plan.origin.label : 'Start')
             : via !== undefined ? <>{viaLabel}{/^Via stop \d+$/.test(viaLabel) ? null : <span className="journey-via-tag">Via {via + 1}</span>}</> : leg.fromName}</strong>
@@ -114,7 +114,7 @@ export function RoutingItinerary({ plan, destinationLabel }: { plan: RoutingPlan
             {ride && plan.sharedLegAlternatives && (frequency || sharedOptions.length > 0) ?
               <SharedServiceOptions className={classNames('journey-leg-evidence journey-shared-services', publicRouting && 'kit-inline-details')}>
                 {publicRouting ? <summary>Departure times</summary> : null}
-                <p className="journey-departure-times" aria-label="Departure times">{(frequency?.departureSeconds ?? [leg.startMinutes * 60, ...sharedOptions.map(option => option.plan.legs[index].startMinutes * 60)])
+                <p role="group" className="journey-departure-times" aria-label="Departure times">{(frequency?.departureSeconds ?? [leg.startMinutes * 60, ...sharedOptions.map(option => option.plan.legs[index].startMinutes * 60)])
                   .filter((time, i, times) => times.indexOf(time) === i).sort((a, b) => a - b)
                   .map(time => <time key={time}>{formatScheduleClock(time / 60)}</time>)}</p>
                   {frequency && frequency.departureCount > frequency.uniqueDepartureCount ? <p className="journey-leg-meta">Some services depart at the same time.</p> : null}

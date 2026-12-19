@@ -98,8 +98,8 @@
 .pathfinder-location-actions button {
   display: grid;
   place-items: center;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   border: 0;
   border-radius: 6px;
@@ -232,7 +232,7 @@
 .routing-setup-range-label > span { color: var(--text-2); }
 .routing-setup-range-label > strong { color: var(--text-1); font-weight: 600; font-variant-numeric: tabular-nums; }
 .routing-setup-range-label small { color: var(--text-3); font-weight: 400; }
-.routing-setup-range-scale { display: flex; justify-content: space-between; margin-top: -4px; color: var(--text-4); font-size: var(--type-xs); }
+.routing-setup-range-scale { display: flex; justify-content: space-between; margin-top: -4px; color: var(--text-3); font-size: var(--type-xs); }
 
 .routing-setup-summary {
   display: grid;

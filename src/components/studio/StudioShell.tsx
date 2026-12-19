@@ -70,7 +70,7 @@ export const StudioTopbar = memo(function StudioTopbar() {
   })
   return (
     <header className="topbar">
-      <div className="topbar-brand" aria-label="City header">
+      <div role="group" className="topbar-brand" aria-label="City header">
         {publicRouting ? <a href="https://vigo.city" className="topbar-mark-button" title="VIGO" aria-label="VIGO"><VigoBrandMark /></a> : <button type="button" className="topbar-mark-button" onClick={showProjects} title="Open Cities" aria-label="Open Cities">
           <VigoBrandMark />
         </button>}
