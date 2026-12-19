@@ -4,6 +4,7 @@
 
 [Release notes](docs/releases/1.0.5.md) · API 1.0 · City format 1 · Result schema 1
 
+- Replace the original `build-c8fb410c9b24` download. The corrected 1.0.5 build respects road closures and distance limits in drive routes and matrices, reuses bicycle connectors and protects cached predictions.
 - Studio compares GTFS Realtime records, sends changed predictions to a worker holding the preceding publication, and checks the installed generation before accepting the route.
 - Clock corrections repair departure order and affected through trips. Structural changes and expired predictions take the full validation path.
 - A first transit query can overlap timetable preparation with City opening. Workers share static inputs across restarts, check street hierarchies in parallel and stream bicycle index writes.
