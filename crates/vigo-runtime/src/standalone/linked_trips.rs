@@ -321,7 +321,7 @@ impl CandidateCache {
 
     /// The link tables are immutable and shared. Copy only the service
     /// keys and their LRU order. A pending prefetch belongs to the reader.
-    fn save_first(&self, cache: &super::live_cache::Cache) {
+    pub(super) fn save_background(&self, cache: &super::live_cache::Cache) {
         let snapshot = Self {
             opening: None,
             explicit: self.explicit.clone(),
@@ -333,9 +333,9 @@ impl CandidateCache {
         cache.save_background(super::live_cache::Slot::Links, snapshot);
     }
 
-    /// Once the service store is ready, resolve block adjacencies while
-    /// live predictions are being applied. The normal lookup below still
-    /// checks coverage, and retries any failed speculative read.
+    /// Resolve block adjacencies alongside the first overlay, or alongside
+    /// City opening when a persisted timetable has no matching link index.
+    /// The normal lookup checks coverage and retries failed speculative reads.
     pub(super) fn prepare_first(
         &mut self,
         store: &std::path::Path,
@@ -354,9 +354,10 @@ impl CandidateCache {
                 let db =
                     Connection::open_with_flags(&store, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                         .ok()?;
+                let _ = db.execute_batch("PRAGMA mmap_size=268435456;");
                 let (_, reused) = pending.candidates(&db, store.to_str()?, &services).ok()?;
                 if !reused && let Some(cache) = cache {
-                    pending.save_first(&cache);
+                    pending.save_background(&cache);
                 }
                 Some(pending)
             })
@@ -585,28 +586,30 @@ fn infer_block_links(
                 .collect::<Vec<_>>(),
         ),
         None => {
-            let rows = db
-                .prepare(
-                    "SELECT trip_id,service_id,block_id,head,tail FROM (
-                    SELECT t.trip_id,t.service_id,o.block_id,
-                      (SELECT (stop_sequence<<32)|departure FROM connections WHERE trip_id=t.trip_id
-                        ORDER BY stop_sequence LIMIT 1) AS head,
-                      (SELECT (stop_sequence<<32)|arrival FROM connections WHERE trip_id=t.trip_id
-                        ORDER BY stop_sequence DESC LIMIT 1) AS tail
-                    FROM trip_operations o JOIN trips t USING(trip_id)
-                    WHERE o.block_id IS NOT NULL AND t.service_id IN (SELECT value FROM json_each(?1)))
-                  WHERE head IS NOT NULL",
-                )?
-                .query_map([serde_json::to_string(services)?], |r| {
-                    Ok((
+            // Keep the NULL test here. Filtering a correlated head subquery
+            // in an outer WHERE makes SQLite seek each first connection twice.
+            let mut statement = db.prepare(
+                "SELECT t.trip_id,t.service_id,o.block_id,
+                    (SELECT (stop_sequence<<32)|departure FROM connections WHERE trip_id=t.trip_id
+                        ORDER BY stop_sequence LIMIT 1),
+                    (SELECT (stop_sequence<<32)|arrival FROM connections WHERE trip_id=t.trip_id
+                        ORDER BY stop_sequence DESC LIMIT 1)
+                   FROM trip_operations o JOIN trips t USING(trip_id)
+                  WHERE o.block_id IS NOT NULL AND t.service_id IN (SELECT value FROM json_each(?1))",
+            )?;
+            let mut cursor = statement.query([serde_json::to_string(services)?])?;
+            let mut rows = Vec::new();
+            while let Some(r) = cursor.next()? {
+                if let Some(head) = r.get::<_, Option<i64>>(3)? {
+                    rows.push((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
-                        r.get::<_, i64>(3)?,
+                        head,
                         r.get::<_, i64>(4)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+                    ));
+                }
+            }
             let ranked = |column: fn(&(String, String, String, i64, i64)) -> &String| {
                 let mut names: Vec<&String> = rows.iter().map(column).collect();
                 names.sort_unstable();
@@ -1503,6 +1506,27 @@ mod tests {
         }
         let store = path.to_str().unwrap();
         let services = ["weekday".to_owned(), "weekend".to_owned()];
+        // A trip with no usable connections must not split a block. Recover
+        // missing links before the compacted store can supply the trip bounds.
+        db.execute_batch(
+            "INSERT INTO trips VALUES('empty','weekday');
+             INSERT INTO trip_operations VALUES('empty','block-1');",
+        )
+        .unwrap();
+        let mut cache = CandidateCache::default();
+        cache.prefetch(&path);
+        let mut recovered = cache
+            .prepare_first(&path, &services[..1], None)
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+        let (weekday, reused) = recovered.candidates(&db, store, &services[..1]).unwrap();
+        assert!(reused);
+        assert!(weekday.all().next().is_some());
+        assert!(weekday.all().all(|c| c.from != "empty" && c.to != "empty"));
+        // A request covering a second calendar must still fill the gap.
+        assert!(!recovered.candidates(&db, store, &services).unwrap().1);
         vigo_format::read_service_timetable(vigo_format::ServiceTimetableInput {
             store_path: store.into(),
             stop_ids: vec![],

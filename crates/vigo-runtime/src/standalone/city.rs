@@ -466,6 +466,24 @@ fn scheduled_horizon(end: f64) -> u32 {
     ((end.max(108_000.) / 21_600.).ceil() * 21_600.) as u32
 }
 
+/// A through service depends on every trip in its active calendars, including
+/// trips beyond the query horizon and ones that a prediction cancels.
+fn active_calendars(
+    services: &BTreeSet<String>,
+    instances: Option<&[ServiceInstance]>,
+) -> Vec<String> {
+    match instances {
+        None => services.iter().cloned().collect(),
+        Some(items) => items
+            .iter()
+            .map(|i| &i.service_id)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .cloned()
+            .collect(),
+    }
+}
+
 impl OpeningSchedule {
     fn key(day: NaiveDate, coverage: Option<u32>, instances: Option<&[ServiceInstance]>) -> String {
         let days = instances.map(City::instance_days);
@@ -833,7 +851,7 @@ impl City {
             .as_ref()
             .and_then(|_| super::live_cache::Cache::for_store(&db_path));
         let mut opening_source = None;
-        let opening_links = live_cache.as_ref().and_then(|c| c.opening(Slot::Links));
+        let mut opening_links = live_cache.as_ref().and_then(|c| c.opening(Slot::Links));
         let opening_transfers = live_cache.as_ref().and_then(|c| c.opening(Slot::Transfers));
         if db_path.with_extension("sqlite-wal").exists() {
             return fail("City must be immutable and checkpointed (unexpected SQLite WAL)");
@@ -930,6 +948,13 @@ impl City {
                     OpeningSchedule::new(source, live_first, true)
                 });
             }
+            if opening_source.is_some() && opening_links.is_none() {
+                // A restored timetable skips the connection scan that normally
+                // supplies block boundaries. Recover missing links alongside
+                // City loading. Activation still checks the requested services.
+                let ids = active_calendars(&index.services_on(day), instances.as_deref());
+                opening_links = linked_candidates.prepare_first(&db_path, &ids, live_cache.clone());
+            }
             if opening_source.is_none() {
                 let services = index.services_on(day);
                 opening_source = std::thread::Builder::new()
@@ -938,15 +963,8 @@ impl City {
                         // A single scheduled day can use the prepared City
                         // timetable directly. Avoid expanding a duplicate.
                         if expected < 1000 || (!live_first && instances.is_none()) {
-                            let ids: BTreeSet<_> = match instances {
-                                Some(all) => all.into_iter().map(|i| i.service_id).collect(),
-                                None => services,
-                            };
-                            vigo_format::preload_city_services(
-                                &store,
-                                permissions,
-                                &ids.into_iter().collect::<Vec<_>>(),
-                            );
+                            let ids = active_calendars(&services, instances.as_deref());
+                            vigo_format::preload_city_services(&store, permissions, &ids);
                             return None;
                         }
                         OpeningSchedule::build(
@@ -2099,17 +2117,7 @@ impl City {
             self.install_query_workspace();
             return Ok(());
         }
-        // Block adjacency is defined within a service_id. Read every static
-        // trip in those calendars, not every calendar stored in the City and
-        // not just the trips surviving realtime or the query horizon.
-        let linked_services: Vec<String> = instances
-            .as_ref()
-            .map_or_else(
-                || services.iter().cloned().collect::<BTreeSet<_>>(),
-                |items| items.iter().map(|i| i.service_id.clone()).collect(),
-            )
-            .into_iter()
-            .collect();
+        let linked_services = active_calendars(&services, instances.as_deref());
         let calendar_ms = started.elapsed().as_secs_f64() * 1000.;
         let source_started = std::time::Instant::now();
         // Construct the shared transfer inputs while the first service read is
@@ -2391,7 +2399,7 @@ impl City {
             &linked_services,
         )?;
         if !linked_candidates_reused && let Some(cache) = &self.live_cache {
-            cache.save(Slot::Links, &self.linked_candidates);
+            self.linked_candidates.save_background(cache);
         }
         let linked_candidates_ms = linked_started.elapsed().as_secs_f64() * 1000.;
         // Retained transfer stops must come from the complete service. Every
