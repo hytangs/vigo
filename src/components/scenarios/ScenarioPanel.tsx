@@ -190,11 +190,11 @@ function ScenarioDetail({ scenario }: { scenario: ScenarioDraft }) {
   const zones = scenarioFlexZoneCount(scenario)
   return <div className="scenario-detail">
     <ScenarioSwitcher scenario={scenario} />
-    <ScenarioHandoff key={cityId + scenario.id} scenario={scenario} />
 
     <section className="scenario-section" aria-label="Timetables">
       <div className="kit-section-title"><span>Timetables</span><button type="button" onClick={openDataView}>City data</button></div>
       <ScenarioTimetables scenario={scenario} />
+      <ScenarioHandoff key={cityId + scenario.id} scenario={scenario} />
     </section>
 
     <section className="scenario-section" aria-label="Changes">

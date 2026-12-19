@@ -12,11 +12,19 @@ import { scenarioPointFromMap, moveScenarioStopFromMap } from '/src/state/scenar
 import { buildRoutingPointFromMap } from '/src/routingUi.ts';
 import '/src/index.css';
 import '/src/App.css';
-const project = {id:'fixture',name:'Boston',feeds:[],summary:{feeds:0,routes:0,stops:0},jobs:[],artifacts:[]};
+const feeds = ['Bus', 'Rail'].map(name => ({
+  id:name, name, warnings:[], issues:[], tables:[], summary:{routes:0,stops:0}, routingStore:{status:'ready'},
+}));
+const project = {id:'fixture',name:'Boston',feeds,summary:{feeds:feeds.length,routes:0,stops:0},jobs:[],artifacts:[]};
 city.set({projects:[project],selectedProjectId:project.id});
 shell.set({activeRouteTool:'scenarios'});
 let library, requests = 0, assembly = false;
 window.fetch = async (url, options = {}) => {
+  if (String(url).includes('/vtfs-timetable?')) return new Response(null, {status:404});
+  if (String(url).endsWith('/vtfs-return') && options.body === '{}') return Response.json({
+    group:{id:'baseline',name:'Baseline',feedIds:feeds.map(feed=>feed.id)},
+    scenario:{id:'returned',name:'Returned edits',interventions:[]},
+  });
   if (String(url).includes('/place?')) {
     requests++;
     const points = new URL(String(url), location.origin).searchParams.get('points').split(';');
@@ -95,7 +103,40 @@ window.runAssemblyTests = async () => {try {
   flushSync(()=>toggle().click());
   check(library.scenarioDrafts[0].interventions[0].id==='line','Reassembly copied the definition');
   check(document.querySelector('.scenario-library-delete').disabled,'Used definition can be deleted accidentally');
-  return {compositionControls:true,sharedScope:true};
+  const handoff = document.querySelector('section[aria-label="Timetables"] .scenario-handoff');
+  check(!handoff.open, 'VTFS actions should start collapsed');
+  handoff.querySelector('summary').click();
+  const buttons = handoff.querySelectorAll('.kit-button');
+  const panel = document.querySelector('.sidebar-panel');
+  panel.style.width = '250px';
+  for (const row of [handoff, document.querySelector('.scenario-switcher-row')]) {
+    check(row.scrollWidth <= row.clientWidth, 'Scenario controls overflow a narrow panel');
+  }
+  check(buttons[0].getBoundingClientRect().bottom <= buttons[1].getBoundingClientRect().top, 'Narrow actions did not wrap');
+  panel.style.width = '350px';
+  buttons[1].click();
+  const zip = () => handoff.querySelector('input[accept=".zip"]');
+  await until(zip);
+  check(zip().hidden && buttons[0].disabled && buttons[1].disabled, 'Missing source did not request the original archive');
+  const choose = (input, file) => {
+    const data = new DataTransfer();
+    data.items.add(file);
+    input.files = data.files;
+    flushSync(() => input.dispatchEvent(new Event('change', {bubbles:true})));
+    check(!input.value, 'Choosing the same file again would not trigger a change');
+  };
+  choose(zip(), new File(['sample'], 'original.zip'));
+  check(!buttons[1].disabled && handoff.textContent.includes('original.zip'), 'Selected source was not shown');
+  const select = handoff.querySelector('select');
+  select.selectedIndex = 1;
+  flushSync(() => select.dispatchEvent(new Event('change', {bubbles:true})));
+  await until(() => !zip());
+  check(!handoff.textContent.includes('original.zip'), 'Stale ZIP carried over to another timetable');
+  const original = JSON.stringify(library.scenarioDrafts);
+  choose(handoff.querySelector('input[accept=".json"]'), new File(['{}'], 'edits.json'));
+  await until(() => library.activeScenarioId === 'returned');
+  check(JSON.stringify(library.scenarioDrafts.slice(0,2)) === original, 'Import changed the original scenarios');
+  return {compositionControls:true,sharedScope:true,vtfsCopy:true,compactActions:true};
 } catch(error) {return {failed:error.stack}}};
 
 const runButton = document.createElement('button'); runButton.textContent = 'Load test scenario'; runButton.onclick = () => (location.search.includes('assembly') ? window.runAssemblyTests() : window.runTests()).then(result => { runButton.textContent = JSON.stringify(result); }); document.body.append(runButton);

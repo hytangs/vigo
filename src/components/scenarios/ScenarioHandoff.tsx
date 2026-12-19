@@ -1,4 +1,4 @@
-import { ArrowUpRight } from 'lucide-react'
+import { ArrowUpRight, Download, FileInput } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import type { ScenarioDraft } from '../../reach'
 import { useStudio } from '../../state/hooks'
@@ -22,6 +22,25 @@ function download(blob: Blob, name: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 30000)
 }
 
+function FileAction({ label, accept, disabled, onPick }: {
+  label: string
+  accept: '.zip' | '.json'
+  disabled: boolean
+  onPick: (file: File) => void
+}) {
+  const input = useRef<HTMLInputElement>(null)
+  return <>
+    <button className="kit-text-button" type="button" disabled={disabled} onClick={() => input.current?.click()}>
+      <FileInput size={14} aria-hidden="true" />{label}
+    </button>
+    <input hidden ref={input} type="file" accept={accept} aria-label={label} disabled={disabled} onChange={event => {
+      const picked = event.target.files?.[0]
+      event.target.value = ''
+      if (picked) onPick(picked)
+    }} />
+  </>
+}
+
 export function ScenarioHandoff({ scenario }: { scenario: ScenarioDraft }) {
   const project = useStudio(selectedProject)
   const selection = useStudio(activeCaseFeeds)
@@ -33,8 +52,12 @@ export function ScenarioHandoff({ scenario }: { scenario: ScenarioDraft }) {
   const [needsFile, setNeedsFile] = useState(false)
   const [file, setFile] = useState<File>()
   const operation = useRef<AbortController | null>(null)
-  useEffect(() => () => operation.current?.abort(), [])
-  useEffect(() => { setNeedsFile(false); setFile(undefined); setStatus('') }, [feed?.id])
+  useEffect(() => {
+    setNeedsFile(false)
+    setFile(undefined)
+    setStatus('')
+    return () => operation.current?.abort()
+  }, [feed?.id])
 
   async function send(direct: boolean) {
     if (!feed || !selection.group || operation.current) return
@@ -56,15 +79,25 @@ export function ScenarioHandoff({ scenario }: { scenario: ScenarioDraft }) {
       if (!peer || event.source !== peer || event.origin !== vtfsOrigin || event.data?.token !== token) return
       if (event.data.type === 'vtfs-ready') { ready = true; deliver() }
       if (event.data.type === 'vtfs-imported') { setStatus('Opened in VTFS.'); abort.abort() }
-      if (event.data.type === 'vtfs-error') { setStatus('VTFS could not import the timetable. Save the ZIP to try a file import.'); abort.abort() }
+      if (event.data.type === 'vtfs-error') { setStatus('VTFS couldn’t open this timetable. Try Save ZIP.'); abort.abort() }
     }
     window.addEventListener('message', listen, { signal: abort.signal })
+    let timeout: number | undefined
+    abort.signal.addEventListener('abort', () => {
+      window.clearTimeout(timeout)
+      operation.current = null
+      setBusy(false)
+    }, { once: true })
     try {
       let source: Blob
       if (file) source = file
       else {
         const response = await fetch('/api/projects/' + encodeURIComponent(project.id) + '/vtfs-timetable?feedId=' + encodeURIComponent(feed.id), { signal: abort.signal })
-        if (response.status === 404) { setNeedsFile(true); throw Error('Choose the original GTFS ZIP, then send it again.') }
+        if (response.status === 404) {
+          setNeedsFile(true)
+          setStatus('This City has no source ZIP.')
+          return
+        }
         if (!response.ok) throw Error('Could not read the timetable from this City.')
         source = await response.blob()
       }
@@ -79,34 +112,29 @@ export function ScenarioHandoff({ scenario }: { scenario: ScenarioDraft }) {
       } else {
         setStatus('Waiting for local VTFS…')
         deliver()
-        window.setTimeout(() => {
-          if (!abort.signal.aborted) {
-            setStatus('VTFS has not confirmed the import. Use Save ZIP for desktop or another VTFS address.')
-            abort.abort()
-          }
+        timeout = window.setTimeout(() => {
+          setStatus('No reply from VTFS. Try Save ZIP.')
+          abort.abort()
         }, 60000)
-        return
       }
     } catch (error) {
       if (!abort.signal.aborted) setStatus(error instanceof Error ? error.message : 'Handoff failed.')
     } finally {
-      if (!peer || !archive || abort.signal.aborted) abort.abort()
-      const finish = () => { operation.current = null; setBusy(false) }
-      if (abort.signal.aborted) finish()
-      else abort.signal.addEventListener('abort', finish, { once: true })
+      if (timeout === undefined) abort.abort()
     }
   }
-  async function importEdits(input?: File) {
-    if (!input || operation.current) return
+  async function importEdits(input: File) {
+    if (operation.current) return
     const abort = new AbortController()
     operation.current = abort
     setBusy(true)
+    setStatus('Importing edits…')
     try {
       if (input.size > 4_000_000) throw Error('Choose a scenario return file under 4 MB.')
       const result = await apiJson<{ group: CityDataGroup; scenario: ScenarioDraft }>(
         '/api/projects/' + encodeURIComponent(project.id) + '/vtfs-return',
         { method: 'POST', signal: abort.signal, body: await input.text() })
-      if (selectedProject().id !== project.id) return
+      if (abort.signal.aborted || selectedProject().id !== project.id) return
       const live = scenarioLibrary()
       if (!['saved', 'unsaved', 'saving'].includes(live.saveState) || live.scenarioDrafts.length >= maximumScenarios) throw Error('A writable scenario slot is required.')
       const groups = live.grouping.value.groups
@@ -117,23 +145,38 @@ export function ScenarioHandoff({ scenario }: { scenario: ScenarioDraft }) {
       live.setScenarioDrafts(current => [...current, { ...result.scenario, groupId }])
       live.setActiveScenarioId(result.scenario.id)
       live.setActiveScenarioChangeId('')
+      setStatus('')
     } catch (error) {
       if (!abort.signal.aborted) setStatus(error instanceof Error ? error.message : 'Could not import scenario edits.')
     } finally { operation.current = null; setBusy(false) }
   }
-  return <details className="scenario-change-library">
-    <summary><ArrowUpRight size={14} aria-hidden="true" /> Advanced edits in VTFS</summary>
-    {feed ? <>
-      {feeds.length > 1 && <label className="reach-field">Timetable<select value={feed.id} disabled={busy} onChange={e => choose(e.target.value)}>
-        {feeds.map(entry => <option key={entry.id} value={entry.id}>{entry.name}</option>)}</select></label>}
-      <p className="scenario-hint">Send this timetable and its VIGO scenario. VTFS edits the GTFS timetable.</p>
-      {feed.handoff && <p className="scenario-hint">From VTFS · {feed.handoff.project}{feed.handoff.scenario && ' · ' + feed.handoff.scenario}</p>}
-      {needsFile && <label className="reach-field">Original GTFS ZIP<input type="file" accept=".zip" disabled={busy} onChange={e => setFile(e.target.files?.[0])} /></label>}
-      <button className="kit-button" type="button" disabled={busy} onClick={() => void send(true)}>Send to VTFS</button>{' '}
-      <button className="kit-text-button" type="button" disabled={busy} onClick={() => void send(false)}>Save ZIP</button>
-    </> : <p className="scenario-hint">Add a timetable to this scenario to edit it in VTFS.</p>}
-    <label className="reach-field">Import VTFS scenario edits as a copy<input type="file" accept=".json" disabled={busy}
-      onChange={e => { const picked = e.target.files?.[0]; e.target.value = ''; void importEdits(picked) }} /></label>
-    {status && <p className="scenario-hint" role="status">{status}</p>}
+  const unavailable = busy || (needsFile && !file)
+  return <details className="studio-disclosure scenario-handoff">
+    <summary>Edit in VTFS</summary>
+    <div className="scenario-handoff-body">
+      {feed && <>
+        {feeds.length > 1 && <label className="reach-field">Timetable
+          <select value={feed.id} disabled={busy} onChange={event => choose(event.target.value)}>
+            {feeds.map(entry => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
+          </select>
+        </label>}
+        {feed.handoff && <p className="scenario-hint">From VTFS · {feed.handoff.project}{feed.handoff.scenario && ' · ' + feed.handoff.scenario}</p>}
+        {needsFile && <>
+          <FileAction label={file ? 'Change GTFS ZIP' : 'Choose original GTFS ZIP'} accept=".zip" disabled={busy}
+            onPick={picked => { setFile(picked); setStatus('') }} />
+          {file && <p className="scenario-hint">{file.name}</p>}
+        </>}
+        <div className="scenario-handoff-actions">
+          <button className="kit-button" type="button" disabled={unavailable} onClick={() => void send(true)}>
+            Send to VTFS<ArrowUpRight size={14} aria-hidden="true" />
+          </button>
+          <button className="kit-button" type="button" disabled={unavailable} onClick={() => void send(false)}>
+            <Download size={14} aria-hidden="true" />Save ZIP
+          </button>
+        </div>
+      </>}
+      <FileAction label="Import edits as a copy" accept=".json" disabled={busy} onPick={importEdits} />
+      <p className="scenario-hint" role="status">{status}</p>
+    </div>
   </details>
 }
