@@ -1470,34 +1470,41 @@ impl DriveKernel {
         predecessor: i32,
         dominated_labels: &mut u32,
     ) -> napi::Result<Option<u32>> {
-        let mut head = if self.node_generation[node] == generation {
+        // Live labels run from shortest distance to longest, so their
+        // times strictly decrease. A new shortest label is a common case
+        // when the queue reaches this node with successively later times.
+        let mut previous = NO_INDEX;
+        let mut next = if self.node_generation[node] == generation {
             self.node_head[node]
         } else {
             NO_INDEX
         };
-        let mut cursor = head;
+        let mut cursor = next;
         while cursor >= 0 {
-            let existing = self.labels[cursor as usize];
-            if existing.active
-                && existing.time <= time + EPSILON
-                && existing.distance <= distance + EPSILON
-            {
+            let existing = &self.labels[cursor as usize];
+            if existing.distance > distance + EPSILON {
+                break;
+            }
+            if existing.time <= time + EPSILON {
                 *dominated_labels = dominated_labels.saturating_add(1);
                 return Ok(None);
             }
-            cursor = existing.next_at_node;
-        }
-        cursor = head;
-        while cursor >= 0 {
-            let existing = &mut self.labels[cursor as usize];
-            if existing.active
-                && time <= existing.time + EPSILON
-                && distance <= existing.distance + EPSILON
-            {
-                existing.active = false;
-                *dominated_labels = dominated_labels.saturating_add(1);
+            if existing.distance + EPSILON < distance {
+                previous = cursor;
+                next = existing.next_at_node;
             }
             cursor = existing.next_at_node;
+        }
+        // A better label removes one contiguous interval. Keep the records
+        // for path reconstruction and skip them on subsequent visits.
+        while next >= 0 {
+            let existing = &mut self.labels[next as usize];
+            if time > existing.time + EPSILON {
+                break;
+            }
+            existing.active = false;
+            *dominated_labels = dominated_labels.saturating_add(1);
+            next = existing.next_at_node;
         }
         if self.labels.len() >= MAX_DRIVE_LABELS {
             return Err(Error::from_reason(
@@ -1507,21 +1514,21 @@ impl DriveKernel {
         if self.labels.len() & 4095 == 0 && crate::deadline::expired() {
             return Err(Error::from_reason(crate::deadline::MESSAGE));
         }
-        if self.node_generation[node] != generation {
-            self.node_generation[node] = generation;
-            self.node_head[node] = NO_INDEX;
-            head = NO_INDEX;
-        }
         let index = self.labels.len() as u32;
         self.labels.push(DriveLabel {
             node: node as u32,
             time,
             distance,
             predecessor,
-            next_at_node: head,
+            next_at_node: next,
             active: true,
         });
-        self.node_head[node] = index as i32;
+        if previous < 0 {
+            self.node_generation[node] = generation;
+            self.node_head[node] = index as i32;
+        } else {
+            self.labels[previous as usize].next_at_node = index as i32;
+        }
         self.queue.push(MinEntry { key, item: index });
         Ok(Some(index))
     }
@@ -2991,6 +2998,70 @@ mod bound_tests {
             cch_distance_metric_path: None,
         })
         .unwrap()
+    }
+
+    #[test]
+    fn constrained_frontiers_match_pairwise_dominance() {
+        let mut kernel = grid();
+        let mut seed = 17u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 32) as u32
+        };
+        for pass in 0..3 {
+            let generation = kernel.next_generation();
+            let mut live: Vec<(f64, f64, u32)> = vec![];
+            let mut dominated = 0;
+            let mut rejected = 0;
+            // Offer distance/time tradeoffs in both orders. Include near ties,
+            // duplicates and short cuts that retire several earlier labels.
+            for i in 0..1024 {
+                let value = match pass {
+                    0 => i % 256,
+                    1 => 255 - (i % 256),
+                    _ => next() % 256,
+                };
+                let jitter = |n: u32| f64::from(n % 5) * EPSILON * 0.5;
+                let time = f64::from(value) + jitter(next());
+                let distance = f64::from(256 - value + next() % 8) + jitter(next());
+                let expected = !live
+                    .iter()
+                    .any(|&(t, d, _)| t <= time + EPSILON && d <= distance + EPSILON);
+                let result = kernel
+                    .offer_label(
+                        generation,
+                        1,
+                        time,
+                        distance,
+                        time,
+                        NO_INDEX,
+                        &mut dominated,
+                    )
+                    .unwrap();
+                assert_eq!(result.is_some(), expected);
+                if let Some(id) = result {
+                    live.retain(|&(t, d, old)| {
+                        let keep = time > t + EPSILON || distance > d + EPSILON;
+                        assert_eq!(kernel.labels[old as usize].active, keep);
+                        keep
+                    });
+                    live.push((time, distance, id));
+                    live.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+                } else {
+                    rejected += 1;
+                }
+                assert_eq!(
+                    dominated as usize,
+                    rejected + kernel.labels.len() - live.len()
+                );
+                let mut cursor = kernel.node_head[1];
+                for &(_, _, id) in &live {
+                    assert_eq!(cursor, id as i32);
+                    cursor = kernel.labels[id as usize].next_at_node;
+                }
+                assert_eq!(cursor, NO_INDEX);
+            }
+        }
     }
 
     #[test]
