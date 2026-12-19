@@ -506,50 +506,6 @@ impl Point<'_> {
         for i in 1..ends.offsets.len() {
             ends.offsets[i] += ends.offsets[i - 1];
         }
-        if self.clock.is_some() && !moves.timed.is_empty() {
-            // The relaxed path may wait for a dated road to reopen, which
-            // widens the horizon and dated gates. A legal earliest arrival, or
-            // latest departure, bounds the optimum more tightly.
-            let free: Vec<_> = moves.dynamic.iter().map(|&dynamic| !dynamic).collect();
-            let query = temporal::Query {
-                kernel: k,
-                movements: moves,
-                hierarchy: h,
-                starts: fixed,
-                ends: &ends,
-                target_nodes: &nodes,
-                target_states: &[],
-                options: opt,
-                clock: self.clock,
-                rate,
-                cap: f64::INFINITY,
-                horizon,
-                distance_limit: self.meters,
-                maximum_speed: self.walk_speed.max(45.) / 3.6,
-                permissions: &permission,
-                lower_start: &[],
-                lower_start_price: &[],
-                lower_remaining: &[],
-                lower_remaining_meters: &[],
-                lower_through_gates: &[],
-                priced: &[],
-                steady: &free,
-                reversed: self.reversed,
-                continuation: self.continuation,
-            };
-            let backwards = self.reversed.then(|| query.reverse_movements());
-            let fastest = query.earliest(&mut masks, 0, false, backwards.as_ref())?;
-            let cheapest = query.earliest(&mut masks, 0, true, backwards.as_ref())?;
-            if let Some(cost) = fastest
-                .first()
-                .zip(cheapest.first())
-                .map(|(&(fast, _), &(cheap, _))| fast.min(cheap))
-                && cost * (1. + 1e-8) < cap
-            {
-                cap = cost * (1. + 1e-8);
-                horizon = (cap / rate).min(hard_time);
-            }
-        }
         let mut forward_time = Vec::new();
         let mut forward_price = Vec::new();
         let mut backward_time = Vec::new();
@@ -600,6 +556,46 @@ impl Point<'_> {
         );
         let mut states: Vec<_> = remaining.iter().map(|&(state, _)| state).collect();
         let mut steady: Vec<_> = moves.dynamic.iter().map(|&dynamic| !dynamic).collect();
+        let base = temporal::Query {
+            kernel: k,
+            movements: moves,
+            hierarchy: h,
+            starts: fixed,
+            ends: &ends,
+            target_nodes: &nodes,
+            target_states: &[],
+            options: opt,
+            clock: self.clock,
+            rate,
+            cap,
+            horizon,
+            distance_limit: self.meters,
+            maximum_speed: self.walk_speed.max(45.) / 3.6,
+            permissions: &permission,
+            lower_start: &lower_start,
+            lower_start_price: &lower_start_price,
+            lower_remaining: &lower_remaining,
+            lower_remaining_meters: &[],
+            lower_through_gates: &[],
+            priced: &[],
+            steady: &[],
+            reversed: self.reversed,
+            continuation: self.continuation,
+        };
+        if self.clock.is_some() && !moves.timed.is_empty() {
+            // A long wait in the relaxed path can make the exact query
+            // unnecessarily broad. Seek one cheaper, legal path using
+            // the remaining-price bounds the exact search already needs.
+            let cost = temporal::Query {
+                steady: &steady,
+                ..base
+            }
+            .point_bound(&mut masks)?;
+            if cost * (1. + 1e-8) < cap {
+                cap = cost * (1. + 1e-8);
+                horizon = (cap / rate).min(hard_time);
+            }
+        }
         let mut gates = Vec::new();
         for (from, road, range) in &moves.timed {
             let meters = k.distances[*road as usize] as f64 / 100.;
@@ -643,30 +639,11 @@ impl Point<'_> {
         let priced: Vec<temporal::Priced>;
         let lower_through_gates: Arc<Vec<f64>>;
         let mut query = temporal::Query {
-            kernel: k,
-            movements: moves,
-            hierarchy: h,
-            starts: fixed,
-            ends: &ends,
-            target_nodes: &nodes,
             target_states: &states,
-            options: opt,
-            clock: self.clock,
-            rate,
+            steady: &steady,
             cap,
             horizon,
-            distance_limit: self.meters,
-            maximum_speed: self.walk_speed.max(45.) / 3.6,
-            permissions: &permission,
-            lower_start: &lower_start,
-            lower_start_price: &lower_start_price,
-            lower_remaining: &lower_remaining,
-            lower_remaining_meters: &[],
-            lower_through_gates: &[],
-            priced: &[],
-            steady: &steady,
-            reversed: self.reversed,
-            continuation: self.continuation,
+            ..base
         };
         if query.searches_movements() {
             // An ending's clock matters only through dated gates and dated

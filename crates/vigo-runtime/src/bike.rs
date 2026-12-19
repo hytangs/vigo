@@ -2175,6 +2175,26 @@ mod tests {
             .unwrap();
         assert!((seconds(&detour) - 60.).abs() < 1e-8);
         assert!(detour.legs[0].coordinates.contains(&nodes[3]));
+        // The direct turn is closed at the latest possible entry. Only
+        // the detour meets this deadline, and both budgets bind exactly.
+        let arrive = |meters, limit| {
+            k.route_arrive_limited(
+                nodes[0],
+                nodes[2],
+                fast,
+                0.,
+                4.8,
+                meters,
+                clock(28870.),
+                Some(limit),
+            )
+            .unwrap()
+        };
+        let at_limit = arrive(300., 60.);
+        assert_eq!(at_limit.status, "ready");
+        assert!(at_limit.legs[0].coordinates.contains(&nodes[3]));
+        assert_eq!(arrive(300., 59.).status, "blocked");
+        assert_eq!(arrive(299., 60.).status, "blocked");
         let wait = k
             .route_at(nodes[0], nodes[2], fast, 0., 4.8, 250., clock(28790.))
             .unwrap();

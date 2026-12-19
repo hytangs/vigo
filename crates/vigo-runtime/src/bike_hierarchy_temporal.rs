@@ -61,6 +61,25 @@ pub(super) struct Label {
     trail: u32,
 }
 
+// Movement searches already have a label per state. Consult those labels
+// at terminal states directly instead of reindexing the entire search and
+// allocating a vector per visited state just to inspect its endpoints.
+enum TerminalLabels<'a> {
+    Ranked(&'a CompactMap<Vec<Label>>),
+    States(&'a CompactMap<Label>),
+    Single(u32, &'a Label),
+}
+
+impl TerminalLabels<'_> {
+    fn at(&self, state: u32, ranks: &[u32]) -> Option<&[Label]> {
+        match self {
+            Self::Ranked(values) => values.get(&ranks[state as usize]).map(Vec::as_slice),
+            Self::States(values) => values.get(&state).map(std::slice::from_ref),
+            Self::Single(id, label) => (*id == state).then_some(std::slice::from_ref(*label)),
+        }
+    }
+}
+
 struct Trail {
     enabled: bool,
     legs: Vec<(u32, u32)>,
@@ -752,10 +771,13 @@ impl Query<'_> {
     /// Each cell's cheapest ending, or with `earliest` its earliest one.
     fn finish(
         &self,
-        values: &CompactMap<Vec<Label>>,
+        values: TerminalLabels<'_>,
         masks: &SurfaceMasks,
         earliest: bool,
     ) -> Result<Vec<Ending>, String> {
+        if self.reversed {
+            return self.finish_arrival(values, masks, earliest);
+        }
         let graph = self.kernel.graph();
         let mut results = vec![Ending::default(); self.ends.attachments.len()];
         let mut improve =
@@ -815,8 +837,7 @@ impl Query<'_> {
             let first = self.ends.offsets[node as usize] as usize;
             let end = self.ends.offsets[node as usize + 1] as usize;
             for state in self.movements.states.variants(node) {
-                let rank = self.hierarchy.graph.rank[state as usize];
-                let Some(labels) = values.get(&rank) else {
+                let Some(labels) = values.at(state, &self.hierarchy.graph.rank) else {
                     continue;
                 };
                 let state = self.movements.states.state(state);
@@ -884,7 +905,7 @@ impl Query<'_> {
     /// Each cell's cheapest ending, or with `earliest` its earliest one.
     fn finish_arrival(
         &self,
-        values: &CompactMap<Vec<Label>>,
+        values: TerminalLabels<'_>,
         masks: &SurfaceMasks,
         earliest: bool,
     ) -> Result<Vec<Ending>, String> {
@@ -966,8 +987,7 @@ impl Query<'_> {
                     incoming,
                     &self.movements.states.turns[0],
                 );
-                let rank = self.hierarchy.graph.rank[id as usize];
-                let Some(labels) = values.get(&rank) else {
+                let Some(labels) = values.at(id, &self.hierarchy.graph.rank) else {
                     continue;
                 };
                 let (seconds, price) = self.kernel.metric(a.edge, self.options);
@@ -1103,12 +1123,40 @@ impl Query<'_> {
         by_price: bool,
         reverse: Option<&(Vec<u32>, Vec<u32>)>,
     ) -> Result<Vec<(f64, f64)>, String> {
+        self.movement_bounds(masks, group, by_price, reverse, None)
+    }
+
+    /// Point queries only need an upper bound. The exact search below
+    /// still decides the path, including waits and the distance budget.
+    pub(super) fn point_bound(&self, masks: &mut SurfaceMasks) -> Result<f64, String> {
+        debug_assert_eq!(self.ends.attachments.len(), 1);
+        let bounds = self.movement_bounds(masks, 0, true, None, Some(self.lower_remaining))?;
+        Ok(bounds[0].0)
+    }
+
+    fn movement_bounds(
+        &self,
+        masks: &mut SurfaceMasks,
+        group: usize,
+        by_price: bool,
+        reverse: Option<&(Vec<u32>, Vec<u32>)>,
+        remaining: Option<&[f64]>,
+    ) -> Result<Vec<(f64, f64)>, String> {
         let key = |label: &Label| {
             if by_price {
                 self.rate * label.elapsed + label.excess
             } else {
                 label.elapsed
             }
+        };
+        // For a single destination, rank by the optimistic total price.
+        // A legal ending can tighten the bound, never certify the answer.
+        // Surface searches still visit every reachable destination.
+        let priority = |state: u32, label: &Label| {
+            key(label)
+                + remaining.map_or(0., |costs| {
+                    self.rate * costs[self.hierarchy.graph.rank[state as usize] as usize]
+                })
         };
         let built;
         let reverse = match reverse {
@@ -1136,16 +1184,34 @@ impl Query<'_> {
             }
             best.insert(state, label);
             order += 1;
-            queue.push(std::cmp::Reverse((Earliest(key(&label)), order, state)));
+            queue.push(std::cmp::Reverse((
+                Earliest(priority(state, &label)),
+                order,
+                state,
+            )));
         };
         for (state, label) in self.initial(masks)? {
             offer(&mut best, &mut queue, state, label);
         }
         let mut steps = Vec::new();
+        let mut upper = (f64::INFINITY, f64::INFINITY);
         while let Some(std::cmp::Reverse((Earliest(settled), _, state))) = queue.pop() {
             let label = best[&state];
-            if key(&label) < settled {
+            if priority(state, &label) < settled {
                 continue;
+            }
+            if remaining.is_some() {
+                if settled > self.cap.min(upper.0) {
+                    break;
+                }
+                let node = self.movements.states.state(state).node as usize;
+                if self.ends.offsets[node] != self.ends.offsets[node + 1] {
+                    let endings =
+                        self.finish(TerminalLabels::Single(state, &label), masks, false)?;
+                    if endings[0].value.0 < upper.0 && endings[0].value.1 <= self.horizon {
+                        upper = endings[0].value;
+                    }
+                }
             }
             self.steps(reverse, state, &mut steps);
             for &(movement, next_state) in &steps {
@@ -1236,16 +1302,10 @@ impl Query<'_> {
                 offer(&mut best, &mut queue, next_state, next);
             }
         }
-        let ranks = &self.hierarchy.graph.rank;
-        let values: CompactMap<Vec<Label>> = best
-            .into_iter()
-            .map(|(state, label)| (ranks[state as usize], vec![label]))
-            .collect();
-        let endings = if self.reversed {
-            self.finish_arrival(&values, masks, !by_price)?
-        } else {
-            self.finish(&values, masks, !by_price)?
-        };
+        if remaining.is_some() {
+            return Ok(vec![upper]);
+        }
+        let endings = self.finish(TerminalLabels::States(&best), masks, !by_price)?;
         Ok(endings.into_iter().map(|ending| ending.value).collect())
     }
 
@@ -1496,12 +1556,8 @@ impl Query<'_> {
                     .targets
                     .contains(&self.movements.states.state(state).node)
                 {
-                    let single = CompactMap::from_iter([(ranks[state as usize], vec![prefix])]);
-                    let ending = if self.reversed {
-                        self.finish_arrival(&single, masks, false)?
-                    } else {
-                        self.finish(&single, masks, false)?
-                    };
+                    let ending =
+                        self.finish(TerminalLabels::Single(state, &prefix), masks, false)?;
                     best = ending
                         .iter()
                         .fold(best, |best, ending| best.min(ending.value.0));
@@ -1674,13 +1730,9 @@ impl Query<'_> {
                     (rank, labels)
                 })
                 .collect();
-            if self.reversed {
-                self.finish_arrival(&values, masks, false)?
-            } else {
-                self.finish(&values, masks, false)?
-            }
+            self.finish(TerminalLabels::Ranked(&values), masks, false)?
         } else {
-            self.finish(&gate_prefixes, masks, false)?
+            self.finish(TerminalLabels::Ranked(&gate_prefixes), masks, false)?
         };
         trace("BIKE_TEMPORAL_HIERARCHY", || {
             serde_json::json!({
@@ -1871,13 +1923,9 @@ impl Query<'_> {
             let mut seeds = self.initial(masks)?;
             seeds.extend_from_slice(&roots);
             let values = self.sweep(&profiles, &seeds, masks, &mut trail);
-            if self.reversed {
-                self.finish_arrival(&values, masks, false)?
-            } else {
-                self.finish(&values, masks, false)?
-            }
+            self.finish(TerminalLabels::Ranked(&values), masks, false)?
         } else {
-            self.finish(&gate_prefixes, masks, false)?
+            self.finish(TerminalLabels::Ranked(&gate_prefixes), masks, false)?
         };
         trace("BIKE_TEMPORAL_HIERARCHY", || {
             serde_json::json!({
