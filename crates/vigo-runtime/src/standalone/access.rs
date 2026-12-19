@@ -1,6 +1,7 @@
 //! Read only the access-context columns used by the standalone runtime.
 //! The portable City remains shared with Node; editor-only projections and
 //! repeated transfer metadata need not become resident JSON object trees.
+use rayon::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::{collections::HashSet, sync::Arc};
@@ -175,13 +176,44 @@ fn pack_shortcuts<S: serde::Serializer>(
     (d.names, packed).serialize(output)
 }
 
+// The portable transfer lists dominate the JSON header. Borrow each
+// complete row, then parse independent groups with a local name dictionary.
+// The ordered collect preserves both outer order and transfer precedence.
+fn portable_rows<'de, D, T, U>(
+    input: D,
+    expand: impl Fn(Rows<T>, &mut Names) -> Rows<U> + Sync,
+) -> Result<Rows<U>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Send,
+    U: Send,
+{
+    let raw = Vec::<&serde_json::value::RawValue>::deserialize(input)?;
+    let parse = |part: &[&serde_json::value::RawValue]| {
+        let rows = part
+            .iter()
+            .map(|v| serde_json::from_str(v.get()))
+            .collect::<serde_json::Result<_>>()?;
+        Ok::<_, serde_json::Error>(expand(rows, &mut Names::default()))
+    };
+    if raw.len() < 512 {
+        return parse(&raw).map_err(serde::de::Error::custom);
+    }
+    let chunks = raw
+        .par_chunks(raw.len().div_ceil(8))
+        .map(parse)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(serde::de::Error::custom)?;
+    Ok(chunks.into_iter().flatten().collect())
+}
+
 fn shared_transfers<'de, D: Deserializer<'de>>(
     input: D,
 ) -> Result<Vec<(String, Vec<Transfer>)>, D::Error> {
     if input.is_human_readable() {
-        let rows = Vec::<(String, Vec<Transfer<String>>)>::deserialize(input)?;
-        let mut names = Names::default();
-        expand_transfers(rows, |id| Ok(names.get(id)))
+        portable_rows(input, |rows: Rows<Transfer<String>>, names| {
+            expand_transfers(rows, |id| Ok::<_, std::convert::Infallible>(names.get(id))).unwrap()
+        })
     } else {
         let (names, rows) = <(Vec<Shared>, Vec<(String, Vec<Transfer<u32>>)>)>::deserialize(input)?;
         expand_transfers(rows, |id| {
@@ -219,9 +251,9 @@ fn shared_shortcuts<'de, D: Deserializer<'de>>(
     input: D,
 ) -> Result<Rows<TransferShortcut>, D::Error> {
     if input.is_human_readable() {
-        let rows = Rows::<TransferShortcut<String>>::deserialize(input)?;
-        let mut names = Names::default();
-        expand_shortcuts(rows, |id| Ok(names.get(id)))
+        portable_rows(input, |rows: Rows<TransferShortcut<String>>, names| {
+            expand_shortcuts(rows, |id| Ok::<_, std::convert::Infallible>(names.get(id))).unwrap()
+        })
     } else {
         let (names, rows) = <(Vec<Shared>, Rows<TransferShortcut<u32>>)>::deserialize(input)?;
         expand_shortcuts(rows, |id| {

@@ -318,6 +318,36 @@ impl CandidateCache {
             .ok();
     }
 
+    /// Once the service store is ready, resolve block adjacencies while
+    /// live predictions are being applied. The normal lookup below still
+    /// checks coverage, and retries any failed speculative read.
+    pub(super) fn prepare_first(
+        &mut self,
+        store: &std::path::Path,
+        services: &[String],
+        cache: Option<super::live_cache::Cache>,
+    ) -> Option<std::thread::JoinHandle<Option<Self>>> {
+        if self.explicit.is_some() || self.opening.is_none() {
+            return None;
+        }
+        let store = store.to_owned();
+        let services = services.to_vec();
+        let mut pending = std::mem::take(self);
+        std::thread::Builder::new()
+            .name("vigo-first-links".into())
+            .spawn(move || {
+                let db =
+                    Connection::open_with_flags(&store, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .ok()?;
+                let (_, reused) = pending.candidates(&db, store.to_str()?, &services).ok()?;
+                if !reused && let Some(cache) = cache {
+                    cache.save("links", &pending);
+                }
+                Some(pending)
+            })
+            .ok()
+    }
+
     /// Candidates for `services`, and whether every part was already cached.
     /// `store` names the routing store whose compacted rows, when retained,
     /// give the block trips and their first and last calls without a query.

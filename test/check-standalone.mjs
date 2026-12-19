@@ -447,16 +447,22 @@ try {
       kind: 'realtimeInstall', id, warm: false, delta: { baseId, baseGeneration, rows, feedTimestamp: stamp },
     })
     const profile = { ...ask, diagnostics: 'profile' }
+    const updates = [
+      change('b', 'start', 1, [[0, row(600)]], feedTimestamp + 1),
+      change('c', 'b', 2, [[0, row(30)]]),
+      change('d', 'c', 3, [[0, row(35)]]),
+      change('e', 'd', 4, [[0, row(40)]]),
+    ]
     const messages = [
       install, profile,
       change('bad', 'start', 1, [[0, row(1)], [2, row(500)]]), profile,
       change('bad', 'start', 1, [[0, row(1)], [0, row(2)]]),
       change('bad', 'start', 1, [[0, { tripId: 'T1' }]]),
-      change('b', 'start', 1, [[0, row(600)]], feedTimestamp + 1), profile,
+      updates[0], profile,
       change('bad', 'start', 1, [[0, row(100)]]),
       change('bad', 'b', 1, [[0, row(100)]]),
-      change('c', 'b', 2, [[0, row(30)]]), { ...profile, timePreference: 'arrive_by', time: '08:45' },
-      change('d', 'c', 3, [[0, row(35)]]), change('e', 'd', 4, [[0, row(40)]]), profile,
+      updates[1], { ...profile, timePreference: 'arrive_by', time: '08:45' },
+      updates[2], updates[3], profile,
       change('expired', 'e', 5, [], feedTimestamp - 600), profile,
       change('fresh', 'expired', 6, [[0, row(120)]], feedTimestamp), profile,
     ]
@@ -464,6 +470,22 @@ try {
       env, encoding: 'utf8', input: messages.map(q => JSON.stringify(q)).join('\n') + '\n' })
     assert.equal(result.status, 0, result.stderr)
     const lines = result.stdout.trim().split('\n').map(line => JSON.parse(line))
+    // Studio pipelines a delta and its generation-pinned query. Preserve
+    // both responses even when the next line is stale, malformed or absent.
+    const pipeline = spawnSync(binary, ['stream', '--city', city, '--stream-output=detailed'], {
+      env: { ...env, VIGO_LIVE_START: base.serviceDate }, encoding: 'utf8', timeout: 15000,
+      input: [install, updates[0], { ...profile, realtimeGeneration: 2 },
+        updates[1], { ...profile, realtimeGeneration: 2 },
+        updates[2], '{', updates[3]].map(q => typeof q === 'string' ? q : JSON.stringify(q)).join('\n') + '\n',
+    })
+    assert.equal(pipeline.status, 0, pipeline.stderr)
+    const replies = pipeline.stdout.trim().split('\n').map(line => JSON.parse(line))
+    assert.deepEqual(replies.map(r => r.sequence), [1, 2, 3, 4, 5, 6, 7, 8])
+    assert.deepEqual([0, 1, 3, 5, 7].map(i => replies[i].generation), [1, 2, 3, 4, 5])
+    assert.equal(replies[2].trace.diagnostics.realtime.snapshot.generation, 2)
+    assert.deepEqual(replies[2].trace.legs, lines[7].trace.legs)
+    assert.equal(replies[4].status, 'error')
+    assert.equal(replies[6].status, 'error')
     for (const i of [2, 4, 5, 8, 9]) assert.equal(lines[i].status, 'error', JSON.stringify(lines[i]))
     for (const [i, delay, generation, stamp] of [
       [1, 300, 1], [3, 300, 1], [7, 600, 2, feedTimestamp + 1], [11, 30, 3, feedTimestamp + 1],

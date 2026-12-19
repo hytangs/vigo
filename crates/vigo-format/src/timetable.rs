@@ -156,6 +156,7 @@ impl std::hash::Hasher for IdHasher {
 pub type IdMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<IdHasher>>;
 
 mod scan {
+    mod pages;
     use super::*;
     use std::sync::{Arc, Mutex};
 
@@ -390,6 +391,18 @@ mod scan {
         profile: Vec<[i32; 2]>,
     }
     impl<'a> Builder<'a> {
+        fn new(permissions: &'a Map<String, Map<u64, (bool, bool)>>) -> Self {
+            Self {
+                tables: Tables::default(),
+                permissions,
+                trip_permissions: None,
+                trip_id: vec![],
+                open: false,
+                steps: vec![],
+                times: vec![],
+                profile: vec![],
+            }
+        }
         fn row(&mut self, row: &rusqlite::Row) -> Result<()> {
             let bytes = |i| -> Result<&[u8]> {
                 row.get_ref(i)
@@ -397,7 +410,34 @@ mod scan {
                     .as_bytes()
                     .map_err(source_error)
             };
-            let id = bytes(2)?;
+            let direction = match row.get_ref(5).map_err(source_error)? {
+                rusqlite::types::ValueRef::Null => &[][..],
+                value => value.as_bytes().map_err(source_error)?,
+            };
+            self.push(
+                [
+                    bytes(2)?,
+                    bytes(3)?,
+                    bytes(4)?,
+                    direction,
+                    bytes(6)?,
+                    bytes(7)?,
+                ],
+                row.get(8).map_err(source_error)?,
+                [
+                    row.get(0).map_err(source_error)?,
+                    row.get(1).map_err(source_error)?,
+                ],
+                row.get(9).map_err(source_error)?,
+            )
+        }
+        fn push(
+            &mut self,
+            [id, route, service, direction, from, to]: [&[u8]; 6],
+            sequence: f64,
+            times: [f64; 2],
+            headway: bool,
+        ) -> Result<()> {
             if !self.open || id != self.trip_id.as_slice() {
                 self.finish_trip()?;
                 let text = std::str::from_utf8(id).map_err(source_error)?;
@@ -406,25 +446,17 @@ mod scan {
                 self.trip_id.extend_from_slice(id);
                 self.open = true;
             }
-            let service = self.tables.services.intern(bytes(4)?)?;
-            let route = self.tables.routes.intern(bytes(3)?)?;
-            let direction = match row.get_ref(5).map_err(source_error)? {
-                rusqlite::types::ValueRef::Null => self.tables.directions.intern(b"")?,
-                value => self
-                    .tables
-                    .directions
-                    .intern(value.as_bytes().map_err(source_error)?)?,
-            };
+            let service = self.tables.services.intern(service)?;
+            let route = self.tables.routes.intern(route)?;
+            let direction = self.tables.directions.intern(direction)?;
             // A trip's next row usually starts where the last one ended,
             // which the stop interner returns without hashing.
-            let from = self.tables.stops.intern(bytes(6)?)?;
-            let to = self.tables.stops.intern(bytes(7)?)?;
-            let sequence = row.get::<_, f64>(8).map_err(source_error)?;
+            let from = self.tables.stops.intern(from)?;
+            let to = self.tables.stops.intern(to)?;
             let (board, alight) = self
                 .trip_permissions
                 .and_then(|p| p.get(&key(sequence)).copied())
                 .unwrap_or((true, true));
-            let headway: bool = row.get(9).map_err(source_error)?;
             self.steps.push(Step {
                 route,
                 service,
@@ -436,10 +468,7 @@ mod scan {
                     | (u8::from(alight) * ALIGHT)
                     | (u8::from(headway) * HEADWAY),
             });
-            self.times.push([
-                row.get(0).map_err(source_error)?,
-                row.get(1).map_err(source_error)?,
-            ]);
+            self.times.push(times);
             Ok(())
         }
 
@@ -554,6 +583,7 @@ mod scan {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .ok()?;
+        let _ = db.execute_batch("PRAGMA mmap_size=268435456;");
         let table: bool = db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='trip_operations')",
@@ -954,7 +984,7 @@ mod scan {
 
     /// Restrict large compiled stores to whole active trips. Small stores,
     /// missing indexes and broad selections keep the sequential range scan.
-    fn selected_trips(db: &Connection, services: &[String]) -> Option<(String, Vec<String>)> {
+    fn service_filter(db: &Connection, services: &[String]) -> Option<String> {
         let count: i64 = db
             .query_row(
                 "SELECT count(*) FROM trips INDEXED BY trips_service",
@@ -977,6 +1007,10 @@ mod scan {
         if active >= count / 2 {
             return None;
         }
+        Some(selected)
+    }
+
+    fn selected_trips(db: &Connection, selected: &str) -> Option<Vec<String>> {
         let mut stmt = db
             .prepare(
                 "SELECT trip_id FROM trips INDEXED BY trips_service
@@ -988,7 +1022,7 @@ mod scan {
             .ok()?
             .collect::<rusqlite::Result<Vec<String>>>()
             .ok()?;
-        Some((selected, trips))
+        Some(trips)
     }
 
     fn build(
@@ -1002,6 +1036,18 @@ mod scan {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(source_error)?;
+        let _ = db.execute_batch("PRAGMA mmap_size=268435456;");
+        // The block dictionary and trip selection read independent tables.
+        // Overlap both with permission resolution and the connection scan.
+        let selected = services.and_then(|ids| service_filter(&db, ids));
+        let pending = selected.as_ref().and_then(|filter| {
+            let filter = filter.clone();
+            let store = path.to_owned();
+            std::thread::Builder::new()
+                .name("vigo-trip-blocks".into())
+                .spawn(move || read_blocks(&store, Some(&filter)))
+                .ok()
+        });
         let mut permissions: Map<String, Map<u64, (bool, bool)>> = Map::default();
         if has_permissions {
             let mut statement = db
@@ -1026,20 +1072,27 @@ mod scan {
         // Several ranges per thread: efficiency cores and contended
         // threads then take fewer of them instead of finishing last.
         let frequencies = frequency_departures(&db)?;
-        let selected = services.and_then(|ids| selected_trips(&db, ids));
-        if let Some((service_json, trips)) = selected {
+        if let Some(trips) = selected
+            .as_deref()
+            .and_then(|filter| selected_trips(&db, filter))
+        {
+            let transaction = db.unchecked_transaction().map_err(source_error)?;
+            let tree = pages::Tree::open(&transaction, path);
             let chunks: Vec<_> = trips
                 .chunks(trips.len().div_ceil(threads * 4).max(1))
                 .collect();
-            let (tables, blocks) = std::thread::scope(|scope| {
-                let blocks = scope.spawn(|| read_blocks(path, Some(&service_json)));
-                let tables = on_workers(&chunks, threads, |ids| {
-                    let ids = serde_json::to_string(ids).map_err(source_error)?;
-                    read_range(path, &permissions, (None, None), Some(&ids))
-                });
-                (tables, blocks.join().ok().flatten())
-            });
-            let mut store = Store::assemble(tables?, frequencies)?;
+            let tables = on_workers(&chunks, threads, |ids| {
+                if let Some(rows) = tree
+                    .as_ref()
+                    .and_then(|index| index.read(path, &permissions, ids))
+                {
+                    return Ok(rows);
+                }
+                let ids = serde_json::to_string(ids).map_err(source_error)?;
+                read_range(path, &permissions, (None, None), Some(&ids))
+            })?;
+            let mut store = Store::assemble(tables, frequencies)?;
+            let blocks = pending.and_then(|h| h.join().ok().flatten());
             store.blocks = blocks.map(|rows| rows.resolve(&store));
             store.coverage = services.map(|ids| {
                 let mut ids = ids.to_vec();
@@ -1233,16 +1286,7 @@ mod scan {
         let mut rows = statement
             .query(rusqlite::params_from_iter(parameters))
             .map_err(source_error)?;
-        let mut builder = Builder {
-            tables: Tables::default(),
-            permissions,
-            trip_permissions: None,
-            trip_id: vec![],
-            open: false,
-            steps: vec![],
-            times: vec![],
-            profile: vec![],
-        };
+        let mut builder = Builder::new(permissions);
         while let Some(row) = rows.next().map_err(source_error)? {
             builder.row(row)?;
         }

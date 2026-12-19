@@ -139,6 +139,18 @@ fn live_stream_qos() {
     }
 }
 
+enum RequestLine {
+    Bytes(Vec<u8>),
+    Parsed(serde_json::Result<Value>),
+}
+
+impl RequestLine {
+    fn pinned_route(&self, generation: u64) -> bool {
+        matches!(self, Self::Parsed(Ok(q)) if q["kind"] == "route"
+            && q["realtimeGeneration"].as_u64() == Some(generation))
+    }
+}
+
 fn run() -> Result<()> {
     let mut args = env::args().skip(1);
     let command = args.next().unwrap_or("help".into());
@@ -350,10 +362,13 @@ fn run() -> Result<()> {
                 }
             },
             move |bytes| {
-                if std::mem::take(&mut first) && bytes.len() <= line_limit {
-                    Ok(serde_json::from_slice::<Value>(&bytes))
+                // Parse small live requests while the worker installs the
+                // preceding observation. Keep large queued bodies bounded.
+                let parse = std::mem::take(&mut first) || (early && bytes.len() <= 8192);
+                if parse && bytes.len() <= line_limit {
+                    RequestLine::Parsed(serde_json::from_slice(&bytes))
                 } else {
-                    Err(bytes)
+                    RequestLine::Bytes(bytes)
                 }
             },
         )
@@ -456,11 +471,11 @@ fn run() -> Result<()> {
             idle_released = false;
             sequence += 1;
             let value = match bytes? {
-                Ok(parsed) => parsed,
-                Err(bytes) if bytes.len() > line_limit => {
+                RequestLine::Parsed(parsed) => parsed,
+                RequestLine::Bytes(bytes) if bytes.len() > line_limit => {
                     return fail(format!("NDJSON line exceeds {} MiB", line_limit >> 20));
                 }
-                Err(bytes) => serde_json::from_slice(&bytes),
+                RequestLine::Bytes(bytes) => serde_json::from_slice(&bytes),
             };
             let result = match value {
                 Ok(mut q) => {
@@ -475,6 +490,7 @@ fn run() -> Result<()> {
                     }
                     if command == "stream" && q["kind"] == "realtimeInstall" {
                         let id = q.get("id").cloned();
+                        let correction = early && q.get("delta").is_some();
                         let mut result = city.install_live_snapshot(&mut q).unwrap_or_else(error);
                         if result.get("error").is_some()
                             && let Some(id) = id
@@ -482,7 +498,22 @@ fn run() -> Result<()> {
                             result["id"] = id;
                         }
                         result["sequence"] = json!(sequence);
-                        write_json(&mut stdout, &result, false)?;
+                        // Studio pipelines a correction and its pinned OD in
+                        // one write. Flush the two replies together only when
+                        // that exact OD is already waiting. Never wait for a
+                        // second line or delay a failed installation.
+                        if correction && result["installed"] == true {
+                            pending_line = received.try_recv().ok();
+                        }
+                        if let Some(Ok(line)) = &pending_line
+                            && let Some(generation) = result["generation"].as_u64()
+                            && line.pinned_route(generation)
+                        {
+                            write_compact(&mut stdout, &result)?;
+                            stdout.write_all(b"\n")?;
+                        } else {
+                            write_json(&mut stdout, &result, false)?;
+                        }
                         outstanding.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                         continue;
                     }
@@ -510,7 +541,11 @@ fn run() -> Result<()> {
                         })
                         .unwrap_or_else(error);
                     city.retain_realtime_snapshot(&mut q);
-                    crate::defer_drop(q);
+                    if early && kind == "route" && q.get("realtimeGeneration").is_some() {
+                        drop(q);
+                    } else {
+                        crate::defer_drop(q);
+                    }
                     if command == "stream"
                         && stream_output == "detailed"
                         && let Some(Value::String(inputs)) = &studio

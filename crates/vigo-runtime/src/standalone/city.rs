@@ -435,11 +435,76 @@ impl SharedTransferIndex {
     }
 }
 
+/// An opening worker can either restore a projection or build it from
+/// SQLite before the access context supplies the definitive stop order.
+struct OpeningSchedule {
+    source: ScheduleSource,
+    persisted: bool,
+}
+
+impl OpeningSchedule {
+    fn restore(source: ScheduleSource) -> Self {
+        source.names.trip_index();
+        Self {
+            source,
+            persisted: true,
+        }
+    }
+
+    fn build(
+        store: String,
+        permissions: bool,
+        expected: u64,
+        day: NaiveDate,
+        instances: Vec<ServiceInstance>,
+    ) -> Option<Self> {
+        let db = Connection::open_with_flags(&store, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+        let stop_ids: Vec<String> = db
+            .prepare("SELECT stop_id FROM stops ORDER BY stop_id")
+            .ok()?
+            .query_map([], |r| r.get(0))
+            .ok()?
+            .collect::<rusqlite::Result<_>>()
+            .ok()?;
+        if stop_ids.len() as u64 != expected {
+            return None;
+        }
+        let days = Some(City::instance_days(&instances));
+        let key = format!("{day}:{days:?}");
+        let arrays = vigo_format::read_city_service_timetable(ServiceTimetableInput {
+            store_path: store,
+            stop_ids,
+            service_ids: vec![],
+            has_connection_permissions: permissions,
+            segment_count: None,
+            service_instances: Some(instances),
+            maximum_departure_seconds: None,
+        })
+        .ok()?;
+        let source = ScheduleSource::new(key, arrays);
+        source.names.trip_index();
+        Some(Self {
+            source,
+            persisted: false,
+        })
+    }
+
+    fn matches(&self, key: &str, stops: &[Stop]) -> bool {
+        self.source.key == key
+            && self
+                .source
+                .names
+                .stop_ids
+                .iter()
+                .eq(stops.iter().map(|s| &s.id))
+    }
+}
+
 type Opening<T> = Option<std::thread::JoinHandle<Option<T>>>;
 type PedestrianBundles = (Arc<cch::CchBundle>, Arc<cch::MetricBundle>);
 pub struct City {
     live_cache: Option<super::live_cache::Cache>,
-    opening_source: Opening<ScheduleSource>,
+    opening_source: Opening<OpeningSchedule>,
     opening_hierarchy: Opening<PedestrianBundles>,
     pub(crate) path: PathBuf,
     /// The routing store; a City's is `routing/project.sqlite`.
@@ -452,7 +517,7 @@ pub struct City {
     pub(crate) street_bounds: Value,
     pub(crate) street_directory: PathBuf,
     pub(crate) context: Image,
-    pub(crate) access: AccessContext,
+    pub(crate) access: Arc<AccessContext>,
     pub(crate) stops: Vec<Stop>,
     pub(crate) stop_index: HashMap<String, usize>,
     pub(crate) members: Vec<String>,
@@ -724,12 +789,9 @@ impl City {
         let live_cache = live_first
             .then(|| super::live_cache::Cache::for_store(&db_path))
             .flatten();
-        let opening_source = live_cache.as_ref().and_then(|c| {
-            c.open_with("schedule", |source: ScheduleSource| {
-                source.names.trip_index();
-                source
-            })
-        });
+        let mut opening_source = live_cache
+            .as_ref()
+            .and_then(|c| c.open_with("schedule", OpeningSchedule::restore));
         let opening_links = live_cache.as_ref().and_then(|c| c.opening("links"));
         let opening_transfers = live_cache.as_ref().and_then(|c| c.opening("transfers"));
         if db_path.with_extension("sqlite-wal").exists() {
@@ -818,18 +880,35 @@ impl City {
             if opening_links.is_none() {
                 linked_candidates.prefetch(&db_path);
             }
-            let _ = calendar.set(index);
             if opening_source.is_none() {
-                let _ = std::thread::Builder::new()
+                let zone = zones.clock().ok();
+                let maximum = metadata["maximumServiceTimeSeconds"]
+                    .as_f64()
+                    .unwrap_or_default();
+                let expected = metadata["stopCount"].as_u64().unwrap_or_default();
+                // Speculate through tomorrow. Verify exact dated service coverage
+                // and stop numbering before accepting this schedule.
+                let preview = zone.and_then(|zone| {
+                    Self::dated_instances(&index, zone, day, 0., maximum, 108000.)
+                        .ok()
+                        .flatten()
+                });
+                opening_source = std::thread::Builder::new()
                     .name("vigo-live-prefetch".into())
                     .spawn(move || {
-                        vigo_format::preload_city_services(
-                            &store,
-                            permissions,
-                            &services.into_iter().collect::<Vec<_>>(),
-                        );
-                    });
+                        let Some(instances) = preview.filter(|_| expected >= 1000) else {
+                            vigo_format::preload_city_services(
+                                &store,
+                                permissions,
+                                &services.into_iter().collect::<Vec<_>>(),
+                            );
+                            return None;
+                        };
+                        OpeningSchedule::build(store, permissions, expected, day, instances)
+                    })
+                    .ok();
             }
+            let _ = calendar.set(index);
         }
         let access_path = layout.sidecar(".access-context.bin");
         let (context, mut access, cached_stops) =
@@ -887,6 +966,7 @@ impl City {
         let speed = number(&policy, "walkingSpeedKph", 4.8, 1., 8.)?;
         let padding = number(&policy, "accessPaddingFactor", 1., 0.75, 3.)?;
         let overhead = number(&policy, "accessOverheadSeconds", 0., 0., 900.)?;
+        let save_access = cached_stops.is_none();
         let stops = if let Some(stops) = cached_stops {
             stops
         } else {
@@ -910,15 +990,21 @@ impl City {
                     location,
                 });
             }
-            if let Some(cache) = &live_cache
-                && let Ok(header) = serde_json::to_vec(&context.header)
-            {
-                cache.save("access", (header, &access, &stops));
-            }
             stops
         };
         if Some(stops.len() as u64) != metadata["stopCount"].as_u64() {
             return fail("Prepared stop count mismatch");
+        }
+        let access = Arc::new(access);
+        if save_access
+            && let Some(cache) = live_cache.clone()
+            && let Ok(header) = serde_json::to_vec(&context.header)
+        {
+            let compiled = access.clone();
+            let records = stops.clone();
+            let _ = std::thread::Builder::new()
+                .name("vigo-save-access".into())
+                .spawn(move || cache.save("access", (header, compiled, records)));
         }
         let stop_index: HashMap<_, _> = stops
             .iter()
@@ -1218,8 +1304,6 @@ impl City {
         }
         let opt = super::query::Options::parse(request)?;
         let zone = self.zones.clock()?;
-        let epoch = |day: NaiveDate| super::calendar::service_epoch(zone, day);
-        let origin = epoch(date)?;
         let maximum = self.metadata["maximumServiceTimeSeconds"]
             .as_f64()
             .unwrap_or(0.);
@@ -1234,6 +1318,24 @@ impl City {
         if self.zones.shifted() {
             return self.feed_service_instances(date, Some((minimum, maximum, end)));
         }
+        Self::dated_instances(self.calendar()?, zone, date, minimum, maximum, end)
+    }
+    fn instance_days(instances: &[ServiceInstance]) -> BTreeSet<(&String, i32)> {
+        instances
+            .iter()
+            .map(|v| (&v.service_date, v.offset_seconds))
+            .collect()
+    }
+    fn dated_instances(
+        index: &super::calendar::CalendarIndex,
+        zone: chrono_tz::Tz,
+        date: NaiveDate,
+        minimum: f64,
+        maximum: f64,
+        end: f64,
+    ) -> Result<Option<Vec<ServiceInstance>>> {
+        let epoch = |day: NaiveDate| super::calendar::service_epoch(zone, day);
+        let origin = epoch(date)?;
         let mut days = vec![];
         for delta in -3..=5 {
             let Some(day) = date.checked_add_signed(chrono::Duration::days(delta)) else {
@@ -1253,7 +1355,7 @@ impl City {
         }
         let mut instances = vec![];
         for (day, offset_seconds) in days {
-            for service_id in self.services_on(day)? {
+            for service_id in index.services_on(day) {
                 instances.push(ServiceInstance {
                     service_id,
                     offset_seconds,
@@ -1400,6 +1502,7 @@ impl City {
             .iter()
             .map(String::as_str)
             .collect();
+        let mut forbidden_edges = HashSet::new();
         let mut forbidden_from = vec![];
         let mut forbidden_to = vec![];
         let mut forbidden_same_stop = vec![0; n];
@@ -1408,6 +1511,7 @@ impl City {
             if let Some((a, b)) = pair.split_once('\0')
                 && let (Some(&a), Some(&b)) = (index.get(a), index.get(b))
             {
+                forbidden_edges.insert((a, b));
                 forbidden_from.push(a);
                 forbidden_to.push(b);
                 if a == b {
@@ -1419,12 +1523,14 @@ impl City {
         let mut transfer_to = vec![];
         let mut transfer_seconds = vec![];
         for (from, edges) in &saved.transfers {
+            let Some(&a) = index.get(from) else {
+                continue;
+            };
             for edge in edges {
-                let to = &edge.to_stop_id;
-                if forbidden.contains(format!("{from}\0{to}").as_str()) {
-                    continue;
-                }
-                if let (Some(&a), Some(&b)) = (index.get(from), index.get(&**to)) {
+                if let Some(&b) = index.get(&*edge.to_stop_id) {
+                    if forbidden_edges.contains(&(a, b)) {
+                        continue;
+                    }
                     let duration = edge.min_transfer_time.unwrap_or(0.);
                     // Staying at a stop is governed by its minimum. A self-loop
                     // walk would let a cheaper inherited rule bypass it.
@@ -1446,8 +1552,11 @@ impl City {
         let mut station_offset = vec![0];
         let mut station_members = vec![];
         for (from, shortcuts) in &saved.transfer_shortcuts {
+            let Some(&a) = index.get(from) else {
+                continue;
+            };
             for edge in shortcuts {
-                if let (Some(&a), Some(&b)) = (index.get(from), index.get(&*edge.to_stop_id)) {
+                if let Some(&b) = index.get(&*edge.to_stop_id) {
                     transfer_from.push(a);
                     transfer_to.push(b);
                     transfer_seconds.push(edge.min_transfer_time);
@@ -1671,11 +1780,7 @@ impl City {
                     .filter(|v| scoped(&v.service_id))
                     .collect::<Vec<_>>()
             });
-            let days_key = instances.as_ref().map(|a| {
-                a.iter()
-                    .map(|v| (&v.service_date, v.offset_seconds))
-                    .collect::<BTreeSet<_>>()
-            });
+            let days_key = instances.as_deref().map(Self::instance_days);
             // A live snapshot is named by its content identifier, so a large
             // feed is not serialized again for every query. Freshness, which
             // changes with the clock, is not part of the key: the view records
@@ -1919,6 +2024,7 @@ impl City {
         let mut predictions = None;
         let mut pending_transfers = None;
         let mut pending_dates = None;
+        let mut pending_links = None;
         let (mut source, mut names, realtime) = if let Some(source_key) = source_key {
             let base = match self.timetable_cache.source(&source_key) {
                 Some(base) => {
@@ -1929,27 +2035,27 @@ impl City {
                     let prepared = self
                         .opening_source
                         .take()
-                        .and_then(|h| h.join().ok().flatten());
-                    let base = match prepared {
-                        Some(saved) if saved.key == source_key => Arc::new(saved),
-                        _ => {
-                            let read = self.read_schedule(services, instances, coverage_end)?;
-                            let base = Arc::new(ScheduleSource::new(source_key, read));
-                            if let Some(cache) = &self.live_cache
-                                && scopes.is_none()
-                                && self.timetable.is_none()
-                            {
-                                // The schedule is immutable. Serialize alongside overlay
-                                // resolution. A short-lived worker can leave a cache miss.
-                                let cache = cache.clone();
-                                let scheduled = base.clone();
-                                let _ = std::thread::Builder::new()
-                                    .name("vigo-save-schedule".into())
-                                    .spawn(move || cache.save("schedule", scheduled));
-                            }
-                            base
-                        }
+                        .and_then(|h| h.join().ok().flatten())
+                        .filter(|entry| entry.matches(&source_key, &self.stops));
+                    let persisted = prepared.as_ref().is_some_and(|entry| entry.persisted);
+                    let source = match prepared {
+                        Some(entry) => entry.source,
+                        None => ScheduleSource::new(
+                            source_key,
+                            self.read_schedule(services, instances, coverage_end)?,
+                        ),
                     };
+                    let base = Arc::new(source);
+                    if !persisted
+                        && let Some(cache) = self.live_cache.clone()
+                        && scopes.is_none()
+                        && self.timetable.is_none()
+                    {
+                        let scheduled = base.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("vigo-save-schedule".into())
+                            .spawn(move || cache.save("schedule", scheduled));
+                    }
                     if self.timetable_cache.insert_source(base.clone())
                         && let Some(pool) = &mut self.timetable_blocks
                     {
@@ -1968,6 +2074,11 @@ impl City {
                 && base.arrays.stop_count >= 1000
                 && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
             {
+                pending_links = self.linked_candidates.prepare_first(
+                    &self.routing_db,
+                    &linked_services,
+                    self.live_cache.clone(),
+                );
                 if live_bounds.is_some() {
                     let schedule = base.clone();
                     pending_dates = std::thread::Builder::new()
@@ -2164,6 +2275,9 @@ impl City {
             (arrays, names, Value::Null)
         };
         let linked_started = std::time::Instant::now();
+        if let Some(links) = pending_links.and_then(|worker| worker.join().ok().flatten()) {
+            self.linked_candidates = links;
+        }
         let (candidates, linked_candidates_reused) = self.linked_candidates.candidates(
             &self.db,
             &str_path(&self.routing_db)?,

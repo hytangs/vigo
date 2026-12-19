@@ -11,7 +11,7 @@ publish.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 memmap2 = "0.9"
-flate2 = "1.1"
+flate2 = { version = "1.1", features = ["zlib-rs"] }
 vigo-route = { path = "../vigo-route" }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 # JavaScript String.prototype.localeCompare order (ICU root/en collation).
