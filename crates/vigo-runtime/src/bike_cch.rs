@@ -147,6 +147,11 @@ impl RankGraph {
     fn cch_arc_count(&self) -> usize {
         self.up_head.len()
     }
+    /// Limit the pair of extra cost columns to 128 MiB per preset.
+    fn compact_metric(&self) -> bool {
+        self.cch_arc_count() <= (128 << 20) / (2 * size_of::<f64>())
+    }
+
     fn matches(&self, movements: &MovementGraph) -> bool {
         let n = self.node_count();
         let a = self.cch_arc_count();
@@ -510,8 +515,6 @@ impl Hierarchy {
         weight: impl Fn(u32) -> f64,
         public_only: bool,
     ) {
-        up.costs.fill(f64::INFINITY);
-        down.costs.fill(f64::INFINITY);
         for (from, range) in movements.input.first_out.windows(2).enumerate() {
             for index in range[0] as usize..range[1] as usize {
                 let arc = graph.input_arc(movements, from, index);
@@ -1076,6 +1079,15 @@ fn road_weight(
 }
 
 impl Weights {
+    fn allowed(
+        kernel: &BikeKernel,
+        movements: &MovementGraph,
+        graph: &RankGraph,
+        options: BikeOptions,
+    ) -> Self {
+        Self::prepare(kernel, movements, graph, options, false, 0., true, false)
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "Keep hierarchy query inputs explicit."
@@ -1364,12 +1376,24 @@ impl Prepared {
         {
             return Ok(loaded);
         }
-        let steady = Weights::prepare(kernel, &movements, &graph, options, false, 0., true, true);
+        // The two metrics read the same movement graph. Each runs the exact
+        // triangle order on disjoint columns. Keep the second metric lazy on
+        // large graphs and when running without a parallel endpoint pool.
+        let steady =
+            || Weights::prepare(kernel, &movements, &graph, options, false, 0., true, true);
+        let (steady, allowed) = if graph.compact_metric() && crate::ENDPOINT_ACCESS_POOL.is_some() {
+            crate::join_endpoint_access(steady, || {
+                Some(Weights::allowed(kernel, &movements, &graph, options))
+            })
+        } else {
+            (steady(), None)
+        };
         let hierarchy = Hierarchy {
             graph,
             up: steady.up,
             down: steady.down,
         };
+        let optimistic = allowed.map(|w| PreferencePatches::new(&hierarchy, w));
         let maximum_price_rate = (0..kernel.targets.len() as u32)
             .filter(|&edge| kernel.allowed_edge(edge, options))
             .map(|edge| {
@@ -1384,7 +1408,9 @@ impl Prepared {
             point_bounds: Default::default(),
             meters: std::sync::OnceLock::new(),
             meter_priced: std::sync::OnceLock::new(),
-            optimistic: std::sync::OnceLock::new(),
+            optimistic: optimistic
+                .map(std::sync::OnceLock::from)
+                .unwrap_or_default(),
             #[cfg(any(feature = "standalone", test))]
             dual: std::sync::OnceLock::new(),
             maximum_price_rate,
@@ -1583,16 +1609,7 @@ impl Prepared {
         self.optimistic.get_or_init(|| {
             PreferencePatches::new(
                 &self.hierarchy,
-                Weights::prepare(
-                    kernel,
-                    &self.movements,
-                    &self.hierarchy.graph,
-                    options,
-                    false,
-                    0.,
-                    true,
-                    false,
-                ),
+                Weights::allowed(kernel, &self.movements, &self.hierarchy.graph, options),
             )
         })
     }
@@ -1624,6 +1641,34 @@ pub(crate) struct PreparedSlot {
     data: std::sync::Arc<Prepared>,
 }
 
+#[cfg(feature = "standalone")]
+impl PreparedSlot {
+    // Keep only one active preset in memory. Slider and stress edits
+    // never cause an additional disk write.
+    fn should_save(&self, next: BikeOptions) -> bool {
+        self.options.profile as u8 != next.profile as u8
+            && self.options.speed_kph == default_speed()
+            && self.options.max_lts.is_none()
+            && self.data.optimistic.get().is_some()
+            && !self.data.hierarchy.up.costs.mapped()
+            && self.data.hierarchy.graph.compact_metric()
+    }
+
+    fn save(mut self, kernel: &BikeKernel) {
+        // Only the route metric goes to disk. Release the other searches
+        // before the next preset allocates its columns, unless still in use.
+        if let Some(data) = std::sync::Arc::get_mut(&mut self.data) {
+            data.physical.take();
+            data.meters.take();
+            data.meter_priced.take();
+            data.dual.take();
+            data.guards = Default::default();
+            data.point_bounds = Default::default();
+        }
+        let _ = self.data.publish(kernel, self.options, true);
+    }
+}
+
 impl BikeKernel {
     fn cch_index(&self) -> Option<&index::Store> {
         if let Some(store) = self.cch_index.get() {
@@ -1645,22 +1690,24 @@ impl BikeKernel {
         {
             return Ok((prepared.data.clone(), true));
         }
-        // Keep one active profile in RAM. Only promote a preset when
-        // switching profiles, never for a speed slider or a stress filter.
-        // Cap the extra on-disk columns at 128 MiB per preset.
+        let build = || Prepared::new(self, options);
         #[cfg(feature = "standalone")]
-        if let Some(old) = slot.as_ref()
-            && old.options.profile as u8 != options.profile as u8
-            && old.options.speed_kph == default_speed()
-            && old.options.max_lts.is_none()
-            && old.data.optimistic.get().is_some()
-            && !old.data.hierarchy.up.costs.mapped()
-            && old.data.hierarchy.graph.cch_arc_count() <= (128 << 20) / (2 * size_of::<f64>())
+        let next = if let Some(old) = slot
+            .take()
+            .filter(|old| old.should_save(options) && self.cch_index().is_some())
         {
-            let _ = old.data.publish(self, old.options, true);
-        }
-        *slot = None;
-        let data = std::sync::Arc::new(Prepared::new(self, options)?);
+            // The old preset owns a different file. Join before releasing
+            // the slot so a quick switch back sees the completed write.
+            crate::join_endpoint_access(build, move || old.save(self)).0
+        } else {
+            build()
+        };
+        #[cfg(not(feature = "standalone"))]
+        let next = {
+            *slot = None;
+            build()
+        };
+        let data = std::sync::Arc::new(next?);
         *slot = Some(PreparedSlot {
             options,
             data: data.clone(),
@@ -2865,7 +2912,16 @@ mod tests {
         );
         let preset = BikeOptions::default();
         let first = k.hierarchy(preset).unwrap().0;
-        first.optimistic(&k, preset);
+        let expected = PreferencePatches::new(
+            &first.hierarchy,
+            Weights::allowed(&k, &first.movements, &first.hierarchy.graph, preset),
+        );
+        let actual = first.optimistic(&k, preset);
+        for (a, b) in [(&expected.up, &actual.up), (&expected.down, &actual.down)] {
+            assert_eq!(&*a.ids, &*b.ids);
+            assert_eq!(&*a.costs, &*b.costs);
+            assert_eq!(&*a.witness, &*b.witness);
+        }
         assert!(!first.hierarchy.up.costs.mapped());
         let fast = BikeOptions {
             profile: Profile::Fast,
