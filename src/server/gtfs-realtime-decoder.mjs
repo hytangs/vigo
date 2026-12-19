@@ -243,6 +243,9 @@ function readFeedHeader(tag, result, pbf) {
 // fields, including their lengths and intervening tags. A changed group
 // falls back to individual comparisons, so one edit decodes just one trip.
 const batchSize = 32
+const alignmentRadius = 8
+const entityLimit = 100_000
+
 // A changed varint or header can shift every following entity without
 // changing any of its bytes. Keep validated, normalized records in that
 // case too. Never move ranges in place before a whole feed is accepted.
@@ -252,13 +255,33 @@ function shiftedRange(row, shift) {
     entity: row.entity, stops: row.stops, normalized: row.normalized }
 }
 
+// A trip entering or leaving the feed moves the following rows. A bounded
+// search near the last alignment avoids a second index over the entire feed.
+// Only an exact match of the complete payload permits reuse.
+function findTrip(pbf, index, start, end) {
+  const { ranges, bytes } = pbf.previous
+  const expected = index + pbf.tripOffset
+  const limit = Math.min(expected + alignmentRadius + 1, ranges.length)
+  // Advance monotonically. Duplicate payloads must never alias two output
+  // entities to the same cached object.
+  for (let i = Math.max(pbf.nextTrip, expected - alignmentRadius); i < limit; i++) {
+    const row = ranges[i]
+    if (row && row.end - row.start === end - start &&
+        bytes.compare(pbf.buf, start, end, row.start, row.end) === 0) {
+      pbf.tripOffset = i - index
+      pbf.nextTrip = i + 1
+      return row
+    }
+  }
+}
+
 function reuseTrips(pbf, entities) {
   const { ranges, bytes } = pbf.previous
-  const first = entities.length
+  const first = entities.length + pbf.tripOffset
   const limit = first + batchSize
   const last = ranges[limit - 1]
   const head = ranges[first]
-  if (!head || !last) return false
+  if (!head || !last || entities.length + batchSize > entityLimit) return false
   const shift = pbf.pos - head.lengthStart
   if (last.end + shift > pbf.length) return false
   let end = head.end
@@ -275,6 +298,7 @@ function reuseTrips(pbf, entities) {
     pbf.ranges.push(shiftedRange(ranges[i], shift))
     entities.push(ranges[i].entity)
   }
+  pbf.nextTrip = limit
   pbf.pos = end + shift
   return true
 }
@@ -282,24 +306,21 @@ function reuseTrips(pbf, entities) {
 function readFeedMessage(tag, result, pbf) {
   if (tag === 1) result.header = message(pbf, readFeedHeader, {})
   else if (tag === 2) {
-    if (result.entity.length >= 100_000) throw new Error('GTFS-RT feed exceeds 100,000 entities.')
+    if (result.entity.length >= entityLimit) throw new Error('GTFS-RT feed exceeds 100,000 entities.')
     if (!pbf.ranges) {
       result.entity.push(message(pbf, readFeedEntity, {}))
       return
     }
     if (pbf.previous && result.entity.length % batchSize === 0 && reuseTrips(pbf, result.entity)) return
     const lengthStart = pbf.pos
-    // Compare the exact length-delimited payload at this position. A reorder
-    // or any changed byte simply decodes that entity again. Reused records
-    // consume the same budget, including duplicate protobuf fields.
+    // Reused records consume the same budget, including duplicate fields.
     const end = pbf.readVarint() + pbf.pos
     const start = pbf.pos
     if (!Number.isSafeInteger(end) || end < start || end > pbf.length) throw new Error('Invalid GTFS-RT entity length')
-    const old = pbf.previous?.ranges[result.entity.length]
+    const old = pbf.previous && findTrip(pbf, result.entity.length, start, end)
     const before = pbf.vigoStopUpdates ?? 0
     let entity
-    if (old && old.end - old.start === end - start &&
-        pbf.previous.bytes.compare(pbf.buf, start, end, old.start, old.end) === 0) {
+    if (old) {
       pbf.pos = end
       countStops(pbf, old.stops)
       if (old.start - old.lengthStart === start - lengthStart) {
@@ -327,6 +348,8 @@ export function decodeGtfsRealtimeFeed(bytes, cache) {
   const input = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
   const reader = new PbfReader(input)
   if (cache) {
+    reader.tripOffset = 0
+    reader.nextTrip = 0
     reader.previous = cache.previous
     reader.ranges = []
   }

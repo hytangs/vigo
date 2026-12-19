@@ -77,28 +77,30 @@ function vehiclePositionToRecord(entity) {
   })
 }
 
+// Build stop predictions directly. Freezing each level as it is produced
+// avoids walking the entire stop list again to freeze the trip.
 function stopTimeEventToRecord(event) {
-  if (!event) return undefined
-  return compactObject({
-    delay: numeric(event.delay),
-    time: numeric(event.time),
-    uncertainty: numeric(event.uncertainty),
-    scheduledTime: numeric(event.scheduledTime),
-  })
+  const row = {}
+  if (Number.isFinite(event.delay)) row.delay = event.delay
+  if (Number.isFinite(event.time)) row.time = event.time
+  if (Number.isFinite(event.uncertainty)) row.uncertainty = event.uncertainty
+  if (Number.isFinite(event.scheduledTime)) row.scheduledTime = event.scheduledTime
+  return Object.freeze(row)
 }
 
 function stopTimeUpdateToRecord(update) {
-  return compactObject({
-    stopSequence: numeric(update?.stopSequence),
-    stopTimeProperties: update?.stopTimeProperties,
-    stopId: update?.stopId,
-    scheduleRelationship: enumLabel(
-      gtfsRealtime.StopTimeUpdate.ScheduleRelationship,
-      update?.scheduleRelationship,
-    ),
-    arrival: stopTimeEventToRecord(update?.arrival),
-    departure: stopTimeEventToRecord(update?.departure),
-  })
+  const row = {}
+  if (Number.isFinite(update?.stopSequence)) row.stopSequence = update.stopSequence
+  if (update?.stopTimeProperties != null && update.stopTimeProperties !== '') {
+    row.stopTimeProperties = freezeRecord(update.stopTimeProperties)
+  }
+  if (update?.stopId != null && update.stopId !== '') row.stopId = freezeRecord(update.stopId)
+  if (update?.scheduleRelationship != null) {
+    row.scheduleRelationship = enumLabel(gtfsRealtime.StopTimeUpdate.ScheduleRelationship, update.scheduleRelationship)
+  }
+  if (update?.arrival) row.arrival = stopTimeEventToRecord(update.arrival)
+  if (update?.departure) row.departure = stopTimeEventToRecord(update.departure)
+  return Object.freeze(row)
 }
 
 // A decoder cache hit returns the same validated entity. Keep the immutable
@@ -167,7 +169,7 @@ function tripUpdateToRecord(entity) {
     stopUpdateCount: tripUpdate?.stopTimeUpdate?.length ?? 0,
     nextStopId: firstUpcoming?.stopId,
     nextStopSequence: firstUpcoming?.stopSequence,
-    stopTimeUpdates: (tripUpdate?.stopTimeUpdate ?? []).map(stopTimeUpdateToRecord),
+    stopTimeUpdates: Object.freeze((tripUpdate?.stopTimeUpdate ?? []).map(stopTimeUpdateToRecord)),
   })
 }
 

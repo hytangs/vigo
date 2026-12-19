@@ -199,7 +199,19 @@ deletedWriter.writeMessage(1, writeHeader, { version: '2.0', incrementality: 0, 
 deletedWriter.writeMessage(2, (_, out) => { out.writeStringField(1, 'deleted'); out.writeBooleanField(2, true) })
 assert.throws(() => decodeGtfsRealtimeFeed(deletedWriter.finish()), /is_deleted requires unsupported DIFFERENTIAL/)
 
-assert.deepEqual(realtimeSnapshotFromFeed(feed, 'fixture', Date.now(), 'application/x-protobuf').tripUpdates[0].stopTimeUpdates[0].stopTimeProperties, { pickupType: 1, dropOffType: 2 })
+{
+  const records = realtimeSnapshotFromFeed(feed, 'fixture', Date.now(), 'application/x-protobuf').tripUpdates[0].stopTimeUpdates
+  const [stop] = records
+  assert.deepEqual(stop.stopTimeProperties, { pickupType: 1, dropOffType: 2 })
+  for (const value of [records, stop, stop.stopTimeProperties, stop.arrival, stop.departure]) assert(Object.isFrozen(value))
+  const calls = [{ stopSequence: 0, stopId: '', scheduleRelationship: 0,
+    arrival: { delay: -1, time: 0, uncertainty: 0, scheduledTime: 17 }, departure: { delay: NaN, time: Infinity } }]
+  const raw = { entity: [{ tripUpdate: { stopTimeUpdate: calls } }] }
+  const [row] = realtimeSnapshotFromFeed(raw, 'fixture', Date.now(), 'application/x-protobuf').tripUpdates
+  calls[0].arrival.delay = 42
+  assert.deepEqual(row.stopTimeUpdates, [{ stopSequence: 0, scheduleRelationship: 'SCHEDULED',
+    arrival: { delay: -1, time: 0, uncertainty: 0, scheduledTime: 17 }, departure: {} }])
+}
 
 // Only unchanged, byte-identical trip entities can share validated data.
 {
@@ -269,11 +281,12 @@ assert.deepEqual(realtimeSnapshotFromFeed(feed, 'fixture', Date.now(), 'applicat
 // Runs may span neither a new header nor a changed length-delimited entity.
 {
   const cache = {}
-  const encode = (change, delay, header) => {
+  const order = Array.from({ length: 96 }, (_, i) => i)
+  const encode = (change, delay, header, ids = order) => {
     const p = new PbfWriter()
     const write = incrementality => p.writeMessage(1, writeHeader, { version: '2.0', incrementality, timestamp: 100, feedVersion: 'v' })
     write(0)
-    for (let i = 0; i < 96; i++) {
+    for (const i of ids) {
       if (i === 12 && header != null) write(header)
       p.writeMessage(2, (_, entity) => {
         entity.writeStringField(1, String(i))
@@ -322,4 +335,19 @@ assert.deepEqual(realtimeSnapshotFromFeed(feed, 'fixture', Date.now(), 'applicat
   }
   decodeGtfsRealtimeFeed(encode(0, 5, 0), cache)
   assert.throws(() => decodeGtfsRealtimeFeed(encode(0, 5, 1), cache), /DIFFERENTIAL/)
+  // Insertions, removals and duplicates can move a whole run without
+  // changing the predictions. Compare the entire wire output with a fresh read.
+  const base = decodeGtfsRealtimeFeed(encode(), cache)
+  const stableRows = project(base).tripUpdates
+  for (const ids of [[100, ...order], order, order.slice(2), order, [0, ...order]]) {
+    const bytes = encode(47, 3, undefined, ids)
+    const current = decodeGtfsRealtimeFeed(bytes, cache)
+    const fresh = decodeGtfsRealtimeFeed(bytes)
+    assert.deepEqual(current, fresh)
+    assert.equal(new Set(current.entity).size, ids.length)
+    const snapshot = project(current)
+    assert.deepEqual(JSON.parse(routingPublication(snapshot).line).snapshot, JSON.parse(routingPublication(project(fresh)).line).snapshot)
+    for (const id of [3, 32, 48, 65, 95]) assert.equal(snapshot.tripUpdates[ids.indexOf(id)], stableRows[id])
+    assert.throws(() => decodeGtfsRealtimeFeed(bytes.slice(0, -1), cache))
+  }
 }
