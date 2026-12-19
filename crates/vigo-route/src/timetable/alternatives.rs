@@ -105,6 +105,14 @@ impl TimetableKernel {
         input: TimetableParetoQueryInput,
         distinct: Option<usize>,
     ) -> Result<TimetableParetoQueryResult> {
+        self.point_rounds(input, distinct, None)
+    }
+    pub(super) fn point_rounds(
+        &mut self,
+        input: TimetableParetoQueryInput,
+        distinct: Option<usize>,
+        supplied: Option<ExactDeadlineCorridor>,
+    ) -> Result<TimetableParetoQueryResult> {
         let started = Instant::now();
         let restriction_mode = ParetoRestrictionMode::parse(input.restriction_mode.as_deref())?;
         if input.origin_stops.len() != input.origin_walk_seconds.len()
@@ -258,8 +266,9 @@ impl TimetableKernel {
                 .scalar_identity
                 .as_ref()
                 .is_some_and(|identity| identity.matches(&input));
-        let forward_envelope_built = restriction_mode.uses_forward() && !scalar_envelope_reused;
-        let forward_envelope = if !restriction_mode.uses_forward() {
+        let forward_envelope_built =
+            supplied.is_none() && restriction_mode.uses_forward() && !scalar_envelope_reused;
+        let forward_envelope = if supplied.is_some() || !restriction_mode.uses_forward() {
             ForwardRunEnvelope::default()
         } else if scalar_envelope_reused {
             let mut envelope = ForwardRunEnvelope::default();
@@ -326,7 +335,7 @@ impl TimetableKernel {
             0.0
         };
         let reverse_started = Instant::now();
-        let forward_run_layers = if restriction_mode.uses_forward() && !scalar_envelope_reused {
+        let forward_run_layers = if forward_envelope_built {
             Some(&forward_workspace.run_layers[..boarding_upper_bound as usize])
         } else {
             None
@@ -372,7 +381,9 @@ impl TimetableKernel {
             ),
             |(stops, times)| (stops.as_slice(), times.as_slice()),
         );
-        let corridor = if restriction_mode.uses_reverse() {
+        let corridor = if let Some(corridor) = supplied {
+            corridor
+        } else if restriction_mode.uses_reverse() {
             build_exact_deadline_corridor(
                 *stop_count,
                 *run_count,

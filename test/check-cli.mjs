@@ -219,6 +219,25 @@ try {
   for (const index of [0, 2, 4]) assert.equal(resident[index].result.durationMinutes, resident[index + 1].result.durationMinutes)
   assert.equal(resident[6].result.arriveMinutes + (Date.parse(resident[6].result.diagnostics.clockDate ?? '2026-07-15') - Date.parse('2026-07-15')) / 60_000, 510)
   assert.deepEqual(resident[7].surface.values, resident[8].surface.values)
+  // The full opening response and pre-encoded resident response have
+  // the same public plan. Escaped caller text cannot split a stream record.
+  const ids = ['first', 'a\\b"\n},"trace":{"result":"injected"} 🚌']
+  const details = execFileSync(executable, [...prefix, 'stream', '--stream-output=detailed', '--service-date=2026-07-15',
+    '--time=07:55', '--max-walk=0.2', `--city=${cityPath}`], {
+    encoding: 'utf8', input: ids.map(id => JSON.stringify({ id, kind: 'route', mode: 'transit', origin: 'A', destination: 'B' })).join('\n') + '\n',
+  }).trim().split('\n').map(line => JSON.parse(line))
+  assert.deepEqual(details.map(row => row.id), ids)
+  assert.deepEqual(details.map(row => row.sequence), [1, 2])
+  assert.equal(details[1].trace.timing.openMs, 0)
+  const plans = details.map(({ trace }) => {
+    assert.equal(trace.status, 'ready')
+    const plan = trace.result
+    delete plan.diagnostics.searchStats.queryMs
+    delete plan.diagnostics.searchStats.engineQueryMs
+    return plan
+  })
+  assert.deepEqual(plans[1], plans[0])
+
   const calendarDates = ['2026-07-15', '2026-07-18', '2026-07-19', '2026-07-15']
   const calendarStream = execFileSync(executable, [...prefix, 'stream', '--stream-output=detailed', `--city=${cityPath}`], {
     encoding: 'utf8', input: calendarDates.map(serviceDate => JSON.stringify({

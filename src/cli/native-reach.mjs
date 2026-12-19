@@ -20,7 +20,9 @@ export async function queryNativeCity(cityPath, request) {
   const layout = nativeLayout(cityPath)
   const opening = !runtime.cities.has(layout.key)
   const started = performance.now()
-  const trace = await runtime.query(layout, request)
+  // A pre-encoded plan has no native timing envelope. Keep the opening
+  // request on the full path even after an invalid line or a restart.
+  const trace = await runtime.query(layout, opening && request.studio ? { ...request, studio: undefined } : request)
   const wallMs = performance.now() - started
   const computeMs = Math.min(wallMs, Number(trace.timing?.totalMs ?? wallMs))
   return { trace, openMs: opening ? wallMs - computeMs : 0, computeMs }

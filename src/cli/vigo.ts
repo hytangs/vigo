@@ -1,4 +1,4 @@
-import { nativeRouteRequest, studioRouteResponse } from '../server/studio-route-plans.mjs'
+import { nativeRouteRequest, studioRouteResponse, studioPresentation, presentedStudioBody } from '../server/studio-route-plans.mjs'
 import { routingResultStatus } from '../server/gtfs/route-results.mjs'
 import { validateWheelchairRequest } from '../server/wheelchair-policy.mjs'
 import fs from 'node:fs'
@@ -30,7 +30,7 @@ import {
 import { recoverCityPublication, validateCityDirectory } from '../city.mjs'
 import { readNationalGtfsStoreMetadata } from '../server/gtfs/store-metadata.mjs'
 import { formatPublicResult, routeAlternativeRequest, selectDetailedRouteChoices } from '../server/native-routing-kernel.mjs'
-import { nativeExecutable } from '../server/runtime/native-runtime.mjs'
+import { nativeExecutable, PresentedRoute } from '../server/runtime/native-runtime.mjs'
 import { compileReachScenario, rasterAreas, rasterContours } from '../server/reach.mjs'
 import { closeNativeCity, nativePoint, nativeReachRange, nativeScenario, queryNativeCity } from './native-reach.mjs'
 import { hydrateScenarioRouteServices } from '../server/scenario-services.mjs'
@@ -51,6 +51,7 @@ if (process.send) {
 type CliArguments = Map<string, string[]>
 type RouteResult = {
   plan: RoutingPlan | undefined
+  encodedPlan?: Buffer
   choices?: RoutingPlan[]
   alternativeSearch?: Record<string, unknown> | null
   profileSampleCount: number
@@ -241,6 +242,7 @@ function decorateCliRoutingPlan(plan: RoutingPlan | undefined): RoutingPlan | un
 async function routeOne(
   storePath: string, request: Record<string, any>, departureWindowMinutes: number,
   alternatives: RouteAlternatives | null = null,
+  detailedStream = false,
 ): Promise<RouteResult> {
   const startedAt = performance.now()
   const body = { ...request, departureWindowMinutes: 0 }
@@ -260,7 +262,16 @@ async function routeOne(
   }
   if (alternatives) Object.assign(query, { alternatives: alternatives.count, alternativeRanking: alternatives.ranking,
     alternativeSlackMinutes: alternatives.arrivalSlackSeconds / 60 })
+  if (detailedStream && !alternatives && !departureWindowMinutes && request.mode === 'transit' && !request.sharedLegs && !request.flex) {
+    // Earlier runtimes do not recognize the plan prefix, so they return
+    // their ordinary trace through the same presentation channel.
+    const inputs = studioPresentation(request, {})
+    if (inputs) query.studio = 'plan:' + inputs
+  }
   const { trace, openMs } = await queryNativeCity(path.dirname(path.dirname(storePath)), query)
+  if (trace instanceof PresentedRoute && query.studio) {
+    return { plan: undefined, encodedPlan: presentedStudioBody(trace), profileSampleCount: 0, openMs, elapsedMs: performance.now() - startedAt }
+  }
   const response = studioRouteResponse(trace, request)
   const choices: RoutingPlan[] = response.choices.map((plan: RoutingPlan) => decorateCliRoutingPlan({ ...plan,
     diagnostics: { ...plan.diagnostics, ...(trace.clockDate ? { clockDate: trace.clockDate } : {}),
@@ -354,6 +365,7 @@ function runtimeOptions(args: CliArguments, request: Record<string, unknown> = {
 async function computeRouteRequest(
   args: CliArguments, request: Record<string, any>,
   paths: ReturnType<typeof resolveRuntimePaths>,
+  detailedStream = false,
 ) {
   if (Object.hasOwn(request, 'monteCarlo')) return computeDistribution(args, request, paths, 'route')
   const { storePath, streetStorePath, city } = paths
@@ -425,13 +437,13 @@ async function computeRouteRequest(
   })
   const routed = await routeOne(storePath, { ...baseRequest, waypoints,
     maxStreetKm: request.maxStreetKm ?? (mode === 'drive' ? 750 : 50),
-  }, options.departureWindowMinutes, alternatives)
+  }, options.departureWindowMinutes, alternatives, detailedStream)
   const queryMs = performance.now() - queryStarted
   const result = {
     schemaVersion: 'vigo.result.route.v1',
     ...publicResultMetadata,
     kind: 'route',
-    status: routed.plan?.status ?? 'blocked',
+    status: routed.encodedPlan ? 'ready' : routed.plan?.status ?? 'blocked',
     city,
     query: {
       origin,
@@ -457,7 +469,7 @@ async function computeRouteRequest(
       ...(request.minimumTransferBufferMinutes !== undefined ? { minimumTransferBufferMinutes: request.minimumTransferBufferMinutes } : {}),
       ...(request.arrivalBufferMinutes !== undefined ? { arrivalBufferMinutes: request.arrivalBufferMinutes } : {}),
     },
-    result: routed.plan ?? null,
+    result: routed.encodedPlan ?? routed.plan ?? null,
     ...(routed.choices ? { choices: routed.choices } : {}),
     ...(routed.alternativeSearch ? { alternativeSearch: routed.alternativeSearch } : {}),
     warnings: request.includeLimitations === true ? readNationalGtfsStoreMetadata(storePath).routingLimitations ?? [] : [],
@@ -685,6 +697,18 @@ async function writeNdjson(value: unknown, request?: Record<string, unknown>, ar
   await once(process.stdout, 'drain')
 }
 
+async function writeDetailed(id: string, sequence: number, trace: Record<string, unknown>) {
+  const envelope = { schema: 'vigo.stream.detail.v1', id, sequence, status: 'ok' }
+  const { result, ...fields } = trace
+  if (!Buffer.isBuffer(result)) return writeNdjson({ ...envelope, trace })
+
+  // Only the native plan is already JSON. Stringify all caller-controlled
+  // fields, including the ID, before appending the last member of trace.
+  const header = JSON.stringify({ ...envelope, trace: fields })
+  const prefix = Buffer.from(header.slice(0, -2) + ',"result":')
+  if (!process.stdout.write(Buffer.concat([prefix, result, Buffer.from('}}\n')]))) await once(process.stdout, 'drain')
+}
+
 async function runRouteStream(args: CliArguments) {
   const workers = Number(value(args, 'workers', '1'))
   if (!Number.isInteger(workers) || workers < 1 || workers > 4) throw new Error('--workers must be an integer from 1 to 4')
@@ -728,7 +752,7 @@ async function runRouteStream(args: CliArguments) {
         }
         let result
         if (Object.hasOwn(input, 'monteCarlo')) result = await computeDistribution(requestArgs, input, paths, String(input.kind))
-        else if (input.kind === 'route') result = await computeRouteRequest(requestArgs, input, paths)
+        else if (input.kind === 'route') result = await computeRouteRequest(requestArgs, input, paths, streamOutput === 'detailed')
         else if (input.kind === 'reach') result = await computeReachRequest(requestArgs, input, paths)
         else {
           const options = analyticalRuntimeOptions(requestArgs, 'matrix', input)
@@ -740,7 +764,7 @@ async function runRouteStream(args: CliArguments) {
           endToEndMs: Number((performance.now() - (sequence === 1 ? cliStartedAt : requestStarted)).toFixed(3)),
         } }
         if (streamOutput === 'detailed') {
-          await writeNdjson({ schema: 'vigo.stream.detail.v1', id, sequence, status: 'ok', trace: detailed })
+          await writeDetailed(id, sequence, detailed)
         } else {
           await writeNdjson(detailed, input, lineArgs)
         }

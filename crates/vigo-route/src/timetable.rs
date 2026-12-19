@@ -1,6 +1,7 @@
 mod transfer_rule;
 pub use transfer_rule::TransferRule;
 mod columns;
+mod patterns;
 pub use columns::TimetableBlockPool;
 type SourceU32 = columns::Column<u32>;
 type SourceU8 = columns::Column<u8>;
@@ -2131,7 +2132,7 @@ fn execute_marked_run_round(
         }
     }
     let round_label_start = workspace.labels.len();
-    touched_runs.sort_unstable_by_key(|run| departure_seconds[run_start[*run] as usize]);
+    touched_runs.sort_unstable_by_key(|run| (departure_seconds[run_start[*run] as usize], *run));
     for run in touched_runs {
         let mut predecessor = NO_STATE;
         let mut predecessor_walking = f64::INFINITY;
@@ -2162,6 +2163,43 @@ fn execute_marked_run_round(
             }
             stats.scanned_departures += 1;
             let stop = from_stop[connection] as usize;
+            // An incoming bridge ends before a rider boards this segment.
+            // A shorter walk to the new stop can replace the predecessor
+            // downstream, but it cannot supply a ride to the stop itself.
+            let trip = segment_trip[connection] as i32;
+            if predecessor >= 0
+                && connection > boarding
+                && continuity_break[connection] == 0
+                && segment_run[connection - 1] as usize == run
+                && to_stop[connection - 1] != from_stop[connection]
+            {
+                let bridge_stop = from_stop[connection] as usize;
+                if deadline_allows(stop_deadlines[bridge_stop], connection_departure) {
+                    add_round_label(
+                        workspace,
+                        epoch,
+                        destination_workspace,
+                        destination_epoch,
+                        best,
+                        stats,
+                        bridge_stop,
+                        connection_departure,
+                        true,
+                        true,
+                        true,
+                        predecessor,
+                        2,
+                        trip,
+                        sequence[boarding] as f64,
+                        sequence[connection - 1] as f64 + 0.5,
+                        0,
+                        arrival_upper_bound,
+                        boarding_upper_bound,
+                        transfer_penalty_seconds,
+                        walk_reluctance,
+                    );
+                }
+            }
             if can_board[connection] == 1 {
                 let mut candidate = NO_STATE;
                 let mut candidate_walking = predecessor_walking;
@@ -2215,39 +2253,6 @@ fn execute_marked_run_round(
             if predecessor < 0 {
                 continue;
             }
-            let trip = segment_trip[connection] as i32;
-            if connection > boarding
-                && continuity_break[connection] == 0
-                && segment_run[connection - 1] as usize == run
-                && to_stop[connection - 1] != from_stop[connection]
-            {
-                let bridge_stop = from_stop[connection] as usize;
-                if deadline_allows(stop_deadlines[bridge_stop], connection_departure) {
-                    add_round_label(
-                        workspace,
-                        epoch,
-                        destination_workspace,
-                        destination_epoch,
-                        best,
-                        stats,
-                        bridge_stop,
-                        connection_departure,
-                        true,
-                        true,
-                        true,
-                        predecessor,
-                        2,
-                        trip,
-                        sequence[boarding] as f64,
-                        sequence[connection - 1] as f64 + 0.5,
-                        0,
-                        arrival_upper_bound,
-                        boarding_upper_bound,
-                        transfer_penalty_seconds,
-                        walk_reluctance,
-                    );
-                }
-            }
             if can_alight[connection] == 1 && arrival_seconds[connection] as f64 <= ride_upper_bound
             {
                 let alight_stop = to_stop[connection] as usize;
@@ -2294,15 +2299,19 @@ fn execute_marked_run_round(
     let mut transfer_sources: Vec<usize> = (round_label_start..direct_label_end)
         .filter(|index| workspace.labels[*index].active && workspace.labels[*index].kind == 2)
         .collect();
-    transfer_sources.sort_unstable_by(|left, right| {
-        workspace.labels[*left]
-            .arrival
-            .total_cmp(&workspace.labels[*right].arrival)
-            .then_with(|| {
-                workspace.labels[*left]
-                    .walking_seconds
-                    .total_cmp(&workspace.labels[*right].walking_seconds)
-            })
+    // Preserve scan order between different rides. Within a ride,
+    // prefer the last exit with the same arrival and walking cost.
+    for group in
+        transfer_sources.chunk_by_mut(|&a, &b| workspace.labels[a].trip == workspace.labels[b].trip)
+    {
+        group.reverse();
+    }
+    transfer_sources.sort_by(|&left, &right| {
+        let a = &workspace.labels[left];
+        let b = &workspace.labels[right];
+        a.arrival
+            .total_cmp(&b.arrival)
+            .then_with(|| a.walking_seconds.total_cmp(&b.walking_seconds))
     });
     for index in transfer_sources {
         let stop = workspace.labels[index].state as usize / STATE_STRIDE;
@@ -2533,6 +2542,7 @@ struct ForwardRunEnvelope {
 }
 
 struct ForwardWorkspace {
+    patterns: patterns::Cache,
     run_layers: Vec<Vec<u8>>,
     changed_stops: Vec<usize>,
     layer_earliest: Vec<u32>,
@@ -2615,6 +2625,7 @@ impl ScalarEnvelopeIdentity {
 impl ForwardWorkspace {
     fn new(stop_count: usize, run_count: usize) -> Self {
         Self {
+            patterns: patterns::Cache::default(),
             run_layers: Vec::new(),
             changed_stops: Vec::new(),
             layer_earliest: Vec::new(),
@@ -2639,6 +2650,7 @@ impl ForwardWorkspace {
             + self.stop_layer_mask.capacity() * std::mem::size_of::<u32>()
             + self.run_layer_mask.capacity() * std::mem::size_of::<u32>()
             + self.scalar_runs.capacity() * std::mem::size_of::<u64>()
+            + self.patterns.byte_length()
             + self.scalar_first_boarding.capacity() * std::mem::size_of::<u32>()
             + self
                 .scalar_identity
@@ -3517,6 +3529,7 @@ impl TimetableQueryWorkspace {
         w.scalar_runs.resize(runs.div_ceil(u64::BITS as usize), 0);
         w.scalar_first_boarding.resize(runs, u32::MAX);
         w.scalar_identity = None;
+        w.patterns = patterns::Cache::default();
         if let Some(w) = &mut self.journey_workspace {
             w.rebind(stops, runs);
         }
