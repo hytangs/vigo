@@ -116,6 +116,7 @@ function fakeSpawn(_executable, args, options) {
   }
   try {
     await send('a')
+    assert.equal(spawned.at(-1).env.VIGO_PREPARE, process.env.VIGO_PREPARE || 'none')
     await send('a')
     await assert.rejects(send('bad', true), /Invalid live feed/)
     await send('a')

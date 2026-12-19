@@ -1,3 +1,4 @@
+use super::predictions::Predictions;
 use super::{Result, access::AccessContext, fail, flag, number};
 use crate::realtime::{self, TimetableNames};
 use crate::*;
@@ -430,6 +431,7 @@ pub struct City {
     /// Linked-trip candidates retained across timetables and date switches.
     pub(super) linked_candidates: super::linked_trips::CandidateCache,
     pub(crate) timetable_cache: super::timetable_cache::TimetableCache,
+    pub(super) predictions: Option<Predictions>,
     pub(crate) query_workspace: Option<crate::timetable::TimetableQueryWorkspace>,
     pub(crate) timetable_preparations: u64,
     pub(crate) timetable_activation_ms: f64,
@@ -541,29 +543,77 @@ impl City {
         })
     }
 
+    /// The live timetable needs service and transfer metadata but never
+    /// touches the pedestrian graph. Validate and load that graph while the
+    /// caller builds the entire first timetable, including its search indexes.
+    pub(super) fn activate_with_streets(&mut self, request: &Value) -> Result<()> {
+        if self.pending_pedestrian_profile.is_none()
+            || self.timetable.is_some()
+            || (self.query_live.is_none() && request.get("realtimeSnapshot").is_none())
+            || !std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+        {
+            self.ensure_pedestrian_hierarchy()?;
+            return self.activate(request);
+        }
+        let directory = self.path.clone();
+        let member_count = self.members.len();
+        let placeholder = CoordinateKernel::from_shared_snapshot(self.street.snapshot.clone());
+        let mut street = std::mem::replace(&mut self.street, placeholder);
+        let mut pending = self.pending_pedestrian_profile.take();
+        let (streets, timetable) = std::thread::scope(|scope| {
+            let load =
+                || Self::load_pedestrian(&mut street, &directory, &mut pending, member_count);
+            let worker = std::thread::Builder::new()
+                .name("vigo-pedestrian".into())
+                .spawn_scoped(scope, load)
+                .ok();
+            let timetable = self.activate(request);
+            (
+                worker.map(|w| w.join().unwrap_or_else(|e| std::panic::resume_unwind(e))),
+                timetable,
+            )
+        });
+        self.street = street;
+        self.pending_pedestrian_profile = pending;
+        match streets {
+            Some(result) => result?,
+            None => self.ensure_pedestrian_hierarchy()?,
+        }
+        timetable
+    }
+
     pub(crate) fn ensure_pedestrian_hierarchy(&mut self) -> Result<()> {
-        if self.street.street_cch_load_diagnostics().is_none() {
-            let snapshot = self
-                .path
-                .join("osm/street-index.sqlite.street-accelerator-v7.bin");
+        Self::load_pedestrian(
+            &mut self.street,
+            &self.path,
+            &mut self.pending_pedestrian_profile,
+            self.members.len(),
+        )
+    }
+    fn load_pedestrian(
+        street: &mut CoordinateKernel,
+        directory: &Path,
+        pending: &mut Option<(PathBuf, String)>,
+        member_count: usize,
+    ) -> Result<()> {
+        if street.street_cch_load_diagnostics().is_none() {
+            let snapshot = directory.join("osm/street-index.sqlite.street-accelerator-v7.bin");
             let (structure_path, metric_path, _) = cch_files(&snapshot, "street")?;
-            self.street.load_street_cch_index(StreetCchLoadInput {
+            street.load_street_cch_index(StreetCchLoadInput {
                 structure_path,
                 metric_path,
             })?;
         }
-        if let Some((path, key)) = &self.pending_pedestrian_profile {
-            self.street
-                .load_access_profile_snapshot(str_path(path)?, key.clone())?;
-            if self
-                .street
+        if let Some((path, key)) = &*pending {
+            street.load_access_profile_snapshot(str_path(path)?, key.clone())?;
+            if street
                 .profile
                 .as_ref()
-                .is_none_or(|p| p.member_lons.len() != self.members.len())
+                .is_none_or(|p| p.member_lons.len() != member_count)
             {
                 return fail("Coordinate access member count mismatch");
             }
-            self.pending_pedestrian_profile = None;
+            *pending = None;
         }
         Ok(())
     }
@@ -900,6 +950,7 @@ impl City {
             static_heap_bytes: OnceLock::new(),
             served_stop_indices: OnceLock::new(),
             timetable_cache: super::timetable_cache::TimetableCache::from_env()?,
+            predictions: None,
             query_workspace: None,
             timetable_preparations: 0,
             timetable_activation_ms: 0.,
@@ -1670,6 +1721,7 @@ impl City {
         let mut realtime_alerts_ms = 0.;
         let mut realtime_trips: Arc<[u32]> = Arc::new([]);
         let mut alerts = None;
+        let mut predictions = None;
         let (mut source, mut names, realtime) = if let Some(source_key) = source_key {
             let base = match self.timetable_cache.source(&source_key) {
                 Some(base) => {
@@ -1704,8 +1756,10 @@ impl City {
                 .prepare("SELECT DISTINCT trip_id FROM frequencies WHERE exact_times=0")?
                 .query_map([], |r| r.get(0))?
                 .collect::<std::result::Result<_, _>>()?;
-            let changes =
+            let mut changes =
                 realtime::resolve_updates(&base.schedule(), &input, clock, now, &headways)?;
+            // Compiled replacement trips are indexed in schedule order.
+            changes.replacements.sort_unstable_by_key(|r| r.trip);
             let mut diagnostics =
                 realtime::Counts::of(&changes.outcomes).diagnostics(input.snapshot);
             diagnostics["observedAt"] = json!(now.floor() as i64);
@@ -1725,27 +1779,71 @@ impl City {
                 ),
                 realtime::alert_validity(input.snapshot, now),
             ))?);
+            let context: [u8; 32] = hash.clone().finalize().into();
             changes.fingerprint(&mut hash);
             let fingerprint = hash.finalize().into();
             reuse_fingerprint = Some(fingerprint);
-            if let Some(resident) = self.equivalent_timetable(fingerprint) {
+            let eligible = input
+                .snapshot
+                .get("alerts")
+                .is_none_or(|a| a.as_array().is_some_and(Vec::is_empty));
+            let reused = self.equivalent_timetable(fingerprint).is_some();
+            let mut patched = None;
+            if !reused
+                && eligible
+                && let (Some(previous), Some(active), Some(pool)) = (
+                    &self.predictions,
+                    &mut self.timetable,
+                    &mut self.timetable_blocks,
+                )
+            {
+                let (candidates, _) = self.linked_candidates.candidates(
+                    &self.db,
+                    &str_path(&self.routing_db)?,
+                    &linked_services,
+                )?;
+                patched = previous.patch(
+                    context,
+                    &changes,
+                    &base.schedule(),
+                    &candidates,
+                    active,
+                    pool,
+                );
+                if patched.is_some() && active.kernel.source_block_references() > 0 {
+                    pool.prune();
+                }
+            }
+            if reused || patched.is_some() {
+                let resident = self.timetable.as_mut().unwrap();
                 if let Some(alerts) = resident.realtime.get("alerts") {
                     diagnostics["alerts"] = alerts.clone();
                 }
                 resident.key = key;
+                resident.reuse_fingerprint = Some(fingerprint);
                 resident.realtime = diagnostics;
-                // Identical resolved changes: the view is exact at this reading.
                 resident.realtime_validity = validity.map(|digest| RealtimeValidity {
                     digest,
                     observed_at: now,
                     next_change: snapshot.and_then(|s| realtime::next_validity_change(s, now)),
                 });
                 resident.heap.take();
+                self.predictions = if eligible {
+                    Predictions::retain(context, fingerprint, changes)
+                } else {
+                    None
+                };
+                if let Some(n) = patched {
+                    self.timetable_preparation_profile = json!({"incremental":true,"retimedSegments":n,"sourceReused":source_reused,"realtimeOverlayMs":overlay_started.elapsed().as_secs_f64()*1000.});
+                }
                 self.install_query_workspace();
                 return Ok(());
             }
             let mut compiled = changes.compile(&base.schedule())?;
             let names = changes.names(&base.names);
+            if eligible {
+                predictions = Predictions::retain(context, fingerprint, changes);
+            }
             realtime_overlay_ms = overlay_started.elapsed().as_secs_f64() * 1000.;
             // A replacement may introduce calls absent from the scheduled trip.
             // Reapply the prepared accessibility profile to those new calls.
@@ -1919,6 +2017,7 @@ impl City {
             "sourceReadMs":source_read_ms,"realtimeOverlayMs":realtime_overlay_ms,"realtimeAlertsMs":realtime_alerts_ms,
             "linkedCandidatesReused":linked_candidates_reused,"linkedCandidatesMs":linked_candidates_ms,"linkedTripsMs":linked_ms,
             "indexMs":index_ms,"kernelMs":kernel_started.elapsed().as_secs_f64()*1000.});
+        self.predictions = predictions;
         self.timetable = Some(Timetable {
             heap: Default::default(),
             kernel,
@@ -2106,6 +2205,7 @@ impl City {
         self.timetable.as_mut()
     }
     pub(super) fn retire_timetable(&mut self) {
+        self.predictions = None;
         if let Some(mut timetable) = self.timetable.take() {
             let workspace = timetable.kernel.take_query_workspace();
             if self.query_workspace.is_none() {

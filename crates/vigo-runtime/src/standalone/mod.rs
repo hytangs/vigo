@@ -24,6 +24,7 @@ mod ordered;
 mod planned_flex;
 mod planner;
 mod point;
+mod predictions;
 mod prepared;
 mod project;
 mod query;

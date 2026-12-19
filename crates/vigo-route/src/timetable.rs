@@ -19,6 +19,8 @@ pub use station_access_validation::*;
 mod station_access;
 pub use station_access::*;
 
+mod retime;
+pub use retime::SegmentClock;
 mod realtime;
 pub use realtime::*;
 mod scenario;

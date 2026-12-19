@@ -73,6 +73,9 @@ impl super::memory::Heap for Links {
 }
 
 impl Links {
+    pub(super) fn contains_physical(&self, trip: u32) -> bool {
+        self.physical.contains_key(&trip)
+    }
     pub(super) fn new(runs: HashMap<u32, Vec<Part>>, numbers: Vec<u32>) -> Self {
         let mut physical = HashMap::new();
         for (&run, parts) in &runs {
@@ -384,6 +387,9 @@ impl Explicit {
 }
 
 impl Candidates {
+    pub(super) fn pairs(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.all().map(|c| (c.from.as_str(), c.to.as_str()))
+    }
     fn all(&self) -> impl Iterator<Item = &Candidate> {
         self.explicit
             .links

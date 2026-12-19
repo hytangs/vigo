@@ -73,12 +73,11 @@ const affinityWaitMs = boundedInteger(process.env.VIGO_NATIVE_AFFINITY_WAIT_MS, 
 const maximumAnalysisBypasses = 4
 const generationSuffix = generation => `,"realtimeGeneration":${generation}}\n`
 const generationSuffixBytes = Buffer.byteLength(generationSuffix(Number.MAX_SAFE_INTEGER))
-// Each process loads a mode when it is first asked for it (modePreparation), so
-// an opening process activates only the timetable. The engine default, all
-// modes, adds the bicycle hierarchy and street networks to every process:
-// about 1 GB more per Boston process, with up to two processes per City.
-// An explicit VIGO_PREPARE still applies.
-const streamEnvironment = environment => environment.VIGO_PREPARE ? environment : { ...environment, VIGO_PREPARE: 'transit' }
+// Avoid opening a second City to prepare the scheduled timetable when
+// the first queued request already needs a live view. Explicit choices win.
+const streamEnvironment = (environment, liveFirst) => environment.VIGO_PREPARE
+  ? environment
+  : { ...environment, VIGO_PREPARE: liveFirst ? 'none' : 'transit' }
 const moduleDirectory = path.dirname(fileURLToPath(import.meta.url))
 const preparationRequest = request => request?.kind === 'info'
   || request?.kind === 'native' && request.operation?.endsWith('.prepare')
@@ -201,7 +200,7 @@ export function nativeLayout(root, routingStore = null) {
  * time (`current`); the runtime decides what it is given next.
  */
 class StreamProcess {
-  constructor({ executable, layout, spawnProcess, responseLimitBytes, events }) {
+  constructor({ executable, layout, spawnProcess, responseLimitBytes, events, liveFirst }) {
     this.layout = layout
     this.current = null
     this.lastUsed = Date.now()
@@ -221,7 +220,7 @@ class StreamProcess {
     this.exited = new Promise(resolve => { this.markExited = resolve })
     const args = ['stream', '--stream-output=detailed', `--city=${layout.root}`]
     if (layout.routingStore) args.push(`--routing-store=${path.basename(layout.routingStore)}`)
-    this.child = spawnProcess(executable, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: streamEnvironment(process.env) })
+    this.child = spawnProcess(executable, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: streamEnvironment(process.env, liveFirst) })
     // A closed parent closes stdin, and the stream exits on end of input.
     this.child.unref?.()
     this.child.stdout.on('data', chunk => this.receive(chunk))
@@ -922,6 +921,7 @@ export class NativeRuntime {
       spawnProcess: this.spawnProcess,
       responseLimitBytes: this.responseLimitBytes,
       events: this.#events(city),
+      liveFirst: !warm && Boolean(city.queue[0]?.publication),
     })
     city.processes.push(stream)
     // An added process takes requests once it has opened the City and loaded

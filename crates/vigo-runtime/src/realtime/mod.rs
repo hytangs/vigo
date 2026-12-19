@@ -1,6 +1,6 @@
-//! GTFS-Realtime overlays (RFC 0002) for the standalone runtime. A snapshot never edits the schedule it describes: each overlay
-//! compiles a new view from the retained schedule arrays, so every later
-//! snapshot reuses the same resident source. Predictions replace the calls of
+//! GTFS-Realtime overlays (RFC 0002) for the standalone runtime. A snapshot never edits the schedule it describes: clock-only corrections
+//! can repair a resident view. Structural changes compile from the retained
+//! schedule arrays. Predictions replace the calls of
 //! their trips and cancellations remove trips; [`alerts`] closes service.
 //! Views keep the original trip indices and so share the schedule's names;
 //! trips a feed adds follow them, with names of their own.
@@ -327,11 +327,11 @@ pub(crate) fn apply_with_headways(
 
 pub(crate) struct ResolvedUpdates {
     pub(crate) outcomes: Vec<Outcome>,
-    canceled: Vec<u8>,
-    replacements: Vec<RealtimeTripInput>,
+    pub(crate) canceled: Vec<u8>,
+    pub(crate) replacements: Vec<RealtimeTripInput>,
     /// Added trips in view order, and their trip, route, direction and
     /// service date names.
-    added: Vec<RealtimeTripInput>,
+    pub(crate) added: Vec<RealtimeTripInput>,
     added_names: Vec<[String; 4]>,
 }
 

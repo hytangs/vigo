@@ -108,6 +108,11 @@ fn invalid(trip: usize, detail: &str) -> Error {
     )
 }
 /// Checks the calls of a replaced or added trip.
+impl RealtimeTripInput {
+    pub fn valid_calls(&self, stop_count: u32) -> bool {
+        check_calls(self.trip as usize, &self.stops, stop_count).is_ok()
+    }
+}
 fn check_calls(trip: usize, calls: &[RealtimeCallInput], stop_count: u32) -> Result<()> {
     if calls.len() > (1 << 15) + 1 {
         return Err(invalid(trip, "unsupported stop count"));

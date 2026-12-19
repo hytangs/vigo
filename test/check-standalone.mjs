@@ -437,6 +437,36 @@ try {
   assert.equal(answers[8].journey.arrivalTime, '08:40:00')
   assert.equal(answers[9].journey.arrivalTime, '08:35:00')
   count++
+  // Each installed prediction replaces the preceding full observation.
+  // Check the fast path itself and compare both clock directions with
+  // independent full builds. A canceled trip must leave the fast path.
+  const corrections = [600, 300, 1, 0, 65, null, 120, 121]
+  const corrected = corrections.flatMap((delaySeconds, i) => {
+    const tripUpdates = [delaySeconds == null
+      ? { tripId: 'T2', scheduleRelationship: 'CANCELED' } : { tripId: 'T2', delaySeconds }]
+    const snapshot = { feedTimestamp, tripUpdates, alerts: [] }
+    return [{ ...replace, id: 'correction-' + i, generation: i + 1, snapshot },
+      { ...ask, diagnostics: 'profile', realtimeGeneration: i + 1 },
+      { ...ask, timePreference: 'arrive_by', time: '08:45', realtimeGeneration: i + 1 }]
+  })
+  const correctionRun = spawnSync(binary, ['stream', '--city', city, '--stream-output=detailed'], {
+    env, encoding: 'utf8', input: corrected.map(q => JSON.stringify(q)).join('\n') + '\n' })
+  assert.equal(correctionRun.status, 0, correctionRun.stderr)
+  const replies = correctionRun.stdout.trim().split('\n').map(line => JSON.parse(line))
+  for (const [i, delay] of corrections.entries()) {
+    const trace = replies[3 * i + 1].trace
+    const incremental = i > 0 && delay != null && corrections[i - 1] != null
+    assert.equal(trace.timing.timetablePreparation?.incremental === true, incremental, JSON.stringify(trace.timing))
+    for (const direction of [1, 2]) {
+      const { kind, realtimeGeneration, ...request } = corrected[3 * i + direction]
+      const fresh = run(kind, { ...request, realtimeSnapshot: corrected[3 * i].snapshot })
+      const answer = replies[3 * i + direction].trace
+      assert.equal(answer.diagnostics.realtime.snapshot.generation, realtimeGeneration)
+      assert.deepEqual([answer.status, answer.departureMinutes, answer.arrivalMinutes, answer.legs],
+        [fresh.status, fresh.departureMinutes, fresh.arrivalMinutes, fresh.legs])
+      count++
+    }
+  }
   // A reader that goes away ends the stream quietly, also when the response
   // is larger than the stream's write buffer and reaches the pipe directly.
   const large = JSON.stringify({ kind: 'matrix', ...base, origin: undefined, destination: undefined, includeJourneys: true,

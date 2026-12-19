@@ -3593,20 +3593,30 @@ impl CoordinateKernel {
                 };
                 let length = mmap.len();
                 let (origin, destination) = buckets(Arc::new(mmap))?;
-                origin
-                    .validate(
-                        node_count,
-                        profile.target_nodes.len(),
-                        expected_maximum_distance,
-                    )
-                    .map_err(Error::from_reason)?;
-                destination
-                    .validate(
-                        node_count,
-                        profile.target_nodes.len(),
-                        expected_maximum_distance,
-                    )
-                    .map_err(Error::from_reason)?;
+                let target_count = profile.target_nodes.len();
+                let validate = |b: &CchTargetBuckets| {
+                    b.validate(node_count, target_count, expected_maximum_distance)
+                };
+                // Independent directions can validate concurrently. Both
+                // must pass before the serving mapping is installed.
+                if length >= 8 * 1024 * 1024
+                    && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+                {
+                    std::thread::scope(|scope| {
+                        let worker = std::thread::Builder::new()
+                            .spawn_scoped(scope, || validate(&destination))
+                            .ok();
+                        let first = validate(&origin);
+                        let second = worker.map_or_else(
+                            || validate(&destination),
+                            |w| w.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
+                        );
+                        first.and(second)
+                    })
+                } else {
+                    validate(&origin).and_then(|()| validate(&destination))
+                }
+                .map_err(Error::from_reason)?;
                 // Decoding and validation read the whole file through that
                 // mapping. Serve the buckets from a fresh one, so the process
                 // keeps resident only the bucket pages its searches touch.

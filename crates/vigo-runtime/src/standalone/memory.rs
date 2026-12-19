@@ -214,6 +214,7 @@ impl City {
                 .to_str()
                 .map_or(0, vigo_format::retained_service_store_bytes)
             + self.linked_candidates.estimated_bytes()
+            + self.predictions.as_ref().map_or(0, |p| p.bytes())
             + self.shape_cache.retained_bytes()
             + self.route_metadata.heap_bytes()
             + self.trip_shape_ids.heap_bytes()

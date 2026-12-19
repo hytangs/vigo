@@ -451,7 +451,7 @@ impl ExitSegments<'_> {
 /// An exit's (time, run, through segment) order as one integer. Runs are
 /// contiguous, so the segment relative to its run start orders through
 /// segments within a run without looking the start up.
-fn exit_order(event: &ExitEvent) -> u64 {
+pub(super) fn exit_order(event: &ExitEvent) -> u64 {
     (event.0 << 44) | ((event.0 >> 20) & u64::from(SCAN_RUN_MASK)) << 15 | (event.0 >> 49)
 }
 

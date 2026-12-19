@@ -588,7 +588,22 @@ impl City {
             && request["mode"] != "bike"
         {
             if command == "route" && request["mode"] != "walk" {
-                self.ensure_route_streets(request)?;
+                // A direct transit OD activates the timetable and pedestrian
+                // hierarchy together after validating the points and feed.
+                if super::window::requested(request)
+                    || [
+                        "scenario",
+                        "flex",
+                        "journeyPolicy",
+                        "via",
+                        "waypoints",
+                        "windowMinutes",
+                    ]
+                    .iter()
+                    .any(|k| request.get(*k).is_some())
+                {
+                    self.ensure_route_streets(request)?;
+                }
             } else {
                 self.ensure_pedestrian_hierarchy()?;
             }
@@ -1269,7 +1284,7 @@ impl City {
         if mode != "transit" {
             return self.street_route(q, &origin, &destination, &opt, mode);
         }
-        self.activate(q)?;
+        self.activate_with_streets(q)?;
         let (a, b) = self.point_candidates(&origin, &destination, &opt)?;
         // Opt-in Flex rides this same scan as extra access and egress.
         let flexible = self.flex_overlay.take().map(|(o, d)| {
@@ -2691,11 +2706,9 @@ impl City {
             };
         }
         let operation = q["operation"].as_str().ok_or("native requires operation")?;
-        if operation == "timetable.prepare" && self.query_live.is_some() {
-            self.ensure_route_streets(q)?;
-        } else if operation.starts_with("street.")
+        if operation.starts_with("street.")
             || operation.starts_with("access.")
-            || operation.starts_with("timetable.")
+            || (operation.starts_with("timetable.") && operation != "timetable.prepare")
         {
             self.ensure_pedestrian_hierarchy()?;
         }
@@ -2745,7 +2758,11 @@ impl City {
                 serde_json::to_value(compile_realtime_timetable(serde_json::from_value(input)?)?)?
             }
             _ => {
-                self.activate(q)?;
+                if operation == "timetable.prepare" {
+                    self.activate_with_streets(q)?;
+                } else {
+                    self.activate(q)?;
+                }
                 let t = self.timetable.as_mut().unwrap();
                 match operation {
                     "timetable.prepare" => json!({"ready":true,
