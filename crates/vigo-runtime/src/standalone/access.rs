@@ -1,10 +1,9 @@
 //! Read only the access-context columns used by the standalone runtime.
 //! The portable City remains shared with Node; editor-only projections and
 //! repeated transfer metadata need not become resident JSON object trees.
-use rayon::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use std::{collections::HashSet, sync::Arc};
+use std::{borrow::Cow, collections::HashSet, hash::BuildHasherDefault, sync::Arc};
 
 /// A stop identifier or provenance label that many rows repeat, kept once.
 pub(crate) type Shared = Arc<str>;
@@ -89,17 +88,22 @@ pub(crate) struct TransferStep<T = Shared> {
     pub min_transfer_time: f64,
 }
 
+// Borrow ordinary identifiers directly from the decompressed JSON. Escaped
+// strings still decode to their original text before interning.
+#[derive(Deserialize)]
+struct Name<'a>(#[serde(borrow)] Cow<'a, str>);
+
 /// One copy of each distinct name. Transfer rows repeat a few thousand
 /// stop identifiers and provenance labels across about a hundred thousand
 /// edges.
 #[derive(Default)]
-struct Names(HashSet<Shared>);
+struct Names(HashSet<Shared, BuildHasherDefault<vigo_format::IdHasher>>);
 impl Names {
-    fn get(&mut self, name: String) -> Shared {
-        if let Some(shared) = self.0.get(name.as_str()) {
+    fn get(&mut self, Name(name): Name<'_>) -> Shared {
+        if let Some(shared) = self.0.get(name.as_ref()) {
             return shared.clone();
         }
-        let shared: Shared = name.into();
+        let shared: Shared = name.as_ref().into();
         self.0.insert(shared.clone());
         shared
     }
@@ -176,73 +180,73 @@ fn pack_shortcuts<S: serde::Serializer>(
     (d.names, packed).serialize(output)
 }
 
-// The portable transfer lists dominate the JSON header. Borrow each
-// complete row, then parse independent groups with a local name dictionary.
-// The ordered collect preserves both outer order and transfer precedence.
-fn portable_rows<'de, D, T, U>(
-    input: D,
-    expand: impl Fn(Rows<T>, &mut Names) -> Rows<U> + Sync,
-) -> Result<Rows<U>, D::Error>
+// Decode each portable row once. Only the current row needs temporary
+// storage, and all rows in a column share the same dictionary.
+fn portable_rows<'de, D, T, U, F>(input: D, expand: F) -> Result<Rows<U>, D::Error>
 where
     D: Deserializer<'de>,
-    T: serde::de::DeserializeOwned + Send,
-    U: Send,
+    T: Deserialize<'de>,
+    F: Fn(Vec<T>, &mut Names) -> Vec<U>,
 {
-    let raw = Vec::<&serde_json::value::RawValue>::deserialize(input)?;
-    let parse = |part: &[&serde_json::value::RawValue]| {
-        let rows = part
-            .iter()
-            .map(|v| serde_json::from_str(v.get()))
-            .collect::<serde_json::Result<_>>()?;
-        Ok::<_, serde_json::Error>(expand(rows, &mut Names::default()))
-    };
-    if raw.len() < 512 {
-        return parse(&raw).map_err(serde::de::Error::custom);
+    struct RowsVisitor<T, F>(F, std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>, U, F: Fn(Vec<T>, &mut Names) -> Vec<U>> serde::de::Visitor<'de>
+        for RowsVisitor<T, F>
+    {
+        type Value = Rows<U>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a list of transfer rows")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut names = Names::default();
+            let mut rows = Vec::new();
+            while let Some((from, edges)) = seq.next_element()? {
+                rows.push((from, (self.0)(edges, &mut names)));
+            }
+            Ok(rows)
+        }
     }
-    let chunks = raw
-        .par_chunks(raw.len().div_ceil(8))
-        .map(parse)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(serde::de::Error::custom)?;
-    Ok(chunks.into_iter().flatten().collect())
+    input.deserialize_seq(RowsVisitor(expand, std::marker::PhantomData))
 }
 
 fn shared_transfers<'de, D: Deserializer<'de>>(
     input: D,
 ) -> Result<Vec<(String, Vec<Transfer>)>, D::Error> {
     if input.is_human_readable() {
-        portable_rows(input, |rows: Rows<Transfer<String>>, names| {
-            expand_transfers(rows, |id| Ok::<_, std::convert::Infallible>(names.get(id))).unwrap()
+        portable_rows(input, |edges: Vec<Transfer<Name<'de>>>, names| {
+            expand_transfers(edges, |id| Ok::<_, std::convert::Infallible>(names.get(id))).unwrap()
         })
     } else {
         let (names, rows) = <(Vec<Shared>, Vec<(String, Vec<Transfer<u32>>)>)>::deserialize(input)?;
-        expand_transfers(rows, |id| {
-            names
-                .get(id as usize)
-                .cloned()
-                .ok_or_else(|| serde::de::Error::custom("Bad transfer name"))
-        })
+        rows.into_iter()
+            .map(|(from, edges)| {
+                let edges = expand_transfers(edges, |id| {
+                    names
+                        .get(id as usize)
+                        .cloned()
+                        .ok_or_else(|| serde::de::Error::custom("Bad transfer name"))
+                })?;
+                Ok((from, edges))
+            })
+            .collect()
     }
 }
 type Rows<T> = Vec<(String, Vec<T>)>;
 fn expand_transfers<T, E>(
-    rows: Rows<Transfer<T>>,
+    edges: Vec<Transfer<T>>,
     mut name: impl FnMut(T) -> Result<Shared, E>,
-) -> Result<Rows<Transfer>, E> {
-    rows.into_iter()
-        .map(|(from, edges)| {
-            let edges = edges
-                .into_iter()
-                .map(|e| {
-                    Ok(Transfer {
-                        to_stop_id: name(e.to_stop_id)?,
-                        min_transfer_time: e.min_transfer_time,
-                        provenance: e.provenance.map(&mut name).transpose()?,
-                        path_distance_m: e.path_distance_m,
-                    })
-                })
-                .collect::<Result<_, E>>()?;
-            Ok((from, edges))
+) -> Result<Vec<Transfer>, E> {
+    edges
+        .into_iter()
+        .map(|e| {
+            Ok(Transfer {
+                to_stop_id: name(e.to_stop_id)?,
+                min_transfer_time: e.min_transfer_time,
+                provenance: e.provenance.map(&mut name).transpose()?,
+                path_distance_m: e.path_distance_m,
+            })
         })
         .collect()
 }
@@ -251,46 +255,46 @@ fn shared_shortcuts<'de, D: Deserializer<'de>>(
     input: D,
 ) -> Result<Rows<TransferShortcut>, D::Error> {
     if input.is_human_readable() {
-        portable_rows(input, |rows: Rows<TransferShortcut<String>>, names| {
-            expand_shortcuts(rows, |id| Ok::<_, std::convert::Infallible>(names.get(id))).unwrap()
+        portable_rows(input, |edges: Vec<TransferShortcut<Name<'de>>>, names| {
+            expand_shortcuts(edges, |id| Ok::<_, std::convert::Infallible>(names.get(id))).unwrap()
         })
     } else {
         let (names, rows) = <(Vec<Shared>, Rows<TransferShortcut<u32>>)>::deserialize(input)?;
-        expand_shortcuts(rows, |id| {
-            names
-                .get(id as usize)
-                .cloned()
-                .ok_or_else(|| serde::de::Error::custom("Bad transfer step"))
-        })
+        rows.into_iter()
+            .map(|(from, edges)| {
+                let edges = expand_shortcuts(edges, |id| {
+                    names
+                        .get(id as usize)
+                        .cloned()
+                        .ok_or_else(|| serde::de::Error::custom("Bad transfer step"))
+                })?;
+                Ok((from, edges))
+            })
+            .collect()
     }
 }
 fn expand_shortcuts<T, E>(
-    rows: Rows<TransferShortcut<T>>,
+    edges: Vec<TransferShortcut<T>>,
     mut name: impl FnMut(T) -> Result<Shared, E>,
-) -> Result<Rows<TransferShortcut>, E> {
-    rows.into_iter()
-        .map(|(from, edges)| {
-            let edges = edges
-                .into_iter()
-                .map(|e| {
-                    Ok(TransferShortcut {
-                        to_stop_id: name(e.to_stop_id)?,
-                        min_transfer_time: e.min_transfer_time,
-                        steps: e
-                            .steps
-                            .into_iter()
-                            .map(|s| {
-                                Ok(TransferStep {
-                                    from_stop_id: name(s.from_stop_id)?,
-                                    to_stop_id: name(s.to_stop_id)?,
-                                    min_transfer_time: s.min_transfer_time,
-                                })
-                            })
-                            .collect::<Result<_, E>>()?,
+) -> Result<Vec<TransferShortcut>, E> {
+    edges
+        .into_iter()
+        .map(|e| {
+            Ok(TransferShortcut {
+                to_stop_id: name(e.to_stop_id)?,
+                min_transfer_time: e.min_transfer_time,
+                steps: e
+                    .steps
+                    .into_iter()
+                    .map(|s| {
+                        Ok(TransferStep {
+                            from_stop_id: name(s.from_stop_id)?,
+                            to_stop_id: name(s.to_stop_id)?,
+                            min_transfer_time: s.min_transfer_time,
+                        })
                     })
-                })
-                .collect::<Result<_, E>>()?;
-            Ok((from, edges))
+                    .collect::<Result<_, E>>()?,
+            })
         })
         .collect()
 }

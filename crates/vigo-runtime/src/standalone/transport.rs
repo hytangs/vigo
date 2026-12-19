@@ -5,7 +5,7 @@ use std::{
     env, fs,
     io::{self, BufRead, IsTerminal, Read, Write},
     path::Path,
-    sync::mpsc,
+    sync::{Arc, OnceLock, mpsc},
     time::Duration,
 };
 
@@ -149,6 +149,26 @@ impl RequestLine {
         matches!(self, Self::Parsed(Ok(q)) if q["kind"] == "route"
             && q["realtimeGeneration"].as_u64() == Some(generation))
     }
+}
+
+// A hint can overlap immutable reads but cannot select the actual service.
+// The calendar and all request options are checked again during activation.
+fn transit_day(kind: &str, q: &Value, mode: Option<&str>, date: Option<&str>) -> Option<String> {
+    if !matches!(kind, "route" | "matrix" | "reach" | "isochrone")
+        || mode
+            .or_else(|| q["mode"].as_str())
+            .is_some_and(|m| m != "transit")
+        || q.get("sourceScopes").is_some()
+        || q.get("scenario").is_some()
+    {
+        return None;
+    }
+    if q["departNow"] == true {
+        return Some("now".into());
+    }
+    date.or_else(|| q["serviceDate"].as_str())
+        .filter(|s| s.len() == 10)
+        .map(str::to_owned)
 }
 
 fn run() -> Result<()> {
@@ -326,6 +346,35 @@ fn run() -> Result<()> {
     if command == "traffic-import" {
         return output(&super::traffic::import(&city_path, &options)?, &options);
     }
+    if command != "stream" && command != "_worker" {
+        let store = options.get("routing-store").map(String::as_str);
+        let first_day = OnceLock::new();
+        let mut request = if let Some(file) = options.get("request") {
+            if file == "-" {
+                request_json(io::stdin())?
+            } else {
+                request_json(fs::File::open(file)?)?
+            }
+        } else {
+            json!({})
+        };
+        apply_flags(&mut request, &options)?;
+        if let Some(day) = transit_day(&command, &request, None, None) {
+            let _ = first_day.set(day);
+        }
+        let mut city = Runtime::open_store(&city_path, store, Some(&first_day))?;
+        let result = city.execute_public(&command, &request)?;
+        output(&result, &options)?;
+        // The OS reclaims this one-shot process's City in one pass at exit.
+        std::mem::forget(city);
+        return Ok(());
+    }
+    run_stream(&command, &city_path, &options)
+}
+
+fn run_stream(command: &str, city_path: &str, options: &HashMap<String, String>) -> Result<()> {
+    let store = options.get("routing-store").map(String::as_str);
+    let first_day = Arc::new(OnceLock::new());
     // The server's own worker also receives live snapshots on this pipe.
     let line_limit = if command == "_worker" {
         super::http::WORKER_INSTALL_BYTES
@@ -334,7 +383,7 @@ fn run() -> Result<()> {
     };
     // Requests read but not yet answered; ending input with none
     // outstanding ends the process (see `read_requests`).
-    let outstanding = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let outstanding = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     // Let the live stream receive and decode its first publication while
     // opening the City. Keep queued requests as bounded byte buffers.
     let early = command == "stream" && std::env::var_os("VIGO_LIVE_START").is_some();
@@ -342,10 +391,13 @@ fn run() -> Result<()> {
     if early {
         live_stream_qos();
     }
-    let opened = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let opened = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let start_reader = || {
         let ready = opened.clone();
-        let mut first = early;
+        let mut first = true;
+        let day = first_day.clone();
+        let mode = options.get("mode").cloned();
+        let date = options.get("service-date").cloned();
         read_requests(
             move || {
                 #[cfg(target_os = "macos")]
@@ -364,232 +416,228 @@ fn run() -> Result<()> {
             move |bytes| {
                 // Parse small live requests while the worker installs the
                 // preceding observation. Keep large queued bodies bounded.
-                let parse = std::mem::take(&mut first) || (early && bytes.len() <= 8192);
-                if parse && bytes.len() <= line_limit {
-                    RequestLine::Parsed(serde_json::from_slice(&bytes))
+                let initial = std::mem::take(&mut first);
+                if (initial || early)
+                    && (bytes.len() <= 8192 || (initial && early && bytes.len() <= line_limit))
+                {
+                    let parsed = serde_json::from_slice::<Value>(&bytes);
+                    if initial
+                        && !early
+                        && let Ok(q) = &parsed
+                        && let Some(hint) = transit_day(
+                            q["kind"].as_str().unwrap_or_default(),
+                            q,
+                            mode.as_deref(),
+                            date.as_deref(),
+                        )
+                    {
+                        let _ = day.set(hint);
+                    }
+                    RequestLine::Parsed(parsed)
                 } else {
                     RequestLine::Bytes(bytes)
                 }
             },
         )
     };
-    let prefetch = early.then(start_reader).transpose()?;
-    let mut city =
-        Runtime::open_store(&city_path, options.get("routing-store").map(String::as_str))?;
+    let prefetch = (command == "stream").then(start_reader).transpose()?;
+    let mut city = Runtime::open_store(city_path, store, Some(&first_day))?;
     opened.store(true, std::sync::atomic::Ordering::Release);
     if command == "_worker" {
         print_out(&format!("{}\n", json!({"ready":true,"info":city.info()})))?;
     }
-    if command == "stream" || command == "_worker" {
-        let modes = prepare_on_open()?;
-        let store = options.get("routing-store").map(String::as_str);
-        // The bicycle and driving networks would compete with a first request
-        // for cores. They start once that request is answered or the stream
-        // is idle, as streets do.
-        let (now, later): (Vec<_>, Vec<_>) = modes
-            .iter()
-            .partition(|mode| !["bike", "drive"].contains(mode));
-        city.prepare_in_background(&now, &city_path, store)?;
-        let mut deferred = (!later.is_empty()).then_some(later);
-        // Streets load on this thread, so only while no request is waiting.
-        let mut streets_pending = modes.iter().any(|mode| ["transit", "walk"].contains(mode));
-        let stream_output = options
-            .get("stream-output")
-            .map(String::as_str)
-            .unwrap_or("public");
-        if !["public", "detailed"].contains(&stream_output) {
-            return fail("stream-output must be public or detailed");
-        }
-        // Bound serialization scratch even for huge matrices. Larger chunks
-        // reduce pipe writes without retaining a second complete response.
-        let mut stdout = io::BufWriter::with_capacity(64 * 1024, io::stdout().lock());
-        // Like the Node stream, number each nonblank request line from one.
-        let mut sequence = 0_u64;
-        let received = match prefetch {
-            Some(reader) => reader,
-            None => start_reader()?,
-        };
-        let idle = idle_release_after()?;
-        let mut idle_released = false;
-        let mut pending_line = None;
-        loop {
-            if streets_pending {
-                match received.recv_timeout(std::time::Duration::from_millis(20)) {
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        streets_pending = false;
-                        if let Some(modes) = deferred.take() {
-                            city.prepare_in_background(&modes, &city_path, store)?;
-                        }
-                        city.prepare_streets();
-                        continue;
+    let modes = prepare_on_open()?;
+    // A busy default stream should spend its cores and memory on the
+    // requested network first. Explicit preparation and server workers
+    // still start their transit warm-up immediately.
+    let automatic = command == "stream" && env::var_os("VIGO_PREPARE").is_none();
+    let (now, later): (Vec<_>, Vec<_>) = modes
+        .iter()
+        .partition(|mode| !automatic && !["bike", "drive"].contains(mode));
+    city.prepare_in_background(&now, city_path, store)?;
+    let mut deferred = (!later.is_empty()).then_some(later);
+    // Streets load on this thread, so only while no request is waiting.
+    let mut streets_pending = modes.iter().any(|mode| ["transit", "walk"].contains(mode));
+    let stream_output = options
+        .get("stream-output")
+        .map(String::as_str)
+        .unwrap_or("public");
+    if !["public", "detailed"].contains(&stream_output) {
+        return fail("stream-output must be public or detailed");
+    }
+    // Bound serialization scratch even for huge matrices. Larger chunks
+    // reduce pipe writes without retaining a second complete response.
+    let mut stdout = io::BufWriter::with_capacity(64 * 1024, io::stdout().lock());
+    // Like the Node stream, number each nonblank request line from one.
+    let mut sequence = 0_u64;
+    let received = match prefetch {
+        Some(reader) => reader,
+        None => start_reader()?,
+    };
+    let idle = idle_release_after()?;
+    let mut idle_released = false;
+    let mut pending_line = None;
+    loop {
+        if streets_pending && pending_line.is_none() {
+            match received.recv_timeout(std::time::Duration::from_millis(20)) {
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    streets_pending = false;
+                    if let Some(modes) = deferred.take() {
+                        city.prepare_in_background(&modes, city_path, store)?;
                     }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    Ok(line) => {
-                        streets_pending = false;
-                        pending_line = Some(line);
+                    city.prepare_streets();
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Ok(line) => {
+                    streets_pending = automatic;
+                    pending_line = Some(line);
+                }
+            }
+        }
+        let next = if let Some(line) = pending_line.take() {
+            Some(line)
+        } else {
+            if let Some(modes) = deferred.take() {
+                city.prepare_in_background(&modes, city_path, store)?;
+            }
+            // While no request waits, derive the last realtime view again
+            // when its snapshot's freshness changes, or warm a newly
+            // installed one.
+            let refresh = city
+                .realtime_refresh_in()
+                .map(|seconds| std::time::Duration::from_secs_f64(seconds.min(3600.)));
+            let release = idle.filter(|_| !idle_released);
+            match (refresh, release) {
+                (None, None) => received.recv().ok(),
+                (refresh, release) => {
+                    let after = match (refresh, release) {
+                        (Some(a), Some(b)) => a.min(b),
+                        (a, b) => a.or(b).unwrap(),
+                    };
+                    match received.recv_timeout(after) {
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if refresh.is_some_and(|r| r <= after) {
+                                city.refresh_realtime();
+                            } else {
+                                city.release_idle_memory();
+                                idle_released = true;
+                            }
+                            continue;
+                        }
+                        line => line.ok(),
                     }
                 }
             }
-            let next = if let Some(line) = pending_line.take() {
-                Some(line)
-            } else {
-                if let Some(modes) = deferred.take() {
-                    city.prepare_in_background(&modes, &city_path, store)?;
-                }
-                // While no request waits, derive the last realtime view again
-                // when its snapshot's freshness changes, or warm a newly
-                // installed one.
-                let refresh = city
-                    .realtime_refresh_in()
-                    .map(|seconds| std::time::Duration::from_secs_f64(seconds.min(3600.)));
-                let release = idle.filter(|_| !idle_released);
-                match (refresh, release) {
-                    (None, None) => received.recv().ok(),
-                    (refresh, release) => {
-                        let after = match (refresh, release) {
-                            (Some(a), Some(b)) => a.min(b),
-                            (a, b) => a.or(b).unwrap(),
-                        };
-                        match received.recv_timeout(after) {
-                            Err(mpsc::RecvTimeoutError::Timeout) => {
-                                if refresh.is_some_and(|r| r <= after) {
-                                    city.refresh_realtime();
-                                } else {
-                                    city.release_idle_memory();
-                                    idle_released = true;
-                                }
-                                continue;
-                            }
-                            line => line.ok(),
-                        }
-                    }
-                }
-            };
-            let Some(bytes) = next else {
-                break;
-            };
-            idle_released = false;
-            sequence += 1;
-            let value = match bytes? {
-                RequestLine::Parsed(parsed) => parsed,
-                RequestLine::Bytes(bytes) if bytes.len() > line_limit => {
-                    return fail(format!("NDJSON line exceeds {} MiB", line_limit >> 20));
-                }
-                RequestLine::Bytes(bytes) => serde_json::from_slice(&bytes),
-            };
-            let result = match value {
-                Ok(mut q) => {
-                    if command == "_worker" && q["kind"] == "_realtime_install" {
-                        let result = city
-                            .install_realtime(&mut q)
-                            .map(|()| serde_json::json!({"installed":true}))
-                            .unwrap_or_else(error);
-                        write_json(&mut stdout, &result, false)?;
-                        outstanding.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                        continue;
-                    }
-                    if command == "stream" && q["kind"] == "realtimeInstall" {
-                        let id = q.get("id").cloned();
-                        let correction = early && q.get("delta").is_some();
-                        let mut result = city.install_live_snapshot(&mut q).unwrap_or_else(error);
-                        if result.get("error").is_some()
-                            && let Some(id) = id
-                        {
-                            result["id"] = id;
-                        }
-                        result["sequence"] = json!(sequence);
-                        // Studio pipelines a correction and its pinned OD in
-                        // one write. Flush the two replies together only when
-                        // that exact OD is already waiting. Never wait for a
-                        // second line or delay a failed installation.
-                        if correction && result["installed"] == true {
-                            pending_line = received.try_recv().ok();
-                        }
-                        if let Some(Ok(line)) = &pending_line
-                            && let Some(generation) = result["generation"].as_u64()
-                            && line.pinned_route(generation)
-                        {
-                            write_compact(&mut stdout, &result)?;
-                            stdout.write_all(b"\n")?;
-                        } else {
-                            write_json(&mut stdout, &result, false)?;
-                        }
-                        outstanding.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                        continue;
-                    }
-                    if command == "_worker" && q["kind"] == "_traffic_install" {
-                        let result = city
-                            .install_traffic(&q["snapshot"])
-                            .map(|()| serde_json::json!({"installed":true}))
-                            .unwrap_or_else(error);
-                        write_json(&mut stdout, &result, false)?;
-                        outstanding.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                        continue;
-                    }
-                    let kind = q["kind"].as_str().unwrap_or("").to_owned();
-                    let id = q.get("id").cloned();
-                    // Studio's presentation inputs ride along; the query
-                    // never sees them, so its fingerprint stays the same.
-                    let studio = q.as_object_mut().and_then(|fields| fields.remove("studio"));
-                    let mut result = apply_flags(&mut q, &options)
-                        .and_then(|()| {
-                            if stream_output == "detailed" {
-                                city.execute_detailed(&kind, &q)
-                            } else {
-                                city.execute_public(&kind, &q)
-                            }
-                        })
+        };
+        let Some(bytes) = next else {
+            break;
+        };
+        idle_released = false;
+        sequence += 1;
+        let value = match bytes? {
+            RequestLine::Parsed(parsed) => parsed,
+            RequestLine::Bytes(bytes) if bytes.len() > line_limit => {
+                return fail(format!("NDJSON line exceeds {} MiB", line_limit >> 20));
+            }
+            RequestLine::Bytes(bytes) => serde_json::from_slice(&bytes),
+        };
+        let result = match value {
+            Ok(mut q) => {
+                if command == "_worker" && q["kind"] == "_realtime_install" {
+                    let result = city
+                        .install_realtime(&mut q)
+                        .map(|()| serde_json::json!({"installed":true}))
                         .unwrap_or_else(error);
-                    city.retain_realtime_snapshot(&mut q);
-                    if early && kind == "route" && q.get("realtimeGeneration").is_some() {
-                        drop(q);
-                    } else {
-                        crate::defer_drop(q);
-                    }
-                    if command == "stream"
-                        && stream_output == "detailed"
-                        && let Some(Value::String(inputs)) = &studio
-                        && result["status"] == "ok"
-                        && let Some(presented) = super::studio::present(&result["trace"], inputs)
+                    write_json(&mut stdout, &result, false)?;
+                    outstanding.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                    continue;
+                }
+                if command == "stream" && q["kind"] == "realtimeInstall" {
+                    let id = q.get("id").cloned();
+                    let correction = early && q.get("delta").is_some();
+                    let mut result = city.install_live_snapshot(&mut q).unwrap_or_else(error);
+                    if result.get("error").is_some()
+                        && let Some(id) = id
                     {
-                        write_presented(&mut stdout, &presented, id.as_ref(), sequence)?;
-                        outstanding.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                        crate::defer_drop(result);
-                        continue;
-                    }
-                    if let Some(id) = id {
                         result["id"] = id;
                     }
-                    result
+                    result["sequence"] = json!(sequence);
+                    // Studio pipelines a correction and its pinned OD in
+                    // one write. Flush the two replies together only when
+                    // that exact OD is already waiting. Never wait for a
+                    // second line or delay a failed installation.
+                    if correction && result["installed"] == true {
+                        pending_line = received.try_recv().ok();
+                    }
+                    if let Some(Ok(line)) = &pending_line
+                        && let Some(generation) = result["generation"].as_u64()
+                        && line.pinned_route(generation)
+                    {
+                        write_compact(&mut stdout, &result)?;
+                        stdout.write_all(b"\n")?;
+                    } else {
+                        write_json(&mut stdout, &result, false)?;
+                    }
+                    outstanding.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                    continue;
                 }
-                Err(e) => error(e),
-            };
-            let mut result = result;
-            if command == "stream" {
-                result["sequence"] = json!(sequence);
+                if command == "_worker" && q["kind"] == "_traffic_install" {
+                    let result = city
+                        .install_traffic(&q["snapshot"])
+                        .map(|()| serde_json::json!({"installed":true}))
+                        .unwrap_or_else(error);
+                    write_json(&mut stdout, &result, false)?;
+                    outstanding.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                    continue;
+                }
+                let kind = q["kind"].as_str().unwrap_or("").to_owned();
+                let id = q.get("id").cloned();
+                // Studio's presentation inputs ride along; the query
+                // never sees them, so its fingerprint stays the same.
+                let studio = q.as_object_mut().and_then(|fields| fields.remove("studio"));
+                let mut result = apply_flags(&mut q, options)
+                    .and_then(|()| {
+                        if stream_output == "detailed" {
+                            city.execute_detailed(&kind, &q)
+                        } else {
+                            city.execute_public(&kind, &q)
+                        }
+                    })
+                    .unwrap_or_else(error);
+                city.retain_realtime_snapshot(&mut q);
+                if early && kind == "route" && q.get("realtimeGeneration").is_some() {
+                    drop(q);
+                } else {
+                    crate::defer_drop(q);
+                }
+                if command == "stream"
+                    && stream_output == "detailed"
+                    && let Some(Value::String(inputs)) = &studio
+                    && result["status"] == "ok"
+                    && let Some(presented) = super::studio::present(&result["trace"], inputs)
+                {
+                    write_presented(&mut stdout, &presented, id.as_ref(), sequence)?;
+                    outstanding.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                    crate::defer_drop(result);
+                    continue;
+                }
+                if let Some(id) = id {
+                    result["id"] = id;
+                }
+                result
             }
-            write_json(&mut stdout, &result, false)?;
-            outstanding.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-            crate::defer_drop(result);
+            Err(e) => error(e),
+        };
+        let mut result = result;
+        if command == "stream" {
+            result["sequence"] = json!(sequence);
         }
-        // The process exits next and returns the City's memory at once.
-        std::mem::forget(city);
-        return Ok(());
+        write_json(&mut stdout, &result, false)?;
+        outstanding.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        crate::defer_drop(result);
     }
-    let mut request = if let Some(file) = options.get("request") {
-        if file == "-" {
-            request_json(io::stdin())?
-        } else {
-            request_json(fs::File::open(file)?)?
-        }
-    } else {
-        json!({})
-    };
-    apply_flags(&mut request, &options)?;
-    let result = city.execute_public(&command, &request)?;
-    output(&result, &options)?;
-    // Freeing every City allocation one by one only delays the exit that
-    // follows; the operating system reclaims the process at once.
+    // The process exits next and returns the City's memory at once.
     std::mem::forget(city);
     Ok(())
 }
@@ -912,6 +960,40 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn prefetch_only_hints_the_first_transit_calendar() {
+        use super::transit_day;
+        use serde_json::json;
+        let q = json!({"serviceDate":"2026-12-18"});
+        for kind in ["route", "reach", "isochrone", "matrix"] {
+            assert_eq!(
+                transit_day(kind, &q, None, None).as_deref(),
+                Some("2026-12-18")
+            );
+        }
+        for mode in ["bike", "drive", "walk"] {
+            assert!(transit_day("route", &q, Some(mode), None).is_none());
+        }
+        assert!(transit_day("info", &q, None, None).is_none());
+        assert!(
+            transit_day(
+                "route",
+                &json!({"serviceDate":"2026-12-18","sourceScopes":["a"]}),
+                None,
+                None
+            )
+            .is_none()
+        );
+        assert_eq!(
+            transit_day("route", &q, None, Some("2026-12-19")).as_deref(),
+            Some("2026-12-19")
+        );
+        assert_eq!(
+            transit_day("route", &json!({"departNow":true}), None, None).as_deref(),
+            Some("now")
+        );
+    }
 
     /// Starts the input reader on `input` and reports whether it ended the
     /// stream. Nothing reads the requests it forwards, as when the main

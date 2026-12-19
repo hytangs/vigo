@@ -263,3 +263,43 @@ fn compact_indexes_reject_old_truncated_and_corrupt_payloads() {
     assert!(CchBundle::open(&path).is_err());
     fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn large_cch_checks_the_last_adjacency_and_its_reverse_mapping() {
+    // The only arc crosses a reader batch boundary near the end.
+    let n = 100_003_u32;
+    let end = n - 1;
+    let path = temporary_path("cch-struct");
+    let mut bytes = vec![0u8; 40];
+    bytes[..8].copy_from_slice(&0x4343_485F_5354_5243_u64.to_le_bytes());
+    bytes[8..12].copy_from_slice(&2_u32.to_le_bytes());
+    bytes[16..24].copy_from_slice(&u64::from(n).to_le_bytes());
+    bytes[24..32].copy_from_slice(&1_u64.to_le_bytes());
+    append_section(&mut bytes, &(0..n).collect::<Vec<_>>());
+    let mut parents = vec![u32::MAX; n as usize];
+    parents[0] = end;
+    let parent = bytes.len() + 8;
+    append_section(&mut bytes, &parents);
+    let mut starts = vec![1; n as usize + 1];
+    starts[0] = 0;
+    append_section(&mut bytes, &starts);
+    let head = bytes.len() + 8;
+    append_section(&mut bytes, &[end]);
+    starts.fill(0);
+    starts[n as usize] = 1;
+    append_section(&mut bytes, &starts);
+    let tail = bytes.len() + 8;
+    append_section(&mut bytes, &[0]);
+    let reverse = bytes.len() + 8;
+    append_section(&mut bytes, &[0]);
+    fs::write(&path, &bytes).unwrap();
+    drop(CchBundle::open(&path).unwrap());
+    for (offset, bad) in [(parent, 0), (head, n), (tail, n), (reverse, u32::MAX)] {
+        let mut damaged = bytes.clone();
+        damaged[offset..offset + 4].copy_from_slice(&bad.to_le_bytes());
+        fs::write(&path, damaged).unwrap();
+        let error = CchBundle::open(&path).map(|_| ()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+    fs::remove_file(path).unwrap();
+}

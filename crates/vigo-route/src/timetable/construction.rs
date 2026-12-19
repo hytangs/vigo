@@ -1,5 +1,26 @@
 use super::*;
 
+/// Run the two independent index builds to completion. A runtime can
+/// supply its own bounded executor. The default constructors run inline.
+pub trait IndexExecutor {
+    fn join<A: Send, B: Send>(
+        &self,
+        forward: impl FnOnce() -> A + Send,
+        reverse: impl FnOnce() -> B + Send,
+    ) -> (A, B);
+}
+
+struct Inline;
+impl IndexExecutor for Inline {
+    fn join<A: Send, B: Send>(
+        &self,
+        forward: impl FnOnce() -> A + Send,
+        reverse: impl FnOnce() -> B + Send,
+    ) -> (A, B) {
+        (forward(), reverse())
+    }
+}
+
 impl TimetableKernel {
     pub fn new(input: TimetableKernelInput) -> Result<Self> {
         Self::with_query_workspace(input, None)
@@ -11,7 +32,7 @@ impl TimetableKernel {
         input: TimetableKernelInput,
         query: Option<TimetableQueryWorkspace>,
     ) -> Result<Self> {
-        Self::build(input, query, false)
+        Self::build(input, query, false, Inline)
     }
 
     /// Build stop departures directly from the chronological scan. Both
@@ -21,13 +42,24 @@ impl TimetableKernel {
         input: TimetableKernelInput,
         query: Option<TimetableQueryWorkspace>,
     ) -> Result<Self> {
-        Self::build(input, query, true)
+        Self::from_unindexed_departures_on(input, query, Inline)
+    }
+
+    /// As [`Self::from_unindexed_departures`], with caller-managed
+    /// parallelism for large forward and reverse indexes.
+    pub fn from_unindexed_departures_on(
+        input: TimetableKernelInput,
+        query: Option<TimetableQueryWorkspace>,
+        executor: impl IndexExecutor,
+    ) -> Result<Self> {
+        Self::build(input, query, true, executor)
     }
 
     fn build(
         input: TimetableKernelInput,
         query: Option<TimetableQueryWorkspace>,
         derive_departures: bool,
+        executor: impl IndexExecutor,
     ) -> Result<Self> {
         let stop_count = input.stop_count as usize;
         let run_count = input.run_count as usize;
@@ -111,26 +143,12 @@ impl TimetableKernel {
                 run_start: &run_start,
             })
         };
-        // The reverse index and forward scan read the same immutable
-        // columns. Limit large builds to one helper and fall back in place
-        // on single-core hosts or when thread creation is unavailable.
-        let (forward, (exit_event_offset, exit_events)) = std::thread::scope(|scope| {
-            let worker = if segment_count >= 65_536
-                && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
-            {
-                std::thread::Builder::new().spawn_scoped(scope, exits).ok()
-            } else {
-                None
-            };
-            let forward = forward_index(&input, &segment_flags, derive_departures);
-            let reverse = match worker {
-                Some(handle) => handle
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-                None => exits(),
-            };
-            (forward, reverse)
-        });
+        let scan = || forward_index(&input, &segment_flags, derive_departures);
+        let (forward, (exit_event_offset, exit_events)) = if segment_count >= 65_536 {
+            executor.join(scan, exits)
+        } else {
+            (scan(), exits())
+        };
         let transfer_edges = input
             .transfer_to
             .iter()

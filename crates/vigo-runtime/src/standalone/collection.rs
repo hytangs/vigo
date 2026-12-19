@@ -140,7 +140,8 @@ impl Runtime {
                 .name("vigo-timetable-prepare".into())
                 .spawn(move || {
                     let timetable = (|| -> Result<Option<super::city::Timetable>> {
-                        let Self::Single(mut view) = Self::open_store(&path, store.as_deref())?
+                        let Self::Single(mut view) =
+                            Self::open_store(&path, store.as_deref(), None)?
                         else {
                             return Ok(None);
                         };
@@ -215,13 +216,19 @@ impl Runtime {
     }
 
     /// `store` selects one routing store of a Studio project.
-    pub(crate) fn open_store(path: &str, store: Option<&str>) -> Result<Self> {
+    pub(crate) fn open_store(
+        path: &str,
+        store: Option<&str>,
+        first_day: Option<&std::sync::OnceLock<String>>,
+    ) -> Result<Self> {
         let root = fs::canonicalize(path)?;
         // A Studio project's `scenarios.json` is its scenario library, not a collection.
         if super::project::is_project(&root) {
-            return Ok(Self::Single(Box::new(City::open_project(
-                root,
-                store.map(Path::new),
+            let layout = super::project::Layout::project(&root, store.map(Path::new))?;
+            return Ok(Self::Single(Box::new(City::open_layout(
+                layout,
+                &[],
+                first_day,
             )?)));
         }
         if store.is_some() {
@@ -229,7 +236,12 @@ impl Runtime {
         }
         let manifest_path = root.join("scenarios.json");
         if !manifest_path.is_file() {
-            return Ok(Self::Single(Box::new(City::open(root)?)));
+            let layout = super::project::Layout::city(&root)?;
+            return Ok(Self::Single(Box::new(City::open_layout(
+                layout,
+                &[],
+                first_day,
+            )?)));
         }
         let bytes = fs::read(manifest_path)?;
         if bytes.len() > 1024 * 1024 {

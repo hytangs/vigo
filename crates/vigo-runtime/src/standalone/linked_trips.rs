@@ -4,6 +4,7 @@
 use super::{Result, fail};
 use crate::realtime::TimetableNames;
 use rusqlite::Connection;
+use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use vigo_format::{IdMap, ServiceTimetableResult};
@@ -223,7 +224,7 @@ fn expanded_names(
 
 fn paths(
     node: usize,
-    edges: &[Vec<usize>],
+    edges: &[SmallVec<[usize; 1]>],
     path: &mut Vec<usize>,
     out: &mut Vec<Vec<usize>>,
     retained: &mut usize,
@@ -341,7 +342,7 @@ impl CandidateCache {
                         .ok()?;
                 let (_, reused) = pending.candidates(&db, store.to_str()?, &services).ok()?;
                 if !reused && let Some(cache) = cache {
-                    cache.save("links", &pending);
+                    cache.save(super::live_cache::Slot::Links, &pending);
                 }
                 Some(pending)
             })
@@ -682,7 +683,7 @@ pub(super) struct DatedTrips {
     ids: Arc<[String]>,
     dates: Arc<[String]>,
     present: Vec<bool>,
-    instances: IdMap<String, Vec<usize>>,
+    instances: IdMap<String, SmallVec<[usize; 2]>>,
     trip_dates: Vec<u32>,
     next_day: Vec<Option<u32>>,
 }
@@ -696,10 +697,17 @@ impl DatedTrips {
             && Self::present(a).eq(self.present.iter().copied())
     }
     pub(super) fn new(a: &ServiceTimetableResult, names: &TimetableNames) -> Self {
-        let mut instances: IdMap<String, Vec<usize>> = IdMap::default();
+        // Most names have just one or two service days. Keep them inline.
+        let mut instances: IdMap<String, SmallVec<[usize; 2]>> =
+            IdMap::with_capacity_and_hasher(names.trip_ids.len(), Default::default());
+        let starts = a.trip_start.as_ref();
         for (i, id) in names.trip_ids.iter().enumerate() {
-            if a.trip_start[i] < a.trip_start[i + 1] {
-                instances.entry(id.clone()).or_default().push(i);
+            if starts[i] < starts[i + 1] {
+                if let Some(days) = instances.get_mut(id) {
+                    days.push(i);
+                } else {
+                    instances.insert(id.clone(), smallvec::smallvec![i]);
+                }
             }
         }
         // Trips share a few service dates: number them, each with its next day.
@@ -763,18 +771,27 @@ pub(super) fn compile_with_previous(
     } = prepared
         .filter(|index| index.matches(a, names))
         .unwrap_or_else(|| DatedTrips::new(a, names));
+    // Resolve borrowed column storage once, outside the per-segment loops.
+    let starts = a.trip_start.as_ref();
+    let runs = a.segment_run.as_ref();
+    let breaks = a.continuity_break.as_ref();
+    let sequences = a.sequence.as_ref();
+    let origins = a.from_stop.as_ref();
+    let destinations = a.to_stop.as_ref();
+    let boarding = a.can_board.as_ref();
+    let alighting = a.can_alight.as_ref();
+    let arrivals = a.arrival_seconds.as_ref();
+    let departures = a.departure_seconds.as_ref();
     // A trip broken by a cancellation, an untimed discontinuity, or a removed
     // prefix is never bridged merely because the remaining clocks fit.
-    let intact: Vec<bool> = a
-        .trip_start
+    let intact: Vec<bool> = starts
         .windows(2)
         .map(|trip| {
             let (start, end) = (trip[0] as usize, trip[1] as usize);
-            (start + 1..end)
-                .all(|i| a.segment_run[i] == a.segment_run[start] && a.continuity_break[i] == 0)
+            (start + 1..end).all(|i| runs[i] == runs[start] && breaks[i] == 0)
         })
         .collect();
-    let mut edges = vec![Vec::new(); names.trip_ids.len()];
+    let mut edges = vec![SmallVec::new(); names.trip_ids.len()];
     let mut incoming = vec![false; edges.len()];
     for Candidate {
         from,
@@ -801,29 +818,28 @@ pub(super) fn compile_with_previous(
             }
         }
         for &source in sources {
-            let end = a.trip_start[source + 1] as usize - 1;
+            let end = starts[source + 1] as usize - 1;
             // A truncated horizon or canceled tail is not the end of a trip.
-            if a.sequence[end] != *terminal {
+            if sequences[end] != *terminal {
                 continue;
             }
             let target = targets
                 .iter()
                 .copied()
                 .filter(|&target| {
-                    let start = a.trip_start[target] as usize;
+                    let start = starts[target] as usize;
                     let (date_a, date_b) = (trip_dates[source], trip_dates[target]);
                     let dates = date_a == date_b || next_day[date_a as usize] == Some(date_b);
                     dates
-                        && (!*inferred
-                            || (date_a == date_b && a.to_stop[end] == a.from_stop[start]))
+                        && (!*inferred || (date_a == date_b && destinations[end] == origins[start]))
                         && source != target
-                        && a.departure_seconds[start] >= a.arrival_seconds[end]
+                        && departures[start] >= arrivals[end]
                 })
-                .min_by_key(|&target| a.departure_seconds[a.trip_start[target] as usize]);
+                .min_by_key(|&target| departures[starts[target] as usize]);
             if let Some(target) = target
                 && intact[source]
                 && intact[target]
-                && Some(a.sequence[a.trip_start[target] as usize]) == *first
+                && Some(sequences[starts[target] as usize]) == *first
             {
                 edges[source].push(target);
                 incoming[target] = true;
@@ -837,9 +853,10 @@ pub(super) fn compile_with_previous(
     // Refuse pathological input instead of silently dropping continuations.
     let mut chains = Vec::new();
     let mut retained = 0;
+    let mut path = Vec::new();
     for start in 0..edges.len() {
         if !incoming[start] && !edges[start].is_empty() {
-            paths(start, &edges, &mut Vec::new(), &mut chains, &mut retained)?;
+            paths(start, &edges, &mut path, &mut chains, &mut retained)?;
         }
     }
     let mut reached = vec![false; edges.len()];
@@ -864,9 +881,9 @@ pub(super) fn compile_with_previous(
     let added: usize = chains
         .iter()
         .flatten()
-        .map(|&t| (a.trip_start[t + 1] - a.trip_start[t]) as usize)
+        .map(|&t| (starts[t + 1] - starts[t]) as usize)
         .sum();
-    if added > a.departure_seconds.len().max(100_000) * 4 {
+    if added > departures.len().max(100_000) * 4 {
         return fail("GTFS linked-trip expansion exceeds the bounded segment limit");
     }
     // Budget additional preparation allocations before cloning any columns.
@@ -925,7 +942,7 @@ pub(super) fn compile_with_previous(
     for (trip, &linked) in reached.iter().enumerate() {
         trip_start.push(length as u32);
         if !linked && selected.is_none_or(|s| s[trip]) {
-            let (start, end) = (a.trip_start[trip] as usize, a.trip_start[trip + 1] as usize);
+            let (start, end) = (starts[trip] as usize, starts[trip + 1] as usize);
             length += end - start;
             match kept.last_mut() {
                 Some(range) if range.1 == start => range.1 = end,
@@ -945,13 +962,14 @@ pub(super) fn compile_with_previous(
                 .iter()
                 .filter(|c| visible(c))
                 .flatten()
-                .map(|&t| (a.trip_start[t + 1] - a.trip_start[t]) as usize)
+                .map(|&t| (starts[t + 1] - starts[t]) as usize)
                 .sum()
         };
     macro_rules! column {($($field:ident),*) => {$(
         let mut $field = Vec::with_capacity(total);
+        let source = a.$field.as_ref();
         for &(start, end) in &kept {
-            $field.extend_from_slice(&a.$field[start..end]);
+            $field.extend_from_slice(&source[start..end]);
         }
     )*};}
     column!(
@@ -994,9 +1012,9 @@ pub(super) fn compile_with_previous(
         let mut parts = Vec::with_capacity(chain.len());
         let mut next = 1;
         for physical in chain {
-            let range = a.trip_start[physical] as usize..a.trip_start[physical + 1] as usize;
+            let range = starts[physical] as usize..starts[physical + 1] as usize;
             let count = range.len();
-            let own = &a.sequence[range.clone()];
+            let own = &sequences[range.clone()];
             let consecutive = own
                 .windows(2)
                 .all(|pair| pair[0].checked_add(1) == Some(pair[1]));
@@ -1012,12 +1030,12 @@ pub(super) fn compile_with_previous(
                     }
                 },
             });
-            departure_seconds.extend_from_slice(&a.departure_seconds[range.clone()]);
-            arrival_seconds.extend_from_slice(&a.arrival_seconds[range.clone()]);
-            from_stop.extend_from_slice(&a.from_stop[range.clone()]);
-            to_stop.extend_from_slice(&a.to_stop[range.clone()]);
-            can_board.extend_from_slice(&a.can_board[range.clone()]);
-            can_alight.extend_from_slice(&a.can_alight[range]);
+            departure_seconds.extend_from_slice(&departures[range.clone()]);
+            arrival_seconds.extend_from_slice(&arrivals[range.clone()]);
+            from_stop.extend_from_slice(&origins[range.clone()]);
+            to_stop.extend_from_slice(&destinations[range.clone()]);
+            can_board.extend_from_slice(&boarding[range.clone()]);
+            can_alight.extend_from_slice(&alighting[range]);
             sequence.extend(next..next + count as u32);
             next += count as u32;
             segment_trip.extend(std::iter::repeat_n(trip, count));
@@ -1140,11 +1158,11 @@ mod tests {
     fn branching_paths_stop_before_unbounded_retention() {
         // Two choices at each layer create over a million complete paths.
         let layers = 21;
-        let mut edges = vec![Vec::new(); layers * 2 + 1];
-        edges[0] = vec![1, 2];
+        let mut edges = vec![SmallVec::new(); layers * 2 + 1];
+        edges[0].extend([1, 2]);
         for layer in 0..layers - 1 {
             for node in [layer * 2 + 1, layer * 2 + 2] {
-                edges[node] = vec![layer * 2 + 3, layer * 2 + 4];
+                edges[node].extend([layer * 2 + 3, layer * 2 + 4]);
             }
         }
         let mut chains = Vec::new();

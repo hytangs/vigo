@@ -140,16 +140,29 @@ impl std::hash::Hasher for IdHasher {
         // differing only before their last bytes share a few buckets.
         self.0.rotate_left(26)
     }
+    #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        for chunk in bytes.chunks(8) {
-            let mut word = [0u8; 8];
-            word[..chunk.len()].copy_from_slice(chunk);
-            self.0 = (self.0.rotate_left(5) ^ u64::from_le_bytes(word))
-                .wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+        let (words, tail) = bytes.as_chunks::<8>();
+        for word in words {
+            self.write_u64(u64::from_le_bytes(*word));
+        }
+        if !tail.is_empty() {
+            let mut word = [0; 8];
+            word[..tail.len()].copy_from_slice(tail);
+            self.write_u64(u64::from_le_bytes(word));
         }
     }
+    #[inline]
+    fn write_u64(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    #[inline]
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(value as u64);
+    }
+    #[inline]
     fn write_u8(&mut self, value: u8) {
-        self.write(&[value]);
+        self.write_u64(value as u64);
     }
 }
 /// A map keyed by prepared identifiers, hashed with [`IdHasher`].
@@ -249,13 +262,12 @@ mod scan {
     struct Interner {
         names: Vec<String>,
         index: Map<Box<[u8]>, u32>,
-        last: Vec<u8>,
         last_id: Option<u32>,
     }
     impl Interner {
         fn intern(&mut self, bytes: &[u8]) -> Result<u32> {
             if let Some(id) = self.last_id
-                && self.last == bytes
+                && self.names[id as usize].as_bytes() == bytes
             {
                 return Ok(id);
             }
@@ -269,8 +281,6 @@ mod scan {
                     id
                 }
             };
-            self.last.clear();
-            self.last.extend_from_slice(bytes);
             self.last_id = Some(id);
             Ok(id)
         }
@@ -323,7 +333,7 @@ mod scan {
         pattern_index: Map<Box<[Step]>, u32>,
         /// Departure and arrival offsets from a trip's first departure.
         offsets: Vec<[i32; 2]>,
-        profile_index: Map<Box<[[i32; 2]]>, u32>,
+        profile_index: Map<Box<[i32]>, u32>,
         /// Times that offsets cannot reproduce bit for bit.
         literal: Vec<[f64; 2]>,
     }
@@ -346,13 +356,16 @@ mod scan {
             self.pattern_index.insert(steps.into(), id);
             id
         }
+        // Hash the contiguous values in one pass. The retained column
+        // still indexes pairs, including negative offsets.
         fn profile(&mut self, offsets: &[[i32; 2]]) -> u32 {
-            if let Some(&start) = self.profile_index.get(offsets) {
+            let key = offsets.as_flattened();
+            if let Some(&start) = self.profile_index.get(key) {
                 return start;
             }
             let start = self.offsets.len() as u32;
             self.offsets.extend_from_slice(offsets);
-            self.profile_index.insert(offsets.into(), start);
+            self.profile_index.insert(key.into(), start);
             start
         }
         /// Fails before an index would reach a reserved bit.
@@ -659,6 +672,15 @@ mod scan {
         /// Joins range tables in key order and renumbers them as one.
         fn assemble(ranges: Vec<Tables>, frequencies: Map<String, Vec<f64>>) -> Result<Self> {
             let mut all = Tables::default();
+            all.ids
+                .reserve_exact(ranges.iter().map(|r| r.ids.len()).sum());
+            all.trips
+                .reserve_exact(ranges.iter().map(|r| r.trips.len()).sum());
+            all.profile_index
+                .reserve(ranges.iter().map(|r| r.profile_index.len()).sum());
+            all.pattern_index
+                .reserve(ranges.iter().map(|r| r.patterns.len()).sum());
+            let mut remapped = Vec::new();
             for range in ranges {
                 let renumber = |from: &Interner, to: &mut Interner| -> Result<Vec<u32>> {
                     from.names.iter().map(|n| to.intern(n.as_bytes())).collect()
@@ -671,25 +693,28 @@ mod scan {
                     .patterns
                     .iter()
                     .map(|p| {
-                        let steps: Vec<Step> = range.steps[p.start as usize..p.end as usize]
-                            .iter()
-                            .map(|s| Step {
+                        remapped.clear();
+                        remapped.extend(range.steps[p.start as usize..p.end as usize].iter().map(
+                            |s| Step {
                                 route: routes[s.route as usize],
                                 service: services[s.service as usize],
                                 direction: directions[s.direction as usize],
                                 from: stops[s.from as usize],
                                 to: stops[s.to as usize],
                                 ..*s
-                            })
-                            .collect();
-                        all.pattern(&steps)
+                            },
+                        ));
+                        all.pattern(&remapped)
                     })
                     .collect();
-                let profiles: Map<u32, u32> = range
-                    .profile_index
-                    .iter()
-                    .map(|(offsets, &start)| (start, all.profile(offsets)))
-                    .collect();
+                // Profile starts already index the range's offset column.
+                // A dense remap avoids building a second hash table per range.
+                let mut profiles = vec![0; range.offsets.len()];
+                for (offsets, &start) in &range.profile_index {
+                    let (pairs, tail) = offsets.as_chunks::<2>();
+                    debug_assert!(tail.is_empty());
+                    profiles[start as usize] = all.profile(pairs);
+                }
                 let literal = all.literal.len() as u32;
                 all.literal.extend_from_slice(&range.literal);
                 let id_base = all.ids.len() as u32;
@@ -700,7 +725,7 @@ mod scan {
                     times: if t.times & LITERAL != 0 {
                         (literal + (t.times & !LITERAL)) | LITERAL
                     } else {
-                        profiles[&t.times]
+                        profiles[t.times as usize]
                     },
                     base: t.base,
                 }));
@@ -1014,14 +1039,17 @@ mod scan {
         let mut stmt = db
             .prepare(
                 "SELECT trip_id FROM trips INDEXED BY trips_service
-            WHERE service_id IN (SELECT value FROM json_each(?1)) ORDER BY trip_id",
+            WHERE service_id IN (SELECT value FROM json_each(?1))",
             )
             .ok()?;
-        let trips = stmt
+        let mut trips = stmt
             .query_map([&selected], |r| r.get(0))
             .ok()?
             .collect::<rusqlite::Result<Vec<String>>>()
             .ok()?;
+        // Connections use byte order. Sort the owned identifiers in place
+        // instead of having SQLite build a temporary B-tree as well.
+        trips.sort_unstable();
         Some(trips)
     }
 

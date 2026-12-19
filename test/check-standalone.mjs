@@ -501,6 +501,21 @@ try {
         r.diagnostics.realtime.appliedTrips, r.diagnostics.realtime.staleTrips, r.diagnostics.realtime.unmatchedTrips]
       assert.deepEqual(signature(answer), signature(fresh))
     }
+    // A scheduled query may borrow the worker between publications. When
+    // the base fits in the cache its next correction still visits one row.
+    for (const budget of [0, 128 * 1024 * 1024]) {
+      const scheduled = { ...profile, routingDataMode: 'scheduled' }
+      const mixed = spawnSync(binary, ['stream', '--city', city, '--stream-output=detailed'], {
+        env: { ...env, VIGO_TIMETABLE_CACHE_BYTES: String(budget) }, encoding: 'utf8',
+        input: [install, profile, scheduled, updates[0], profile, scheduled].map(q => JSON.stringify(q)).join('\n') + '\n',
+      })
+      assert.equal(mixed.status, 0, mixed.stderr)
+      const replies = mixed.stdout.trim().split('\n').map(line => JSON.parse(line))
+      assert.deepEqual(replies[2].trace.legs, replies[5].trace.legs)
+      assert.deepEqual(replies[4].trace.legs, lines[7].trace.legs)
+      assert.equal(replies[4].trace.diagnostics.realtime.snapshot.generation, 2)
+      assert.equal(replies[4].trace.timing.timetablePreparation?.resolvedUpdates, budget ? 1 : undefined)
+    }
   }
   // Each installed prediction replaces the preceding full observation.
   // Check the fast path itself and compare both clock directions with

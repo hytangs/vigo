@@ -197,7 +197,8 @@ impl Snapshot {
             HashMap<(i32, i32), Vec<[u32; 2]>>,
             Vec<([u32; 2], [f64; 4])>,
         );
-        if let Some((cells, extra)) = cache.load::<Edges>("edges")
+        if let Some((cells, extra)) =
+            cache.load::<Edges>(crate::standalone::live_cache::Slot::Edges)
             && cells
                 .values()
                 .flatten()
@@ -210,7 +211,7 @@ impl Snapshot {
         }
         self.index_long_edges()?;
         cache.save(
-            "edges",
+            crate::standalone::live_cache::Slot::Edges,
             (&self.long_edges_by_cell, &self.unindexed_long_edges),
         );
         Ok(())
@@ -227,15 +228,12 @@ impl Snapshot {
         for left in 0..lats.len() {
             for edge in offsets[left] as usize..offsets[left + 1] as usize {
                 let right = targets[edge] as usize;
-                if left >= right || reciprocal[edge] == 0 {
-                    continue;
-                }
                 // A conservative coordinate-span filter: short segments are
                 // already discoverable from the 160 m vertex search. Use
                 // geometry rather than an edge's possibly customized weight.
-                if (lats[left] - lats[right]).abs() * 111_320.0 < 160.0
-                    && (lons[left] - lons[right]).abs() * 111_320.0 < 160.0
-                {
+                let long = ((lats[left] - lats[right]).abs() * 111_320.0 >= 160.0)
+                    | ((lons[left] - lons[right]).abs() * 111_320.0 >= 160.0);
+                if !((left < right) & (reciprocal[edge] != 0) & long) {
                     continue;
                 }
                 let bounds = [

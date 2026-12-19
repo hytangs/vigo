@@ -1646,7 +1646,20 @@ fn snapshot_u64(bytes: &[u8], offset: usize) -> Option<u64> {
     ))
 }
 
-fn snapshot_slice_bytes<T>(values: &[T]) -> &[u8] {
+/// # Safety
+/// Every byte of a snapshot word must be initialized, with no padding.
+unsafe trait SnapshotWord: Copy {}
+// SAFETY: The primitive words occupy their full width. The repr(C) entry
+// consists of two adjacent u32s, with no padding between or after them.
+unsafe impl SnapshotWord for u32 {}
+unsafe impl SnapshotWord for i64 {}
+unsafe impl SnapshotWord for f64 {}
+unsafe impl SnapshotWord for CchBucketEntry {}
+const _: () = assert!(size_of::<CchBucketEntry>() == 2 * size_of::<u32>());
+
+fn snapshot_slice_bytes<T: SnapshotWord>(values: &[T]) -> &[u8] {
+    // SAFETY: SnapshotWord rules out uninitialized bytes. A byte slice
+    // needs no extra alignment and borrows only for the source lifetime.
     unsafe {
         std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
     }

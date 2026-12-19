@@ -173,13 +173,14 @@ pub fn compile_realtime_timetable_view(
         .any(|v| v.len() != segments)
         || [input.can_board, input.can_alight, input.continuity_break]
             .iter()
-            .any(|v| v.len() != segments || v.iter().any(|&b| b > 1))
+            .any(|v| v.len() != segments || v.iter().copied().max().is_some_and(|b| b > 1))
         || input.canceled.iter().any(|&v| v > 1)
-        || input
-            .from_stop
-            .iter()
-            .chain(input.to_stop.iter())
-            .any(|&s| s >= input.stop_count)
+        || [input.from_stop, input.to_stop].iter().any(|v| {
+            v.iter()
+                .copied()
+                .max()
+                .is_some_and(|s| s >= input.stop_count)
+        })
     {
         return Err(malformed());
     }

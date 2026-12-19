@@ -290,59 +290,45 @@ impl RoadIndex {
             .len()
             .saturating_mul(8)
             .min(u32::MAX as usize);
+        // Grid coordinates are monotone. Quantize each vertex once per
+        // resolution and use the exact same integer bounds for count and fill.
+        // The count pass also enforces the reference budget before visiting
+        // an oversized rectangle.
         loop {
-            let mut references = 0usize;
-            'count: for source in 0..node_count {
-                for edge in
-                    graph.edge_offsets[source] as usize..graph.edge_offsets[source + 1] as usize
-                {
-                    let target = graph.edge_targets[edge] as usize;
-                    let [(left, top), (right, bottom)] = index.segment_cells(graph, source, target);
-                    references = references
-                        .saturating_add((right - left + 1).saturating_mul(bottom - top + 1));
-                    if references > reference_limit {
-                        break 'count;
-                    }
-                }
+            let cells: Vec<_> = graph
+                .lons
+                .iter()
+                .zip(graph.lats)
+                .map(|(&lon, &lat)| {
+                    let (col, row) = index.cell(lon, lat);
+                    [col as u32, row as u32]
+                })
+                .collect();
+            let mut offsets = vec![0u32; index.columns * index.rows + 1];
+            if !index.visit_cells(graph, &cells, reference_limit, |cell, _| {
+                offsets[cell + 1] += 1;
+            }) {
+                index.cell_degrees *= 2.;
+                index.columns = ((max_lon - min_lon) / index.cell_degrees).floor() as usize + 1;
+                index.rows = ((max_lat - min_lat) / index.cell_degrees).floor() as usize + 1;
+                continue;
             }
-            if references <= reference_limit {
-                break;
+            for cell in 1..offsets.len() {
+                offsets[cell] += offsets[cell - 1];
             }
-            index.cell_degrees *= 2.;
-            index.columns = ((max_lon - min_lon) / index.cell_degrees).floor() as usize + 1;
-            index.rows = ((max_lat - min_lat) / index.cell_degrees).floor() as usize + 1;
+            let mut edges = vec![0_u32; *offsets.last().unwrap() as usize];
+            // Use the starts as cursors, then shift the ends back by one
+            // slot. Input order within each cell is unchanged.
+            index.visit_cells(graph, &cells, reference_limit, |cell, edge| {
+                edges[offsets[cell] as usize] = edge;
+                offsets[cell] += 1;
+            });
+            offsets.rotate_right(1);
+            offsets[0] = 0;
+            index.cell_offsets = offsets;
+            index.cell_edges = edges;
+            break;
         }
-        let (columns, rows) = (index.columns, index.rows);
-        // Two passes over every segment's cell range: count, then fill.
-        let edge_cells = |visit: &mut dyn FnMut(usize, u32)| {
-            for source in 0..node_count {
-                let start = graph.edge_offsets[source] as usize;
-                let end = graph.edge_offsets[source + 1] as usize;
-                for edge in start..end {
-                    let target = graph.edge_targets[edge] as usize;
-                    let [(column_start, row_start), (column_end, row_end)] =
-                        index.segment_cells(graph, source, target);
-                    for row in row_start..=row_end {
-                        for column in column_start..=column_end {
-                            visit(row * index.columns + column, edge as u32);
-                        }
-                    }
-                }
-            }
-        };
-        let mut counts = vec![0_u32; columns * rows + 1];
-        edge_cells(&mut |cell, _| counts[cell + 1] += 1);
-        for cell in 0..columns * rows {
-            counts[cell + 1] += counts[cell];
-        }
-        let mut cursor = counts[..columns * rows].to_vec();
-        let mut cell_edges = vec![0_u32; counts[columns * rows] as usize];
-        edge_cells(&mut |cell, edge| {
-            cell_edges[cursor[cell] as usize] = edge;
-            cursor[cell] += 1;
-        });
-        index.cell_offsets = counts;
-        index.cell_edges = cell_edges;
         (index.component, index.largest_component) = weak_components(graph);
         index
     }
@@ -353,22 +339,33 @@ impl RoadIndex {
             * std::mem::size_of::<u32>()
     }
 
-    fn segment_cells(
+    fn visit_cells(
         &self,
         graph: &DriveGraph<'_>,
-        source: usize,
-        target: usize,
-    ) -> [(usize, usize); 2] {
-        [
-            self.cell(
-                graph.lons[source].min(graph.lons[target]),
-                graph.lats[source].min(graph.lats[target]),
-            ),
-            self.cell(
-                graph.lons[source].max(graph.lons[target]),
-                graph.lats[source].max(graph.lats[target]),
-            ),
-        ]
+        cells: &[[u32; 2]],
+        mut remaining: usize,
+        mut visit: impl FnMut(usize, u32),
+    ) -> bool {
+        for (source, span) in graph.edge_offsets.windows(2).enumerate() {
+            let [x, y] = cells[source];
+            for edge in span[0]..span[1] {
+                let [u, v] = cells[graph.edge_targets[edge as usize] as usize];
+                let width = x.abs_diff(u) as usize + 1;
+                let height = y.abs_diff(v) as usize + 1;
+                let Some(rest) = remaining.checked_sub(width.saturating_mul(height)) else {
+                    return false;
+                };
+                remaining = rest;
+                let first = y.min(v) as usize * self.columns + x.min(u) as usize;
+                for row in 0..height {
+                    let start = first + row * self.columns;
+                    for cell in start..start + width {
+                        visit(cell, edge);
+                    }
+                }
+            }
+        }
+        true
     }
 
     fn cell(&self, lon: f64, lat: f64) -> (usize, usize) {
@@ -738,15 +735,14 @@ fn weak_components(graph: &DriveGraph<'_>) -> (Vec<u32>, u32) {
         }
     }
     let mut sizes = vec![0_u32; node_count];
-    let mut component = vec![0_u32; node_count];
     for node in 0..node_count {
-        component[node] = root(&mut parent, node as u32);
-        sizes[component[node] as usize] += 1;
+        parent[node] = root(&mut parent, node as u32);
+        sizes[parent[node] as usize] += 1;
     }
     let largest = (0..node_count)
         .max_by_key(|&node| (sizes[node], std::cmp::Reverse(node)))
         .unwrap_or(0) as u32;
-    (component, largest)
+    (parent, largest)
 }
 
 /// Driving straight along one shared edge, when both endpoints project onto

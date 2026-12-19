@@ -16,7 +16,7 @@ pub(super) fn directory() -> Option<PathBuf> {
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{BufWriter, Read, Seek, SeekFrom, Write},
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -266,59 +266,25 @@ fn valid(k: &BikeKernel) -> bool {
         })
 }
 
-struct HashedWriter<W> {
-    writer: W,
-    digest: Sha256,
-    bytes: u64,
-}
-impl<W: Write> Write for HashedWriter<W> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if self.bytes.saturating_add(bytes.len() as u64) > (MAX_BYTES - HEADER) as u64 {
-            return Err(std::io::Error::other(
-                "Compiled bicycle data exceeds its size bound",
-            ));
-        }
-        let written = self.writer.write(bytes)?;
-        self.digest.update(&bytes[..written]);
-        self.bytes += written as u64;
-        Ok(written)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.writer.flush()
-    }
-}
-
 fn store(path: &Path, binding: &Binding, kernel: &BikeKernel) -> Result<()> {
-    crate::cache_files::publish(path, |file| {
-        let mut buffered = BufWriter::with_capacity(1024 * 1024, file);
-        buffered.write_all(&[0u8; HEADER])?;
-        let mut writer = HashedWriter {
-            writer: buffered,
-            digest: Sha256::new(),
-            bytes: 0,
-        };
-        bincode::serde::encode_into_std_write(
-            StoredRef {
-                kernel,
-                walking: kernel
-                    .walking
-                    .as_ref()
-                    .map(walk::WalkNetwork::prepared_links),
-            },
-            &mut writer,
-            bincode::config::legacy(),
-        )?;
-        writer.flush()?;
-        let mut buffered = writer.writer;
-        buffered.seek(SeekFrom::Start(0))?;
-        buffered.write_all(MAGIC)?;
-        buffered.write_all(&binding.digest)?;
-        buffered.write_all(&writer.digest.finalize())?;
-        buffered.write_all(&writer.bytes.to_le_bytes())?;
-        buffered.flush()?;
-        drop(buffered);
-        Ok(())
-    })
+    crate::cache_files::publish(
+        path,
+        StoredRef {
+            kernel,
+            walking: kernel
+                .walking
+                .as_ref()
+                .map(walk::WalkNetwork::prepared_links),
+        },
+        MAX_BYTES,
+        HEADER,
+        |file, checksum, bytes| {
+            file.write_all(MAGIC)?;
+            file.write_all(&binding.digest)?;
+            file.write_all(&checksum)?;
+            file.write_all(&bytes.to_le_bytes())
+        },
+    )
 }
 
 #[cfg(test)]

@@ -3667,6 +3667,7 @@ impl TimetableKernel {
 mod alternatives;
 mod arrive;
 mod construction;
+pub use construction::IndexExecutor;
 mod depart;
 mod diagnostics;
 mod many;

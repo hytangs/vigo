@@ -1,4 +1,4 @@
-//! Optional, replaceable static inputs for the first live worker. The cache
+//! Optional, replaceable static inputs for a first transit request. The cache
 //! never contains a live feed, a route, query endpoints or a repaired view.
 use super::{
     access::AccessContext,
@@ -16,18 +16,29 @@ use std::{
 
 const LIMIT: usize = 128 * 1024 * 1024;
 
-// Avoid the size pass and bound scratch even for very large national stores.
-struct Payload(Vec<u8>);
-impl Write for Payload {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.len() > LIMIT - 64 - self.0.len() {
-            return Err(std::io::Error::other("Live cache entry exceeds budget"));
-        }
-        self.0.extend_from_slice(bytes);
-        Ok(bytes.len())
+// A store has one replaceable slot per input. Bind the schedule header
+// to its service days, so a different date starts reading SQLite immediately
+// without first decoding an unrelated timetable.
+#[derive(Clone, Copy)]
+pub(crate) enum Slot {
+    Edges,
+    Access,
+    Transfers,
+    Links,
+    Schedule([u8; 32]),
+}
+impl Slot {
+    pub(super) fn schedule(key: &str) -> Self {
+        Self::Schedule(Sha256::digest(key.as_bytes()).into())
     }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+    fn name(self) -> &'static str {
+        match self {
+            Self::Edges => "edges",
+            Self::Access => "access",
+            Self::Transfers => "transfers",
+            Self::Links => "links",
+            Self::Schedule(_) => "schedule",
+        }
     }
 }
 
@@ -39,7 +50,8 @@ pub(crate) struct Cache {
 }
 impl Cache {
     pub(crate) fn for_store(store: &Path) -> Option<Self> {
-        if std::env::var_os("VIGO_LIVE_START").is_none()
+        if (std::env::var_os("VIGO_LIVE_START").is_none()
+            && std::env::var_os("VIGO_TRANSIT_START").is_none())
             || std::env::var_os("VIGO_DISABLE_LIVE_CACHE").is_some()
             || store.metadata().ok()?.len() < 4 * 1024 * 1024
         {
@@ -76,15 +88,18 @@ impl Cache {
         }
         Some(digest.finalize().into())
     }
-    fn binding(&self, slot: &str) -> [u8; 32] {
-        Sha256::new()
+    fn binding(&self, slot: Slot) -> [u8; 32] {
+        let mut digest = Sha256::new()
             .chain_update(self.generation)
-            .chain_update(slot)
-            .finalize()
-            .into()
+            .chain_update(slot.name());
+        if let Slot::Schedule(key) = slot {
+            digest.update(b".columns.v2");
+            digest.update(key);
+        }
+        digest.finalize().into()
     }
-    pub(crate) fn load<T: DeserializeOwned>(&self, slot: &str) -> Option<T> {
-        let path = self.directory.join(slot);
+    pub(crate) fn load<T: DeserializeOwned>(&self, slot: Slot) -> Option<T> {
+        let path = self.directory.join(slot.name());
         let file = fs::File::open(path).ok()?;
         let len = file.metadata().ok()?.len();
         if !(64..=LIMIT as u64).contains(&len) {
@@ -98,7 +113,7 @@ impl Cache {
         {
             return None;
         }
-        let (value, used) = bincode::serde::decode_from_slice(
+        let (value, used) = bincode::serde::borrow_decode_from_slice(
             &bytes[64..],
             bincode::config::legacy().with_limit::<LIMIT>(),
         )
@@ -108,18 +123,18 @@ impl Cache {
     }
     pub(super) fn opening<T: DeserializeOwned + Send + 'static>(
         &self,
-        slot: &'static str,
+        slot: Slot,
     ) -> Option<JoinHandle<Option<T>>> {
         self.open_with(slot, std::convert::identity)
     }
     pub(super) fn open_with<T: DeserializeOwned, U: Send + 'static>(
         &self,
-        slot: &'static str,
+        slot: Slot,
         prepare: impl FnOnce(T) -> U + Send + 'static,
     ) -> Option<JoinHandle<Option<U>>> {
         // A stale file must not suppress the normal SQLite prefetch.
         let mut binding = [0u8; 32];
-        fs::File::open(self.directory.join(slot))
+        fs::File::open(self.directory.join(slot.name()))
             .ok()?
             .read_exact(&mut binding)
             .ok()?;
@@ -128,34 +143,230 @@ impl Cache {
         }
         let cache = self.clone();
         std::thread::Builder::new()
-            .name(format!("vigo-{slot}"))
+            .name(format!("vigo-{}", slot.name()))
             .spawn(move || cache.load(slot).map(prepare))
             .ok()
     }
-    pub(crate) fn save(&self, slot: &str, value: impl Serialize) {
+    pub(crate) fn save(&self, slot: Slot, value: impl Serialize) {
         if Self::generation(&self.store) != Some(self.generation) {
             return;
         }
-        let _ = cache_files::publish(&self.directory.join(slot), |mut file| {
-            let mut payload = Payload(Vec::new());
-            bincode::serde::encode_into_std_write(value, &mut payload, bincode::config::legacy())?;
-            let bytes = payload.0;
-            file.write_all(&self.binding(slot))?;
-            file.write_all(&Sha256::digest(&bytes))?;
-            file.write_all(&bytes)?;
-            Ok(())
-        });
+        let _ = cache_files::publish(
+            &self.directory.join(slot.name()),
+            value,
+            LIMIT,
+            64,
+            |file, checksum, _| {
+                file.write_all(&self.binding(slot))?;
+                file.write_all(&checksum)
+            },
+        );
     }
     pub(super) fn access(&self, path: &Path) -> Option<(Image, AccessContext, Vec<Stop>)> {
-        let (header, context, stops): (Vec<u8>, AccessContext, Vec<Stop>) = self.load("access")?;
+        let (header, context, stops): (Vec<u8>, AccessContext, Vec<Stop>) =
+            self.load(Slot::Access)?;
         let image = Image::open_with_directory(path, serde_json::from_slice(&header).ok()?).ok()?;
         Some((image, context, stops))
+    }
+}
+
+// In the disposable schedule alone, store a column as one byte slice.
+// A normal Serde sequence dispatches a visitor per segment per field. The
+// typed service result and all public prepared City formats stay unchanged.
+pub(super) mod columns {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use vigo_format::ServiceTimetableResult;
+
+    struct Bytes<'a, T>(&'a [T]);
+    impl Serialize for Bytes<'_, u8> {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            s.serialize_bytes(self.0)
+        }
+    }
+    impl Serialize for Bytes<'_, u32> {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            // Borrow the whole column where its native layout is already
+            // little endian. The cache writer streams it in bounded memory.
+            #[cfg(target_endian = "little")]
+            let bytes = crate::snapshot_slice_bytes(self.0);
+            #[cfg(target_endian = "big")]
+            let bytes = &self
+                .0
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect::<Vec<_>>();
+            s.serialize_bytes(bytes)
+        }
+    }
+
+    pub(in crate::standalone) fn serialize<S: Serializer>(
+        a: &ServiceTimetableResult,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        let words = [
+            &a.departure_seconds,
+            &a.arrival_seconds,
+            &a.from_stop,
+            &a.to_stop,
+            &a.sequence,
+            &a.segment_trip,
+            &a.segment_run,
+            &a.trip_start,
+        ]
+        .map(|column| Bytes::<u32>(column));
+        let flags =
+            [&a.continuity_break, &a.can_board, &a.can_alight].map(|column| Bytes::<u8>(column));
+        (a.stop_count, a.run_count, words, flags).serialize(s)
+    }
+
+    pub(in crate::standalone) fn deserialize<'de, D: Deserializer<'de>>(
+        input: D,
+    ) -> Result<ServiceTimetableResult, D::Error> {
+        let (stop_count, run_count, words, flags) =
+            <(u32, u32, [&[u8]; 8], [&[u8]; 3])>::deserialize(input)?;
+        let n = flags[0].len();
+        if flags.iter().any(|v| v.len() != n)
+            || words[..7].iter().any(|v| v.len() != 4 * n)
+            || !words[7].len().is_multiple_of(4)
+        {
+            return Err(serde::de::Error::custom("Invalid schedule column lengths"));
+        }
+        let [
+            departure_seconds,
+            arrival_seconds,
+            from_stop,
+            to_stop,
+            sequence,
+            segment_trip,
+            segment_run,
+            trip_start,
+        ] = words.map(|v| {
+            v.as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(u32::from_le_bytes)
+                .collect::<Vec<_>>()
+                .into()
+        });
+        let [continuity_break, can_board, can_alight] = flags.map(|v| v.to_vec().into());
+        // ScheduleSource::new moves the identifier columns into its shared
+        // name table and discards the service selection column.
+        Ok(ServiceTimetableResult {
+            stop_count,
+            run_count,
+            departure_seconds,
+            arrival_seconds,
+            from_stop,
+            to_stop,
+            sequence,
+            segment_trip,
+            segment_run,
+            trip_start,
+            continuity_break,
+            can_board,
+            can_alight,
+            stop_ids: vec![],
+            trip_ids: vec![],
+            route_ids: vec![],
+            service_ids: vec![],
+            direction_ids: vec![],
+            trip_service_dates: vec![],
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::standalone::city::ScheduleSource;
+
+    fn schedule() -> ScheduleSource {
+        use vigo_format::ServiceTimetableResult;
+        ScheduleSource::new(
+            "day".into(),
+            ServiceTimetableResult {
+                stop_count: 3,
+                run_count: 1,
+                stop_ids: vec!["a".into(), "b".into(), "c".into()],
+                trip_ids: vec!["trip".into()],
+                route_ids: vec!["route".into()],
+                direction_ids: vec!["0".into()],
+                trip_service_dates: vec!["2026-01-01".into()],
+                service_ids: vec!["weekday".into()],
+                departure_seconds: vec![36000, 36060].into(),
+                arrival_seconds: vec![36060, 36300].into(),
+                from_stop: vec![0, 1].into(),
+                to_stop: vec![1, 2].into(),
+                sequence: vec![2, 4].into(),
+                segment_trip: vec![0, 0].into(),
+                segment_run: vec![0, 0].into(),
+                trip_start: vec![0, 2].into(),
+                continuity_break: vec![0, 0].into(),
+                can_board: vec![1, 0].into(),
+                can_alight: vec![0, 1].into(),
+            },
+        )
+    }
+
+    #[test]
+    fn shared_columns_match_full_compilation_and_isolate_edits() {
+        use crate::realtime::{Clock, Input, resolve_updates};
+        use serde_json::json;
+
+        let source = schedule().share_topology();
+        let input = Input {
+            snapshot: &json!({"feedTimestamp":1000,"tripUpdates":[{"tripId":"trip","delaySeconds":90}]}),
+            start_date: None,
+            stations: &[],
+            routes: &[],
+        };
+        let clock = Clock {
+            date: "2026-01-01".parse().unwrap(),
+            zone: None,
+        };
+        let mut changes = resolve_updates(&source.schedule(), &input, clock, 1000., &[]).unwrap();
+        let mut view = source.retimed(&changes).unwrap();
+        let general = changes.compile(&source.schedule()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&view).unwrap(),
+            serde_json::to_value(general).unwrap()
+        );
+        assert_eq!(view.departure_seconds[0], 36090);
+        assert_eq!(source.arrays.departure_seconds[0], 36000);
+        assert_eq!(view.can_board.as_ptr(), source.arrays.can_board.as_ptr());
+        view.can_board[0] = 0;
+        assert_eq!(source.arrays.can_board[0], 1);
+        changes.canceled[0] = 1;
+        assert!(source.retimed(&changes).is_none());
+        changes.canceled[0] = 0;
+        changes.replacements[0].stops[0].can_board = false;
+        assert!(source.retimed(&changes).is_none());
+    }
+
+    #[test]
+    fn schedule_columns_round_trip_and_reject_mismatched_lengths() {
+        let mut source = schedule();
+        let decode = |value: &ScheduleSource| {
+            let config = bincode::config::legacy().with_limit::<LIMIT>();
+            let bytes = bincode::serde::encode_to_vec(value, config).unwrap();
+            bincode::serde::borrow_decode_from_slice::<ScheduleSource, _>(&bytes, config)
+        };
+        let (restored, _) = decode(&source).unwrap();
+        assert_eq!(restored.key, source.key);
+        assert_eq!(restored.names.stop_ids, source.names.stop_ids);
+        assert_eq!(restored.names.trip_ids, source.names.trip_ids);
+        assert_eq!(
+            serde_json::to_value(&restored.arrays).unwrap(),
+            serde_json::to_value(&source.arrays).unwrap()
+        );
+        source.arrays.can_board = vec![1].into();
+        assert!(decode(&source).is_err());
+        source.arrays.can_board = vec![1, 0].into();
+        source.arrays.arrival_seconds = vec![36060].into();
+        assert!(decode(&source).is_err());
+    }
 
     #[test]
     fn damage_and_file_replacement_make_static_inputs_miss() {
@@ -172,23 +383,29 @@ mod tests {
         };
         let original = open();
         let slot = directory.join("schedule");
-        original.save("schedule", "one");
-        assert_eq!(original.load::<String>("schedule").as_deref(), Some("one"));
+        let day = Slot::schedule("day 1");
+        original.save(day, "one");
+        assert_eq!(original.load::<String>(day).as_deref(), Some("one"));
+        assert!(
+            original
+                .opening::<String>(Slot::schedule("day 2"))
+                .is_none()
+        );
         fs::copy(&slot, directory.join("links")).unwrap();
-        assert!(original.load::<String>("links").is_none());
+        assert!(original.load::<String>(Slot::Links).is_none());
         let mut bytes = fs::read(&slot).unwrap();
         bytes[64] ^= 1;
         fs::write(&slot, &bytes).unwrap();
-        assert!(original.load::<String>("schedule").is_none());
-        original.save("schedule", "two");
+        assert!(original.load::<String>(day).is_none());
+        original.save(day, "two");
         let temp = directory.join("next");
         fs::write(&temp, b"other").unwrap();
         fs::rename(&temp, &context).unwrap();
-        assert!(open().load::<String>("schedule").is_none());
-        assert!(original.load::<String>("schedule").is_none());
-        open().save("schedule", "three");
+        assert!(open().load::<String>(day).is_none());
+        assert!(original.load::<String>(day).is_none());
+        open().save(day, "three");
         fs::write(&store, b"new store").unwrap();
-        assert!(open().load::<String>("schedule").is_none());
+        assert!(open().load::<String>(day).is_none());
         fs::write(store.with_extension("sqlite-wal"), b"wal").unwrap();
         assert!(Cache::generation(&store).is_none());
         fs::remove_dir_all(directory).unwrap();

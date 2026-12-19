@@ -32,7 +32,10 @@ impl Snapshot {
         let bytes = unsafe { Mmap::map(&file)? };
         let (range, base) = portable_header(&bytes)?;
         let header = portable_metadata(&bytes, range)?;
-        let parsed: Envelope<T> = serde_json::from_slice(&header)?;
+        // Validate UTF-8 once, rather than at every string in the directory.
+        let text = std::str::from_utf8(&header)
+            .map_err(|_| FormatError::invalid("Invalid routing metadata encoding"))?;
+        let parsed: Envelope<T> = serde_json::from_str(text)?;
         let image = Self {
             header: Value::Object(parsed.header),
             bytes,
@@ -167,8 +170,28 @@ fn portable_metadata(bytes: &[u8], range: std::ops::Range<usize>) -> Result<Vec<
     // Bound expansion before parsing. Numeric arrays stay in their mmap;
     // only the compressed JSON header needs a temporary allocation.
     const LIMIT: u64 = 512 * 1024 * 1024;
-    let mut decoded = Vec::new();
-    flate2::read::GzDecoder::new(&bytes[range])
+    let compressed = &bytes[range];
+    // ISIZE is only a sizing hint. Cap speculative allocation even for an
+    // invalid trailer, and retain the independent decompression limit.
+    let hint = compressed
+        .last_chunk::<4>()
+        .map_or(0, |n| u32::from_le_bytes(*n) as usize);
+    let capacity = hint.min(compressed.len().saturating_mul(16)).min(64 << 20);
+    let mut decoded = Vec::with_capacity(capacity);
+    // Standard writers produce a single gzip member without optional fields.
+    // Decode it straight into its final buffer, checking both size and CRC.
+    // Other headers, larger directories and errors use the bounded reader.
+    if hint == capacity && compressed.starts_with(&[0x1f, 0x8b, 8, 0]) {
+        decoded.resize(capacity, 0);
+        if libdeflater::Decompressor::new()
+            .gzip_decompress(compressed, &mut decoded)
+            .is_ok_and(|written| written == hint)
+        {
+            return Ok(decoded);
+        }
+        decoded.clear();
+    }
+    flate2::read::GzDecoder::new(compressed)
         .take(LIMIT + 1)
         .read_to_end(&mut decoded)?;
     if decoded.len() as u64 > LIMIT {

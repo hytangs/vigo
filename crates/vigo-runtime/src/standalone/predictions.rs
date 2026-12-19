@@ -1,10 +1,116 @@
-//! Retain one bounded set of resolved calls for the active realtime view.
+//! Retain bounded resolved calls with their realtime timetable.
 //! Reuse per-row outcomes only for an identity-preserving correction
 //! to the immediately preceding publication.
-use super::city::Timetable;
-use crate::realtime::{ResolvedUpdates, Schedule};
+use super::city::{ScheduleSource, Timetable};
+use crate::realtime::{Clock, Input, ResolvedUpdates, Schedule};
 use std::collections::{HashMap, HashSet};
-use vigo_route::timetable::{RealtimeTripInput, SegmentClock, TimetableBlockPool};
+use vigo_route::Buffer;
+use vigo_route::timetable::{
+    RealtimeTimetableResult, RealtimeTripInput, SegmentClock, TimetableBlockPool,
+};
+
+impl ScheduleSource {
+    /// Publish each immutable column independently. A live view can retain
+    /// a column without pinning the entire source, and edits use copy on write.
+    pub(super) fn share_topology(mut self) -> Self {
+        fn share<T: Send + Sync + 'static>(column: &mut Buffer<T>) {
+            if let Buffer::Owned(values) = column {
+                *column = Buffer::from_owner(std::mem::take(values));
+            }
+        }
+        let a = &mut self.arrays;
+        share(&mut a.from_stop);
+        share(&mut a.to_stop);
+        share(&mut a.sequence);
+        share(&mut a.segment_trip);
+        share(&mut a.segment_run);
+        share(&mut a.continuity_break);
+        share(&mut a.can_board);
+        share(&mut a.can_alight);
+        share(&mut a.trip_start);
+        self
+    }
+
+    /// The City reader assigns dense runs in trip order. If all replacement
+    /// calls preserve those runs, stops and permissions, only the two clock
+    /// arrays need new storage. Other observations use the general compiler.
+    pub(super) fn retimed(&self, changes: &ResolvedUpdates) -> Option<RealtimeTimetableResult> {
+        let a = &self.arrays;
+        if !changes.added.is_empty()
+            || changes.canceled.contains(&1)
+            || a.run_count >= (1 << 29)
+            || a.departure_seconds.len() > i32::MAX as usize
+            || !changes
+                .replacements
+                .windows(2)
+                .all(|p| p[0].trip < p[1].trip)
+        {
+            return None;
+        }
+        for trip in &changes.replacements {
+            let t = trip.trip as usize;
+            let start = *a.trip_start.get(t)? as usize;
+            let end = *a.trip_start.get(t + 1)? as usize;
+            if start >= end
+                || end > a.departure_seconds.len()
+                || trip.stops.len() != end - start + 1
+                || !trip.valid_calls(a.stop_count)
+                || trip.stops.windows(2).zip(start..end).any(|(pair, i)| {
+                    a.from_stop[i] != pair[0].stop
+                        || a.to_stop[i] != pair[1].stop
+                        || a.sequence[i] != pair[0].sequence as u32
+                        || a.can_board[i] != u8::from(pair[0].can_board)
+                        || a.can_alight[i] != u8::from(pair[1].can_alight)
+                        || a.continuity_break[i] != 0
+                        || a.segment_run[i] != a.segment_run[start]
+                })
+            {
+                return None;
+            }
+        }
+        let mut departures = a.departure_seconds.to_vec();
+        let mut arrivals = a.arrival_seconds.to_vec();
+        let mut indices = Vec::with_capacity(changes.replacements.len());
+        for trip in &changes.replacements {
+            indices.push(trip.trip);
+            let start = a.trip_start[trip.trip as usize] as usize;
+            for (pair, i) in trip.stops.windows(2).zip(start..) {
+                departures[i] = pair[0].departure as u32;
+                arrivals[i] = pair[1].arrival as u32;
+            }
+        }
+        Some(RealtimeTimetableResult {
+            departure_seconds: departures.into(),
+            arrival_seconds: arrivals.into(),
+            from_stop: a.from_stop.clone(),
+            to_stop: a.to_stop.clone(),
+            sequence: a.sequence.clone(),
+            segment_trip: a.segment_trip.clone(),
+            segment_run: a.segment_run.clone(),
+            continuity_break: a.continuity_break.clone(),
+            can_board: a.can_board.clone(),
+            can_alight: a.can_alight.clone(),
+            trip_start: a.trip_start.clone(),
+            departure_offset: Default::default(),
+            departure_order: Default::default(),
+            run_count: a.run_count,
+            active_segment_count: a.departure_seconds.len() as u32,
+            realtime_trip_indices: indices.into(),
+        })
+    }
+}
+
+impl Timetable {
+    pub(super) fn with_predictions(
+        &mut self,
+        update: impl FnOnce(&mut Predictions, &mut Self) -> Option<usize>,
+    ) -> Option<usize> {
+        let mut predictions = self.predictions.take()?;
+        let result = update(&mut predictions, self);
+        self.predictions = Some(predictions);
+        result
+    }
+}
 
 pub(super) struct Predictions {
     context: [u8; 32],
@@ -44,30 +150,23 @@ impl Predictions {
     pub(super) fn correct(
         &mut self,
         context: [u8; 32],
-        correction: (&super::realtime_poll::Correction, ResolvedUpdates),
+        correction: (&super::realtime_poll::Correction, &Input, Clock),
         schedule: &Schedule,
         timetable: &mut Timetable,
         pool: &mut TimetableBlockPool,
     ) -> Option<usize> {
-        let (delta, mut next) = correction;
+        let (delta, input, clock) = correction;
         if self.publication != Some(delta.previous)
             || self.context != context
             || timetable.reuse_fingerprint != self.fingerprint
-            || next.replacements.len() != delta.indices.len()
-            || delta
-                .indices
-                .iter()
-                .zip(&next.outcomes)
-                .any(|(&i, outcome)| {
-                    !matches!(outcome, crate::realtime::Outcome::Applied { .. })
-                        || self.changes.outcomes.get(i) != Some(outcome)
-                })
         {
             return None;
         }
-        next.replacements.sort_unstable_by_key(|r| r.trip);
+        let mut next = self
+            .changes
+            .corrected_calls(schedule, input, clock, &delta.indices)?;
+        next.sort_unstable_by_key(|r| r.trip);
         let positions = next
-            .replacements
             .iter()
             .map(|r| {
                 self.changes
@@ -79,9 +178,9 @@ impl Predictions {
         let pairs = positions
             .iter()
             .map(|&i| &self.changes.replacements[i])
-            .zip(&next.replacements);
+            .zip(&next);
         let n = self.repair(pairs, &next, schedule, timetable, pool)?;
-        for (i, r) in positions.into_iter().zip(next.replacements) {
+        for (i, r) in positions.into_iter().zip(next) {
             // Reuse the original allocation. The shape check guarantees equal lengths.
             let stops = &mut self.changes.replacements[i].stops;
             stops.clear();
@@ -113,7 +212,7 @@ impl Predictions {
         }
         self.repair(
             old.replacements.iter().zip(&next.replacements),
-            next,
+            &next.replacements,
             schedule,
             timetable,
             pool,
@@ -123,7 +222,7 @@ impl Predictions {
     fn repair<'a>(
         &self,
         pairs: impl Iterator<Item = (&'a RealtimeTripInput, &'a RealtimeTripInput)>,
-        next: &ResolvedUpdates,
+        next: &[RealtimeTripInput],
         schedule: &Schedule,
         timetable: &mut Timetable,
         pool: &mut TimetableBlockPool,
@@ -213,7 +312,7 @@ fn links_unchanged(
     schedule: &Schedule,
     touched: &HashSet<(u32, u32)>,
     old: &ResolvedUpdates,
-    new: &ResolvedUpdates,
+    new: &[RealtimeTripInput],
 ) -> bool {
     let names = schedule.names;
     let times = |trip: usize| {
@@ -232,9 +331,8 @@ fn links_unchanged(
             };
             let a = &old.replacements[index];
             let b = new
-                .replacements
                 .binary_search_by_key(&(trip as u32), |r| r.trip)
-                .map_or(a, |i| &new.replacements[i]);
+                .map_or(a, |i| &new[i]);
             return (a.stops.len() > 1).then(|| (get(a), get(b)));
         }
         let start = schedule.trip_start[trip] as usize;

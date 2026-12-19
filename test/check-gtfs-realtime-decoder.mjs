@@ -299,6 +299,18 @@ assert.deepEqual(realtimeSnapshotFromFeed(feed, 'fixture', Date.now(), 'applicat
   assert.equal(changed.nonRevenue, true)
   assert.equal(initial.tripUpdates[32].nonRevenue, undefined)
   assert.deepEqual(JSON.parse(routingPublication(project(previous)).line).snapshot, JSON.parse(published.line).snapshot)
+  // A growing or shrinking varint changes all later byte offsets. Both
+  // individual and batched matches retain their normalized observations.
+  const stable = project(previous).tripUpdates
+  for (const delay of [200, 1]) {
+    const bytes = encode(0, delay)
+    const shifted = decodeGtfsRealtimeFeed(bytes, cache)
+    assert.deepEqual(shifted, decodeGtfsRealtimeFeed(bytes))
+    const now = project(shifted)
+    for (const i of [1, 31, 32, 95]) assert.equal(now.tripUpdates[i], stable[i])
+    assert.throws(() => decodeGtfsRealtimeFeed(bytes.slice(0, -1), cache))
+    assert.deepEqual(decodeGtfsRealtimeFeed(bytes, cache), shifted)
+  }
   for (const [index, delay] of [[51, 2], [51, 200], [95, 3], [0, 5]]) {
     const bytes = encode(index, delay)
     const current = decodeGtfsRealtimeFeed(bytes, cache)

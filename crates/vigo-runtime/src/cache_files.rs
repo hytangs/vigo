@@ -3,19 +3,20 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
+    io::{BufWriter, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
     time::SystemTime,
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-pub(super) static NEXT: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+pub(super) static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// A write unfinished for this long was interrupted: no write takes minutes.
 pub(super) const ABANDONED_AFTER: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// Remove temporary files that an interrupted process left in a cache
-/// directory, once per directory and process. Completed files are published
-/// by rename, so only `.tmp` names can be partial; recent ones may belong to a
-/// running writer and are kept.
+/// directory, once per directory and process. Legacy and bicycle writers
+/// use unique `.tmp` files. The single `.pending` file for a locked slot is
+/// reclaimed under that lock on the next write.
 pub(super) fn sweep_abandoned(directory: &Path) {
     static SWEPT: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
     let Ok(mut swept) = SWEPT.lock() else {
@@ -98,7 +99,41 @@ pub(super) fn root() -> Option<PathBuf> {
     Some(root)
 }
 
-pub(super) fn publish(path: &Path, write: impl FnOnce(File) -> Result<()>) -> Result<()> {
+// Hash blocks as they reach the file. Buffer the many small serialization
+// writes above this layer, so large Cities need no second in-memory image.
+struct HashedFile {
+    file: File,
+    digest: Sha256,
+    bytes: u64,
+    limit: u64,
+}
+impl Write for HashedFile {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() as u64 > self.limit - self.bytes {
+            return Err(std::io::Error::other(
+                "Compiled input exceeds its size bound",
+            ));
+        }
+        let written = self.file.write(bytes)?;
+        self.digest.update(&bytes[..written]);
+        self.bytes += written as u64;
+        Ok(written)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// Keep one writer and at most one interrupted payload per entry. Readers
+/// always open the last complete version. An overlapping writer can skip
+/// this optional save without waiting for the first process to finish.
+pub(super) fn publish(
+    path: &Path,
+    value: impl Serialize,
+    limit: usize,
+    header: usize,
+    write_header: impl FnOnce(&mut File, [u8; 32], u64) -> std::io::Result<()>,
+) -> Result<()> {
     let parent = path.parent().ok_or("Missing compiled data directory")?;
     let mut directories = fs::DirBuilder::new();
     directories.recursive(true);
@@ -109,21 +144,46 @@ pub(super) fn publish(path: &Path, write: impl FnOnce(File) -> Result<()>) -> Re
     }
     directories.create(parent)?;
     sweep_abandoned(parent);
-    let temporary = path.with_extension(format!(
-        "{}-{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
     let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
+    options.write(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let file = options.open(&temporary)?;
+    let lock = options.open(path.with_added_extension("lock"))?;
+    lock.try_lock()?;
+    let temporary = path.with_added_extension("pending");
+    if let Err(e) = fs::remove_file(&temporary)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e.into());
+    }
+    let mut file = options.create_new(true).open(&temporary)?;
     let outcome = (|| -> Result<()> {
-        write(file)?;
+        file.seek(SeekFrom::Start(header as u64))?;
+        let mut writer = BufWriter::with_capacity(
+            1024 * 1024,
+            HashedFile {
+                file,
+                bytes: 0,
+                limit: limit.checked_sub(header).ok_or("Invalid cache budget")? as u64,
+                digest: Sha256::new(),
+            },
+        );
+        bincode::serde::encode_into_std_write(value, &mut writer, bincode::config::legacy())?;
+        let HashedFile {
+            mut file,
+            bytes,
+            digest,
+            ..
+        } = writer.into_inner().map_err(|e| e.into_error())?;
+        file.rewind()?;
+        write_header(&mut file, digest.finalize().into(), bytes)?;
+        if file.stream_position()? != header as u64 {
+            return Err("Invalid compiled input header size".into());
+        }
+        drop(file);
         fs::rename(&temporary, path)?;
         Ok(())
     })();
@@ -131,4 +191,36 @@ pub(super) fn publish(path: &Path, write: impl FnOnce(File) -> Result<()>) -> Re
         let _ = fs::remove_file(&temporary);
     }
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn interrupted_and_concurrent_writes_preserve_last_complete_entry() {
+        let root = std::env::temp_dir().join(format!("vigo-publish-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("slot");
+        let pending = path.with_added_extension("pending");
+        fs::write(&path, b"original").unwrap();
+        fs::write(&pending, b"interrupted").unwrap();
+        let save = |limit| {
+            publish(&path, 42u32, limit, 32, |file, digest, _| {
+                file.write_all(&digest)
+            })
+        };
+        let active = File::create(path.with_added_extension("lock")).unwrap();
+        active.lock().unwrap();
+        assert!(save(36).is_err());
+        assert_eq!(fs::read(&pending).unwrap(), b"interrupted");
+        drop(active);
+        assert!(save(35).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        assert!(!pending.exists());
+        save(36).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(&bytes[32..], &42u32.to_le_bytes());
+        assert_eq!(bytes[..32], Sha256::digest(&bytes[32..])[..]);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

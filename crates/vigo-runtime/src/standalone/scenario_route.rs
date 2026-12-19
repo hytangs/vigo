@@ -116,9 +116,7 @@ impl City {
             self.timetable_cache.find(&key, coverage_end),
             self.scenario_views.get(&key).cloned(),
         ) {
-            let view = self.timetable_cache.take(index);
-            self.retire_timetable();
-            self.timetable = Some(view);
+            self.restore_timetable(index);
             self.install_query_workspace();
             self.scenario_random_runs = presentation.random_runs;
             self.scenario_view = Some(presentation);
@@ -490,6 +488,7 @@ impl City {
                 preparation: "scenario",
                 complete_service_coverage: complete,
                 coverage_end,
+                predictions: None,
                 realtime_trips: Arc::new([]),
                 alerts: None,
                 realtime_validity: None,

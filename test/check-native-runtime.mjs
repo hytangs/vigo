@@ -138,7 +138,7 @@ function fakeSpawn(_executable, args, options) {
 {
   const pool = new NativeRuntime({ executable: '/fake/vigo', spawnProcess: fakeSpawn, maxProcesses: 1 })
   const layout = nativeLayout('/cities/live-corrections')
-  const send = publication => pool.query(layout, { kind: 'route', routingDataMode: 'realtime', serviceDate: '2026-07-15' }, undefined, { publication })
+  const send = publication => pool.query(layout, { kind: 'route', routingDataMode: 'realtime', serviceDate: '2026-07-15', time: '07:12', horizonMinutes: 90 }, undefined, { publication })
   const update = delaySeconds => ({ tripId: '街', delaySeconds })
   const initial = routingPublication({ feedTimestamp: 100, tripUpdates: [update(1), { tripId: 'B' }] })
   const next = correctPublication(initial, [[0, update(2)]], 101)
@@ -150,7 +150,10 @@ function fakeSpawn(_executable, args, options) {
   try {
     await send(initial)
     const child = spawned.at(-1)
-    if (!process.env.VIGO_PREPARE) assert.equal(child.env.VIGO_LIVE_START, '2026-07-15')
+    if (!process.env.VIGO_PREPARE) {
+      assert.equal(child.env.VIGO_LIVE_START, '2026-07-15')
+      assert.deepEqual(JSON.parse(child.env.VIGO_LIVE_CLOCK), { time: '07:12', horizonMinutes: 90 })
+    }
     await send(next)
     assert.deepEqual(child.requests[2].delta, { baseId: initial.id, baseGeneration: 1, feedTimestamp: 101, rows: [[0, update(2)]] })
     assert.equal(child.requests[3].realtimeGeneration, 2)
@@ -198,6 +201,33 @@ function fakeSpawn(_executable, args, options) {
   spawned.length = 0
 }
 
+// Keep dependent publications in order when a spare scheduled worker
+// could otherwise take a full feed before its base is acknowledged.
+{
+  const pool = new NativeRuntime({ executable: '/fake/vigo', spawnProcess: fakeSpawn, maxProcesses: 2,
+    limits: { liveAffinityMs: 500 } })
+  const layout = nativeLayout('/cities/mixed-transit')
+  const request = { kind: 'route', mode: 'transit', serviceDate: '2026-07-15', timeMinutes: 480 }
+  const live = (publication, delayMs) => pool.query(layout, { ...request, routingDataMode: 'realtime', delayMs }, undefined, { publication })
+  const scheduled = () => pool.query(layout, request)
+  const row = delaySeconds => ({ tripId: 'T', delaySeconds })
+  const initial = routingPublication({ feedTimestamp: 120, tripUpdates: [row(1)] })
+  const next = correctPublication(initial, [[0, row(2)]])
+  const last = correctPublication(next, [[0, row(3)]])
+  try {
+    const first = await live(initial)
+    const [, other] = await Promise.all([live(initial, 100), scheduled()])
+    assert.notEqual(first.process, other.process)
+    assert.equal((await scheduled()).process, other.process)
+    const answers = await Promise.all([live(initial), live(next), live(last), scheduled()])
+    assert.deepEqual(answers.map(a => a.process), [first.process, first.process, first.process, other.process])
+    assert.deepEqual(spawned[first.process].requests.filter(r => r.kind === 'realtimeInstall')
+      .map(r => r.delta?.baseGeneration), [undefined, 1, 2])
+    assert(!spawned[other.process].requests.some(r => r.kind === 'realtimeInstall'))
+  } finally { pool.closeAll() }
+  spawned.length = 0
+}
+
 // Completed and fragmented lines obey the same per-response byte budget.
 for (const fragments of [[Buffer.alloc(65, 32), Buffer.from('\n')], [Buffer.concat([Buffer.alloc(65, 32), Buffer.from('\n')])], [Buffer.alloc(32, 32), Buffer.concat([Buffer.alloc(33, 32), Buffer.from('\n')])]]) {
   const pool = new NativeRuntime({ executable: '/fake/vigo', spawnProcess: fakeSpawn, responseLimitBytes: 64 })
@@ -239,6 +269,18 @@ spawned.length = 0
         await pool.query(nativeLayout(`/cities/prepare-${expected}`), { id: `prepare-${expected}` })
         assert.equal(spawned.at(-1).env.VIGO_PREPARE, expected)
         assert.equal(spawned.at(-1).env.PATH, process.env.PATH, 'The stream keeps the rest of the environment')
+      } finally { pool.closeAll() }
+    }
+    delete process.env.VIGO_PREPARE
+    for (const mode of ['transit', 'walk', 'bike', 'drive']) {
+      const pool = new NativeRuntime({ executable: '/fake/vigo', spawnProcess: fakeSpawn })
+      try {
+        const dated = { kind: 'route', mode, serviceDate: '2026-12-15' }
+        await pool.query(nativeLayout(`/cities/${mode}-first`), dated)
+        const { env } = spawned.at(-1)
+        assert.equal(env.VIGO_PREPARE, 'none')
+        assert.equal(env.VIGO_TRANSIT_START, mode === 'transit' ? dated.serviceDate : undefined)
+        assert.equal(env.VIGO_LIVE_START, undefined)
       } finally { pool.closeAll() }
     }
   } finally {

@@ -243,27 +243,39 @@ function readFeedHeader(tag, result, pbf) {
 // fields, including their lengths and intervening tags. A changed group
 // falls back to individual comparisons, so one edit decodes just one trip.
 const batchSize = 32
+// A changed varint or header can shift every following entity without
+// changing any of its bytes. Keep validated, normalized records in that
+// case too. Never move ranges in place before a whole feed is accepted.
+function shiftedRange(row, shift) {
+  if (!shift) return row
+  return { lengthStart: row.lengthStart + shift, start: row.start + shift, end: row.end + shift,
+    entity: row.entity, stops: row.stops, normalized: row.normalized }
+}
+
 function reuseTrips(pbf, entities) {
   const { ranges, bytes } = pbf.previous
   const first = entities.length
   const limit = first + batchSize
   const last = ranges[limit - 1]
-  if (!last || last.end > pbf.length || ranges[first]?.lengthStart !== pbf.pos) return false
-  let end = ranges[first].end
-  let stops = ranges[first].stops
+  const head = ranges[first]
+  if (!head || !last) return false
+  const shift = pbf.pos - head.lengthStart
+  if (last.end + shift > pbf.length) return false
+  let end = head.end
+  let stops = head.stops
   for (let i = first + 1; i < limit; i++) {
     const row = ranges[i]
     if (!row || row.lengthStart !== end + 1 || bytes[end] !== 18) return false
     stops += row.stops
     end = row.end
   }
-  if (bytes.compare(pbf.buf, pbf.pos, end, pbf.pos, end) !== 0) return false
+  if (bytes.compare(pbf.buf, pbf.pos, end + shift, head.lengthStart, end) !== 0) return false
   countStops(pbf, stops)
   for (let i = first; i < limit; i++) {
-    pbf.ranges.push(ranges[i])
+    pbf.ranges.push(shiftedRange(ranges[i], shift))
     entities.push(ranges[i].entity)
   }
-  pbf.pos = end
+  pbf.pos = end + shift
   return true
 }
 
@@ -290,8 +302,8 @@ function readFeedMessage(tag, result, pbf) {
         pbf.previous.bytes.compare(pbf.buf, start, end, old.start, old.end) === 0) {
       pbf.pos = end
       countStops(pbf, old.stops)
-      if (old.lengthStart === lengthStart && old.start === start) {
-        pbf.ranges.push(old)
+      if (old.start - old.lengthStart === start - lengthStart) {
+        pbf.ranges.push(shiftedRange(old, start - old.start))
         result.entity.push(old.entity)
         return
       }
@@ -301,7 +313,7 @@ function readFeedMessage(tag, result, pbf) {
       if (pbf.pos !== end) throw new Error('Invalid GTFS-RT entity boundary')
     }
     pbf.ranges.push(entity.tripUpdate && !entity.alert && !entity.vehicle
-      ? { lengthStart, start, end, entity, stops: (pbf.vigoStopUpdates ?? 0) - before } : null)
+      ? { lengthStart, start, end, entity, stops: (pbf.vigoStopUpdates ?? 0) - before, normalized: undefined } : null)
     result.entity.push(entity)
   }
 }

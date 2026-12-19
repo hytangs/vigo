@@ -3,11 +3,7 @@
 //! handles every other layout. No page pointers escape a read. Unsupported
 //! records, overflow pages and read failures retry the whole range via SQL.
 use super::*;
-use std::{
-    collections::HashSet,
-    fs::File,
-    io::{Read, Seek, SeekFrom},
-};
+use std::{collections::HashSet, fs::File, io::Read};
 
 pub(super) struct Tree {
     root: u32,
@@ -59,6 +55,7 @@ impl Tree {
             file: File::open(path).ok()?,
             builder: Builder::new(permissions),
             seen: HashSet::new(),
+            buffers: Vec::new(),
             size: self.size,
         };
         scan.visit(self.root, trips, 0)?;
@@ -71,6 +68,7 @@ struct Scan<'a> {
     file: File,
     builder: Builder<'a>,
     seen: HashSet<u32>,
+    buffers: Vec<Vec<u8>>,
     size: usize,
 }
 fn word(bytes: &[u8]) -> Option<u32> {
@@ -80,6 +78,7 @@ fn pair(bytes: &[u8]) -> Option<usize> {
     Some(u16::from_be_bytes(bytes.get(..2)?.try_into().ok()?) as usize)
 }
 // For a local record the length and serial types fit in three bytes.
+#[inline]
 fn length(bytes: &mut &[u8]) -> Option<usize> {
     let mut n = 0;
     for _ in 0..3 {
@@ -92,6 +91,7 @@ fn length(bytes: &mut &[u8]) -> Option<usize> {
     }
     None
 }
+#[inline]
 fn text<'a>(kind: usize, data: &mut &'a [u8]) -> Option<&'a [u8]> {
     if kind < 13 || kind.is_multiple_of(2) {
         return None;
@@ -100,23 +100,33 @@ fn text<'a>(kind: usize, data: &mut &'a [u8]) -> Option<&'a [u8]> {
     *data = rest;
     Some(value)
 }
+#[inline]
 fn number(kind: usize, data: &mut &[u8]) -> Option<f64> {
-    match kind {
-        8 | 9 => Some((kind - 8) as f64),
-        1..=7 => {
-            let size = [0, 1, 2, 3, 4, 6, 8, 8][kind];
-            let (value, rest) = data.split_at_checked(size)?;
-            *data = rest;
-            let mut bits = [0; 8];
-            bits[..size].copy_from_slice(value);
-            if kind == 7 {
-                let n = f64::from_be_bytes(bits);
-                return n.is_finite().then_some(n);
-            }
-            Some((i64::from_be_bytes(bits) >> (64 - size * 8)) as f64)
-        }
-        _ => None,
+    fn take<const N: usize>(data: &mut &[u8]) -> Option<[u8; N]> {
+        let (value, rest) = data.split_first_chunk::<N>()?;
+        *data = rest;
+        Some(*value)
     }
+    Some(match kind {
+        8 | 9 => (kind - 8) as f64,
+        1 => i8::from_be_bytes(take(data)?) as f64,
+        2 => i16::from_be_bytes(take(data)?) as f64,
+        3 => {
+            let [a, b, c] = take(data)?;
+            (i32::from_be_bytes([a, b, c, 0]) >> 8) as f64
+        }
+        4 => i32::from_be_bytes(take(data)?) as f64,
+        5 => {
+            let [a, b, c, d, e, f] = take(data)?;
+            (i64::from_be_bytes([a, b, c, d, e, f, 0, 0]) >> 16) as f64
+        }
+        6 => i64::from_be_bytes(take(data)?) as f64,
+        7 => {
+            let n = f64::from_be_bytes(take(data)?);
+            return n.is_finite().then_some(n);
+        }
+        _ => return None,
+    })
 }
 
 impl Scan<'_> {
@@ -127,11 +137,18 @@ impl Scan<'_> {
         if page <= 1 || depth > 12 || !self.seen.insert(page) {
             return None;
         }
-        let mut bytes = vec![0; self.size];
-        self.file
-            .seek(SeekFrom::Start(u64::from(page - 1) * self.size as u64))
-            .ok()?;
-        self.file.read_exact(&mut bytes).ok()?;
+        // Reuse a page per level. Child visits never overwrite the parent
+        // while its separator and record slices are still borrowed.
+        let mut bytes = self.buffers.pop().unwrap_or_else(|| vec![0; self.size]);
+        let offset = u64::from(page - 1) * self.size as u64;
+        #[cfg(unix)]
+        std::os::unix::fs::FileExt::read_exact_at(&self.file, &mut bytes, offset).ok()?;
+        #[cfg(not(unix))]
+        {
+            use std::io::{Seek, SeekFrom};
+            self.file.seek(SeekFrom::Start(offset)).ok()?;
+            self.file.read_exact(&mut bytes).ok()?;
+        }
         let inner = match bytes[0] {
             2 => true,
             10 => false,
@@ -159,12 +176,26 @@ impl Scan<'_> {
             let trip = text(length(&mut header)?, &mut data)?;
             // Index interior cells carry real connections. A trip may
             // straddle both children and the separator itself.
-            let before = if ids.first()?.as_bytes() < trip {
-                ids.partition_point(|id| id.as_bytes() < trip)
-            } else {
-                0
+            // A leaf advances past each selected ID at most once. Only
+            // interior separators can skip a large set of whole trips.
+            let (before, matched) = match ids.first()?.as_bytes().cmp(trip) {
+                std::cmp::Ordering::Equal => (0, true),
+                std::cmp::Ordering::Greater => (0, false),
+                std::cmp::Ordering::Less => {
+                    let before = if inner {
+                        ids.partition_point(|id| id.as_bytes() < trip)
+                    } else {
+                        1 + ids[1..]
+                            .iter()
+                            .take_while(|id| id.as_bytes() < trip)
+                            .count()
+                    };
+                    (
+                        before,
+                        ids.get(before).is_some_and(|id| id.as_bytes() == trip),
+                    )
+                }
             };
-            let matched = ids.get(before).is_some_and(|id| id.as_bytes() == trip);
             if inner {
                 self.visit(
                     word(cell)?,
@@ -174,7 +205,7 @@ impl Scan<'_> {
             }
             ids = &ids[before..];
             if ids.is_empty() {
-                return Some(());
+                break;
             }
             if !matched {
                 continue;
@@ -202,9 +233,10 @@ impl Scan<'_> {
                 )
                 .ok()?;
         }
-        if inner {
+        if inner && !ids.is_empty() {
             self.visit(word(&bytes[8..])?, ids, depth + 1)?;
         }
+        self.buffers.push(bytes);
         Some(())
     }
 }
@@ -212,6 +244,31 @@ impl Scan<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sqlite_numbers_preserve_sign_width_and_payload_boundaries() {
+        for (kind, width) in [(1, 1), (2, 2), (3, 3), (4, 4), (5, 6), (6, 8)] {
+            for value in [
+                -1i64,
+                -128,
+                0,
+                127,
+                i64::MIN >> (64 - 8 * width),
+                i64::MAX >> (64 - 8 * width),
+            ] {
+                let mut bytes = value.to_be_bytes()[8 - width..].to_vec();
+                bytes.push(33);
+                let mut input = bytes.as_slice();
+                assert_eq!(number(kind, &mut input), Some(value as f64));
+                assert_eq!(input, &[33]);
+                assert_eq!(number(kind, &mut &bytes[..width - 1]), None);
+            }
+        }
+        assert_eq!(number(7, &mut &0.125f64.to_be_bytes()[..]), Some(0.125));
+        assert_eq!(number(7, &mut &f64::INFINITY.to_be_bytes()[..]), None);
+        assert_eq!(number(8, &mut &[][..]), Some(0.));
+        assert_eq!(number(9, &mut &[][..]), Some(1.));
+        assert_eq!(number(10, &mut &[][..]), None);
+    }
     #[test]
     fn split_trips_interior_rows_and_overflow_fallback() {
         let path =

@@ -1215,12 +1215,6 @@ impl Weights {
             },
         })
     }
-
-    #[cfg(feature = "standalone")]
-    fn write(up: &Arcs, down: &Arcs, writer: &mut index::Writer) -> std::io::Result<()> {
-        writer.column(&up.witness)?;
-        writer.column(&down.witness)
-    }
 }
 
 /// Cost columns rebuilt from witnesses, one elimination-tree height at a
@@ -1285,7 +1279,6 @@ impl WitnessCosts {
 pub(crate) struct PreparedTopology {
     movements: std::sync::Arc<MovementGraph>,
     graph: std::sync::Arc<RankGraph>,
-    #[cfg(feature = "standalone")]
     published: std::sync::atomic::AtomicBool,
 }
 fn together<A: Send, B: Send>(
@@ -1317,11 +1310,14 @@ struct Prepared {
     /// Point-query admissions without private endpoints, undated and dated.
     guards: [std::sync::OnceLock<Result<point_guard::Guarded, String>>; 2],
 }
-fn metric_key(options: BikeOptions) -> (&'static str, [u8; 10]) {
+// A single file per profile. Compact indexes retain witnesses only. For
+// standard presets, a switched-out metric can also keep its exact costs
+// so another visit maps just the pages touched by the query.
+fn metric_key(options: BikeOptions, costs: bool) -> (&'static str, [u8; 10]) {
     let mut key = [0; 10];
     key[..8].copy_from_slice(&options.speed_kph.to_bits().to_le_bytes());
     key[8] = options.max_lts.unwrap_or(u8::MAX);
-    key[9] = 4; // shortcut witnesses and exact patches; bounds recomputed
+    key[9] = if costs { 5 } else { 4 };
     (
         match options.profile {
             Profile::Balanced => "balanced",
@@ -1348,13 +1344,11 @@ impl Prepared {
                 let order = projected_order(kernel, &movements)?;
                 RankGraph::from(cch::Cch::build(&movements.input, &order))
             };
-            #[cfg(feature = "standalone")]
             let mapped = graph.rank.mapped();
             let graph = std::sync::Arc::new(graph);
             let topology = std::sync::Arc::new(PreparedTopology {
                 movements,
                 graph,
-                #[cfg(feature = "standalone")]
                 published: std::sync::atomic::AtomicBool::new(mapped),
             });
             let _ = kernel.cch_topology.set(topology.clone());
@@ -1362,7 +1356,9 @@ impl Prepared {
         };
         let movements = topology.movements.clone();
         let graph = topology.graph.clone();
-        if graph.rank.mapped()
+        if topology
+            .published
+            .load(std::sync::atomic::Ordering::Relaxed)
             && let Some(store) = kernel.cch_index()
             && let Ok(loaded) = Self::open(kernel, store, options, &topology)
         {
@@ -1404,17 +1400,36 @@ impl Prepared {
         options: BikeOptions,
         topology: &PreparedTopology,
     ) -> std::io::Result<Self> {
-        let (kind, key) = metric_key(options);
         let graph = topology.graph.clone();
         let n = graph.cch_arc_count();
-        let mut reader = store.open(kind, &key)?;
+        let open = |costs| {
+            let (kind, key) = metric_key(options, costs);
+            store.open(kind, &key)
+        };
+        let (mut reader, mapped) = match open(true) {
+            Ok(reader) => (reader, true),
+            Err(_) => (open(false)?, false),
+        };
         let maximum_price_rate = reader.column::<f64>(Some(1))?[0];
-        let steady = Weights::read(
-            &mut reader,
-            &graph,
-            &topology.movements,
-            road_weight(kernel, options, false, 0.),
-        )?;
+        let steady = if mapped {
+            Weights {
+                up: Arcs {
+                    witness: reader.column(Some(n))?,
+                    costs: reader.column(Some(n))?,
+                },
+                down: Arcs {
+                    witness: reader.column(Some(n))?,
+                    costs: reader.column(Some(n))?,
+                },
+            }
+        } else {
+            Weights::read(
+                &mut reader,
+                &graph,
+                &topology.movements,
+                road_weight(kernel, options, false, 0.),
+            )?
+        };
         let optimistic = PreferencePatches::read(&mut reader, n)?;
         reader.finish()?;
         Ok(Self {
@@ -1441,12 +1456,17 @@ impl Prepared {
     }
 
     #[cfg(feature = "standalone")]
-    fn publish(&self, kernel: &BikeKernel, options: BikeOptions) -> std::io::Result<()> {
+    fn publish(
+        &self,
+        kernel: &BikeKernel,
+        options: BikeOptions,
+        costs: bool,
+    ) -> std::io::Result<()> {
         use std::sync::atomic::Ordering;
         let Some(store) = kernel.cch_index() else {
             return Ok(());
         };
-        if self.published.load(Ordering::Relaxed) {
+        if self.published.load(Ordering::Relaxed) && (!costs || self.hierarchy.up.costs.mapped()) {
             if let Some(walking) = &kernel.walking {
                 walking.publish_hierarchy(store)?;
             }
@@ -1459,11 +1479,16 @@ impl Prepared {
             })?;
             topology.published.store(true, Ordering::Relaxed);
         }
-        let (kind, key) = metric_key(options);
+        let (kind, key) = metric_key(options, costs);
         let optimistic = self.optimistic(kernel, options);
         store.publish(kind, &key, |writer| {
             writer.column(&[self.maximum_price_rate])?;
-            Weights::write(&self.hierarchy.up, &self.hierarchy.down, writer)?;
+            for arcs in [&self.hierarchy.up, &self.hierarchy.down] {
+                writer.column(&arcs.witness)?;
+                if costs {
+                    writer.column(&arcs.costs)?;
+                }
+            }
             optimistic.write(writer)
         })?;
         self.published.store(true, Ordering::Relaxed);
@@ -1595,7 +1620,7 @@ impl Prepared {
 }
 
 pub(crate) struct PreparedSlot {
-    key: (u8, u64, Option<u8>),
+    options: BikeOptions,
     data: std::sync::Arc<Prepared>,
 }
 
@@ -1609,22 +1634,35 @@ impl BikeKernel {
     }
 
     fn hierarchy(&self, options: BikeOptions) -> Result<(std::sync::Arc<Prepared>, bool), String> {
-        let key = (
-            options.profile as u8,
-            options.speed_kph.to_bits(),
-            options.max_lts,
-        );
+        let key = metric_key(options, false);
         let mut slot = self
             .cch_prepared
             .lock()
             .map_err(|_| "Bicycle hierarchy preparation lock failed")?;
-        if let Some(prepared) = slot.as_ref().filter(|slot| slot.key == key) {
+        if let Some(prepared) = slot
+            .as_ref()
+            .filter(|slot| metric_key(slot.options, false) == key)
+        {
             return Ok((prepared.data.clone(), true));
+        }
+        // Keep one active profile in RAM. Only promote a preset when
+        // switching profiles, never for a speed slider or a stress filter.
+        // Cap the extra on-disk columns at 128 MiB per preset.
+        #[cfg(feature = "standalone")]
+        if let Some(old) = slot.as_ref()
+            && old.options.profile as u8 != options.profile as u8
+            && old.options.speed_kph == default_speed()
+            && old.options.max_lts.is_none()
+            && old.data.optimistic.get().is_some()
+            && !old.data.hierarchy.up.costs.mapped()
+            && old.data.hierarchy.graph.cch_arc_count() <= (128 << 20) / (2 * size_of::<f64>())
+        {
+            let _ = old.data.publish(self, old.options, true);
         }
         *slot = None;
         let data = std::sync::Arc::new(Prepared::new(self, options)?);
         *slot = Some(PreparedSlot {
-            key,
+            options,
             data: data.clone(),
         });
         Ok((data, false))
@@ -1691,7 +1729,7 @@ impl BikeKernel {
                     })
                     .sum::<usize>();
             }
-            mapped += p.hierarchy.up.costs.mapped_file_bytes();
+            mapped += p.hierarchy.up.witness.mapped_file_bytes();
         }
         if let Some(walk) = &self.walking {
             let (walk_heap, walk_mapped) = walk.hierarchy_memory();
@@ -1735,7 +1773,7 @@ impl BikeKernel {
         let (prepared, _) = self.hierarchy(options)?;
         // Preparing a City can publish a source-matched index. Read-only
         // cache directories do not change the routing algorithm or results.
-        let _ = prepared.publish(self, options);
+        let _ = prepared.publish(self, options, false);
         // Lower bounds are not persisted; a prepared worker keeps them ready.
         together(
             || prepared.physical(self, options),
@@ -2801,6 +2839,60 @@ pub(super) fn node_bounds(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "standalone")]
+    #[test]
+    fn preset_switch_maps_the_exact_metric_and_keeps_custom_speeds_separate() {
+        let root = std::env::temp_dir().join(format!("vigo-bike-preset-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("source");
+        std::fs::File::create(&source)
+            .unwrap()
+            .set_len(4 * 1024 * 1024)
+            .unwrap();
+        let k = crate::bike::tests::fixture(
+            &[[0., 0.], [0.001, 0.], [0.002, 0.]],
+            &[(0, 1, 10000, 1, 30 << 8), (1, 2, 9000, 2, 30 << 8)],
+            &[],
+        );
+        assert!(
+            k.cch_index
+                .set(index::Store::for_test(
+                    source.to_str().unwrap(),
+                    root.join("cache")
+                ))
+                .is_ok()
+        );
+        let preset = BikeOptions::default();
+        let first = k.hierarchy(preset).unwrap().0;
+        first.optimistic(&k, preset);
+        assert!(!first.hierarchy.up.costs.mapped());
+        let fast = BikeOptions {
+            profile: Profile::Fast,
+            ..preset
+        };
+        k.hierarchy(fast).unwrap();
+        let restored = k.hierarchy(preset).unwrap().0;
+        assert!(restored.hierarchy.up.costs.mapped());
+        for (a, b) in [
+            (&first.hierarchy.up, &restored.hierarchy.up),
+            (&first.hierarchy.down, &restored.hierarchy.down),
+        ] {
+            assert_eq!(&*a.costs, &*b.costs);
+            assert_eq!(&*a.witness, &*b.witness);
+        }
+        let custom = k
+            .hierarchy(BikeOptions {
+                speed_kph: 21.,
+                ..preset
+            })
+            .unwrap()
+            .0;
+        assert!(!custom.hierarchy.up.costs.mapped());
+        assert!(k.hierarchy(preset).unwrap().0.hierarchy.up.costs.mapped());
+        drop((k, first, restored, custom));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     // A compact index stores only the upward graph and shortcut witnesses.
     // Everything derived on open must equal the freshly built hierarchy.
