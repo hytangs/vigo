@@ -79,19 +79,22 @@ try {
       // preparation worker (whose routing-access warm-up maps the street
       // hierarchy) runs for it.
       const cityRoot = path.join(directory, 'cities', project.id, '.vigo')
+      const ownStores = (await fs.readdir(routingDirectory)).filter(name => name.endsWith('.sqlite'))
       let reimport = (await request(`${base}/national-osm-import`, 'POST', { sourcePath: inputs.osmPath }, 202)).job
       const reimportDeadline = Date.now() + 60_000
       while (['running', 'queued'].includes(reimport.status) && Date.now() < reimportDeadline) {
         const health = await request('/api/health')
+        // Completion immediately releases the fence and warms pedestrian access.
+        // Only a job still active after the snapshot proves it was taken during import.
+        reimport = (await request(`${base}/national-gtfs-job?jobId=${reimport.id}`)).job
+        if (!['running', 'queued'].includes(reimport.status)) break
         const resident = health.nativeRuntime.residentCities.map(city => city.root)
         assert(!resident.some(root => root === cityRoot || root.startsWith(`${cityRoot}${path.sep}`)),
           `The City reopened while its streets were being replaced: ${JSON.stringify(resident)}`)
         // Another City's workers may run; none for this City's stores.
-        const ownStores = (await fs.readdir(routingDirectory)).filter(name => name.endsWith('.sqlite'))
         const running = health.routingRuntime.workerStores.filter(name => ownStores.includes(name))
         assert.deepEqual(running, [], 'A preparation worker of this City ran while its streets were being replaced')
         await new Promise(resolve => setTimeout(resolve, 10))
-        reimport = (await request(`${base}/national-gtfs-job?jobId=${reimport.id}`)).job
       }
       assert.equal(reimport.status, 'complete', JSON.stringify(reimport))
       const retainedProfile = await fs.readFile(access.snapshotPath).catch(error => {
