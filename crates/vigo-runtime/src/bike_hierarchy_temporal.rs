@@ -1116,6 +1116,7 @@ impl Query<'_> {
     /// finds is legal and its price is often far below the fastest path's.
     /// An arrival query walks movements backwards through `reverse`, which
     /// `reverse_movements` builds once per query.
+    #[cfg(any(feature = "standalone", test))]
     pub(super) fn earliest(
         &self,
         masks: &mut SurfaceMasks,

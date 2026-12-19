@@ -30,6 +30,11 @@ fn buffer(ty: &Type) -> Option<syn::Ident> {
         _ => None,
     }
 }
+// Rust can share a column by cloning its owner. The corresponding Node
+// typed array is move-only, including inside Option and Vec fields.
+fn contains_typed_array(ty: &Type) -> bool {
+    buffer(ty).is_some() || parameter(ty).is_some_and(|(_, inner)| contains_typed_array(inner))
+}
 fn node_type(ty: &Type) -> TokenStream {
     if let Some(t) = buffer(ty) {
         return quote!(#t);
@@ -146,7 +151,7 @@ fn main() {
             .attrs
             .iter()
             .any(|a| a.path().is_ident("derive") && quote!(#a).to_string().contains("Clone"));
-        let derive = if clone {
+        let derive = if clone && !item.fields.iter().any(|f| contains_typed_array(&f.ty)) {
             quote!(#[derive(Clone)])
         } else {
             quote!()
