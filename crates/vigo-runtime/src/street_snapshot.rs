@@ -223,40 +223,58 @@ impl Snapshot {
         let offsets = self.u32_array("edgeOffsets")?;
         let targets = self.u32_array("edgeTargets")?;
         let reciprocal = self.reciprocal_edge_flags();
-        let mut cells = HashMap::<(i32, i32), Vec<[u32; 2]>>::new();
-        let mut unindexed = Vec::new();
-        for left in 0..lats.len() {
-            for edge in offsets[left] as usize..offsets[left + 1] as usize {
-                let right = targets[edge] as usize;
-                // A conservative coordinate-span filter: short segments are
-                // already discoverable from the 160 m vertex search. Use
-                // geometry rather than an edge's possibly customized weight.
-                let long = ((lats[left] - lats[right]).abs() * 111_320.0 >= 160.0)
-                    | ((lons[left] - lons[right]).abs() * 111_320.0 >= 160.0);
-                if !((left < right) & (reciprocal[edge] != 0) & long) {
-                    continue;
-                }
-                let bounds = [
-                    lons[left].min(lons[right]),
-                    lats[left].min(lats[right]),
-                    lons[left].max(lons[right]),
-                    lats[left].max(lats[right]),
-                ];
-                let [west, south, east, north] = self.edge_cells(bounds);
-                let count = (i64::from(east) - i64::from(west) + 1)
-                    .saturating_mul(i64::from(north) - i64::from(south) + 1);
-                let nodes = [left as u32, right as u32];
-                // Very large segments must not allocate a dense world-sized
-                // index. Keep them as bounded-box candidates instead.
-                if count > 4096 {
-                    unindexed.push((nodes, bounds));
-                    continue;
-                }
-                for row in south..=north {
-                    for col in west..=east {
-                        cells.entry((row, col)).or_default().push(nodes);
+        let scan = |range: &Range<usize>| {
+            let mut cells = HashMap::<(i32, i32), Vec<[u32; 2]>>::new();
+            let mut unindexed = Vec::new();
+            for left in range.clone() {
+                for edge in offsets[left] as usize..offsets[left + 1] as usize {
+                    let right = targets[edge] as usize;
+                    // A conservative coordinate-span filter: short segments are
+                    // already discoverable from the 160 m vertex search. Use
+                    // geometry rather than an edge's possibly customized weight.
+                    let long = ((lats[left] - lats[right]).abs() * 111_320.0 >= 160.0)
+                        | ((lons[left] - lons[right]).abs() * 111_320.0 >= 160.0);
+                    if !((left < right) & (reciprocal[edge] != 0) & long) {
+                        continue;
+                    }
+                    let bounds = [
+                        lons[left].min(lons[right]),
+                        lats[left].min(lats[right]),
+                        lons[left].max(lons[right]),
+                        lats[left].max(lats[right]),
+                    ];
+                    let [west, south, east, north] = self.edge_cells(bounds);
+                    let count = (i64::from(east) - i64::from(west) + 1)
+                        .saturating_mul(i64::from(north) - i64::from(south) + 1);
+                    let nodes = [left as u32, right as u32];
+                    // Very large segments must not allocate a dense world-sized
+                    // index. Keep them as bounded-box candidates instead.
+                    if count > 4096 {
+                        unindexed.push((nodes, bounds));
+                        continue;
+                    }
+                    for row in south..=north {
+                        for col in west..=east {
+                            cells.entry((row, col)).or_default().push(nodes);
+                        }
                     }
                 }
+            }
+            (cells, unindexed)
+        };
+        let size = lats.len().div_ceil(4).max(500_000);
+        let parts: Vec<_> = (0..lats.len())
+            .step_by(size)
+            .map(|i| i..(i + size).min(lats.len()))
+            .collect();
+        // Each cell keeps its original source-node order even when edges
+        // are found concurrently. Do not iterate cells to choose a winner.
+        let mut groups = crate::map_on_endpoint_pool(&parts, scan).into_iter();
+        let (mut cells, mut unindexed) = groups.next().unwrap_or_default();
+        for (group, extra) in groups {
+            unindexed.extend(extra);
+            for (cell, edges) in group {
+                cells.entry(cell).or_default().extend(edges);
             }
         }
         self.long_edges_by_cell = cells;
@@ -339,34 +357,50 @@ impl Snapshot {
             || reverse_sources.len() != self.header.edge_count
             || reverse_edge_indices.len() != self.header.edge_count
             || reciprocal_edge_flags.len() != self.header.edge_count
-            || !csr_offsets_are_valid(edge_offsets, self.header.edge_count)
-            || !csr_offsets_are_valid(spatial_offsets, self.header.node_count)
-            || !csr_offsets_are_valid(reverse_offsets, self.header.edge_count)
-            || !all_values(edge_targets, |node| {
-                (*node as usize) < self.header.node_count
-            })
-            || !all_values(reverse_sources, |node| {
-                (*node as usize) < self.header.node_count
-            })
-            || !all_values(reverse_edge_indices, |edge| {
-                (*edge as usize) < self.header.edge_count
-            })
-            || !all_values(edge_distances, |distance| {
-                distance.is_finite() & (*distance >= 0.0)
-            })
-            || !all_values(reciprocal_edge_flags, |flag| *flag <= 1)
-            || !all_values(node_lats, |value| {
-                value.is_finite() & (-90.0..=90.0).contains(value)
-            })
-            || !all_values(node_lons, |value| {
-                value.is_finite() & (-180.0..=180.0).contains(value)
-            })
             || self.header.spatial_node_order != "cell_then_source_node_id"
             || !self.header.spatial_cell_degrees.is_finite()
             || self.header.spatial_cell_degrees <= 0.0
             || !self.header.spatial_min_lat.is_finite()
             || !self.header.spatial_min_lon.is_finite()
         {
+            return Err(Error::from_reason(
+                "Street accelerator snapshot topology is inconsistent.",
+            ));
+        }
+        // Disjoint column groups share the bounded endpoint pool. Finish
+        // validating all indices before the spatial pass dereferences them.
+        let adjacency = || {
+            csr_offsets_are_valid(edge_offsets, self.header.edge_count)
+                && csr_offsets_are_valid(spatial_offsets, self.header.node_count)
+                && all_values(edge_targets, |node| {
+                    (*node as usize) < self.header.node_count
+                })
+                && all_values(reciprocal_edge_flags, |flag| *flag <= 1)
+        };
+        let reverse = || {
+            csr_offsets_are_valid(reverse_offsets, self.header.edge_count)
+                && all_values(reverse_sources, |node| {
+                    (*node as usize) < self.header.node_count
+                })
+                && all_values(reverse_edge_indices, |edge| {
+                    (*edge as usize) < self.header.edge_count
+                })
+        };
+        let weights = || all_values(edge_distances, |d| d.is_finite() & (*d >= 0.0));
+        let coordinates = || {
+            all_values(node_lats, |v| v.is_finite() & (-90.0..=90.0).contains(v))
+                && all_values(node_lons, |v| v.is_finite() & (-180.0..=180.0).contains(v))
+        };
+        let valid = if self.header.edge_count < 1_000_000 {
+            adjacency() && reverse() && weights() && coordinates()
+        } else {
+            let ((a, b), (c, d)) = crate::join_endpoint_access(
+                || crate::join_endpoint_access(adjacency, reverse),
+                || crate::join_endpoint_access(weights, coordinates),
+            );
+            a && b && c && d
+        };
+        if !valid {
             return Err(Error::from_reason(
                 "Street accelerator snapshot topology is inconsistent.",
             ));
