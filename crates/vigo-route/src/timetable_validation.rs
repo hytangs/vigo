@@ -9,7 +9,6 @@ pub(crate) fn kernel_input_is_valid(
     let stop_count = input.stop_count as usize;
     let run_count = input.run_count as usize;
     let segment_count = input.departure_seconds.len();
-    let trip_count = input.trip_start.len().saturating_sub(1);
     let departures_valid = || {
         if derive_departures {
             input.departure_offset.is_empty() && input.departure_order.is_empty()
@@ -47,15 +46,12 @@ pub(crate) fn kernel_input_is_valid(
             .is_none_or(|values| values.len() == stop_count)
         && all_below(&input.from_stop, stop_count)
         && all_below(&input.to_stop, stop_count)
-        && all_below(&input.segment_trip, trip_count)
         && all_below(&input.segment_run, run_count)
         && all_below(&input.departure_seconds, exit_time_mask as usize + 1)
         && all_below(&input.arrival_seconds, exit_time_mask as usize + 1)
-        && scalar_invariants_are_valid(
-            stop_count,
+        && segment_values_are_valid(
             &input.departure_seconds,
             &input.arrival_seconds,
-            &input.transfer_to,
             &input.continuity_break,
             &input.can_board,
             &input.can_alight,
@@ -70,47 +66,44 @@ pub(crate) fn kernel_input_is_valid(
         )
 }
 
-/// Whether every value is below `bound`. A maximum, unlike a short-circuit
-/// search, vectorizes; these columns hold one value per segment.
+/// Reduce values rather than pointers. LLVM can vectorize the maximum
+/// without keeping track of the address of the winning element.
 fn all_below(values: &[u32], bound: usize) -> bool {
     values
         .iter()
+        .copied()
         .max()
-        .is_none_or(|&max| (max as usize) < bound)
+        .is_none_or(|max| (max as usize) < bound)
 }
 
 /// Whether every flag is 0 or 1.
 fn all_binary(values: &[u8]) -> bool {
-    values.iter().max().is_none_or(|&max| max <= 1)
+    values.iter().copied().max().is_none_or(|max| max <= 1)
 }
 
-pub(crate) fn scalar_invariants_are_valid(
-    stop_count: usize,
+fn segment_values_are_valid(
     departure_seconds: &[u32],
     arrival_seconds: &[u32],
-    transfer_to: &[u32],
     continuity_break: &[u8],
     can_board: &[u8],
     can_alight: &[u8],
 ) -> bool {
-    all_below(transfer_to, stop_count)
-        && departure_seconds
-            .iter()
-            .zip(arrival_seconds)
-            .fold(true, |valid, (departure, arrival)| {
-                valid & (arrival >= departure)
-            })
+    departure_seconds
+        .iter()
+        .zip(arrival_seconds)
+        .fold(true, |valid, (departure, arrival)| {
+            valid & (arrival >= departure)
+        })
         && all_binary(continuity_break)
         && all_binary(can_board)
         && all_binary(can_alight)
 }
 
-pub(crate) fn trip_index_is_valid(
-    segment_count: usize,
-    trip_start: &[u32],
-    segment_trip: &[u32],
-) -> bool {
-    if trip_start.is_empty()
+/// The ranges cover every segment. Exact equality to each range's trip
+/// also proves the trip IDs are in bounds, including after cancellations.
+fn trip_index_is_valid(segment_count: usize, trip_start: &[u32], segment_trip: &[u32]) -> bool {
+    if segment_trip.len() != segment_count
+        || trip_start.is_empty()
         || (segment_count > 0 && trip_start.len() < 2)
         || trip_start.first() != Some(&0)
         || trip_start.last().copied() != Some(segment_count as u32)
@@ -187,7 +180,9 @@ pub(crate) fn transfer_index_is_valid(
     transfer_offset.len() == stop_count.saturating_add(1)
         && transfer_to.len() == transfer_duration.len()
         && transfer_offset.first() == Some(&0)
-        && transfer_offset.last().copied() == Some(transfer_to.len() as u32)
+        && transfer_offset
+            .last()
+            .is_some_and(|&n| n as usize == transfer_to.len())
         && transfer_offset.windows(2).all(|range| range[0] <= range[1])
         && all_below(transfer_to, stop_count)
 }
@@ -206,29 +201,37 @@ mod tests {
 
     #[test]
     fn rejects_out_of_range_transfer_without_indexing_it() {
-        assert!(!scalar_invariants_are_valid(
-            2,
-            &[10],
-            &[20],
-            &[u32::MAX],
-            &[1],
-            &[1],
-            &[1],
-        ));
+        assert!(!transfer_index_is_valid(2, &[0, 1, 1], &[u32::MAX], &[60]));
         assert!(!transfer_index_is_valid(2, &[0, 1, 1], &[2], &[60]));
     }
 
     #[test]
-    fn rejects_invalid_times_and_binary_flags() {
-        assert!(!scalar_invariants_are_valid(
-            2,
-            &[20],
-            &[10],
-            &[1],
-            &[0],
-            &[2],
-            &[1],
-        ));
+    fn rejects_invalid_times_and_each_nonbinary_flag() {
+        assert!(!segment_values_are_valid(&[20], &[10], &[0], &[0], &[1]));
+        assert!(!segment_values_are_valid(&[20], &[20], &[2], &[0], &[1]));
+        assert!(!segment_values_are_valid(&[20], &[20], &[1], &[2], &[1]));
+        assert!(!segment_values_are_valid(&[20], &[20], &[1], &[1], &[2]));
+        assert!(segment_values_are_valid(&[20], &[20], &[0], &[1], &[0]));
+    }
+
+    #[test]
+    fn column_bounds_include_unaligned_tails() {
+        for n in [0, 1, 3, 4, 7, 8, 16, 33, 64, 129, 1031] {
+            let mut ids = vec![1; n + 1];
+            let mut flags = vec![1; n + 1];
+            for bound in [0, 1, 2, u32::MAX as usize] {
+                assert_eq!(all_below(&ids[1..], bound), n == 0 || bound > 1);
+            }
+            assert!(all_binary(&flags[1..]));
+            for at in 1..=n {
+                ids[at] = u32::MAX;
+                flags[at] = 2;
+                assert!(!all_below(&ids[1..], u32::MAX as usize));
+                assert!(!all_binary(&flags[1..]));
+                ids[at] = 1;
+                flags[at] = 1;
+            }
+        }
     }
 
     #[test]
@@ -236,6 +239,9 @@ mod tests {
         assert!(!trip_index_is_valid(2, &[0, 2, 1], &[0, 0]));
         assert!(!trip_index_is_valid(2, &[0, 1, 2], &[0, 0]));
         assert!(trip_index_is_valid(2, &[0, 1, 2], &[0, 1]));
+        assert!(trip_index_is_valid(2, &[0, 1, 1, 2], &[0, 2]));
+        assert!(!trip_index_is_valid(2, &[0, 1, 1, 2], &[0, u32::MAX]));
+        assert!(!trip_index_is_valid(2, &[0, 1, 1, 2], &[0]));
     }
 
     #[test]
