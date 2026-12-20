@@ -108,7 +108,10 @@ impl TimetableKernel {
             maximum_boardings: input.maximum_boardings,
         };
         // The deadline rounds, not this scan, reconstruct the selected journey.
-        let witness = self.route_scalar_csa_impl::<false>(&query, bounds.as_ref())?;
+        let goal = bounds
+            .as_ref()
+            .map_or(depart::ScalarGoal::Point, depart::ScalarGoal::Deadline);
+        let witness = self.route_scalar_csa_impl::<false>(&query, goal)?;
         Ok((bound, Some(witness)))
     }
 

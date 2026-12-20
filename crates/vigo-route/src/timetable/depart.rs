@@ -38,9 +38,26 @@ impl ScalarWorkspace {
     }
 }
 
+/// A single earliest-arrival proof can use a tight deadline. A subsequent
+/// search for later alternatives needs all reachable runs instead.
+pub(super) enum ScalarGoal<'a> {
+    Point,
+    Frontier,
+    Deadline(&'a arrive::DeadlineBounds),
+}
+
 impl TimetableKernel {
     pub fn route_scalar_csa(&mut self, input: TimetableQueryInput) -> Result<TimetableQueryResult> {
-        self.route_scalar_csa_impl::<true>(&input, None)
+        self.route_scalar_csa_impl::<true>(&input, ScalarGoal::Point)
+    }
+
+    /// Certify a journey and retain the forward reachability envelope for a
+    /// following Pareto search on the same endpoints with positive slack.
+    pub fn route_scalar_for_frontier_csa(
+        &mut self,
+        input: &TimetableQueryInput,
+    ) -> Result<TimetableQueryResult> {
+        self.route_scalar_csa_impl::<true>(input, ScalarGoal::Frontier)
     }
 
     /// Earliest arrival without retaining a journey, for Flex pruning probes.
@@ -48,13 +65,14 @@ impl TimetableKernel {
         &mut self,
         input: &TimetableQueryInput,
     ) -> Result<Option<TimetableQueryResult>> {
-        self.route_scalar_csa_impl::<false>(input, None).map(Some)
+        self.route_scalar_csa_impl::<false>(input, ScalarGoal::Point)
+            .map(Some)
     }
 
     pub(super) fn route_scalar_csa_impl<const RETAIN_JOURNEY: bool>(
         &mut self,
         input: &TimetableQueryInput,
-        bounds: Option<&arrive::DeadlineBounds>,
+        goal: ScalarGoal<'_>,
     ) -> Result<TimetableQueryResult> {
         let started = Instant::now();
         if input.origin_stops.len() != input.origin_walk_seconds.len()
@@ -84,7 +102,13 @@ impl TimetableKernel {
         if let Some(maximum) = input.maximum_boardings {
             boarding_layers(Some(maximum))?;
             self.query.forward_workspace.scalar_identity = None;
-            let proof = self.point_bound(input, maximum);
+            // The grouped corridor admits only arrivals at the optimum. For
+            // a wider follow-up, start with the reusable scalar scan. The
+            // cap check and exact tie certification below apply to both.
+            let proof = match goal {
+                ScalarGoal::Frontier => None,
+                _ => self.point_bound(input, maximum),
+            };
             let bound = match proof {
                 Some(complete) if complete.arrival.is_finite() => complete,
                 proof => {
@@ -96,7 +120,7 @@ impl TimetableKernel {
                             maximum_boardings: None,
                             ..input.clone()
                         },
-                        None,
+                        ScalarGoal::Point,
                     )?;
 
                     let scans = unrestricted
@@ -224,6 +248,10 @@ impl TimetableKernel {
                 explicit_transfer_checks: result.explicit_transfer_checks,
             });
         }
+        let bounds = match goal {
+            ScalarGoal::Deadline(bounds) => Some(bounds),
+            _ => None,
+        };
         let transfer_buffer_seconds = self.minimum_transfer_buffer_seconds;
         let Self {
             stop_count,

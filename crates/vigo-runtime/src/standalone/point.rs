@@ -138,7 +138,7 @@ pub(super) fn window_sample(
     collect: &mut bool,
     retain_scalar: Option<&mut Option<TimetableQueryResult>>,
 ) -> Result<Option<(TimetableMatrixJourney, Vec<TimetableMatrixJourney>)>> {
-    let scalar = kernel.route_scalar_csa(TimetableQueryInput {
+    let endpoints = TimetableQueryInput {
         origin_stops: input.origin_stops.clone(),
         origin_walk_seconds: input.origin_walk_seconds.clone(),
         origin_candidate_indices: (0..input.origin_stops.len() as u32).collect(),
@@ -150,7 +150,8 @@ pub(super) fn window_sample(
         allow_pre_ride_transfers: input.allow_pre_ride_transfers[0],
         allow_post_ride_transfers: input.allow_post_ride_transfers.as_ref().map(|a| a[0]),
         maximum_boardings: input.maximum_boardings,
-    })?;
+    };
+    let scalar = kernel.route_scalar_for_frontier_csa(&endpoints)?;
     if let Some(slot) = retain_scalar {
         *slot = Some(scalar.clone());
     }
@@ -167,16 +168,16 @@ pub(super) fn window_sample(
     let destination = scalar.best_destination_index.unwrap_or_default();
     let witness = reconstruct(kernel, input, input.departure, scalar.into())?;
     let query = TimetableParetoQueryInput {
-        origin_stops: input.origin_stops.clone(),
-        origin_walk_seconds: input.origin_walk_seconds.clone(),
-        origin_candidate_indices: (0..input.origin_stops.len() as u32).collect(),
-        destination_stops: input.destination_stops.clone(),
-        destination_walk_seconds: input.destination_walk_seconds.clone(),
-        destination_candidate_indices: (0..input.destination_stops.len() as u32).collect(),
-        departure: input.departure,
-        horizon: input.horizon,
-        allow_pre_ride_transfers: input.allow_pre_ride_transfers[0],
-        allow_post_ride_transfers: input.allow_post_ride_transfers.as_ref().map(|a| a[0]),
+        origin_stops: endpoints.origin_stops,
+        origin_walk_seconds: endpoints.origin_walk_seconds,
+        origin_candidate_indices: endpoints.origin_candidate_indices,
+        destination_stops: endpoints.destination_stops,
+        destination_walk_seconds: endpoints.destination_walk_seconds,
+        destination_candidate_indices: endpoints.destination_candidate_indices,
+        departure: endpoints.departure,
+        horizon: endpoints.horizon,
+        allow_pre_ride_transfers: endpoints.allow_pre_ride_transfers,
+        allow_post_ride_transfers: endpoints.allow_post_ride_transfers,
         earliest_arrival: witness.arrival,
         boarding_upper_bound: witness.boardings,
         candidate_destination_index: destination,

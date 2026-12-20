@@ -797,6 +797,59 @@ mod tests {
     }
 
     #[test]
+    fn frontier_retains_the_later_ride_with_less_walking() {
+        let mut k = service(false);
+        assert!(k.retime_segments(
+            &[SegmentClock {
+                trip: 3,
+                offset: 1,
+                departure: 22,
+                arrival: 28,
+            }],
+            &mut TimetableBlockPool::default()
+        ));
+        let q = TimetableQueryInput {
+            horizon: 50.,
+            ..query()
+        };
+        // Warm the point index. Its exact-arrival corridor excludes trip 3.
+        for _ in 0..2 {
+            let best = k.route_scalar_csa(q.clone()).unwrap();
+            assert_eq!(best.chain_trip_or_candidate, [6, 1]);
+        }
+        assert!(k.query.forward_workspace.patterns.byte_length() > 0);
+        let primary = k.route_scalar_for_frontier_csa(&q).unwrap();
+        assert_eq!(primary.best_arrival, Some(28.5));
+        assert_eq!(primary.chain_trip_or_candidate, [6, 1]);
+        let frontier = k
+            .route_alternatives_csa(TimetableAlternativeQueryInput {
+                origin_stops: q.origin_stops,
+                origin_walk_seconds: q.origin_walk_seconds,
+                origin_candidate_indices: q.origin_candidate_indices,
+                destination_stops: q.destination_stops,
+                destination_walk_seconds: q.destination_walk_seconds,
+                destination_candidate_indices: q.destination_candidate_indices,
+                departure: q.departure,
+                horizon: q.horizon,
+                allow_pre_ride_transfers: q.allow_pre_ride_transfers,
+                allow_post_ride_transfers: q.allow_post_ride_transfers,
+                earliest_arrival: primary.best_arrival.unwrap(),
+                arrival_slack_seconds: 3.,
+                best_boardings: primary.best_boardings.unwrap(),
+                maximum_boardings: q.maximum_boardings,
+                ranking: None,
+                limit: None,
+            })
+            .unwrap();
+        assert!(frontier.scalar_envelope_reused && !frontier.forward_envelope_built);
+        let choices = frontier.alternatives.unwrap();
+        assert_eq!(choices.len(), 2);
+        assert!(choices.iter().any(|c| c.best_arrival == 31.5
+            && c.best_walking_seconds == 4.5
+            && c.chain_trip_or_candidate == [7, 3]));
+    }
+
+    #[test]
     fn exact_ties_and_retiming_across_the_cached_window() {
         let mut k = service(false);
         let a = k.route_scalar_csa(query()).unwrap();
