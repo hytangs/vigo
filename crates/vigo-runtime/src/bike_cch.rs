@@ -1352,6 +1352,7 @@ const METER_CHARGES: [f64; 4] = [1., 2., 4., 8.];
 struct Prepared {
     movements: std::sync::Arc<MovementGraph>,
     hierarchy: Hierarchy,
+    #[cfg(any(feature = "standalone", test))]
     physical: std::sync::OnceLock<LowerBounds>,
     point_bounds: std::sync::Mutex<point_guard::PointBounds>,
     meters: std::sync::OnceLock<LowerBounds>,
@@ -1447,6 +1448,7 @@ impl Prepared {
         Ok(Self {
             movements,
             hierarchy,
+            #[cfg(any(feature = "standalone", test))]
             physical: std::sync::OnceLock::new(),
             point_bounds: Default::default(),
             meters: std::sync::OnceLock::new(),
@@ -1510,6 +1512,7 @@ impl Prepared {
             },
             // Lower-bound metrics are recomputed on first use; they are
             // cheaper to customize than to store per City and profile.
+            #[cfg(any(feature = "standalone", test))]
             physical: std::sync::OnceLock::new(),
             point_bounds: Default::default(),
             meters: std::sync::OnceLock::new(),
@@ -1567,6 +1570,7 @@ impl Prepared {
         Ok(())
     }
 
+    #[cfg(any(feature = "standalone", test))]
     fn physical(&self, kernel: &BikeKernel, options: BikeOptions) -> &LowerBounds {
         self.physical.get_or_init(|| {
             LowerBounds::new(Weights::prepare(
@@ -2213,7 +2217,7 @@ pub(super) fn measure(
             steady: &admitted,
             reversed: false,
             continuation: None,
-            lower_start: &lower_start,
+            lower_start: temporal::StartTime::Seconds(&lower_start),
             lower_start_price: &lower_start,
             lower_remaining: &lower_start,
             lower_remaining_meters: &[],
@@ -2612,7 +2616,7 @@ pub(super) fn measure(
                 steady: &admitted,
                 reversed: false,
                 continuation: None,
-                lower_start: &lower_start,
+                lower_start: temporal::StartTime::Seconds(&lower_start),
                 lower_start_price: &lower_start_price,
                 lower_remaining: &before_gates,
                 lower_remaining_meters: &[],
