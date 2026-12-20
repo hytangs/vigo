@@ -757,11 +757,17 @@ impl PathQueryState {
                     let to = up_first_out[x as usize + 1] as usize;
                     let heads = &up_head[from..to];
                     let weights = &forward[from..to];
+                    // Only labels above the floor enter the sweep. Reject
+                    // longer arcs before touching a sparse destination page.
+                    let remaining = label - floor;
                     for (&yv, &w) in heads.iter().zip(weights) {
+                        if w >= remaining {
+                            continue;
+                        }
                         let y = yv as usize;
-                        let cand = label.saturating_sub(w);
+                        let cand = label - w;
                         let slot = &mut fwd_dist[y];
-                        if cand > (*slot).max(floor) {
+                        if cand > *slot {
                             *slot = cand;
                             fwd_pred[y] = x;
                             highest = highest.max(yv);
@@ -834,11 +840,15 @@ impl PathQueryState {
                     let to = up_first_out[x as usize + 1] as usize;
                     let heads = &up_head[from..to];
                     let weights = &backward[from..to];
+                    let remaining = label - floor;
                     for (&yv, &w) in heads.iter().zip(weights) {
+                        if w >= remaining {
+                            continue;
+                        }
                         let y = yv as usize;
-                        let cand = label.saturating_sub(w);
+                        let cand = label - w;
                         let slot = &mut bwd_dist[y];
-                        if cand > (*slot).max(floor) {
+                        if cand > *slot {
                             *slot = cand;
                             bwd_pred[y] = x;
                             highest = highest.max(yv);
@@ -1548,6 +1558,32 @@ mod tests {
                 "reused PathQuery disagrees with one-shot node_path for ({s} -> {t})"
             );
         }
+    }
+
+    #[test]
+    fn bounded_sweeps_skip_remote_pages_and_keep_the_inclusive_limit() {
+        // Only the third arc reaches the distant page. It is one unit
+        // beyond the first budget, in both directions of the search.
+        let mut first_out = vec![3; 1026];
+        first_out[0] = 0;
+        let graph = crate::graph::Graph {
+            first_out,
+            head: vec![1, 2, 1024],
+            weight: vec![0, 4, 5],
+        };
+        let order = (0..1025).collect::<Vec<_>>();
+        let hierarchy = crate::Cch::build(&graph, &order);
+        let metric = hierarchy.customize(&graph.weight);
+        let (view, weights) = (hierarchy.view(), metric.view());
+        let mut query = PathQuery::new(&view);
+        assert_eq!(
+            query.paths_from_with_limit(&weights, 0, &[1, 2, 1024], 4),
+            [Some(vec![0, 1]), Some(vec![0, 2]), None]
+        );
+        let bounded = query.state.fwd_dist.byte_length();
+        assert_eq!(query.paths_from_with_limit(&weights, 0, &[1024], 5), [Some(vec![0, 1024])]);
+        assert!(query.state.fwd_dist.byte_length() > bounded);
+        assert_eq!(query.paths_from_with_limit(&weights, 0, &[1, 2], 0), [Some(vec![0, 1]), None]);
     }
 
     #[test]
