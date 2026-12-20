@@ -26,12 +26,21 @@ struct Pattern {
 #[derive(Default)]
 pub(super) struct Cache {
     pending: Option<(u32, u32)>,
-    index: Option<Index>,
+    index: Option<Arc<Index>>,
 }
 
 impl Cache {
+    /// Query forks search the same immutable timetable. Share the index
+    /// but never a request in progress or a pending interval.
+    pub(super) fn fork(&self) -> Self {
+        Self {
+            pending: None,
+            index: self.index.clone(),
+        }
+    }
+
     pub(super) fn byte_length(&self) -> usize {
-        self.index.as_ref().map_or(0, Index::byte_length)
+        self.index.as_deref().map_or(0, Index::byte_length)
     }
 }
 
@@ -171,7 +180,7 @@ impl Index {
             + self.exits.iter().map(column_bytes).sum::<usize>()
     }
 
-    fn bound(&self, k: &TimetableKernel, q: &TimetableQueryInput, cap: usize) -> Bound {
+    fn bound(&self, k: &TimetableKernel, q: &TimetableQueryInput, cap: usize, slack: f64) -> Bound {
         let n = k.stop_count;
         let horizon = q.horizon.min(f64::from(EXIT_TIME_MASK)) as u32;
         let mut search = Search::new(self, k, q);
@@ -190,7 +199,7 @@ impl Index {
                 break;
             }
             let last = round + 1 == cap;
-            let cutoff = horizon.min(best as u32);
+            let cutoff = horizon.min((best + slack) as u32);
             let prev = &ready[round];
             search.mark(&mut active, prev, cutoff, last);
             let reach = search.scan(prev, cutoff, last);
@@ -202,8 +211,12 @@ impl Index {
                 }
             }
             if !last {
-                let cutoff = horizon.min(best as u32);
-                ready.push(search.transfer(&reach, &mut active, cutoff, round + 2 == cap));
+                let cutoff = horizon.min((best + slack) as u32);
+                // A run already boarded from the origin can be boarded
+                // again with less walking after a transfer. Its arrival
+                // cannot improve, but the alternative still needs a label.
+                let restrict_last = slack == 0. && round + 2 == cap;
+                ready.push(search.transfer(&reach, &mut active, cutoff, restrict_last));
             }
             arrivals.push(reach);
         }
@@ -211,7 +224,16 @@ impl Index {
             arrival: best,
             boardings: rides as u32,
             scans: search.scans.min(u64::from(u32::MAX)) as u32,
-            corridor: (rides > 0).then(|| backward(k, q, best, rides, &ready, &arrivals)),
+            corridor: (rides > 0).then(|| {
+                if slack > 0. {
+                    // A slower, lower-walking prefix may be useful even if
+                    // an earlier round reached this stop first. Only prune
+                    // against the minimum across all eligible round counts.
+                    cumulative(&mut arrivals[..rides]);
+                    cumulative(&mut ready[1..rides]);
+                }
+                backward(k, q, best, slack, rides, &ready, &arrivals)
+            }),
         }
     }
 }
@@ -475,12 +497,22 @@ fn improve(times: &mut [u32], active: &mut Vec<usize>, stop: usize, time: u32) {
     }
 }
 
+fn cumulative(layers: &mut [Vec<u32>]) {
+    for i in 1..layers.len() {
+        let (before, after) = layers.split_at_mut(i);
+        for (t, &prior) in after[0].iter_mut().zip(&before[i - 1]) {
+            *t = (*t).min(prior);
+        }
+    }
+}
+
 // Work backwards from every matching final exit. Prefix arrival and boarding
 // labels rule out impossible connections, without imposing a walking tie-break.
 fn backward(
     k: &TimetableKernel,
     q: &TimetableQueryInput,
     best: f64,
+    slack: f64,
     rides: usize,
     ready: &[Vec<u32>],
     arrivals: &[Vec<u32>],
@@ -489,15 +521,32 @@ fn backward(
     let runs = k.run_count;
     let mut structure = CorridorStructureStats::new(n, runs, k.scan_events.len(), rides);
     let mut stops = Vec::new();
-    let mut end = vec![0u32; n];
-    for (&target, &walk) in q.destination_stops.iter().zip(&q.destination_walk_seconds) {
-        let s = target as usize;
-        let t = arrivals[rides - 1][s];
-        if t != NEVER && f64::from(t) + walk == best && end[s] == 0 {
-            end[s] = t + 1;
-            stops.push(s);
+    // A single optimum must exit on its last boarding. Alternatives
+    // can finish on any earlier layer and at any exit within the slack.
+    let terminal = |layer: usize, end: &mut [u32], stops: &mut Vec<usize>| {
+        for (&target, &walk) in q.destination_stops.iter().zip(&q.destination_walk_seconds) {
+            let s = target as usize;
+            let t = arrivals[layer][s];
+            if t == NEVER {
+                continue;
+            }
+            let until = if slack > 0. {
+                encoded_deadline(best + slack - walk)
+            } else if f64::from(t) + walk == best {
+                t + 1
+            } else {
+                continue;
+            };
+            if t < until && until > end[s] {
+                if end[s] == 0 {
+                    stops.push(s);
+                }
+                end[s] = until;
+            }
         }
-    }
+    };
+    let mut end = vec![0u32; n];
+    terminal(rides - 1, &mut end, &mut stops);
     let mut deadlines = vec![end];
     let mut layers = Vec::with_capacity(rides);
     let mut touched = Vec::new();
@@ -586,6 +635,9 @@ fn backward(
                 }
             }
         }
+        if slack > 0. && layer != 0 {
+            terminal(layer - 1, &mut next, &mut stops);
+        }
         layers.push(mask);
         deadlines.push(next);
     }
@@ -601,7 +653,12 @@ fn backward(
 }
 
 impl TimetableKernel {
-    pub(super) fn point_bound(&mut self, q: &TimetableQueryInput, cap: u32) -> Option<Bound> {
+    pub(super) fn point_bound(
+        &mut self,
+        q: &TimetableQueryInput,
+        cap: u32,
+        slack: f64,
+    ) -> Option<Bound> {
         if !(1..=4).contains(&cap)
             || q.allow_pre_ride_transfers
             || q.allow_post_ride_transfers.unwrap_or(true)
@@ -637,11 +694,11 @@ impl TimetableKernel {
             // Replace only after a second request for the same interval.
             cache.index = None;
             let index = Index::build(self, start, end);
-            self.query.forward_workspace.patterns.index = Some(index);
+            self.query.forward_workspace.patterns.index = Some(Arc::new(index));
         }
         self.query.forward_workspace.patterns.pending = None;
         let index = self.query.forward_workspace.patterns.index.as_ref()?;
-        Some(index.bound(self, q, cap as usize))
+        Some(index.bound(self, q, cap as usize, slack))
     }
 }
 
@@ -653,22 +710,40 @@ mod tests {
     // earlier but cannot drop passengers there. The fourth has the same
     // arrival as the second and can be reached with less walking.
     fn service(bridges: bool) -> TimetableKernel {
-        let mut dep = vec![10, 30, 12, 18, 5, 7, 20, 22];
-        let mut arr = vec![14, 35, 17, 25, 6, 8, 22, 25];
-        let mut source = vec![0, 1, 0, 1, 0, 1, 3, 1];
-        let mut target = vec![1, 2, 1, 2, 1, 2, 1, 2];
-        let mut runs = vec![0, 0, 1, 1, 2, 2, 3, 3];
-        let mut seq = vec![1, 2, 1, 2, 1, 2, 1, 2];
-        let mut exits = vec![1, 1, 1, 1, 1, 0, 1, 1];
-        if bridges {
-            for i in [1, 3] {
-                source[i] = 2;
-                target[i] = 3;
-                arr[i] += 1800;
+        let (start, end, extra) = if bridges { (2, 3, 1800) } else { (1, 2, 0) };
+        padded_service([
+            &[(0, 1, 10, 14, 1), (start, end, 30, 35 + extra, 1)],
+            &[(0, 1, 12, 17, 1), (start, end, 18, 25 + extra, 1)],
+            &[(0, 1, 5, 6, 1), (1, 2, 7, 8, 0)],
+            &[(3, 1, 20, 22, 1), (1, 2, 22, 25, 1)],
+        ])
+    }
+
+    // From, to, departure, arrival, alighting permission.
+    type Hop = (u32, u32, u32, u32, u8);
+
+    fn padded_service(trips: [&[Hop]; 4]) -> TimetableKernel {
+        let mut dep = Vec::new();
+        let mut arr = Vec::new();
+        let mut source = Vec::new();
+        let mut target = Vec::new();
+        let mut runs = Vec::new();
+        let mut seq = Vec::new();
+        let mut exits = Vec::new();
+        let mut offsets = Vec::new();
+        for (i, trip) in trips.iter().enumerate() {
+            offsets.push(dep.len() as u32);
+            for (j, &(a, b, leave, reach, permission)) in trip.iter().enumerate() {
+                source.push(a);
+                target.push(b);
+                dep.push(leave);
+                arr.push(reach);
+                runs.push(i as u32);
+                seq.push(j as u32 + 1);
+                exits.push(permission);
             }
         }
         // Other services keep the window large enough to reuse.
-        let mut offsets = vec![0, 2, 4, 6];
         for i in 4..8196 {
             offsets.push(dep.len() as u32);
             dep.push(100 + i / 10);
@@ -683,7 +758,7 @@ mod tests {
         let len = dep.len();
         TimetableKernel::from_unindexed_departures(
             TimetableKernelInput {
-                stop_count: 4,
+                stop_count: 5,
                 run_count: 8196,
                 departure_seconds: dep.into(),
                 arrival_seconds: arr.into(),
@@ -698,10 +773,10 @@ mod tests {
                 trip_start: offsets.into(),
                 departure_offset: vec![].into(),
                 departure_order: vec![].into(),
-                transfer_offset: vec![0; 5].into(),
+                transfer_offset: vec![0; 6].into(),
                 transfer_to: vec![].into(),
                 transfer_duration: vec![].into(),
-                forbidden_same_stop: vec![0; 4].into(),
+                forbidden_same_stop: vec![0; 5].into(),
                 same_stop_transfer_minimum: None,
                 minimum_transfer_buffer_seconds: None,
             },
@@ -847,6 +922,98 @@ mod tests {
         assert!(choices.iter().any(|c| c.best_arrival == 31.5
             && c.best_walking_seconds == 4.5
             && c.chain_trip_or_candidate == [7, 3]));
+    }
+
+    #[test]
+    fn a_direct_boarding_does_not_hide_a_transfer_with_less_walking() {
+        // Walking to stop 1 catches the 12-second departure. Feeder 0
+        // catches the faster departure at 7. Feeder 3 instead catches
+        // the same departure as walking, with a shorter access walk.
+        let mut k = padded_service([
+            &[(0, 4, 5, 6, 1)],
+            &[(4, 2, 7, 10, 1)],
+            &[(1, 2, 12, 15, 1)],
+            &[(3, 1, 3, 11, 1)],
+        ]);
+        let mut q = TimetableQueryInput {
+            origin_stops: vec![0, 1, 3],
+            origin_walk_seconds: vec![4., 9., 1.],
+            origin_candidate_indices: vec![6, 7, 8],
+            maximum_boardings: Some(2),
+            ..query()
+        };
+        k.set_minimum_transfer_buffer_seconds(1);
+        assert!(k.grouped_window_sample(&q, 5.).unwrap().is_none());
+        let r = k.grouped_window_sample(&q, 5.).unwrap().unwrap();
+        assert_eq!(r.best_arrival, Some(13.5));
+        assert_eq!(r.best_boardings, Some(2));
+        let choices = r.alternatives.unwrap();
+        assert_eq!(choices.len(), 3);
+        assert!(choices.iter().any(|a| a.best_arrival == 18.5
+            && a.best_boardings == 1
+            && a.best_walking_seconds == 12.5));
+        assert!(choices.iter().any(|a| a.best_arrival == 18.5
+            && a.best_boardings == 2
+            && a.best_walking_seconds == 4.5));
+
+        let within = k.grouped_window_sample(&q, 4.99).unwrap().unwrap();
+        assert_eq!(within.alternatives.unwrap().len(), 1);
+        q.maximum_boardings = Some(1);
+        q.horizon = 14.99;
+        assert_eq!(
+            k.grouped_window_sample(&q, 5.).unwrap().unwrap().status,
+            "blocked"
+        );
+        q.horizon = 15.;
+        assert_eq!(
+            k.grouped_window_sample(&q, 5.)
+                .unwrap()
+                .unwrap()
+                .best_arrival,
+            Some(18.5)
+        );
+    }
+
+    #[test]
+    fn forks_share_only_a_complete_index_for_the_same_clocks() {
+        let mut k = service(false);
+        assert!(k.grouped_window_sample(&query(), 3.).unwrap().is_none());
+        assert!(
+            k.fork(None)
+                .query
+                .forward_workspace
+                .patterns
+                .pending
+                .is_none()
+        );
+        let first = k.grouped_window_sample(&query(), 3.).unwrap().unwrap();
+        let mut fork = k.fork(None);
+        assert!(Arc::ptr_eq(
+            k.query.forward_workspace.patterns.index.as_ref().unwrap(),
+            fork.query
+                .forward_workspace
+                .patterns
+                .index
+                .as_ref()
+                .unwrap()
+        ));
+        let change = SegmentClock {
+            trip: 3,
+            offset: 1,
+            departure: 22,
+            arrival: 26,
+        };
+        let mut pool = TimetableBlockPool::default();
+        assert!(!k.retime_segments(&[change], &mut pool));
+        let old = fork.grouped_window_sample(&query(), 3.).unwrap().unwrap();
+        assert_eq!(old.chain_trip_or_candidate, first.chain_trip_or_candidate);
+        drop(fork);
+        assert!(k.retime_segments(&[change], &mut pool));
+        assert!(k.query.forward_workspace.patterns.index.is_none());
+        assert!(k.grouped_window_sample(&query(), 3.).unwrap().is_none());
+        let new = k.grouped_window_sample(&query(), 3.).unwrap().unwrap();
+        assert_eq!(first.chain_trip_or_candidate, [7, 3]);
+        assert_eq!(new.chain_trip_or_candidate, [6, 1]);
     }
 
     #[test]

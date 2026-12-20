@@ -151,6 +151,16 @@ pub(super) fn window_sample(
         allow_post_ride_transfers: input.allow_post_ride_transfers.as_ref().map(|a| a[0]),
         maximum_boardings: input.maximum_boardings,
     };
+    if *collect
+        && retain_scalar.is_none()
+        && let Some(result) =
+            kernel.grouped_window_sample(&endpoints, WINDOW_ARRIVAL_SLACK_SECONDS)?
+    {
+        if result.status == "blocked" {
+            return Ok(None);
+        }
+        return finish_sample(kernel, input, result, None);
+    }
     let scalar = kernel.route_scalar_for_frontier_csa(&endpoints)?;
     if let Some(slot) = retain_scalar {
         *slot = Some(scalar.clone());
@@ -218,6 +228,15 @@ pub(super) fn window_sample(
         )
         .into());
     }
+    finish_sample(kernel, input, r, Some(witness))
+}
+
+fn finish_sample(
+    kernel: &TimetableKernel,
+    input: &TimetableMatrixQueryInput,
+    mut r: TimetableParetoQueryResult,
+    witness: Option<TimetableMatrixJourney>,
+) -> Result<Option<(TimetableMatrixJourney, Vec<TimetableMatrixJourney>)>> {
     let frontier = r
         .alternatives
         .take()
@@ -228,7 +247,7 @@ pub(super) fn window_sample(
     let best = if r.improved_candidate {
         reconstruct(kernel, input, input.departure, r.into())?
     } else {
-        witness
+        witness.ok_or("Missing primary timetable witness")?
     };
     Ok(Some((best, frontier)))
 }

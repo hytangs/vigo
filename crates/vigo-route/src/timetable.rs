@@ -3641,6 +3641,13 @@ impl TimetableKernel {
     /// workspace, so another thread can search beside this one. The schedule
     /// is shared, not copied, and the fork keeps this kernel's transfer buffer.
     pub fn fork(&self, query: Option<TimetableQueryWorkspace>) -> Self {
+        let mut query = TimetableQueryWorkspace::for_schedule(
+            query,
+            self.stop_count,
+            self.run_count,
+            self.trip_start.len().saturating_sub(1),
+        );
+        query.forward_workspace.patterns = self.query.forward_workspace.patterns.fork();
         Self {
             stop_count: self.stop_count,
             run_count: self.run_count,
@@ -3674,12 +3681,7 @@ impl TimetableKernel {
             reverse_transfer_edges: Arc::clone(&self.reverse_transfer_edges),
             exit_event_offset: Arc::clone(&self.exit_event_offset),
             exit_events: Arc::clone(&self.exit_events),
-            query: TimetableQueryWorkspace::for_schedule(
-                query,
-                self.stop_count,
-                self.run_count,
-                self.trip_start.len().saturating_sub(1),
-            ),
+            query,
         }
     }
 }
