@@ -919,13 +919,17 @@ export class NativeRuntime {
     if (stream.closed) stream.paused = false
   }
 
-  /** Open `layout` ahead of its first query; a failure reappears on that query. */
-  open(layout) {
+  /**
+   * Open the City while the caller prepares its first request, for example
+   * while decoding the first live feed. The optional hint selects a mode,
+   * service date and clock only. No query or observation is submitted here.
+   */
+  open(layout, hint) {
     if (!this.executable || this.shut) return
     this.admit()
     if (this.retiring.has(ownerKey(layout.root))) return
     const city = this.#city(layout, true)
-    if (!city.processes.length && this.#mayStart(city)) this.#start(city, false)
+    if (!city.processes.length && this.#mayStart(city)) this.#start(city, false, hint)
   }
 
   #city(layout, create) {
@@ -963,14 +967,16 @@ export class NativeRuntime {
   #start(city, warm, request) {
     city.starts.push(Date.now())
     this.counters.processStarts += 1
-    const first = warm ? request : city.queue[0]?.request
+    const queued = !warm && city.queue[0]
+    const first = queued ? queued.request : request
+    const live = queued ? queued.publication : !warm && request?.routingDataMode === 'realtime'
     const stream = new StreamProcess({
       executable: this.executable,
       layout: city.layout,
       spawnProcess: this.spawnProcess,
       responseLimitBytes: this.responseLimitBytes,
       events: this.#events(city),
-      environment: streamEnvironment(process.env, first, !warm && city.queue[0]?.publication),
+      environment: streamEnvironment(process.env, first, live),
     })
     city.processes.push(stream)
     // An added process takes requests once it has opened the City and loaded
