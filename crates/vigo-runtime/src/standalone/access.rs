@@ -211,13 +211,15 @@ where
     input.deserialize_seq(RowsVisitor(expand, std::marker::PhantomData))
 }
 
+fn intern_transfers(edges: Vec<Transfer<Name<'_>>>, names: &mut Names) -> Vec<Transfer> {
+    expand_transfers(edges, |id| Ok::<_, std::convert::Infallible>(names.get(id))).unwrap()
+}
+
 fn shared_transfers<'de, D: Deserializer<'de>>(
     input: D,
 ) -> Result<Vec<(String, Vec<Transfer>)>, D::Error> {
     if input.is_human_readable() {
-        portable_rows(input, |edges: Vec<Transfer<Name<'de>>>, names| {
-            expand_transfers(edges, |id| Ok::<_, std::convert::Infallible>(names.get(id))).unwrap()
-        })
+        portable_rows(input, intern_transfers)
     } else {
         let (names, rows) = <(Vec<Shared>, Vec<(String, Vec<Transfer<u32>>)>)>::deserialize(input)?;
         rows.into_iter()
@@ -251,13 +253,18 @@ fn expand_transfers<T, E>(
         .collect()
 }
 
+fn intern_shortcuts(
+    edges: Vec<TransferShortcut<Name<'_>>>,
+    names: &mut Names,
+) -> Vec<TransferShortcut> {
+    expand_shortcuts(edges, |id| Ok::<_, std::convert::Infallible>(names.get(id))).unwrap()
+}
+
 fn shared_shortcuts<'de, D: Deserializer<'de>>(
     input: D,
 ) -> Result<Rows<TransferShortcut>, D::Error> {
     if input.is_human_readable() {
-        portable_rows(input, |edges: Vec<TransferShortcut<Name<'de>>>, names| {
-            expand_shortcuts(edges, |id| Ok::<_, std::convert::Infallible>(names.get(id))).unwrap()
-        })
+        portable_rows(input, intern_shortcuts)
     } else {
         let (names, rows) = <(Vec<Shared>, Rows<TransferShortcut<u32>>)>::deserialize(input)?;
         rows.into_iter()
@@ -340,10 +347,6 @@ impl AccessContext {
     // Only split its two large columns. Other field orders, whitespace,
     // unrecognized rows or invalid boundaries use the ordinary decoder.
     fn parallel(text: &str) -> Option<(Value, Self)> {
-        #[derive(Deserialize)]
-        struct TransferRows(#[serde(deserialize_with = "shared_transfers")] Rows<Transfer>);
-        #[derive(Deserialize)]
-        struct ShortcutRows(#[serde(deserialize_with = "shared_shortcuts")] Rows<TransferShortcut>);
         const BEGIN: &str = ",\"materialized\":{\"transfers\":[";
         const MIDDLE: &str = "],\"transferShortcuts\":[";
         const END: &str = "],\"stationMembers\":";
@@ -367,16 +370,8 @@ impl AccessContext {
             },
             || {
                 crate::join_endpoint_access(
-                    || {
-                        batches(edges, |s| {
-                            serde_json::from_str::<TransferRows>(s).map(|x| x.0)
-                        })
-                    },
-                    || {
-                        batches(shortcuts, |s| {
-                            serde_json::from_str::<ShortcutRows>(s).map(|x| x.0)
-                        })
-                    },
+                    || batches(edges, intern_transfers),
+                    || batches(shortcuts, intern_shortcuts),
                 )
             },
         );
@@ -387,12 +382,15 @@ impl AccessContext {
     }
 }
 
-// Only a comma between complete rows may be replaced by a pair of brackets.
-// Validate each resulting array including its end before joining the rows.
-fn batches<U: Send>(
-    column: &str,
-    parse: impl Fn(&str) -> serde_json::Result<Rows<U>> + Sync,
+// Parse complete rows in place. Reconstructing a JSON array for each
+// batch copies both large columns and holds those buffers during decoding.
+fn batches<'a, T: Deserialize<'a>, U: Send>(
+    column: &'a str,
+    expand: impl Fn(Vec<T>, &mut Names) -> Vec<U> + Sync,
 ) -> Option<Rows<U>> {
+    if column.is_empty() {
+        return Some(Vec::new());
+    }
     let size = column.len().div_ceil(4).max(384 * 1024);
     let mut remaining = column;
     let mut batches = Vec::new();
@@ -406,11 +404,29 @@ fn batches<U: Send>(
         remaining = &remaining[end + 1..];
     }
     batches.push(remaining);
-    let mut all = Vec::new();
-    for rows in crate::map_on_endpoint_pool(&batches, |s| parse(&format!("[{s}]")).ok()) {
-        all.extend(rows?);
+    let ordered = crate::map_on_endpoint_pool(&batches, |&batch| {
+        let mut names = Names::default();
+        let mut rows = Vec::new();
+        let mut input = batch;
+        loop {
+            let mut stream =
+                serde_json::Deserializer::from_str(input).into_iter::<(String, Vec<T>)>();
+            let (from, edges) = stream.next()?.ok()?;
+            rows.push((from, expand(edges, &mut names)));
+            let rest = &input[stream.byte_offset()..];
+            if rest.is_empty() {
+                return Some(rows);
+            }
+            // Require exactly one comma and a complete following row.
+            // Any ambiguous boundary falls back to the full decoder.
+            input = rest.strip_prefix(',')?;
+        }
+    });
+    let mut rows = Vec::with_capacity(ordered.iter().flatten().map(Vec::len).sum());
+    for batch in ordered {
+        rows.extend(batch?);
     }
-    Some(all)
+    Some(rows)
 }
 
 #[cfg(test)]
@@ -459,6 +475,13 @@ mod tests {
             text.replacen(r#""A2500""#, r#"42"#, 1),
             text.replacen(r#""B2000""#, r#"null"#, 1),
             text.replacen(r#"]],[""#, r#"]],,[""#, 1),
+            text.replacen("]],\"transferShortcuts\":", "]],\"transferShortcuts\":,", 1),
+            text.replacen(
+                "}]]],\"transferShortcuts\":",
+                "}]],],\"transferShortcuts\":",
+                1,
+            ),
+            text.replacen("}]]],\"stationMembers\":", "}]],],\"stationMembers\":", 1),
             text.replacen(r#""materialized":"#, r#""nested":{ "materialized":"#, 1),
             text + "!",
         ] {

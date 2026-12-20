@@ -1305,7 +1305,7 @@ impl City {
         if mode != "transit" {
             return self.street_route(q, &origin, &destination, &opt, mode);
         }
-        self.activate_with_streets(q)?;
+        self.activate_with_streets(q, true)?;
         let (a, b) = self.point_candidates(&origin, &destination, &opt)?;
         // Opt-in Flex rides this same scan as extra access and egress.
         let flexible = self.flex_overlay.take().map(|(o, d)| {
@@ -2780,7 +2780,7 @@ impl City {
             }
             _ => {
                 if operation == "timetable.prepare" {
-                    self.activate_with_streets(q)?;
+                    self.activate_with_streets(q, false)?;
                 } else {
                     self.activate(q)?;
                 }

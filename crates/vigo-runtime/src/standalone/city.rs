@@ -713,7 +713,11 @@ impl City {
     /// The timetable needs service and transfer metadata but never
     /// touches the pedestrian graph. Validate and load that graph while the
     /// caller builds the entire first timetable, including its search indexes.
-    pub(super) fn activate_with_streets(&mut self, request: &Value) -> Result<()> {
+    pub(super) fn activate_with_streets(
+        &mut self,
+        request: &Value,
+        materialize: bool,
+    ) -> Result<()> {
         if self.pending_pedestrian_profile.is_none()
             || self.timetable.is_some()
             || !std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
@@ -728,8 +732,20 @@ impl City {
         let mut pending = self.pending_pedestrian_profile.take();
         let opening = self.opening_hierarchy.take();
         let (streets, timetable) = std::thread::scope(|scope| {
-            let load = || {
-                Self::load_pedestrian(&mut street, &directory, &mut pending, member_count, opening)
+            let load = || -> Result<()> {
+                Self::load_pedestrian(
+                    &mut street,
+                    &directory,
+                    &mut pending,
+                    member_count,
+                    opening,
+                )?;
+                // The first point route needs the inverse pedestrian ranks
+                // to unpack its walks. Build them alongside the timetable.
+                if materialize {
+                    street.prepare_street_path_query();
+                }
+                Ok(())
             };
             let worker = std::thread::Builder::new()
                 .name("vigo-pedestrian".into())
