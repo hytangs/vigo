@@ -176,9 +176,12 @@ pub(crate) fn elapsed_ms(started: std::time::Instant) -> f64 {
     jsrt::string_to_number(&jsrt::to_fixed(started.elapsed().as_secs_f64() * 1000.0, 3))
 }
 
-fn haversine_m(from: (f64, f64), to: (f64, f64)) -> f64 {
+/// Public streets, connected platforms and endpoint access must agree on
+/// which adjacent coordinates form a segment, even in sparse extracts.
+pub(crate) fn segment_m(from: (f64, f64), to: (f64, f64)) -> Option<f64> {
     // `haversineKm([lon, lat], [lon, lat]) * 1000`
-    js_math::haversine_km(from.1, from.0, to.1, to.0) * 1000.0
+    let distance = js_math::haversine_km(from.1, from.0, to.1, to.0) * 1000.0;
+    (distance.is_finite() && distance > 0.0).then_some(distance)
 }
 
 struct Counters {
@@ -434,84 +437,80 @@ impl Handler for StreetPass<'_> {
                 Some((previous_id, previous_lat, previous_lon, previous_walk, previous_drive)),
                 Some((lat, lon)),
             ) = (previous, point)
+                && let Some(distance) = segment_m((previous_lat, previous_lon), (lat, lon))
             {
-                let distance = haversine_m((previous_lat, previous_lon), (lat, lon));
-                if distance.is_finite() && distance > 0.0 {
-                    let access = !self.blocked_walk.contains(&previous_id)
-                        && !self.blocked_walk.contains(&node_id);
-                    if !access && walk.any() {
-                        self.counters.blocked_segments += 1.0;
+                let access = !self.blocked_walk.contains(&previous_id)
+                    && !self.blocked_walk.contains(&node_id);
+                if !access && walk.any() {
+                    self.counters.blocked_segments += 1.0;
+                }
+                if access && walk.any() {
+                    let mut insert = self
+                        .db
+                        .prepare_cached("INSERT INTO edges VALUES(?,?,?,?)")?;
+                    if walk.forward {
+                        insert.execute(params![
+                            previous_id as f64,
+                            node_id as f64,
+                            distance,
+                            way.id as f64
+                        ])?;
                     }
-                    if access && walk.any() {
-                        let mut insert = self
-                            .db
-                            .prepare_cached("INSERT INTO edges VALUES(?,?,?,?)")?;
-                        if walk.forward {
-                            insert.execute(params![
-                                previous_id as f64,
-                                node_id as f64,
-                                distance,
-                                way.id as f64
-                            ])?;
-                        }
-                        if walk.backward {
-                            insert.execute(params![
-                                node_id as f64,
-                                previous_id as f64,
-                                distance,
-                                way.id as f64
-                            ])?;
-                        }
-                        drop(insert);
-                        if !previous_walk {
-                            self.counters.walk_node_count +=
-                                self.insert_walk_node(previous_id, previous_lat, previous_lon)?;
-                        }
+                    if walk.backward {
+                        insert.execute(params![
+                            node_id as f64,
+                            previous_id as f64,
+                            distance,
+                            way.id as f64
+                        ])?;
+                    }
+                    drop(insert);
+                    if !previous_walk {
                         self.counters.walk_node_count +=
-                            self.insert_walk_node(node_id, lat, lon)?;
-                        let added =
-                            f64::from(u8::from(walk.forward)) + f64::from(u8::from(walk.backward));
-                        self.counters.edge_count += added;
-                        self.counters.transaction_rows += added as usize;
-                        walk_indexed = true;
+                            self.insert_walk_node(previous_id, previous_lat, previous_lon)?;
                     }
-                    if drive.any() {
-                        let mut insert = self
-                            .db
-                            .prepare_cached("INSERT INTO drive_edges VALUES(?,?,?,?,?,?)")?;
-                        if drive.forward {
-                            insert.execute(params![
-                                previous_id as f64,
-                                node_id as f64,
-                                distance,
-                                distance / (forward_speed / 3.6),
-                                way.id as f64,
-                                road_class
-                            ])?;
-                        }
-                        if drive.backward {
-                            insert.execute(params![
-                                node_id as f64,
-                                previous_id as f64,
-                                distance,
-                                distance / (backward_speed / 3.6),
-                                way.id as f64,
-                                road_class
-                            ])?;
-                        }
-                        drop(insert);
-                        if !previous_drive {
-                            self.counters.drive_node_count +=
-                                self.insert_drive_node(previous_id, previous_lat, previous_lon)?;
-                        }
+                    self.counters.walk_node_count += self.insert_walk_node(node_id, lat, lon)?;
+                    let added =
+                        f64::from(u8::from(walk.forward)) + f64::from(u8::from(walk.backward));
+                    self.counters.edge_count += added;
+                    self.counters.transaction_rows += added as usize;
+                    walk_indexed = true;
+                }
+                if drive.any() {
+                    let mut insert = self
+                        .db
+                        .prepare_cached("INSERT INTO drive_edges VALUES(?,?,?,?,?,?)")?;
+                    if drive.forward {
+                        insert.execute(params![
+                            previous_id as f64,
+                            node_id as f64,
+                            distance,
+                            distance / (forward_speed / 3.6),
+                            way.id as f64,
+                            road_class
+                        ])?;
+                    }
+                    if drive.backward {
+                        insert.execute(params![
+                            node_id as f64,
+                            previous_id as f64,
+                            distance,
+                            distance / (backward_speed / 3.6),
+                            way.id as f64,
+                            road_class
+                        ])?;
+                    }
+                    drop(insert);
+                    if !previous_drive {
                         self.counters.drive_node_count +=
-                            self.insert_drive_node(node_id, lat, lon)?;
-                        let added = f64::from(u8::from(drive.forward))
-                            + f64::from(u8::from(drive.backward));
-                        self.counters.drive_edge_count += added;
-                        self.counters.transaction_rows += added as usize;
-                        drive_indexed = true;
+                            self.insert_drive_node(previous_id, previous_lat, previous_lon)?;
                     }
+                    self.counters.drive_node_count += self.insert_drive_node(node_id, lat, lon)?;
+                    let added =
+                        f64::from(u8::from(drive.forward)) + f64::from(u8::from(drive.backward));
+                    self.counters.drive_edge_count += added;
+                    self.counters.transaction_rows += added as usize;
+                    drive_indexed = true;
                 }
             }
             previous = point.map(|(lat, lon)| (node_id, lat, lon, walk_indexed, drive_indexed));
@@ -945,10 +944,9 @@ fn compile(
             let (Some(a), Some(b)) = (pass.nodes.get(from), pass.nodes.get(to)) else {
                 continue;
             };
-            let distance = haversine_m(a, b);
-            if !(distance.is_finite() && distance > 0.0) {
+            let Some(distance) = segment_m(a, b) else {
                 continue;
-            }
+            };
             let mut insert = db.prepare_cached("INSERT INTO edges VALUES(?,?,?,?)")?;
             if forward != 0 {
                 insert.execute(params![from as f64, to as f64, distance, way_id as f64])?;

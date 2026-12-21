@@ -233,6 +233,13 @@ fn only_permissive_conditions(value: Option<&str>) -> bool {
     }
 }
 
+// Check before granting private access. A synthetic foot=yes can otherwise
+// hide a general access closure. The normal walkability check still evaluates
+// foot-specific conditions and opening hours on the authorized tags.
+pub(crate) fn conditional_access_blocks_authorization(tags: &Tags) -> bool {
+    !only_permissive_conditions(tags.get("access:conditional")) && !explicit(&tag(tags, "foot"))
+}
+
 fn has_unresolved_pedestrian_hours(tags: &Tags) -> bool {
     let foot = tag(tags, "foot");
     let explicit_foot = explicit(&foot);

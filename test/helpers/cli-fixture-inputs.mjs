@@ -125,7 +125,10 @@ function writeOsmFixture(filePath, terminalAccess, unreferencedNodes, nodeIdOffs
         ] : []),
         ...(bikeConditionalTurn ? [{ id:20,keys:[1],values:[2],refs:bikeConditionalTurn === 'via' ? [2,5] : [2,1] }] : []),
         ...(bikeConditionalTurn === 'via' ? [{id:30,keys:[1],values:[2],refs:[7,-4]}] : []),
-        ...(platformOutline ? [{ id: 14, keys: [1, 9], values: [8, 10], refs: [10, 1, 1, 1, -3] }] : []),
+        ...(platformOutline ? [{ id: 14, refs: [10, 1, 1, 1, -3],
+          // Closed elevator ways need no area tag. Test the geometry rule on its own.
+          ...(platformOutline === 'elevator' ? { keys: [1], values: [stringIndex('elevator')] }
+            : { keys: [1, 9], values: [8, 10] }) }] : []),
         ...(terminalAccess ? [
           { id: 11, keys: [1], values: [3], refs: [4, 1] },
           { id: 12, keys: [1, 5], values: [4, 6], refs: [5, 1] },

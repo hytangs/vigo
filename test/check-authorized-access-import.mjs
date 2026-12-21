@@ -8,7 +8,8 @@ import { writeCliFixtureInputs } from './helpers/cli-fixture-inputs.mjs'
 const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'vigo-authorized-import-'))
 let runtime
 try {
-  const inputs = await writeCliFixtureInputs(directory, { terminalAccess: true, terminalNodeTags: { 5: { barrier: 'gate' } } })
+  const inputs = await writeCliFixtureInputs(directory, { terminalAccess: true, platformOutline: 'elevator',
+    terminalNodeTags: { 5: { barrier: 'gate' } } })
   runtime = await startInMemoryVigoApi({ repositoryRoot: path.resolve(import.meta.dirname, '..'), environment: {
     VIGO_CONFIG_DIR: path.join(directory, 'config'), VIGO_PROJECTS_DIR: path.join(directory, 'cities'),
   } })
