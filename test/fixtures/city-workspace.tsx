@@ -43,12 +43,13 @@ const config = { storageRoot: '/Cities/Transit networks', canChangeStorageRoot: 
 function Fixture() {
   const [view, setView] = useState('cities'), [section, setSection] = useState('preferences'), [query, setQuery] = useState(''), [appearance, setAppearance] = useState('light'), [basemap, setBasemap] = useState('minimal'), [empty, setEmpty] = useState(false)
   const [accessCity, setAccessCity] = useState('boston'), [accessReady, setAccessReady] = useState(true)
-  window.fixture = { setView, setEmpty, setAppearance, setQuery, setSection, setAccessCity, setAccessReady }
+  const [gtfsError, setGtfsError] = useState('')
+  window.fixture = { setGtfsError, setView, setEmpty, setAppearance, setQuery, setSection, setAccessCity, setAccessReady }
   return <main className={`app-shell appearance-${appearance} accent-graphite ${view === 'cities' ? 'page-projects' : 'page-project view-data'}`}>
     <header className="topbar" style={{ margin: 0, display: 'flex', justifyContent: 'space-between', padding: '12px 24px' }}><b>VIGO <span style={{ fontWeight: 400 }}>· Interface fixture</span></b><button type="button" className="button button-secondary" onClick={() => setView(view === 'cities' ? 'settings' : 'cities')}>{view === 'cities' ? 'Settings' : 'Cities'}</button></header>
     <div className="app-frame" style={{ display: 'block', overflow: 'auto' }}>
       {view === 'imports' ? <div style={{ maxWidth: 520, margin: '20px auto', padding: 16 }}><ImportPanel cityId={accessCity} canPrepareAuthorizedAccess={accessReady}
-        staticFeeds={[]} isImporting={false} isOsmImporting={false} importMessage="" osmStreetReady={accessCity === 'washington'} osmStreetMessage=""
+        staticFeeds={[]} gtfsError={gtfsError} isImporting={false} isOsmImporting={false} importMessage="" osmStreetReady={accessCity === 'washington'} osmStreetMessage=""
         realtimeSnapshot={null} realtimeMessage="" realtimeRequest={null} isRealtimeLoading={false}
         onFiles={noop} onNationalGtfsPath={noop} onNationalOsmPath={noop} onOsmFiles={(_files, policy) => streetAccessRequests.push(policy)}
         onConnectRealtime={noop} onDisconnectRealtime={noop} onCancelGtfs={noop} onRetryGtfs={noop} onCancelOsm={noop} onRetryOsm={noop} /></div>
@@ -164,7 +165,33 @@ window.checkStreetAccess = async () => {
   flushSync(() => window.fixture.setAccessReady(false)); await settle()
   assert(control().querySelector('[value="endpoints"]').disabled, 'Authorization requires a prepared timetable')
   flushSync(() => window.fixture.setAccessReady(true)); await settle()
-  return { publicDefault: true, selectedPolicyImported: true, cityIsolation: true, timetableGuard: true }
+  const repair = () => document.querySelector('.city-gtfs-repair')
+  flushSync(() => window.fixture.setGtfsError('No disk space while importing GTFS'))
+  assert(!repair(), 'Storage failures must not suggest feed edits')
+  flushSync(() => window.fixture.setGtfsError('Missing stop_id in stops.txt'))
+  assert(repair()?.querySelector('a') && !repair().querySelector('button'), 'Offer manual import without a desktop bridge')
+  const calls = []
+  window.vigoDesktop = { repairGtfs: async (...args) => {
+    calls.push(args)
+    if (calls.length === 2) throw Error('App unavailable')
+    return calls.length === 1 ? 'cancelled' : 'opened'
+  } }
+  try {
+    flushSync(() => window.fixture.setGtfsError('Missing trip_id in trips.txt'))
+    const status = () => repair().querySelector('[role=status]').textContent
+    assert(!calls.length, 'A failed import must not open another app')
+    click('.city-gtfs-repair button'); await settle()
+    assert(!status(), 'Cancelling the ZIP picker must not report a failure')
+    click('.city-gtfs-repair button'); await settle()
+    assert(status().includes('Could not open VTFS'), 'An unavailable app must offer a manual alternative')
+    click('.city-gtfs-repair button'); await settle()
+    assert(status().includes('Import GTFS') && !status().includes('Could not'), 'Explain how older versions open the ZIP')
+    assert(calls.length === 3 && calls.every(args => args.length === 0), 'Only the native picker supplies a file')
+  } finally {
+    delete window.vigoDesktop
+    flushSync(() => window.fixture.setGtfsError(''))
+  }
+  return { optionalRepair: true, publicDefault: true, selectedPolicyImported: true, cityIsolation: true, timetableGuard: true }
 }
 window.checkDocumentation = async (dark = false) => {
   requests = []

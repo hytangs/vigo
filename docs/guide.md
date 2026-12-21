@@ -1182,9 +1182,15 @@ Choose appearance, storage location and map preferences. The default City folder
 
 ### Studio troubleshooting
 
+#### A GTFS ZIP fails to import
+
+Start with the file and field named in the error. If several tables disagree, open the original ZIP in [VTFS](https://github.com/hytangs/vtfs/releases/latest) and run its feed checker. On macOS, choose **Open ZIP in VTFS** and select the file yourself. If the app opens without the feed, use **Import GTFS** in VTFS.
+
+Check the affected trips and stops. If your version offers **Repair GTFS**, review each proposed change. Export a separate ZIP, then import that copy in Studio. Keep the original for comparison.
+
 #### Street preparation reports a node mismatch
 
-With 1.0.6, retry **Add streets** or **Replace** using the original OSM file. Earlier versions could disagree about closed elevator outlines and long street segments. If the error persists, check that the file stayed unchanged during preparation. Keep the original GTFS and OSM files so you can reproduce the build.
+With 1.0.6, retry **Add streets** or **Replace** using the original OSM file. Earlier versions could disagree about closed elevator outlines and long street segments. If a replacement fails validation, Studio keeps the previous streets and access settings. If the error persists, check that the file stayed unchanged during preparation. Keep the original GTFS and OSM files so you can reproduce the build.
 
 #### Playback shows no trips
 

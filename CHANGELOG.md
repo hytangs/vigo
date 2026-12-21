@@ -8,6 +8,8 @@
 - Endpoint permission preserves conditional closures on private paths and gates. Rebuild endpoint-enabled Cities to apply the updated access rules.
 - Endpoint preparation reads and validates the street snapshot's coordinate columns without loading the full snapshot into a second buffer.
 - Studio accepts a dropped PBF when adding streets and requires an explicit replacement for an existing network. The offline guide opens on Studio tasks and preserves the reading position when expanded.
+- Studio validates replacement streets before switching and keeps the previous network on validation failure. Feed errors offer a way to check a GTFS ZIP in VTFS.
+- Reach skips unused viewport grids on map requests and shares segment coordinates across grids.
 - The routing accuracy suite checks departures and arrivals against an independent search, including unreachable pairs and boarding restrictions.
 
 ## 1.0.5 — 2026-12-19

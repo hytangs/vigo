@@ -1,4 +1,5 @@
 type DesktopBridge = {
+  repairGtfs?: () => Promise<'cancelled' | 'opened'>
   sendToVtfs?: (bytes: Uint8Array, name: string) => Promise<string>
   postMessage: (message: unknown) => void
   subscribe: (eventName: string, listener: (detail: unknown) => void) => number
@@ -37,6 +38,7 @@ function desktopBridge(): DesktopBridge | undefined {
   return (globalThis as { vigoDesktop?: DesktopBridge }).vigoDesktop
 }
 
+export function desktopGtfsRepair() { return desktopBridge()?.repairGtfs }
 export function desktopVtfsSender() { return desktopBridge()?.sendToVtfs }
 
 function subscribeDesktopEvent<T>(eventName: string, listener: (detail: T) => void) {

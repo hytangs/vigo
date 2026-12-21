@@ -1,8 +1,8 @@
 import { ImportJobAction } from '../ImportJobAction'
 import { quietMapLabel } from './presentation'
-import { Activity, ChevronDown, Download, FileArchive, Navigation2, Radio, TableProperties } from 'lucide-react'
+import { Activity, ArrowUpRight, ChevronDown, Download, FileArchive, Navigation2, Radio, TableProperties } from 'lucide-react'
 import { useEffect, useRef, useState, type DragEvent, type ReactNode } from 'react'
-import { requestDesktopGtfsFile, requestDesktopOsmFile } from '../../app/desktopBridge'
+import { desktopGtfsRepair, requestDesktopGtfsFile, requestDesktopOsmFile } from '../../app/desktopBridge'
 import { getTableProfiles, hasOperationsData } from '../../app/projectState'
 import type { RealtimeInspectRequest } from '../../app/realtime'
 import { classNames, formatNumber, type FeedSummary, type JobRecord, type RealtimeSnapshot, type VigoProject } from '../../domain'
@@ -39,6 +39,31 @@ export type CityImportProps = {
   onRetryOsm: () => void
 }
 
+function GtfsRepair() {
+  const open = desktopGtfsRepair()
+  const [state, setState] = useState<'idle' | 'choosing' | 'opened' | 'unavailable'>('idle')
+  const choose = async () => {
+    if (!open || state === 'choosing') return
+    setState('choosing')
+    try { setState(await open() === 'opened' ? 'opened' : 'idle') }
+    catch { setState('unavailable') }
+  }
+  return <aside className="city-gtfs-repair" aria-label="Timetable repair">
+    <strong>Check the feed in VTFS</strong>
+    <p>Review the ZIP and save corrections as a copy. Import the new ZIP here.</p>
+    <div>
+      {open ? <button type="button" className="import-job-action" onClick={choose} disabled={state === 'choosing'}>
+        Open ZIP in VTFS <ArrowUpRight size={14} aria-hidden="true" />
+      </button> : null}
+      <a href="https://github.com/hytangs/vtfs/releases/latest" target="_blank" rel="noopener noreferrer">
+        Get VTFS <ArrowUpRight size={14} aria-hidden="true" />
+      </a>
+    </div>
+    <span role="status">{state === 'opened' ? 'If the feed did not open, use Import GTFS in VTFS.'
+      : state === 'unavailable' ? 'Could not open VTFS. Install the app or use Import GTFS there.' : ''}</span>
+  </aside>
+}
+
 export function ImportPanel(props: CityImportProps & { library?: (chooseGtfs: () => void) => ReactNode }) {
   const { staticFeeds, osmDelete, isImporting, isOsmImporting, gtfsJob, osmJob, importMessage, gtfsError, osmError,
     osmStreetReady, osmStreetMessage, realtimeSnapshot, realtimeMessage, realtimeRequest, isRealtimeLoading,
@@ -64,6 +89,10 @@ export function ImportPanel(props: CityImportProps & { library?: (chooseGtfs: ()
     if (!requestDesktopOsmFile(path => onNationalOsmPath(path, privateAccess))) osmFileRef.current?.click()
   }
   const gtfsFailed = gtfsJob?.status === 'failed' || gtfsJob?.status === 'cancelled'
+  const gtfsProblem = gtfsError || gtfsJob?.error || importMessage
+  const showRepair = !isImporting && gtfsJob?.status !== 'cancelled' && (gtfsFailed || gtfsError)
+    && /(?:\.txt\b|gtfs|feed|timetable|stop[_ ]times|calendar|trip_id|route_id|missing stops)/i.test(gtfsProblem)
+    && !/(?:disk|storage|permission|ENOSPC|cancelled|timed out|worker exited|network error|out of memory)/i.test(gtfsProblem)
   const osmFailed = osmJob?.status === 'failed' || osmJob?.status === 'cancelled'
   const liveAttention = Boolean(realtimeMessage || realtimeSnapshot?.feeds?.some(feed => feed.error)
     || (realtimeSnapshot && realtimeSnapshot.freshness?.status !== 'fresh'))
@@ -95,9 +124,10 @@ export function ImportPanel(props: CityImportProps & { library?: (chooseGtfs: ()
       <FileArchive size={22} /><span><strong>Add timetable</strong><span>Choose or drop a GTFS ZIP</span></span>
     </button>}
     {isImporting || gtfsFailed || gtfsError ? <div className="city-import-status" role="status">
-      <span>{gtfsError || importMessage || (isImporting ? 'Preparing timetable…' : 'Timetable preparation did not finish.')}</span>
+      <span>{gtfsProblem || (isImporting ? 'Preparing timetable…' : 'Timetable preparation did not finish.')}</span>
       <ImportJobAction running={isImporting} label={isImporting ? 'Cancel timetable preparation' : gtfsError ? 'Choose file' : 'Retry'} onClick={isImporting ? onCancelGtfs : gtfsError ? chooseGtfs : onRetryGtfs} />
     </div> : null}
+    {showRepair ? <GtfsRepair key={gtfsJob?.id ?? props.cityId} /> : null}
     <section className="city-shared-data" aria-label="Shared City data">
       <div className={classNames('osm-import-strip', osmStreetReady && 'has-osm')}>
         <Navigation2 size={19} aria-hidden="true" />

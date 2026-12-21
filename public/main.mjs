@@ -328,11 +328,11 @@ async function chooseDirectory() {
   return result.canceled ? '' : result.filePaths[0] ?? ''
 }
 
-async function chooseFile(kind) {
+async function chooseFile(kind, buttonLabel) {
   const gtfs = kind === 'gtfs'
   const result = await dialog.showOpenDialog(mainWindow, {
     title: gtfs ? 'Choose GTFS ZIP' : 'Choose OpenStreetMap PBF',
-    buttonLabel: gtfs ? 'Index GTFS' : 'Index Streets',
+    buttonLabel: buttonLabel ?? (gtfs ? 'Index GTFS' : 'Index Streets'),
     properties: ['openFile'],
     filters: gtfs
       ? [{ name: 'GTFS', extensions: ['zip'] }]
@@ -341,7 +341,19 @@ async function chooseFile(kind) {
   return result.canceled ? '' : result.filePaths[0] ?? ''
 }
 
+const openVtfsZip = target => promisify(execFile)('/usr/bin/open', ['-b', 'app.vtfs.studio', target], { timeout: 10000 })
+
 function installDesktopBridge() {
+  // Only the system picker supplies the path. The renderer cannot ask the
+  // desktop process to send an arbitrary file or a prior upload to VTFS.
+  ipcMain.handle('vigo-repair-gtfs', async event => {
+    if (!trustedRenderer(event) || process.platform !== 'darwin') throw Error('Invalid VTFS request.')
+    const target = await chooseFile('gtfs', 'Open in VTFS')
+    if (!target) return 'cancelled'
+    if (!/\.zip$/i.test(target)) throw Error('Choose a GTFS ZIP.')
+    await openVtfsZip(target)
+    return 'opened'
+  })
   ipcMain.handle('vigo-send-vtfs', async (event, bytes, name) => {
     if (!trustedRenderer(event) || process.platform !== 'darwin' || !(bytes instanceof Uint8Array) || bytes.length > 1024 ** 3) throw Error('Invalid VTFS handoff.')
     const filename = path.basename(String(name)).replace(/[^\p{L}\p{N} ._-]/gu, '-').slice(0, 140)
@@ -350,7 +362,7 @@ function installDesktopBridge() {
     if (saved.canceled) return 'Cancelled.'
     const target = saved.filePath
     await fs.writeFile(target, bytes)
-    try { await promisify(execFile)('/usr/bin/open', ['-b', 'app.vtfs.studio', target], { timeout: 10000 }) }
+    try { await openVtfsZip(target) }
     catch { return 'ZIP saved. Use Import GTFS in VTFS to open it.' }
     return 'ZIP saved and sent to VTFS. Older versions can open it with Import GTFS.'
   })
