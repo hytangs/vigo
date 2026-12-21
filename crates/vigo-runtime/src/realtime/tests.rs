@@ -322,6 +322,40 @@ fn predictions_bind_to_exactly_one_actual_call() {
 }
 
 #[test]
+fn unnumbered_updates_match_numbered_calls_without_hiding_loops_or_reordering() {
+    let mut rows: Vec<_> = (0..128)
+        .map(|i| (i, 600. + i as f64, 600. + i as f64))
+        .collect();
+    let numbers: Vec<_> = (1..=128).map(f64::from).collect();
+    let names: Vec<_> = (0..128).map(|i| format!("feed\u{1f}S{i}")).collect();
+    let stops: Vec<_> = names.iter().map(String::as_str).collect();
+    let updates: Vec<_> = (0..128).map(|i| json!({"stopId": if i%2==0 {format!("S{i}")} else {names[i].clone()}, "arrival":{"delay":120}})).collect();
+    let numbered: Vec<_> = (1..=128)
+        .map(|i| json!({"stopSequence":i, "arrival":{"delay":120}}))
+        .collect();
+    let apply = |rows: &[_], updates: &[Value]| {
+        resolve_with(rows, &numbers, &stops, json!({"stopTimeUpdates":updates}))
+    };
+    let expected = apply(&rows, &numbered);
+    assert!(expected.is_ok());
+    assert_eq!(apply(&rows, &updates), expected);
+    let mut reversed = updates.clone();
+    reversed.swap(10, 11);
+    assert_eq!(apply(&rows, &reversed), Err(Invalid));
+    rows[120].0 = 0;
+    assert_eq!(apply(&rows, &updates[..8]), Err(Invalid));
+    assert!(apply(&rows, &numbered).is_ok());
+    assert_eq!(
+        resolve(json!([{"stopId":"C"},{"stopId":"B"}]), None),
+        Err(Invalid)
+    );
+    assert_eq!(
+        resolve(json!([{"stopId":"C"},{"stopSequence":20}]), None),
+        Err(Invalid)
+    );
+}
+
+#[test]
 fn the_inferred_terminal_sequence_yields_to_a_reported_one() {
     // Connections record each boarding sequence, so the terminal's follows the last.
     let inferred = [10., 20., 30., 31.];

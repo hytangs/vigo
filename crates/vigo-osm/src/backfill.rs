@@ -68,7 +68,7 @@ impl GeometryPass<'_> {
     // Every coordinate is validated, as the JavaScript pass converted each one.
     fn node(&mut self, block: &Block, id: i64, lat: i64, lon: i64) -> Result<()> {
         let (lon, lat) = block.coordinate(lat, lon)?;
-        if self.required.contains(&id) {
+        if id != 0 && self.required.contains(&id) {
             self.nodes.0.insert(id, (lat + 0.0, lon + 0.0));
         }
         Ok(())

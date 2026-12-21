@@ -97,6 +97,19 @@ impl FeedReader<'_> {
     }
 }
 
+// A blank key must never join two unrelated rows, even in a scoped feed.
+// The reader prefixes only nonempty identifiers.
+fn require_ids(row: &Row<'_>, table: &str, fields: &[&str]) -> Result<()> {
+    for field in fields {
+        if trimmed(row.get(field)).is_empty() {
+            return Err(Error::new(format!(
+                "GTFS {table} requires a non-empty {field}."
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn gtfs_seconds(value: Option<&str>) -> Option<f64> {
     let text = trimmed(value);
     let (hours, rest) = text.split_once(':')?;
@@ -176,7 +189,7 @@ fn required_gtfs_enum(
         return Ok(default);
     }
     let parsed = jsval::to_number(text);
-    if !jsval::is_integer(parsed) || !allowed.contains(&parsed) {
+    if text.is_empty() || !jsval::is_integer(parsed) || !allowed.contains(&parsed) {
         return Err(Error::new(format!(
             "Invalid GTFS {field}{}: {}.",
             context_suffix(context),
@@ -584,10 +597,15 @@ fn import_into(
         0.05,
         "INSERT INTO stops VALUES(?,?,?,?,?,?,?)",
         &mut |row| {
-            if trim(&slice_utf16(row.get("stop_id").unwrap_or(""), prefix_units)).is_empty() {
-                return Err(Error::new("GTFS stops.txt requires a non-empty stop_id."));
-            }
-            let location_type = numeric(row.get("location_type"), 0.0);
+            require_ids(row, "stops.txt", &["stop_id"])?;
+            let stop = row.get("stop_id").unwrap_or_default();
+            let location_type = required_gtfs_enum(
+                row.get("location_type"),
+                &[0., 1., 2., 3., 4.],
+                "location_type",
+                stop,
+                Some(0.),
+            )?;
             let boarding_text = trimmed(row.get("wheelchair_boarding"));
             if !boarding_text.is_empty() && numeric(Some(boarding_text), 0.0) != 0.0 {
                 feed.inventory.add("stopWheelchairBoardingRuleCount");
@@ -616,18 +634,26 @@ fn import_into(
             if !trimmed(row.get("level_id")).is_empty() {
                 feed.inventory.add("stationLevelRuleCount");
             }
-            let coordinate = |field: &str| {
-                if trimmed(row.get(field)).is_empty() {
-                    V::Null
-                } else {
-                    V::opt_num(Some(numeric(row.get(field), f64::NAN)).filter(|v| !v.is_nan()))
+            // Retain timetable-only tables with no coordinate columns. Generic
+            // nodes and boarding areas may omit coordinates in a mapped feed.
+            let mapped = row.has("stop_lat") || row.has("stop_lon");
+            let coordinate = |field: &str, limit: f64| -> Result<V<'_>> {
+                let text = trimmed(row.get(field));
+                if text.is_empty() && (!mapped || location_type >= 3.) {
+                    return Ok(V::Null);
+                }
+                match text.parse::<f64>() {
+                    Ok(value) if value.abs() <= limit => Ok(V::Num(value)),
+                    _ => Err(Error::new(format!(
+                        "Invalid GTFS {field} in stops.txt for stop {stop}."
+                    ))),
                 }
             };
             Ok(Some(vec![
                 V::field(row.get("stop_id")),
                 V::Text(row.get("stop_name").unwrap_or("")),
-                coordinate("stop_lat"),
-                coordinate("stop_lon"),
+                coordinate("stop_lat", 90.)?,
+                coordinate("stop_lon", 180.)?,
                 V::or_null(row.get("parent_station")),
                 V::Num(location_type),
                 V::or_null(row.get("platform_code")),
@@ -651,6 +677,7 @@ fn import_into(
         0.09,
         "INSERT INTO routes VALUES(?,?,?,?,?)",
         &mut |row| {
+            require_ids(row, "routes.txt", &["route_id"])?;
             if continuous_rule(row.get("continuous_pickup"))
                 || continuous_rule(row.get("continuous_drop_off"))
             {
@@ -674,6 +701,7 @@ fn import_into(
             0.14,
             "INSERT INTO trips VALUES(?,?,?,?)",
             &mut |row| {
+                require_ids(row, "trips.txt", &["trip_id", "route_id", "service_id"])?;
                 let safe = |field: &str| jsval::or_null(row.get(field)).map(jsval::to_number);
                 let factor = safe("safe_duration_factor");
                 let offset = safe("safe_duration_offset");
@@ -817,6 +845,7 @@ fn import_into(
         0.18,
         "INSERT INTO calendar VALUES(?,?,?,?,?,?,?,?,?,?)",
         &mut |row| {
+            require_ids(row, "calendar.txt", &["service_id"])?;
             let context = format!(
                 "service {}",
                 jsval::or_null(row.get("service_id")).unwrap_or("(missing service_id)")
@@ -857,6 +886,7 @@ fn import_into(
         0.23,
         "INSERT INTO calendar_dates VALUES(?,?,?)",
         &mut |row| {
+            require_ids(row, "calendar_dates.txt", &["service_id"])?;
             let context = format!(
                 "service {}",
                 jsval::or_null(row.get("service_id")).unwrap_or("(missing service_id)")
@@ -905,7 +935,10 @@ fn import_into(
                 } else {
                     jsval::to_number(minimum_text)
                 };
-                if !jsval::is_integer(minimum) || minimum < 0.0 {
+                if (transfer_type == 2.0 && minimum_text.is_empty())
+                    || !jsval::is_safe_integer(minimum)
+                    || minimum < 0.0
+                {
                     return Err(Error::new(format!(
                         "Invalid GTFS min_transfer_time for {context}: {}.",
                         if minimum_text.is_empty() {
@@ -1053,6 +1086,7 @@ fn import_into(
         0.32,
         "INSERT INTO stop_times VALUES(?,?,?,?,?,?,?,?,?)",
         &mut |row| {
+            require_ids(row, "stop_times.txt", &["trip_id"])?;
             let truthy = |field: &str| row.get(field).is_some_and(|v| !v.is_empty());
             if truthy("location_id")
                 || truthy("location_group_id")
@@ -1122,7 +1156,7 @@ fn import_into(
             let departure_text = trimmed(row.get("departure_time"));
             let sequence_text = trimmed(row.get("stop_sequence"));
             let sequence = jsval::to_number(sequence_text);
-            if sequence_text.is_empty() || !jsval::is_integer(sequence) || sequence < 0.0 {
+            if sequence_text.is_empty() || !jsval::is_safe_integer(sequence) || sequence < 0.0 {
                 return Err(Error::new(format!(
                     "Invalid GTFS stop_sequence for trip {trip_label}: {}.",
                     if sequence_text.is_empty() {

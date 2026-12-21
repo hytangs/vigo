@@ -54,6 +54,10 @@ try {
   for (const request of [query, { ...query, origin: { stopId: 'A' }, destination: undefined, timePreference: 'depart_at' }]) {
     const base = { ...request, includeStreetEdges: false }
     const full = JSON.parse(invoke(city, 'reach', base).stdout)
+    const map = JSON.parse(invoke(city, 'reach', { ...base, reachFormat: 'map' }).stdout)
+    assert.deepEqual(map.areas, full.fullAreas)
+    assert.deepEqual(map.bounds, full.fullSurface.bounds)
+    assert.notDeepEqual(map.bounds, full.surface.bounds, 'The fixture must distinguish expanded and viewport bounds')
     const compact = JSON.parse(invoke(city, 'reach', { ...base, reachFormat: 'stops' }).stdout)
     assert.deepEqual(classifyResponse({ ...base, kind: 'reach', reachFormat: 'stops' }, 200, compact), { outcome: 'ok' })
     assert.deepEqual(compact.stops, full.stops)

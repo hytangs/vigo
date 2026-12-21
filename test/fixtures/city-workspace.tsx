@@ -2,7 +2,7 @@ import packageInfo from '../../package.json'
 import React, { useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { flushSync } from 'react-dom'
-import { ProjectsPage, StorageRecovery } from '../../src/components/studio/CityLibrary'
+import { NetworkSignature, ProjectsPage, StorageRecovery } from '../../src/components/studio/CityLibrary'
 import { CityPanel } from '../../src/components/CityPanel'
 import { ImportPanel } from '../../src/components/studio/CitySources'
 import { cityReadiness } from '../../src/app/cityReadiness'
@@ -43,12 +43,13 @@ const config = { storageRoot: '/Cities/Transit networks', canChangeStorageRoot: 
 function Fixture() {
   const [view, setView] = useState('cities'), [section, setSection] = useState('preferences'), [query, setQuery] = useState(''), [appearance, setAppearance] = useState('light'), [basemap, setBasemap] = useState('minimal'), [empty, setEmpty] = useState(false)
   const [accessCity, setAccessCity] = useState('boston'), [accessReady, setAccessReady] = useState(true)
-  window.fixture = { setView, setEmpty, setAppearance, setQuery, setSection, setAccessCity, setAccessReady }
+  const [gtfsError, setGtfsError] = useState('')
+  window.fixture = { setGtfsError, setView, setEmpty, setAppearance, setQuery, setSection, setAccessCity, setAccessReady }
   return <main className={`app-shell appearance-${appearance} accent-graphite ${view === 'cities' ? 'page-projects' : 'page-project view-data'}`}>
     <header className="topbar" style={{ margin: 0, display: 'flex', justifyContent: 'space-between', padding: '12px 24px' }}><b>VIGO <span style={{ fontWeight: 400 }}>· Interface fixture</span></b><button type="button" className="button button-secondary" onClick={() => setView(view === 'cities' ? 'settings' : 'cities')}>{view === 'cities' ? 'Settings' : 'Cities'}</button></header>
     <div className="app-frame" style={{ display: 'block', overflow: 'auto' }}>
       {view === 'imports' ? <div style={{ maxWidth: 520, margin: '20px auto', padding: 16 }}><ImportPanel cityId={accessCity} canPrepareAuthorizedAccess={accessReady}
-        staticFeeds={[]} isImporting={false} isOsmImporting={false} importMessage="" osmStreetReady osmStreetMessage=""
+        staticFeeds={[]} gtfsError={gtfsError} isImporting={false} isOsmImporting={false} importMessage="" osmStreetReady={accessCity === 'washington'} osmStreetMessage=""
         realtimeSnapshot={null} realtimeMessage="" realtimeRequest={null} isRealtimeLoading={false}
         onFiles={noop} onNationalGtfsPath={noop} onNationalOsmPath={noop} onOsmFiles={(_files, policy) => streetAccessRequests.push(policy)}
         onConnectRealtime={noop} onDisconnectRealtime={noop} onCancelGtfs={noop} onRetryGtfs={noop} onCancelOsm={noop} onRetryOsm={noop} /></div>
@@ -63,6 +64,16 @@ const click = selector => { const node = document.querySelector(selector); asser
 const settle = async () => { await new Promise(resolve => setTimeout(resolve, 30)); flushSync(() => {}) }
 const select = value => flushSync(() => { const node = document.querySelector('#city-data-target'); node.value = value; node.dispatchEvent(new Event('change', { bubbles: true })) })
 window.checkCities = async () => {
+  const preview = document.createElement('div')
+  const thumbnail = createRoot(preview)
+  const render = revision => flushSync(() => thumbnail.render(<NetworkSignature projectId="boston" revision={revision} />))
+  render('a')
+  flushSync(() => preview.querySelector('img').dispatchEvent(new Event('error')))
+  assert(preview.textContent.includes('Preview unavailable'), 'A failed thumbnail should explain the empty space')
+  render('b')
+  assert(preview.querySelector('img')?.src.endsWith('v=2:b'), 'An updated network must retry its preview')
+  flushSync(() => thumbnail.unmount())
+
   flushSync(() => window.fixture.setView('library-access'))
   assert(document.getElementById('storage-recovery-title')?.textContent === 'Open your City library', 'Permission gate must not claim the saved library is broken')
   assert(!libraryOpened, 'Opening a saved library must require an action')
@@ -135,12 +146,52 @@ window.checkStreetAccess = async () => {
   const files = new DataTransfer(); files.items.add(new File(['fixture'], 'fixture.pbf'))
   upload.files = files.files; upload.dispatchEvent(new Event('change', { bubbles: true }))
   assert(streetAccessRequests.at(-1) === 'endpoints', 'The selected policy must reach file import')
+  const drop = () => {
+    const dataTransfer = new DataTransfer()
+    dataTransfer.items.add(new File(['fixture'], 'streets.osm.PBF'))
+    flushSync(() => document.querySelector('.city-data-import').dispatchEvent(
+      new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer })))
+  }
+  const before = streetAccessRequests.length
+  drop()
+  assert(streetAccessRequests.length === before + 1 && streetAccessRequests.at(-1) === 'endpoints', 'PBF drop must keep endpoint permissions')
+  flushSync(() => window.fixture.setAccessReady(false)); await settle()
+  drop()
+  assert(streetAccessRequests.length === before + 1, 'Authorization must stop when the timetable becomes unavailable')
   flushSync(() => window.fixture.setAccessCity('washington')); await settle()
+  drop()
+  assert(streetAccessRequests.length === before + 1 && document.querySelector('.city-import-status').textContent.includes('Replace'), 'A drop must not replace prepared streets')
   assert(control().value === 'public', 'An uncommitted permission choice cannot leak into another City')
   flushSync(() => window.fixture.setAccessReady(false)); await settle()
   assert(control().querySelector('[value="endpoints"]').disabled, 'Authorization requires a prepared timetable')
   flushSync(() => window.fixture.setAccessReady(true)); await settle()
-  return { publicDefault: true, selectedPolicyImported: true, cityIsolation: true, timetableGuard: true }
+  const repair = () => document.querySelector('.city-gtfs-repair')
+  flushSync(() => window.fixture.setGtfsError('No disk space while importing GTFS'))
+  assert(!repair(), 'Storage failures must not suggest feed edits')
+  flushSync(() => window.fixture.setGtfsError('Missing stop_id in stops.txt'))
+  assert(repair()?.querySelector('a') && !repair().querySelector('button'), 'Offer manual import without a desktop bridge')
+  const calls = []
+  window.vigoDesktop = { repairGtfs: async (...args) => {
+    calls.push(args)
+    if (calls.length === 2) throw Error('App unavailable')
+    return calls.length === 1 ? 'cancelled' : 'opened'
+  } }
+  try {
+    flushSync(() => window.fixture.setGtfsError('Missing trip_id in trips.txt'))
+    const status = () => repair().querySelector('[role=status]').textContent
+    assert(!calls.length, 'A failed import must not open another app')
+    click('.city-gtfs-repair button'); await settle()
+    assert(!status(), 'Cancelling the ZIP picker must not report a failure')
+    click('.city-gtfs-repair button'); await settle()
+    assert(status().includes('Could not open VTFS'), 'An unavailable app must offer a manual alternative')
+    click('.city-gtfs-repair button'); await settle()
+    assert(status().includes('Import GTFS') && !status().includes('Could not'), 'Explain how older versions open the ZIP')
+    assert(calls.length === 3 && calls.every(args => args.length === 0), 'Only the native picker supplies a file')
+  } finally {
+    delete window.vigoDesktop
+    flushSync(() => window.fixture.setGtfsError(''))
+  }
+  return { optionalRepair: true, publicDefault: true, selectedPolicyImported: true, cityIsolation: true, timetableGuard: true }
 }
 window.checkDocumentation = async (dark = false) => {
   requests = []
@@ -158,6 +209,9 @@ window.checkDocumentation = async (dark = false) => {
   }
   let doc = await ready()
   assert(doc.documentElement.dataset.embedded === 'true', 'Reader is not embedded')
+  assert(!doc.querySelector('#page-studio').hidden, 'Studio should open its own chapter first')
+  const tasks = [...doc.querySelectorAll('#page-studio .cards a')]
+  assert(tasks.length === 4 && tasks.every(link => link.hash.startsWith('#studio--') && doc.getElementById(link.hash.slice(1))), 'Studio tasks must stay within the Studio guide')
   const compact = doc.defaultView.innerWidth <= 960
   const header = doc.querySelector('.site-header')
   assert((getComputedStyle(header).display !== 'none') === compact, 'Embedded navigation does not match the reader width')
@@ -170,8 +224,14 @@ window.checkDocumentation = async (dark = false) => {
     doc.defaultView.scrollTo(0, 200); await settle()
     assert(Math.abs(header.getBoundingClientRect().top) < 1, 'Compact reader navigation scrolls away')
   }
-  doc.querySelector('[data-search-open]').click()
+  const trigger = [...doc.querySelectorAll('[data-search-open]')].find(button => button.getBoundingClientRect().width > 0 && !button.closest('[inert]'))
+  assert(trigger?.getAttribute('aria-label'), 'The icon-only search button needs an accessible name')
+  trigger.focus(); trigger.click()
   const search = doc.querySelector('#search')
+  assert(doc.activeElement === search, 'Opening search should focus its input')
+  search.dispatchEvent(new doc.defaultView.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+  assert(doc.querySelector('#search-dialog').hidden && doc.activeElement === trigger, 'Escape should restore search button focus')
+  trigger.click()
   search.value = 'routing'; search.dispatchEvent(new Event('input', { bubbles: true }))
   const result = doc.querySelector('#search-links a')
   assert(result, 'Offline documentation search has no results')
@@ -184,6 +244,11 @@ window.checkDocumentation = async (dark = false) => {
   doc.querySelector('#chapters [data-nav=http-api]').click(); await settle()
   assert(document.querySelector('.settings-docs-frame') === frame && frame.getAttribute('aria-busy') === 'false', 'Guide navigation reloads the embedded reader')
   assert(!doc.querySelector('#page-http-api').hidden, 'Integrated HTTP reference did not open')
+  click('.settings-docs-toolbar button:last-child'); await settle()
+  assert(frame.contentDocument === doc && !doc.querySelector('#page-http-api').hidden, 'Expanding a reference must keep the active page')
+  click('.settings-docs-toolbar button:first-child'); await settle()
+  assert(!doc.querySelector('#page-studio').hidden, 'The Studio guide shortcut must return to the Studio chapter')
+  click('.settings-docs-toolbar button:last-child'); await settle()
   const schema = await originalFetch(document.querySelector('.settings-docs-toolbar a').href).then(response => response.json())
   assert(schema.openapi === '3.1.0' && schema.info.version === packageInfo.version, 'API schema is missing or stale')
   const codePage = [...doc.querySelectorAll('.doc-page')].find(page => page.querySelector('.copy'))

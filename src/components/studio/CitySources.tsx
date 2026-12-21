@@ -1,8 +1,8 @@
 import { ImportJobAction } from '../ImportJobAction'
 import { quietMapLabel } from './presentation'
-import { Activity, ChevronDown, Download, FileArchive, Navigation2, Radio, TableProperties } from 'lucide-react'
+import { Activity, ArrowUpRight, ChevronDown, Download, FileArchive, Navigation2, Radio, TableProperties } from 'lucide-react'
 import { useEffect, useRef, useState, type DragEvent, type ReactNode } from 'react'
-import { requestDesktopGtfsFile, requestDesktopOsmFile } from '../../app/desktopBridge'
+import { desktopGtfsRepair, requestDesktopGtfsFile, requestDesktopOsmFile } from '../../app/desktopBridge'
 import { getTableProfiles, hasOperationsData } from '../../app/projectState'
 import type { RealtimeInspectRequest } from '../../app/realtime'
 import { classNames, formatNumber, type FeedSummary, type JobRecord, type RealtimeSnapshot, type VigoProject } from '../../domain'
@@ -39,6 +39,31 @@ export type CityImportProps = {
   onRetryOsm: () => void
 }
 
+function GtfsRepair() {
+  const open = desktopGtfsRepair()
+  const [state, setState] = useState<'idle' | 'choosing' | 'opened' | 'unavailable'>('idle')
+  const choose = async () => {
+    if (!open || state === 'choosing') return
+    setState('choosing')
+    try { setState(await open() === 'opened' ? 'opened' : 'idle') }
+    catch { setState('unavailable') }
+  }
+  return <aside className="city-gtfs-repair" aria-label="Timetable repair">
+    <strong>Check the feed in VTFS</strong>
+    <p>Review the ZIP and save corrections as a copy. Import the new ZIP here.</p>
+    <div>
+      {open ? <button type="button" className="import-job-action" onClick={choose} disabled={state === 'choosing'}>
+        Open ZIP in VTFS <ArrowUpRight size={14} aria-hidden="true" />
+      </button> : null}
+      <a href="https://github.com/hytangs/vtfs/releases/latest" target="_blank" rel="noopener noreferrer">
+        Get VTFS <ArrowUpRight size={14} aria-hidden="true" />
+      </a>
+    </div>
+    <span role="status">{state === 'opened' ? 'If the feed did not open, use Import GTFS in VTFS.'
+      : state === 'unavailable' ? 'Could not open VTFS. Install the app or use Import GTFS there.' : ''}</span>
+  </aside>
+}
+
 export function ImportPanel(props: CityImportProps & { library?: (chooseGtfs: () => void) => ReactNode }) {
   const { staticFeeds, osmDelete, isImporting, isOsmImporting, gtfsJob, osmJob, importMessage, gtfsError, osmError,
     osmStreetReady, osmStreetMessage, realtimeSnapshot, realtimeMessage, realtimeRequest, isRealtimeLoading,
@@ -46,22 +71,51 @@ export function ImportPanel(props: CityImportProps & { library?: (chooseGtfs: ()
     onCancelGtfs, onRetryGtfs, onCancelOsm, onRetryOsm, library } = props
   const fileRef = useRef<HTMLInputElement>(null)
   const osmFileRef = useRef<HTMLInputElement>(null)
+  const [dropMessage, setDropMessage] = useState('')
   const [privateAccess, setPrivateAccess] = useState<'public' | 'endpoints'>(props.osmAccessModel === 'authorized_endpoints' ? 'endpoints' : 'public')
   useEffect(() => {
+    setDropMessage('')
     setPrivateAccess(props.osmAccessModel === 'authorized_endpoints' ? 'endpoints' : 'public')
   }, [props.cityId, props.osmAccessModel])
-  const chooseGtfs = () => { if (!isImporting && !requestDesktopGtfsFile(onNationalGtfsPath)) fileRef.current?.click() }
-  const chooseOsm = () => { if (!isOsmImporting && !requestDesktopOsmFile(path => onNationalOsmPath(path, privateAccess))) osmFileRef.current?.click() }
+  const needsTimetable = privateAccess === 'endpoints' && !props.canPrepareAuthorizedAccess
+  const chooseGtfs = () => {
+    if (isImporting) return
+    setDropMessage('')
+    if (!requestDesktopGtfsFile(onNationalGtfsPath)) fileRef.current?.click()
+  }
+  const chooseOsm = () => {
+    if (isOsmImporting || needsTimetable) return
+    setDropMessage('')
+    if (!requestDesktopOsmFile(path => onNationalOsmPath(path, privateAccess))) osmFileRef.current?.click()
+  }
   const gtfsFailed = gtfsJob?.status === 'failed' || gtfsJob?.status === 'cancelled'
+  const gtfsProblem = gtfsError || gtfsJob?.error || importMessage
+  const showRepair = !isImporting && gtfsJob?.status !== 'cancelled' && (gtfsFailed || gtfsError)
+    && /(?:\.txt\b|gtfs|feed|timetable|stop[_ ]times|calendar|trip_id|route_id|missing stops)/i.test(gtfsProblem)
+    && !/(?:disk|storage|permission|ENOSPC|cancelled|timed out|worker exited|network error|out of memory)/i.test(gtfsProblem)
   const osmFailed = osmJob?.status === 'failed' || osmJob?.status === 'cancelled'
   const liveAttention = Boolean(realtimeMessage || realtimeSnapshot?.feeds?.some(feed => feed.error)
     || (realtimeSnapshot && realtimeSnapshot.freshness?.status !== 'fresh'))
   const liveLabel = isRealtimeLoading ? 'Connecting…' : liveAttention ? 'Needs attention' : realtimeSnapshot ? 'Connected' : 'Optional'
   function handleDrop(event: DragEvent<HTMLElement>) {
     event.preventDefault()
-    if (!isImporting && event.dataTransfer.files.length) onFiles(event.dataTransfer.files)
+    const files = event.dataTransfer.files
+    if (!files.length) return
+    setDropMessage('')
+    if (files.length > 1) {
+      setDropMessage('Drop one file at a time. Start with a GTFS ZIP, then add the street network.')
+    } else if (/\.pbf$/i.test(files[0].name)) {
+      if (isOsmImporting) setDropMessage('Wait for street preparation to finish.')
+      else if (needsTimetable) setDropMessage('Prepare a timetable before adding authorized endpoints.')
+      else if (osmStreetReady) setDropMessage('To change the shared street network, choose Replace and select the PBF.')
+      else onOsmFiles(files, privateAccess)
+    } else if (/\.zip$/i.test(files[0].name)) {
+      if (isImporting) setDropMessage('Wait for timetable preparation to finish.')
+      else onFiles(files)
+    } else setDropMessage('Choose a GTFS ZIP or an OpenStreetMap PBF.')
   }
   return <section className="import-panel city-data-import" aria-label="City sources" onDragOver={event => event.preventDefault()} onDrop={handleDrop}>
+    {dropMessage ? <div className="city-import-status" role="status"><span>{dropMessage}</span><button type="button" className="button button-secondary" onClick={() => setDropMessage('')}>Dismiss</button></div> : null}
     <input ref={fileRef} hidden type="file" accept=".zip,application/zip" onChange={event => {
       if (event.currentTarget.files) onFiles(event.currentTarget.files)
       event.currentTarget.value = ''
@@ -70,33 +124,34 @@ export function ImportPanel(props: CityImportProps & { library?: (chooseGtfs: ()
       <FileArchive size={22} /><span><strong>Add timetable</strong><span>Choose or drop a GTFS ZIP</span></span>
     </button>}
     {isImporting || gtfsFailed || gtfsError ? <div className="city-import-status" role="status">
-      <span>{gtfsError || importMessage || (isImporting ? 'Preparing timetable…' : 'Timetable preparation did not finish.')}</span>
+      <span>{gtfsProblem || (isImporting ? 'Preparing timetable…' : 'Timetable preparation did not finish.')}</span>
       <ImportJobAction running={isImporting} label={isImporting ? 'Cancel timetable preparation' : gtfsError ? 'Choose file' : 'Retry'} onClick={isImporting ? onCancelGtfs : gtfsError ? chooseGtfs : onRetryGtfs} />
     </div> : null}
+    {showRepair ? <GtfsRepair key={gtfsJob?.id ?? props.cityId} /> : null}
     <section className="city-shared-data" aria-label="Shared City data">
       <div className={classNames('osm-import-strip', osmStreetReady && 'has-osm')}>
         <Navigation2 size={19} aria-hidden="true" />
-        <span className="city-shared-copy"><strong>Street network</strong><small>{isOsmImporting ? 'Preparing…' : osmFailed || osmError ? 'Needs attention' : osmStreetReady ? 'Shared by all groups' : 'Add an OSM PBF'}</small></span>
-        <button type="button" onClick={chooseOsm} disabled={isOsmImporting}>{osmStreetReady ? 'Replace' : 'Add streets'}</button>
+        <span className="city-shared-copy"><strong>Street network</strong><small>{isOsmImporting ? 'Preparing…' : osmFailed || osmError ? 'Needs attention' : osmStreetReady ? 'Shared by all groups' : 'Choose or drop an OSM PBF'}</small></span>
+        <button type="button" onClick={chooseOsm} disabled={isOsmImporting || needsTimetable}>{osmStreetReady ? 'Replace' : 'Add streets'}</button>
         {osmDelete}
         <input ref={osmFileRef} hidden type="file" accept=".osm.pbf,.pbf,application/octet-stream" onChange={event => {
-          if (event.currentTarget.files) onOsmFiles(event.currentTarget.files, privateAccess)
+          if (!needsTimetable && event.currentTarget.files) onOsmFiles(event.currentTarget.files, privateAccess)
           event.currentTarget.value = ''
         }} />
       </div>
       <div className="city-walking-access">
         <label>Pedestrian access
-          <select aria-label="Pedestrian access" value={privateAccess} disabled={isOsmImporting}
+          <select aria-label="Pedestrian access" aria-describedby="pedestrian-access-note" value={privateAccess} disabled={isOsmImporting}
             onChange={event => setPrivateAccess(event.target.value as 'public' | 'endpoints')}>
             <option value="public">Public paths only</option>
             <option value="endpoints" disabled={!props.canPrepareAuthorizedAccess}>Authorized endpoints</option>
           </select>
         </label>
-        <small>{privateAccess === 'endpoints'
-          ? 'Allow private paths and gates with unspecified access at authorized endpoints. Explicit closures remain excluded.'
-          : 'Private paths and gates without permission stay excluded.'} Applies when you add or replace streets.
-          {!props.canPrepareAuthorizedAccess ? ' Add a timetable to enable authorized access.' : ''}
-          {osmStreetReady ? ` Current: ${props.osmAccessModel === 'authorized_endpoints' ? 'authorized endpoints' : 'public paths'}.` : ''}
+        <small id="pedestrian-access-note">{privateAccess === 'endpoints'
+          ? 'Use private paths only at trip ends. Locked gates and conditional closures stay closed.'
+          : 'Use public paths. An unrestricted gate follows the path’s permission.'}
+          {!props.canPrepareAuthorizedAccess ? ' Prepare a timetable to enable authorized endpoints.' : ''}
+          {osmStreetReady ? ` Current network: ${props.osmAccessModel === 'authorized_endpoints' ? 'authorized endpoints' : 'public paths only'}. Choose Replace to apply a change.` : ''}
         </small>
       </div>
       {isOsmImporting || osmFailed || osmError ? <div className="city-import-status" role="status"><span>{osmError || osmStreetMessage || 'Preparing street network…'}</span>

@@ -1632,11 +1632,7 @@ async function removeCitySource(projectId, body = {}) {
         const targets = new Set([path.join(metaRoot, 'rebuild-manifest.json')])
         if (body.kind === 'osm') {
           targets.add(path.join(metaRoot, 'osm'))
-          const entries = await fs.readdir(path.join(metaRoot, 'routing'))
-          for (const storePath of storePaths) {
-            const prefix = `${path.basename(storePath)}.native-access-profile.`
-            for (const name of entries) if (name.startsWith(prefix)) targets.add(path.join(metaRoot, 'routing', name))
-          }
+          for (const file of await streetAccessProfiles(storePaths)) targets.add(file)
         }
         else {
           const obsolete = new Set([sourcePath, routingStoreFile(projectId, feed.id), projectRoutingStorePath(projectId)])
@@ -2298,7 +2294,7 @@ function reserveNationalImportProject(projectId, kind, { duringMaintenance = fal
   nationalImportProjects.set(projectId, activeKinds)
 }
 
-// A street import rewrites the City's street files in place; its fence holds
+// A street import replaces the City's street files together. Its fence holds
 // both runtimes off them from launch until the job ends, however it ends.
 const streetImportFences = new Map()
 
@@ -2328,7 +2324,7 @@ async function launchNationalImportWorker(projectId, kind, job, workerUrl, worke
     if (kind === 'osm') {
       streetPreparationManager.invalidate(streetStoreFile(projectId))
       // Timetable workers also map this City's street files. Every owner is
-      // released before the import rewrites them in place, and nothing may
+      // released before the import replaces the files, and nothing may
       // reopen them until the job ends: work held by the fence (a resident
       // City's warm routes, an interrupted request, a preparation warm-up)
       // would otherwise map files the compiler is replacing, which Windows
@@ -2754,6 +2750,68 @@ async function startNationalGtfsMerge(projectId, body = {}, options = {}) {
   return job
 }
 
+// Only the compiler's street files belong to this replacement. Leave other
+// files in the City's OSM directory untouched. Roll back in reverse order
+// while the routing fence and the project write queue are still held.
+async function publishPreparedStreets(current, index, staged) {
+  const store = streetStoreFile(current.id)
+  const directory = path.dirname(store)
+  const base = path.basename(store)
+  const previous = path.join(projectMetaDir(current.id), path.basename(staged) + '.previous')
+  const prepared = new Set(await fs.readdir(staged))
+  if (!prepared.has(base)) throw new Error('Street compiler did not produce a street store.')
+  const moved = []
+  async function move(from, to) {
+    await replaceFile(from, to)
+    moved.push([from, to])
+  }
+  await fs.mkdir(directory, { recursive: true })
+  await fs.mkdir(previous)
+  let writingMetadata = false
+  try {
+    // A new hierarchy invalidates access profiles even for the same PBF.
+    // Retire them with the old street files so rollback restores both.
+    const stores = projectNationalRoutingStorePaths(current.id, current)
+    for (const file of await streetAccessProfiles(stores)) {
+      if (file.endsWith('.bin')) await move(file, path.join(previous, path.basename(file)))
+    }
+    for (const name of await fs.readdir(directory)) {
+      const suffix = name.startsWith(base) ? name.slice(base.length) : ''
+      if (prepared.has(name) || /^(?:-(?:wal|shm|journal)$|\.(?:street-accelerator-|drive-accelerator-|terminal-access-v))/.test(suffix)) {
+        await move(path.join(directory, name), path.join(previous, name))
+      }
+    }
+    for (const name of prepared) await move(path.join(staged, name), path.join(directory, name))
+    writingMetadata = true
+    const updated = await writeProject({ ...current, osmStreetIndex: index })
+    await fs.rm(previous, { recursive: true, force: true }).catch(error => console.warn('Unable to remove retired street files:', error.message))
+    return updated
+  } catch (error) {
+    // Keep the previous directory for recovery if restoring a file itself fails.
+    for (const [from, to] of moved.reverse()) await replaceFile(to, from)
+    await fs.rmdir(previous).catch(() => {})
+    if (writingMetadata) await writeProject(current)
+    throw error
+  }
+}
+
+async function streetAccessProfiles(stores) {
+  const directories = new Map()
+  for (const store of stores) {
+    const directory = path.dirname(store)
+    if (!directories.has(directory)) directories.set(directory, new Set())
+    directories.get(directory).add(path.basename(store))
+  }
+  const files = []
+  for (const [directory, names] of directories) {
+    for (const name of await fs.readdir(directory)) {
+      const marker = name.lastIndexOf('.native-access-profile.')
+      if (marker > 0 && names.has(name.slice(0, marker))) files.push(path.join(directory, name))
+    }
+  }
+  return files
+}
+
 async function startNationalOsmImport(projectId, body) {
   const privateAccess = body?.privateAccess ?? 'public'
   if (!['public', 'endpoints'].includes(privateAccess)) {
@@ -2787,6 +2845,9 @@ async function startNationalOsmImport(projectId, body) {
     retryable: true,
   }
   const outputPath = streetStoreFile(projectId)
+  // The compiler writes SQLite before the accelerators and endpoint overlay.
+  // Never point a build that can still fail at a prepared City's live streets.
+  const staged = path.join(projectMetaDir(projectId), 'staging', job.id)
   const removeUploadedSource = cleanupUploadedSource(sourcePath, cleanupSource)
   const worker = await launchNationalImportWorker(
     projectId,
@@ -2795,127 +2856,107 @@ async function startNationalOsmImport(projectId, body) {
     new URL('./national-osm-worker.mjs', import.meta.url),
     {
       pbfPath: sourcePath,
-      outputPath,
+      outputPath: path.join(staged, path.basename(outputPath)),
       buildDrivingProfile: true,
       privateAccess,
       routingStorePath,
     },
   )
-  let terminalMessageReceived = false
-  worker.on('message', async (message) => {
-    try {
-      if (job.cancelRequested) return
-      recordPreparationMemory(job, message)
-      if (message?.type === 'progress') {
-        Object.assign(job, jobProgressUpdate(message.progress, job))
-      } else if (message?.type === 'complete') {
-        terminalMessageReceived = true
-        if (job.cancelRequested) return
-        const project = await enqueueProjectWrite(projectId, async () => {
-          const current = await readProjectMetadata(projectId)
-          return writeProject({ ...current, osmStreetIndex: {
-            schemaVersion: message.result.schemaVersion, status: 'ready', fileName: sourceName,
-            sourceModel: message.result.sourceModel,
-            sourceBytes: message.result.sourceBytes,
-            sourceFingerprint: message.result.sourceFingerprint,
-            bytes: message.result.bytes, nodeCount: message.result.nodeCount,
-            storageLayout: message.result.storageLayout,
-            runtimeCompaction: message.result.runtimeCompaction,
-            walkNodeCount: message.result.walkNodeCount,
-            edgeCount: message.result.edgeCount, wayCount: message.result.wayCount,
-            driveNodeCount: message.result.driveNodeCount,
-            driveEdgeCount: message.result.driveEdgeCount,
-            driveWayCount: message.result.driveWayCount,
-            drivingWeightModel: message.result.drivingWeightModel,
-            walkAccelerator: message.result.walkAccelerator,
-            driveAccelerator: message.result.driveAccelerator,
-            driveSnapshot: message.result.driveSnapshot,
-            cch: message.result.cch,
-            terminalAccess: message.result.terminalAccess,
-            directionRestrictedWayCount: message.result.directionRestrictedWayCount,
-            directionExcludedWayCount: message.result.directionExcludedWayCount,
-            uncertainConveyingWayCount: message.result.uncertainConveyingWayCount,
-            builtAt: message.result.builtAt,
-          } })
-        })
-        if (job.cancelRequested) return
-        // Reimport can change the CCH even when the source PBF is unchanged.
-        // Remove the stores' derived access profiles before opening the new
-        // streets, still inside the import's fence.
-        const storePaths = projectNationalRoutingStorePaths(projectId, project)
-        await Promise.all(storePaths.map(async (storePath) => {
-          const directory = path.dirname(storePath)
-          const prefix = `${path.basename(storePath)}.native-access-profile.`
-          for (const name of await fs.readdir(directory)) {
-            if (name.startsWith(prefix) && name.endsWith('.bin')) {
-              await fs.rm(path.join(directory, name), { force: true })
-            }
-          }
-        }))
-        await removeUploadedSource()
-        Object.assign(job, { status: 'complete', phase: 'Street index ready', progress: 1, detail: `${message.result.edgeCount.toLocaleString()} walk + ${message.result.driveEdgeCount.toLocaleString()} drive edges`, result: { ...message.result, sourceFile: sourceName }, finishedAt: now(), updatedAt: now() })
-        // The import worker exits with its memory. Warm pedestrian access;
-        // driving stays on disk until a driving query needs it.
-        void prepareProjectStreets(projectId, project).catch((error) => {
-          console.warn(`Unable to start street preparation for ${projectId}:`, error.message)
-        })
-      } else if (message?.type === 'failed') {
-        terminalMessageReceived = true
-        Object.assign(job, { status: 'failed', phase: 'Street indexing failed', error: message.error ?? 'Unknown OSM error', finishedAt: now(), updatedAt: now() })
+  // Exit, error and cancellation can race a terminal message. Whichever
+  // arrives first owns the transition and releases the fence exactly once.
+  let finishing
+  let progressWrite = Promise.resolve()
+  const finish = action => {
+    finishing ??= Promise.resolve().then(async () => {
+      let patch
+      try {
+        patch = await action()
+      } catch (error) {
+        patch = { status: 'failed', phase: 'Street indexing failed', error: jobFailure(error) }
       }
-      // A client can observe the terminal status as soon as it is set. Free
-      // routing before awaiting persistence, so 'complete' never meets a 409.
-      if (job.status !== 'running') releaseNationalImportProject(projectId, 'osm')
-      if (message?.type === 'progress') await persistNationalJobProgress(projectId, job)
-      else await persistNationalJob(projectId, job)
-      if (job.status === 'complete') prepareWheelchairAfterImport(projectId)
-    } catch (error) {
-      if (job.cancelRequested) return
-      Object.assign(job, { status: 'failed', phase: 'Street indexing failed', error: jobFailure(error), finishedAt: now(), updatedAt: now() })
-      await persistNationalJob(projectId, job).catch(() => {})
+      await fs.rm(staged, { recursive: true, force: true, maxRetries: 5 }).catch(error => console.warn('Unable to remove staged streets:', error.message))
+      await progressWrite
+      Object.assign(job, patch, { finishedAt: now(), updatedAt: now() })
+      // Release before exposing the terminal status to the next route.
       releaseNationalImportProject(projectId, 'osm')
-    }
-  })
-  worker.on('error', async (error) => {
-    if (job.cancelRequested) return
-    terminalMessageReceived = true
-    Object.assign(job, { status: 'failed', phase: 'Street indexing failed', error: jobFailure(error), finishedAt: now(), updatedAt: now() })
-    await persistNationalJob(projectId, job).catch(() => {})
-    releaseNationalImportProject(projectId, 'osm')
-  })
-  worker.on('exit', async (code) => {
-    if (terminalMessageReceived || job.cancelRequested || job.status !== 'running') return
-    Object.assign(job, {
-      status: 'failed',
-      phase: 'Street indexing failed',
-      error: `OSM import worker exited before completion (code ${code}).`,
-      finishedAt: now(),
-      updatedAt: now(),
+      await persistNationalJob(projectId, job).catch(error => console.warn('Unable to save street job:', error.message))
+      if (job.status === 'complete') prepareWheelchairAfterImport(projectId)
+      return job
     })
-    await persistNationalJob(projectId, job).catch(() => {})
-    releaseNationalImportProject(projectId, 'osm')
+    return finishing
+  }
+  const fail = error => finish(() => { throw error })
+  worker.on('message', message => {
+    if (finishing) return
+    recordPreparationMemory(job, message)
+    if (message?.type === 'progress') {
+      Object.assign(job, jobProgressUpdate(message.progress, job))
+      progressWrite = progressWrite.then(() => persistNationalJobProgress(projectId, job))
+        .catch(error => console.warn('Unable to save street progress:', error.message))
+      return
+    }
+    if (message?.type === 'failed') return fail(new Error(message.error ?? 'Unknown OSM error'))
+    if (message?.type !== 'complete') return
+    void finish(async () => {
+      const result = { ...message.result, path: outputPath, sourceFile: sourceName }
+      // The compiler reports the same drive snapshot under both summaries.
+      if (result.driveSnapshot?.snapshotPath) {
+        const snapshotPath = path.join(path.dirname(outputPath), path.basename(result.driveSnapshot.snapshotPath))
+        result.driveSnapshot = { ...result.driveSnapshot, snapshotPath }
+        result.runtimeCompaction = { ...result.runtimeCompaction, drive: result.driveSnapshot }
+      }
+      const detail = `${result.edgeCount.toLocaleString()} walk + ${result.driveEdgeCount.toLocaleString()} drive edges`
+      const index = {
+        schemaVersion: result.schemaVersion, status: 'ready', fileName: sourceName,
+        sourceModel: result.sourceModel,
+        sourceBytes: result.sourceBytes,
+        sourceFingerprint: result.sourceFingerprint,
+        bytes: result.bytes, nodeCount: result.nodeCount,
+        storageLayout: result.storageLayout,
+        runtimeCompaction: result.runtimeCompaction,
+        walkNodeCount: result.walkNodeCount,
+        edgeCount: result.edgeCount, wayCount: result.wayCount,
+        driveNodeCount: result.driveNodeCount,
+        driveEdgeCount: result.driveEdgeCount,
+        driveWayCount: result.driveWayCount,
+        drivingWeightModel: result.drivingWeightModel,
+        walkAccelerator: result.walkAccelerator,
+        driveAccelerator: result.driveAccelerator,
+        driveSnapshot: result.driveSnapshot,
+        cch: result.cch,
+        terminalAccess: result.terminalAccess,
+        directionRestrictedWayCount: result.directionRestrictedWayCount,
+        directionExcludedWayCount: result.directionExcludedWayCount,
+        uncertainConveyingWayCount: result.uncertainConveyingWayCount,
+        builtAt: result.builtAt,
+      }
+      const project = await enqueueProjectWrite(projectId, async () => {
+        const current = await readProjectMetadata(projectId)
+        return publishPreparedStreets(current, index, staged)
+      })
+      await removeUploadedSource()
+      void prepareProjectStreets(projectId, project).catch(error => {
+        console.warn(`Unable to start street preparation for ${projectId}:`, error.message)
+      })
+      return { status: 'complete', phase: 'Street index ready', progress: 1, detail, result }
+    })
+  })
+  worker.on('error', fail)
+  worker.on('exit', code => {
+    if (!finishing) void fail(new Error(`OSM import worker exited before completion (code ${code}).`))
   })
   Object.defineProperty(job, 'cancel', {
     configurable: true,
     enumerable: false,
-    value: async () => {
-      if (jobIsTerminal(job)) return job
+    value: () => finish(async () => {
       job.cancelRequested = true
-      terminalMessageReceived = true
       await worker.terminate().catch(() => {})
-      Object.assign(job, {
-        status: 'cancelled',
-        phase: 'Preparation cancelled',
+      return {
+        status: 'cancelled', phase: 'Preparation cancelled',
         error: 'Preparation was cancelled. The source was kept so it can be retried.',
-        failureCode: 'preparation_cancelled',
-        retryable: true,
-        finishedAt: now(),
-        updatedAt: now(),
-      })
-      await persistNationalJob(projectId, job).catch(() => {})
-      releaseNationalImportProject(projectId, 'osm')
-      return job
-    },
+        failureCode: 'preparation_cancelled', retryable: true,
+      }
+    }),
   })
   return job
 }

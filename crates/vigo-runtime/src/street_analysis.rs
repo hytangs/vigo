@@ -709,24 +709,12 @@ mod raster_coverage_tests {
 mod surface;
 pub(crate) use surface::SurfaceReuseCache;
 
-pub(super) fn street_surface(
-    snapshot: &Snapshot,
-    reciprocal_edge_flags: &[u8],
-    snaps: &mut SurfaceSnapCache,
-    reuse: &mut SurfaceReuseCache,
-    terminal: Option<&TerminalAccessGraph>,
-    endpoint_seeds: Option<&[bool]>,
-    input: StreetSurfaceInput,
-) -> napi::Result<StreetSurfaceResult> {
-    surface::compute(
-        snapshot,
-        reciprocal_edge_flags,
-        snaps,
-        reuse,
-        terminal,
-        endpoint_seeds,
-        input,
-    )
+pub(super) use surface::compute as street_surface;
+
+pub(super) struct SurfaceRequest {
+    pub input: StreetSurfaceInput,
+    /// Standalone maps consume only the expanded grid, with no viewport statistics.
+    pub map_only: bool,
 }
 
 #[cfg(feature = "standalone")]

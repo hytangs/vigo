@@ -8,23 +8,24 @@ use vigo_format::js::Js;
 const EXPLICIT_PEDESTRIAN: [&str; 4] = ["yes", "designated", "permissive", "official"];
 const RESTRICTED_PEDESTRIAN: [&str; 3] = ["no", "private", "use_sidepath"];
 
+/// Keep sorted. The one-based position is the stored road class code.
 pub const DRIVABLE_HIGHWAYS: [&str; 16] = [
+    "living_street",
     "motorway",
     "motorway_link",
-    "trunk",
-    "trunk_link",
     "primary",
     "primary_link",
+    "residential",
+    "road",
     "secondary",
     "secondary_link",
+    "service",
     "tertiary",
     "tertiary_link",
-    "unclassified",
-    "residential",
-    "living_street",
-    "service",
-    "road",
     "track",
+    "trunk",
+    "trunk_link",
+    "unclassified",
 ];
 
 fn explicit(value: &str) -> bool {
@@ -46,19 +47,14 @@ fn present(tags: &Tags, key: &str) -> bool {
 
 /// The sorted drivable classes; codes are positions plus one.
 pub fn road_class_catalog() -> Vec<&'static str> {
-    let mut catalog = DRIVABLE_HIGHWAYS.to_vec();
-    catalog.sort_unstable();
-    catalog
+    DRIVABLE_HIGHWAYS.to_vec()
 }
 
 pub fn drive_road_class_code(value: Option<&str>) -> crate::Result<f64> {
     let normalized = norm_opt(value);
-    match road_class_catalog()
-        .iter()
-        .position(|class| *class == normalized)
-    {
-        Some(index) => Ok((index + 1) as f64),
-        None => Err(crate::Error::new(format!(
+    match DRIVABLE_HIGHWAYS.binary_search(&normalized.as_ref()) {
+        Ok(index) => Ok((index + 1) as f64),
+        Err(_) => Err(crate::Error::new(format!(
             "Unsupported drivable OSM highway class: {}",
             value.unwrap_or("")
         ))),
@@ -161,6 +157,41 @@ pub fn platform_area_has_walking_junctions(
     false
 }
 
+pub(crate) fn conditional_clauses(input: &str) -> Option<Vec<&str>> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0;
+    for (index, byte) in input.bytes().enumerate() {
+        match byte {
+            b'(' => {
+                depth += 1;
+                if depth > 1 {
+                    return None;
+                }
+            }
+            b')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+            }
+            b';' if depth == 0 => {
+                if parts.len() == 31 {
+                    return None;
+                }
+                parts.push(&input[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    parts.push(&input[start..]);
+    Some(parts)
+}
+
 /// `(?:yes|designated|permissive|official)` case-insensitively at `at`.
 fn permissive_word(text: &str, at: usize) -> Option<usize> {
     for word in EXPLICIT_PEDESTRIAN {
@@ -233,6 +264,17 @@ fn only_permissive_conditions(value: Option<&str>) -> bool {
     }
 }
 
+// Check before granting private access. A synthetic foot=yes can otherwise
+// hide a general access closure. The normal walkability check still evaluates
+// foot-specific conditions and opening hours on the authorized tags.
+pub(crate) fn conditional_access_blocks_authorization(tags: &Tags) -> bool {
+    !only_permissive_conditions(tags.get("access:conditional")) && !explicit(&tag(tags, "foot"))
+}
+
+fn restricted_hours(tags: &Tags) -> bool {
+    present(tags, "opening_hours") && tag(tags, "opening_hours") != "24/7"
+}
+
 fn has_unresolved_pedestrian_hours(tags: &Tags) -> bool {
     let foot = tag(tags, "foot");
     let explicit_foot = explicit(&foot);
@@ -245,16 +287,14 @@ fn has_unresolved_pedestrian_hours(tags: &Tags) -> bool {
             && !(explicit(&tag(tags, "access"))
                 && only_permissive_conditions(tags.get("access:conditional"))))
         || present(tags, "oneway:foot:conditional")
-        || (present(tags, "opening_hours") && tag(tags, "opening_hours") != "24/7")
+        || restricted_hours(tags)
 }
 
 pub fn node_walkable(tags: &Tags) -> bool {
     if has_unresolved_pedestrian_hours(tags) {
         return false;
     }
-    if ["yes", "true", "1"].contains(&tag(tags, "locked").as_ref())
-        || present(tags, "locked:conditional")
-    {
+    if locked(tags) {
         return false;
     }
     let foot = tag(tags, "foot");
@@ -278,24 +318,74 @@ pub fn node_walkable(tags: &Tags) -> bool {
     true
 }
 
+pub(crate) fn locked(tags: &Tags) -> bool {
+    ["yes", "true", "1"].contains(&tag(tags, "locked").as_ref())
+        || present(tags, "locked:conditional")
+}
+
 fn denies_motor_vehicle_access(value: Option<&str>) -> bool {
     ["no", "private", "agricultural", "forestry"].contains(&norm_opt(value).as_ref())
 }
 
+// A specific motorcar rule takes precedence over a generic vehicle or
+// access rule. An unresolved closure at that level still applies.
+const CAR_ACCESS: [(&str, &str); 4] = [
+    ("motorcar", "motorcar:conditional"),
+    ("motor_vehicle", "motor_vehicle:conditional"),
+    ("vehicle", "vehicle:conditional"),
+    ("access", "access:conditional"),
+];
+
+fn motor_access<'a>(tags: &Tags<'a>, keys: &[(&str, &str)]) -> Option<&'a str> {
+    for &(key, conditional) in keys {
+        if !only_permissive_conditions(tags.get(conditional)) {
+            return Some("no");
+        }
+        if let Some(value) = tags.get(key).filter(|v| !trim(v).is_empty()) {
+            return Some(value);
+        }
+    }
+    None
+}
+
 pub fn drivable(tags: &Tags) -> bool {
     let highway = tag(tags, "highway");
-    if !DRIVABLE_HIGHWAYS.contains(&highway.as_ref()) {
+    if !DRIVABLE_HIGHWAYS.contains(&highway.as_ref()) || restricted_hours(tags) {
         return false;
     }
-    let access = tags
-        .get("motorcar")
-        .or(tags.get("motor_vehicle"))
-        .or(tags.get("vehicle"))
-        .or(tags.get("access"));
+    let access = motor_access(tags, &CAR_ACCESS);
+    !denies_motor_vehicle_access(access)
+        && (highway != "track"
+            || ["yes", "designated", "permissive"].contains(&norm_opt(access).as_ref()))
+}
+
+pub(crate) fn node_drivable(tags: &Tags) -> bool {
+    if tags.iter().next().is_none() {
+        return true;
+    }
+    if locked(tags) || (present(tags, "barrier") && restricted_hours(tags)) {
+        return false;
+    }
+    let access = motor_access(tags, &CAR_ACCESS);
     if denies_motor_vehicle_access(access) {
         return false;
     }
-    highway != "track" || ["yes", "designated", "permissive"].contains(&norm_opt(access).as_ref())
+    match tag(tags, "barrier").as_ref() {
+        "wall"
+        | "fence"
+        | "retaining_wall"
+        | "block"
+        | "jersey_barrier"
+        | "turnstile"
+        | "full-height_turnstile"
+        | "stile"
+        | "cycle_barrier"
+        | "kissing_gate" => false,
+        "bollard" | "bus_trap" => ["motorcar", "motor_vehicle", "vehicle"]
+            .iter()
+            .any(|key| explicit(&tag(tags, key))),
+        _ => true,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -327,48 +417,96 @@ pub fn walk_directions(tags: &Tags) -> Directions {
         forward = false;
         backward = false;
     }
-    if restricted(&tag(tags, "foot:forward")) {
+    // A static graph cannot promise passage during a directional closure.
+    // Leave the other direction and purely permissive conditions unchanged.
+    if restricted(&tag(tags, "foot:forward"))
+        || !only_permissive_conditions(tags.get("foot:forward:conditional"))
+    {
         forward = false;
     }
-    if restricted(&tag(tags, "foot:backward")) {
+    if restricted(&tag(tags, "foot:backward"))
+        || !only_permissive_conditions(tags.get("foot:backward:conditional"))
+    {
         backward = false;
     }
     Directions { forward, backward }
 }
 
-pub fn drive_directions(tags: &Tags) -> Directions {
-    let mut forward = true;
-    let mut backward = true;
-    let one_way = norm_opt(tags.get("oneway:motor_vehicle").or(tags.get("oneway")));
-    if ["yes", "1", "true"].contains(&one_way.as_ref()) {
-        backward = false;
-    } else if ["-1", "reverse"].contains(&one_way.as_ref()) {
-        forward = false;
-    } else if !["no", "0", "false"].contains(&one_way.as_ref()) {
-        let highway = tag(tags, "highway");
-        let junction = tag(tags, "junction");
-        if junction == "roundabout"
-            || junction == "circular"
-            || highway == "motorway"
-            || highway == "motorway_link"
-        {
-            backward = false;
+// Drive has no time windows. Retain only directions allowed under both
+// the base rule and every possible override, including a reverse one-way.
+fn car_oneway(tags: &Tags) -> Directions {
+    let mut directions = Directions {
+        forward: true,
+        backward: true,
+    };
+    for (key, conditional) in [
+        ("oneway:motorcar", "oneway:motorcar:conditional"),
+        ("oneway:motor_vehicle", "oneway:motor_vehicle:conditional"),
+        ("oneway:vehicle", "oneway:vehicle:conditional"),
+        ("oneway", "oneway:conditional"),
+    ] {
+        if let Some(value) = tags.get(conditional).filter(|v| !trim(v).is_empty()) {
+            let Some(clauses) = conditional_clauses(value) else {
+                return Directions::default();
+            };
+            for clause in clauses {
+                let Some((rule, _)) = clause.split_once('@') else {
+                    return Directions::default();
+                };
+                match norm_opt(Some(rule)).as_ref() {
+                    "yes" | "1" | "true" => directions.backward = false,
+                    "-1" | "reverse" => directions.forward = false,
+                    "no" | "0" | "false" => {}
+                    _ => return Directions::default(),
+                }
+            }
         }
+        match tag(tags, key).as_ref() {
+            "" => continue,
+            "yes" | "1" | "true" => directions.backward = false,
+            "-1" | "reverse" => directions.forward = false,
+            "no" | "0" | "false" | "alternating" => {}
+            "reversible" => return Directions::default(),
+            _ => continue,
+        }
+        return directions;
     }
-    let forward_access = tags
-        .get("motorcar:forward")
-        .or(tags.get("motor_vehicle:forward"))
-        .or(tags.get("vehicle:forward"));
-    let backward_access = tags
-        .get("motorcar:backward")
-        .or(tags.get("motor_vehicle:backward"))
-        .or(tags.get("vehicle:backward"));
-    if denies_motor_vehicle_access(forward_access) {
-        forward = false;
+    if matches!(tag(tags, "junction").as_ref(), "roundabout" | "circular")
+        || matches!(tag(tags, "highway").as_ref(), "motorway" | "motorway_link")
+    {
+        directions.backward = false;
     }
-    if denies_motor_vehicle_access(backward_access) {
-        backward = false;
-    }
+    directions
+}
+
+pub fn drive_directions(tags: &Tags) -> Directions {
+    let Directions {
+        mut forward,
+        mut backward,
+    } = car_oneway(tags);
+    let forward_access = motor_access(
+        tags,
+        &[
+            ("motorcar:forward", "motorcar:forward:conditional"),
+            ("motor_vehicle:forward", "motor_vehicle:forward:conditional"),
+            ("vehicle:forward", "vehicle:forward:conditional"),
+            ("access:forward", "access:forward:conditional"),
+        ],
+    );
+    let backward_access = motor_access(
+        tags,
+        &[
+            ("motorcar:backward", "motorcar:backward:conditional"),
+            (
+                "motor_vehicle:backward",
+                "motor_vehicle:backward:conditional",
+            ),
+            ("vehicle:backward", "vehicle:backward:conditional"),
+            ("access:backward", "access:backward:conditional"),
+        ],
+    );
+    forward &= !denies_motor_vehicle_access(forward_access);
+    backward &= !denies_motor_vehicle_access(backward_access);
     Directions { forward, backward }
 }
 
@@ -875,6 +1013,58 @@ mod tests {
             ])),
             both(true, false)
         );
+        assert!(DRIVABLE_HIGHWAYS.is_sorted());
+        for (tags, expected) in [
+            (vec![("oneway", "reversible")], both(false, false)),
+            (
+                vec![(
+                    "oneway:conditional",
+                    "yes @ (Mo-Fr 08:00-17:00; Sa 09:00-10:00)",
+                )],
+                both(true, false),
+            ),
+            (
+                vec![("oneway:motorcar:conditional", "-1 @ (Fr)")],
+                both(false, true),
+            ),
+            (
+                vec![("oneway", "yes"), ("oneway:conditional", "-1 @ (Fr)")],
+                both(false, false),
+            ),
+            (
+                vec![("oneway", "yes"), ("oneway:conditional", "no @ (Fr)")],
+                both(true, false),
+            ),
+            (
+                vec![
+                    ("oneway:motorcar", "no"),
+                    ("oneway:conditional", "yes @ (Fr)"),
+                ],
+                both(true, true),
+            ),
+            (
+                vec![("oneway", "yes"), ("oneway:motorcar", "-1")],
+                both(false, true),
+            ),
+            (
+                vec![("oneway:vehicle", "yes"), ("oneway:motorcar", "no")],
+                both(true, true),
+            ),
+            (
+                vec![("motor_vehicle:forward:conditional", "no @ (Su)")],
+                both(false, true),
+            ),
+            (
+                vec![
+                    ("motorcar:backward", "yes"),
+                    ("vehicle:backward", "private"),
+                ],
+                both(true, true),
+            ),
+            (vec![("access:backward", "no")], both(true, false)),
+        ] {
+            assert_eq!(drive_directions(&Tags::of(&tags)), expected);
+        }
         let mph = driving_speed_kph(
             &Tags::of(&[("highway", "residential"), ("maxspeed", "30 mph")]),
             false,
@@ -898,6 +1088,18 @@ mod tests {
         assert_eq!(walk(&[("conveying", "yes")]), both(false, false));
         assert_eq!(walk(&[("conveying", "reversible")]), both(false, false));
         assert_eq!(walk(&[("foot:backward", "no")]), both(true, false));
+        assert_eq!(
+            walk(&[("foot:forward:conditional", "no @ (Su)")]),
+            both(false, true)
+        );
+        assert_eq!(
+            walk(&[("foot:backward:conditional", "private @ (PH)")]),
+            both(true, false)
+        );
+        assert_eq!(
+            walk(&[("foot:backward:conditional", "yes @ (PH)")]),
+            both(true, true)
+        );
         assert!(
             way(&[
                 ("highway", "path"),

@@ -1,5 +1,21 @@
 # Version history
 
+## 1.0.6 — 2026-12-21
+
+[Release notes](docs/releases/1.0.6.md) · API 1.0 · City format 1 · Result schema 1
+
+- Single-City and shared-street endpoint builds now exclude closed elevator outlines and keep open elevator ways ([#114](https://github.com/hytangs/vigo/issues/114)). Public node verification also handles long mapped segments and missing ordinary node IDs consistently.
+- Endpoint permission preserves conditional closures on private paths and gates. Rebuild from the original inputs to apply the updated street rules.
+- Drive excludes blocked motor vehicle nodes and respects car-specific one-way tags. The PBF reader rejects missing node coordinates and overflowing deltas.
+- Endpoint preparation reads and validates the street snapshot's coordinate columns without loading the full snapshot into a second buffer.
+- Studio accepts a dropped PBF when adding streets and requires an explicit replacement for an existing network. The offline guide opens on Studio tasks and preserves the reading position when expanded.
+- Studio validates replacement streets before switching and keeps the previous network on validation failure. Feed errors offer a way to check a GTFS ZIP in VTFS.
+- Reach skips unused viewport grids on map requests and shares segment coordinates across grids.
+- Timetable preparation detects missing service flags, blank identifiers, invalid stop coordinates and absent minimum times on type 2 transfers.
+- Live trip updates reject out-of-order stops. Long trips can match stop IDs without rescanning the trip for every prediction.
+- Studio compares Reach grids, counts cells and encodes display rasters in Rust.
+- The routing accuracy suite checks departures and arrivals against an independent search, including unreachable pairs and boarding restrictions.
+
 ## 1.0.5 — 2026-12-19
 
 [Release notes](docs/releases/1.0.5.md) · API 1.0 · City format 1 · Result schema 1

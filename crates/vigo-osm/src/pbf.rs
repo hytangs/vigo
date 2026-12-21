@@ -359,6 +359,7 @@ impl Block {
             keys: Vec::new(),
             vals: Vec::new(),
         };
+        let (mut latitude, mut longitude) = (false, false);
         let mut reader = Reader::new(bytes);
         while !reader.done() {
             let (tag, wire) = reader.field()?;
@@ -366,10 +367,22 @@ impl Block {
                 1 => node.id = reader.svarint()?,
                 2 => reader.packed_u32(wire, &mut node.keys)?,
                 3 => reader.packed_u32(wire, &mut node.vals)?,
-                8 => node.lat = reader.svarint()?,
-                9 => node.lon = reader.svarint()?,
+                8 => {
+                    node.lat = reader.svarint()?;
+                    latitude = true;
+                }
+                9 => {
+                    node.lon = reader.svarint()?;
+                    longitude = true;
+                }
                 _ => reader.skip(wire)?,
             }
+        }
+        if node.id != 0 && !(latitude && longitude) {
+            return Err(Error::new(format!(
+                "OSM PBF node {} is missing latitude or longitude.",
+                node.id
+            )));
         }
         if node.keys.len() != node.vals.len() || budget.tags + node.keys.len() > TAGS_PER_BLOCK {
             return Err(Error::new(
@@ -440,15 +453,9 @@ impl Block {
                 return Err(Error::new("OSM PBF dense-node tags exceed the node count."));
             }
         }
-        let (mut id, mut lat, mut lon) = (0i64, 0i64, 0i64);
-        for index in 0..count {
-            id = id.wrapping_add(dense.ids[index]);
-            lat = lat.wrapping_add(dense.lats[index]);
-            lon = lon.wrapping_add(dense.lons[index]);
-            dense.ids[index] = id;
-            dense.lats[index] = lat;
-            dense.lons[index] = lon;
-        }
+        expand_deltas(&mut dense.ids)?;
+        expand_deltas(&mut dense.lats)?;
+        expand_deltas(&mut dense.lons)?;
         self.budget.set(budget);
         Ok(dense)
     }
@@ -485,11 +492,7 @@ impl Block {
             ));
         }
         budget.tags += way.keys.len();
-        let mut reference = 0i64;
-        for value in &mut way.refs {
-            reference = reference.wrapping_add(*value);
-            *value = reference;
-        }
+        expand_deltas(&mut way.refs)?;
         self.budget.set(budget);
         Ok(way)
     }
@@ -534,14 +537,23 @@ impl Block {
             ));
         }
         budget.tags += relation.keys.len();
-        let mut reference = 0i64;
-        for value in &mut relation.refs {
-            reference = reference.wrapping_add(*value);
-            *value = reference;
-        }
+        expand_deltas(&mut relation.refs)?;
         self.budget.set(budget);
         Ok(relation)
     }
+}
+
+// Missing references stay missing. An overflowing delta must not wrap
+// around and bind a way or a relation to an unrelated identifier.
+fn expand_deltas(values: &mut [i64]) -> Result<()> {
+    let mut current = 0i64;
+    for delta in values {
+        current = current
+            .checked_add(*delta)
+            .ok_or_else(|| Error::new("OSM PBF delta exceeds the signed integer range."))?;
+        *delta = current;
+    }
+    Ok(())
 }
 
 /// Byte position after one blob, for progress reporting.
@@ -952,4 +964,13 @@ impl Block {
             budget: std::cell::Cell::new(Budget::default()),
         }
     }
+}
+
+#[test]
+fn signed_deltas_cannot_wrap_to_unrelated_ids() {
+    let mut ids = [5, -7, 1];
+    expand_deltas(&mut ids).unwrap();
+    assert_eq!(ids, [5, -2, -1]);
+    assert!(expand_deltas(&mut [i64::MAX, 1]).is_err());
+    assert!(expand_deltas(&mut [i64::MIN, -1]).is_err());
 }

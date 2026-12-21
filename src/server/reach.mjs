@@ -1,8 +1,10 @@
 import { normalizeTiming, adjustScheduledTrip } from './scenario-timing.mjs'
 import { normalizeTimetables, activeTimetables } from './scenario-timetables.mjs'
-import { nativeOffStreetEstimates, nativeRasterAreas } from './native-routing-kernel.mjs'
+import {
+  nativeOffStreetEstimates, nativeRasterAreas, nativeReachComparison,
+  nativeReachCounts, nativeReachEncoding as encodeRaster,
+} from './native-routing-kernel.mjs'
 export { nativeRasterAreas as rasterBoundaryAreas } from './native-routing-kernel.mjs'
-import { reachChangeCounts, reachChangeStats } from './reach-comparison.mjs'
 import { resolveServiceDay } from './service-day.mjs'
 import { integralNumber, timingMilliseconds } from './number-utils.mjs'
 
@@ -494,16 +496,9 @@ function unionBounds(...values) {
   ]
 }
 
-function countReachableRasterCells(values, cutoffMinutes) {
-  let count = 0
-  for (const value of values) {
-    if (Number.isFinite(value) && value <= cutoffMinutes) count += 1
-  }
-  return count
-}
-
 function areaMetrics(values, width, height, bounds, cutoffsMinutes) {
   const [west, south, east, north] = bounds
+  const counts = nativeReachCounts(values, cutoffsMinutes)
   const latitudeKm = 111.32
   const longitudeKm = Math.max(12, 111.32 * Math.cos(((south + north) / 2) * Math.PI / 180))
   const pixelAreaKm2 = Math.max(0, (east - west) * longitudeKm * (north - south) * latitudeKm)
@@ -513,22 +508,11 @@ function areaMetrics(values, width, height, bounds, cutoffsMinutes) {
     width,
     height,
     pixelAreaKm2,
-    byCutoff: cutoffsMinutes.map((cutoffMinutes) => {
-      const reachablePixels = countReachableRasterCells(values, cutoffMinutes)
+    byCutoff: cutoffsMinutes.map((cutoffMinutes, i) => {
+      const reachablePixels = counts[i]
       return { cutoffMinutes, reachablePixels, areaKm2: reachablePixels * pixelAreaKm2 }
     }),
   }
-}
-
-function encodeRaster(values) {
-  const buffer = Buffer.allocUnsafe(values.length * 2)
-  for (let index = 0; index < values.length; index += 1) {
-    const encoded = Number.isFinite(values[index])
-      ? Math.min(rasterNoData - 1, Math.max(0, Math.round(values[index] * rasterScale)))
-      : rasterNoData
-    buffer.writeUInt16LE(encoded, index * 2)
-  }
-  return buffer.toString('base64')
 }
 
 // Fill and outline share one topology. Only GeoJSON presentation stays in JS.
@@ -693,18 +677,14 @@ async function preliminaryWalkSurface(
     )
   ) throw new Error('Reach received an invalid preliminary OSM street response.')
   const raster = {
-    values: Float64Array.from(
-      networkRaster.fullValues?.length === request.rasterSize ** 2
-        ? networkRaster.fullValues
-        : networkRaster.values,
-    ),
+    values: networkRaster.fullValues?.length === request.rasterSize ** 2 ? networkRaster.fullValues : networkRaster.values,
     bounds: validBounds(networkRaster.fullBounds) ?? bounds,
     pixelWidthKm: 0,
     pixelHeightKm: 0,
     network: networkRaster.diagnostics,
   }
   const encoded = encodeRaster(raster.values)
-  const reachablePixels = [...raster.values].filter((value) => value <= maximumCutoff).length
+  const [reachablePixels] = nativeReachCounts(raster.values, [maximumCutoff])
   const { serviceStopIndexes } = uniqueScenarioStops(request.scenario.services)
   const directions = request.scenario.services.flatMap((service, serviceIndex) => (
     serviceDirections(service, serviceStopIndexes[serviceIndex]).map((direction) => ({
@@ -1259,11 +1239,11 @@ export async function computeReachResult(
       )
     }
     return {
-      values: Float64Array.from(surface.values),
+      values: surface.values,
       areaValues: surface.fullValues
         && surface.fullValues.length === request.rasterSize ** 2
-        ? Float64Array.from(surface.fullValues)
-        : Float64Array.from(surface.values),
+        ? surface.fullValues
+        : surface.values,
       areaBounds: validBounds(surface.fullBounds)
         ?? validBounds(surface.bounds)
         ?? bounds,
@@ -1287,30 +1267,20 @@ export async function computeReachResult(
   )
   const scenarioRaster = hasScenarioChanges
     ? rasterFromReach(scenarioReachRange, 'scenario')
-    : { ...baselineRaster, values: new Float64Array(baselineRaster.values) }
+    : baselineRaster
   const maximumCutoff = request.cutoffsMinutes.at(-1)
   const baselineTerminalWalkMinutes = request.maxWalkKm / request.walkSpeedKph * 60
   const scenarioTerminalWalkMinutes = baselineTerminalWalkMinutes
-  let baselineReachablePixels = 0
-  let scenarioReachablePixels = 0
-  const changeCountsByCutoff = reachChangeCounts(baselineRaster.values, scenarioRaster.values, request.cutoffsMinutes)
+  const { cutoffsMinutes, rasterSize } = request
+  const { counts: changeCountsByCutoff, stats: changeStatsByCutoff } = hasScenarioChanges
+    ? nativeReachComparison(baselineRaster.values, scenarioRaster.values, cutoffsMinutes)
+    : { counts: cutoffsMinutes.map(cutoffMinutes => ({ cutoffMinutes, improvedPixels: 0, worsenedPixels: 0 })), stats: null }
   const improvedPixels = changeCountsByCutoff.at(-1).improvedPixels
-  const baselineAreaMetrics = areaMetrics(
-    baselineRaster.areaValues,
-    request.rasterSize,
-    request.rasterSize,
-    baselineRaster.areaBounds,
-    request.cutoffsMinutes,
-  )
-  const scenarioAreaMetrics = areaMetrics(
-    scenarioRaster.areaValues,
-    request.rasterSize,
-    request.rasterSize,
-    scenarioRaster.areaBounds,
-    request.cutoffsMinutes,
-  )
-  baselineReachablePixels = baselineAreaMetrics.byCutoff.find((entry) => entry.cutoffMinutes === maximumCutoff)?.reachablePixels ?? 0
-  scenarioReachablePixels = scenarioAreaMetrics.byCutoff.find((entry) => entry.cutoffMinutes === maximumCutoff)?.reachablePixels ?? 0
+  const measure = raster => areaMetrics(raster.areaValues, rasterSize, rasterSize, raster.areaBounds, cutoffsMinutes)
+  const baselineAreaMetrics = measure(baselineRaster)
+  const scenarioAreaMetrics = hasScenarioChanges ? measure(scenarioRaster) : baselineAreaMetrics
+  const baselineReachablePixels = baselineAreaMetrics.byCutoff.at(-1).reachablePixels
+  const scenarioReachablePixels = scenarioAreaMetrics.byCutoff.at(-1).reachablePixels
 
   phase('metricsMs')
   const encodedBaseline = encodeRaster(baselineRaster.values)
@@ -1339,9 +1309,7 @@ export async function computeReachResult(
       improvedPixels,
       changeCountsByCutoff,
       // Same requested grid as changeCountsByCutoff.
-      changeStatsByCutoff: hasScenarioChanges
-        ? reachChangeStats(baselineRaster.values, scenarioRaster.values, request.cutoffsMinutes)
-        : null,
+      changeStatsByCutoff,
       maximumCutoffMinutes: maximumCutoff,
       transitStopSeeds: baselineTransitSeeds.length,
       transitStopsByCutoff: request.monteCarlo ? [] : transitStopCountsByCutoff(transitStops, request.cutoffsMinutes),

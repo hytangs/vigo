@@ -117,7 +117,18 @@
 .city-live-disclosure > summary > span { flex: 1; color: var(--text-2); font-size: 14px; }
 .city-live-disclosure > summary > small { font-size: 12px; }
 .city-live-disclosure .realtime-panel { margin: 0; }
-.city-import-status { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 12px; border: 1px solid var(--line-2); border-radius: 8px; color: var(--text-2); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.city-import-status { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px; padding: 12px; border: 1px solid var(--line-2); border-radius: 8px; color: var(--text-2); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.city-import-status > span { flex: 1 1 160px; min-width: 0; }
+.city-gtfs-repair { display: grid; gap: 5px; padding: 0 12px; color: var(--text-2); font-size: 12px; line-height: 1.5; }
+.city-gtfs-repair strong { color: var(--text-1); font-weight: 600; }
+.city-gtfs-repair p { margin: 0; max-width: 48ch; }
+.city-gtfs-repair div { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; }
+.city-gtfs-repair a { display: inline-flex; align-items: center; gap: 4px; min-height: 32px; color: var(--signal-text); font-weight: 600; text-underline-offset: 3px; }
+.city-gtfs-repair span:empty { display: none; }
+.city-walking-access { display: grid; gap: 8px; padding: 14px 4px 8px; color: var(--text-2); }
+.city-walking-access label { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
+.city-walking-access select { max-width: 100%; min-height: 38px; padding: 5px 8px; color: var(--text-1); background: var(--ink-3); border: 1px solid var(--line-2); border-radius: 6px; }
+.city-walking-access small { max-width: 70ch; color: var(--text-3); font-size: 12px; line-height: 1.55; }
 .city-data-warning, .city-case-copy small.city-data-warning { color: var(--watch); }
 .city-data-error { margin: 0; padding: 12px; border: 1px solid var(--line-2); border-radius: 8px; color: var(--alert); font-size: 13px; }
 .city-data-error button { margin-left: 8px; color: inherit; cursor: pointer; }

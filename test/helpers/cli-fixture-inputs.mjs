@@ -105,9 +105,13 @@ function writeOsmFixture(filePath, terminalAccess, unreferencedNodes, nodeIdOffs
           { id: 5, lat: 389_000_000, lon: -770_535_000 },
           { id: 6, lat: 389_000_000, lon: -770_520_000 },
         ] : []),
-      ].map((node) => ({ ...tagged(node, terminalNodeTags?.[node.id]),
-        ...(terminalNodeCoordinates?.[node.id] ? {lon:Math.round(terminalNodeCoordinates[node.id][0]*1e7),lat:Math.round(terminalNodeCoordinates[node.id][1]*1e7)} : {}),
-        id: node.id + nodeIdOffset })),
+      ].flatMap(node => {
+        const tags = terminalNodeTags?.[node.id]
+        const point = terminalNodeCoordinates?.[node.id]
+        const entry = { ...node, id: node.id + nodeIdOffset,
+          ...(point ? { lon: Math.round(point[0] * 1e7), lat: Math.round(point[1] * 1e7) } : {}) }
+        return Array.isArray(tags) ? tags.map(set => tagged(entry, set)) : tagged(entry, tags)
+      }),
       ways: [
         { id: 10, keys: wheelchair ? [1, 11] : [1], values: wheelchair ? [2, 10] : [2], refs: bikeConditionalTurn || bikeAccessDetour ? [1, 1] : [1, 1, 1] },
         ...(bikeAccessDetour ? [
@@ -125,7 +129,10 @@ function writeOsmFixture(filePath, terminalAccess, unreferencedNodes, nodeIdOffs
         ] : []),
         ...(bikeConditionalTurn ? [{ id:20,keys:[1],values:[2],refs:bikeConditionalTurn === 'via' ? [2,5] : [2,1] }] : []),
         ...(bikeConditionalTurn === 'via' ? [{id:30,keys:[1],values:[2],refs:[7,-4]}] : []),
-        ...(platformOutline ? [{ id: 14, keys: [1, 9], values: [8, 10], refs: [10, 1, 1, 1, -3] }] : []),
+        ...(platformOutline ? [{ id: 14, refs: [10, 1, 1, 1, -3],
+          // Closed elevator ways need no area tag. Test the geometry rule on its own.
+          ...(platformOutline === 'elevator' ? { keys: [1], values: [stringIndex('elevator')] }
+            : { keys: [1, 9], values: [8, 10] }) }] : []),
         ...(terminalAccess ? [
           { id: 11, keys: [1], values: [3], refs: [4, 1] },
           { id: 12, keys: [1, 5], values: [4, 6], refs: [5, 1] },

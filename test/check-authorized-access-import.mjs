@@ -8,7 +8,8 @@ import { writeCliFixtureInputs } from './helpers/cli-fixture-inputs.mjs'
 const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'vigo-authorized-import-'))
 let runtime
 try {
-  const inputs = await writeCliFixtureInputs(directory, { terminalAccess: true, terminalNodeTags: { 5: { barrier: 'gate' } } })
+  const inputs = await writeCliFixtureInputs(directory, { terminalAccess: true, platformOutline: 'elevator',
+    terminalNodeTags: { 5: { barrier: 'gate' } } })
   runtime = await startInMemoryVigoApi({ repositoryRoot: path.resolve(import.meta.dirname, '..'), environment: {
     VIGO_CONFIG_DIR: path.join(directory, 'config'), VIGO_PROJECTS_DIR: path.join(directory, 'cities'),
   } })
@@ -62,22 +63,56 @@ try {
   assert.equal(reach.result.request.surfaceSampling, 'street', 'Studio retains street sampling with endpoint access')
   await request(`${base}/reach`, 'POST', { ...reachBody, includeStreetEdges: true })
   await request(`${base}/reach`, 'POST', { ...reachBody, scenario: { excludedRouteIds: ['R1'] } })
+  // A readable PBF outside the timetable area fails only after SQLite,
+  // snapshots and CCH files have been built. The old City must still route.
+  const streets = path.dirname(overlayPath)
+  const activeFiles = async () => {
+    const files = {}
+    for (const file of (await fs.readdir(streets)).sort()) {
+      if (!file.endsWith('-shm') && !file.endsWith('-wal')) files[file] = await fs.readFile(path.join(streets, file))
+    }
+    return files
+  }
+  const original = await activeFiles()
+  const checkOriginal = async () => {
+    assert.deepEqual(await activeFiles(), original)
+    const active = (await request(base)).project.osmStreetIndex
+    assert.equal(active.terminalAccess.model, 'authorized_endpoints')
+    assert.equal(active.sourceFingerprint, job.result.sourceFingerprint)
+    await route('ready')
+  }
+  const distant = path.join(directory, 'distant')
+  await fs.mkdir(distant)
+  const remote = await writeCliFixtureInputs(distant, { terminalNodeCoordinates: {
+    1: [-79, 41], 2: [-79.005, 41.004], 3: [-79.01, 41.009],
+  } })
+  const replace = async (sourcePath, privateAccess) => (await request(`${base}/national-osm-import`, 'POST', {
+    sourcePath, privateAccess,
+  }, 202)).job
+  const unmatched = await wait(await replace(remote.osmPath, 'endpoints'), 'failed')
+  assert.match(unmatched.error, /mapped public street anchors/)
+  await checkOriginal()
+  const pending = await replace(inputs.osmPath, 'public')
+  const cancelled = await request(`${base}/national-job-cancel`, 'POST', { jobId: pending.id })
+  assert.equal(cancelled.job.status, 'cancelled')
+  await checkOriginal()
   // Retry retains authorization even if another import previously used public.
   const broken = path.join(directory, 'retry.osm.pbf')
   await fs.writeFile(broken, 'Invalid PBF')
   assert((await request('/api/health')).nativeRuntime.residentCities.length > 0, 'Prior routing keeps the City and its street snapshot open')
-  const replacement = (await request(`${base}/national-osm-import`, 'POST', {
-    sourcePath: broken, privateAccess: 'endpoints',
-  }, 202)).job
+  const replacement = await replace(broken, 'endpoints')
   const replacing = (await request('/api/health'))
   assert.equal(replacing.routingRuntime.workerCount, 0, 'Street replacement retires timetable workers before writing snapshots')
   assert.equal(replacing.nativeRuntime.residentCities.length, 0, 'Street replacement closes the native City before writing snapshots')
   const failed = await wait(replacement, 'failed')
+  await checkOriginal()
   await fs.copyFile(inputs.osmPath, broken)
   const retried = await wait((await request(`${base}/national-job-retry`, 'POST', { jobId: failed.id }, 202)).job)
   assert.equal(retried.privateAccess, 'endpoints')
   await route('ready')
-  await wait((await request(`${base}/national-osm-import`, 'POST', { sourcePath: inputs.osmPath, privateAccess: 'public' }, 202)).job)
+  const published = await wait(await replace(inputs.osmPath, 'public'))
+  assert.equal(published.result.path, path.join(streets, 'street-index.sqlite'))
+  assert(!JSON.stringify(published.result).includes(published.id), 'Published metadata must not refer to the staging directory')
   assert.equal((await request(base)).project.osmStreetIndex.terminalAccess.model, 'public')
   await assert.rejects(fs.access(overlayPath), { code: 'ENOENT' }, 'Public replacement removes the previous private overlay')
   await route('blocked')

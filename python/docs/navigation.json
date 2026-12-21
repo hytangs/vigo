@@ -3,7 +3,7 @@
   "version_file": "pyproject.toml",
   "product": "VIGO Python",
   "label": "Python",
-  "description": "VIGO Python 1.0.0 documentation. Build and reuse transport networks from Python with Route, Matrix, Reach and Scenario.",
+  "description": "VIGO Python documentation. Build and reuse transport networks from Python with Route, Matrix, Reach and Scenario.",
   "logo": "docs/assets/vigo-wordmark.png",
   "links": [
     {
@@ -157,8 +157,8 @@
     },
     {
       "id": "release",
-      "source": "docs/releases/1.0.5.md",
-      "title": "What’s new in 1.0.5",
+      "source": "docs/releases/1.0.6.md",
+      "title": "What’s new in 1.0.6",
       "group": "Resources"
     },
     {

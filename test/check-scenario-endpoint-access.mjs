@@ -18,7 +18,8 @@ const execute = (binary, city, requests, residents = 3) => {
   return result.trim().split('\n').map(line => JSON.parse(line))
 }
 try {
-  const { gtfsPath, osmPath } = await writeCliFixtureInputs(dir, { terminalAccess: true })
+  const { gtfsPath, osmPath } = await writeCliFixtureInputs(dir, { terminalAccess: true,
+    platformOutline: 'elevator' })
   const alternative = await JSZip.loadAsync(fs.readFileSync(gtfsPath))
   // Put a stop on the otherwise disconnected public footway at the home end
   // of the private access link. This changes the authorized boundary set.
@@ -40,6 +41,10 @@ try {
   fs.writeFileSync(source, JSON.stringify(spec))
   const summary = JSON.parse(execFileSync(process.execPath, build, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }))
   assert.equal(summary.sharedStreetCopies, 1)
+  const native = path.join(dir, 'native')
+  const nativeSummary = JSON.parse(execFileSync(standaloneBinary, [...build.slice(1, -1), native],
+    { cwd: root, stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000 }))
+  assert.equal(nativeSummary.sharedStreetCopies, 1)
   const moved = path.join(dir, 'moved'); fs.renameSync(output, moved)
   const locals = spec.scenarios.map(({ id }) => path.join(moved, 'cities', id, 'osm'))
   const base = 'street-index.sqlite.street-accelerator-v7.bin'
@@ -78,7 +83,13 @@ try {
       '--private-access', 'endpoints', '--output', city], { cwd: root, stdio: ['ignore', 'ignore', 'pipe'] })
     isolated[id] = execute(standaloneBinary, city, queries).map(content)
     assert.equal(isolated[id][0].status, 'ok')
-    assert.equal(digest(path.join(city, 'osm', overlay)), digest(path.join(moved, 'cities', id, 'osm', overlay)))
+    for (const collection of [native, moved]) {
+      const member = path.join(collection, 'cities', id)
+      const { terminalAccess } = JSON.parse(fs.readFileSync(path.join(member, 'network.json'))).streetStore
+      assert.equal(terminalAccess.sourceNodeIdentityVerified, true)
+      assert.equal(terminalAccess.throughPrivateStreets, false)
+      assert.equal(digest(path.join(city, 'osm', overlay)), digest(path.join(member, 'osm', overlay)))
+    }
     if (process.env.VIGO_REFERENCE_RC1_PATH) {
       assert.deepEqual(execute(process.env.VIGO_REFERENCE_RC1_PATH, path.join(moved, 'cities', id), queries).map(content), isolated[id], 'Published reader opens shared-base City')
     }

@@ -44,6 +44,8 @@
 
   const pages = [...document.querySelectorAll('.doc-page')];
   const chapters = document.querySelector('#chapters');
+  const studioGroup = chapters.querySelector('[data-group="studio"]');
+  if (embedded && studioGroup) chapters.prepend(studioGroup);
   const navLinks = [...chapters.querySelectorAll('a[data-nav]')];
   const sidebar = document.querySelector('#sidebar');
   const scrim = document.querySelector('.scrim');
@@ -55,12 +57,18 @@
   function setSidebar(open) {
     if (!sidebar) return;
     sidebar.classList.toggle('open', open);
+    sidebar.inert = narrow.matches && !open;
+    document.querySelector('main').inert = narrow.matches && open;
     if (scrim) scrim.hidden = !open;
     menu?.setAttribute('aria-expanded', String(open));
-    if (open) sidebar.querySelector('[aria-current="page"]')?.scrollIntoView({ block: 'center' });
+    if (open) {
+      const active = sidebar.querySelector('[aria-current="page"]');
+      active?.focus({ preventScroll: true });
+      active?.scrollIntoView({ block: 'center' });
+    }
   }
   menu?.addEventListener('click', () => setSidebar(!sidebar.classList.contains('open')));
-  scrim?.addEventListener('click', () => setSidebar(false));
+  scrim?.addEventListener('click', () => { setSidebar(false); menu.focus(); });
 
   // Stacked tables on narrow screens label each cell with its column header.
   for (const table of document.querySelectorAll('.page-body table')) {
@@ -123,7 +131,9 @@
 
   // Outline: highlight the section at the top of the viewport.
   function updateOutline() {
-    const links = [...activePage.querySelectorAll('.page-outline a')];
+    const outline = activePage.querySelector('.page-outline');
+    if (!outline || !outline.getClientRects().length) return;
+    const links = [...outline.querySelectorAll('a')];
     if (!links.length) return;
     const offset = (parseFloat(getComputedStyle(root).getPropertyValue('--header')) || 0) + 90;
     let current = links[0];
@@ -133,10 +143,10 @@
     }
     // At the end of a page the last section is current even if it starts lower down.
     if (window.innerHeight + window.scrollY >= root.scrollHeight - 4 && window.scrollY > 0) current = links.at(-1);
-    for (const link of links) {
-      if (link === current) link.setAttribute('aria-current', 'location');
-      else link.removeAttribute('aria-current');
-    }
+    const previous = outline.querySelector('[aria-current="location"]');
+    if (current === previous) return;
+    previous?.removeAttribute('aria-current');
+    current.setAttribute('aria-current', 'location');
   }
   let outlinePending = false;
   window.addEventListener('scroll', () => {
@@ -244,14 +254,18 @@
     links[selected].scrollIntoView({ block: 'nearest' });
     input.setAttribute('aria-activedescendant', links[selected].id);
   }
-  const suggestions = ['Quickstart', 'maxWalkKm', 'arrive_by', 'durationsSeconds', 'Docker', 'not_found', 'Python', 'scenario'];
+  const suggestions = embedded
+    ? ['Add GTFS', 'Pedestrian access', 'Plan', 'Earlier arrivals', 'Reach', 'Studio troubleshooting']
+    : ['Quickstart', 'maxWalkKm', 'arrive_by', 'durationsSeconds', 'Docker', 'not_found', 'Python', 'scenario'];
   function search() {
-    if (!index) buildIndex();
     const query = input.value.toLowerCase().trim();
     const words = query.split(/\s+/).filter(Boolean);
     resultLinks.replaceChildren();
     input.removeAttribute('aria-activedescendant');
+    input.setAttribute('aria-expanded', String(Boolean(query)));
     if (!query) {
+      resultLinks.removeAttribute('role');
+      resultLinks.removeAttribute('aria-label');
       status.textContent = '';
       const empty = document.createElement('div');
       empty.className = 'search-empty';
@@ -268,13 +282,22 @@
       resultLinks.append(empty);
       return;
     }
+    resultLinks.setAttribute('role', 'listbox');
+    resultLinks.setAttribute('aria-label', 'Results');
+    if (!index) {
+      buildIndex();
+      for (const item of index) {
+        item.key = item.label.toLowerCase();
+        item.haystack = `${item.key} ${item.page.dataset.title.toLowerCase()} ${item.text.toLowerCase()}`;
+      }
+    }
     const best = new Map();
     for (const item of index) {
-      const label = item.label.toLowerCase();
-      const haystack = `${label} ${item.page.dataset.title.toLowerCase()} ${item.text.toLowerCase()}`;
+      const { key: label, haystack } = item;
       if (!words.every(word => haystack.includes(word))) continue;
       const score = (label === query ? 120 : label.startsWith(query) ? 90 : label.includes(query) ? 70 : 0)
         + words.filter(word => label.includes(word)).length * 12
+        + (embedded && item.page.dataset.page === 'studio' ? 12 : 0)
         + (item.kind === 'field' ? 10 : item.kind === 'section' ? 6 : 8)
         + (item.page.dataset.title.toLowerCase().includes(query) ? 10 : 0)
         - (item.page.dataset.parent === 'native-fields' && label !== query ? 20 : 0);
@@ -292,6 +315,10 @@
     if (!matches.length) {
       const empty = document.createElement('div');
       empty.className = 'search-empty';
+      input.setAttribute('aria-expanded', 'false');
+      resultLinks.removeAttribute('role');
+      resultLinks.removeAttribute('aria-label');
+      status.textContent = 'No results';
       empty.innerHTML = '<strong>No results</strong>Try a command, a field name such as <code>maxWalkKm</code>, or an error message.';
       resultLinks.append(empty);
       return;
@@ -301,7 +328,7 @@
       const group = item.group;
       if (group !== lastGroup && matches.length > 4) {
         const heading = document.createElement('p');
-        heading.className = 'search-section'; heading.textContent = group;
+        heading.className = 'search-section'; heading.setAttribute('aria-hidden', 'true'); heading.textContent = group;
         resultLinks.append(heading);
         lastGroup = group;
       }
@@ -310,6 +337,7 @@
       link.className = 'search-result';
       link.id = 'search-option-' + n;
       link.setAttribute('role', 'option');
+      link.tabIndex = -1;
       const label = document.createElement('span'); label.className = 'search-label';
       const text = document.createElement('span'); highlight(text, item.label, words);
       label.append(text);
@@ -337,6 +365,7 @@
   }
   let returnFocus;
   function openSearch(initial = '') {
+    if (sidebar?.classList.contains('open')) { setSidebar(false); menu.focus(); }
     returnFocus = document.activeElement;
     dialog.hidden = false;
     document.body.style.overflow = 'hidden';
@@ -360,8 +389,15 @@
     else if (event.key === 'Enter') {
       event.preventDefault();
       resultLinks.querySelectorAll('.search-result')[Math.max(selected, 0)]?.click();
-    } else if (event.key === 'Escape') { event.preventDefault(); closeSearch(); }
-    else if (event.key === 'Tab') event.preventDefault();
+    }
+  });
+  dialog.addEventListener('keydown', event => {
+    if (event.key === 'Escape') { event.preventDefault(); closeSearch(); return; }
+    if (event.key !== 'Tab') return;
+    const controls = dialog.querySelectorAll('input, button');
+    const first = controls[0], last = controls[controls.length - 1];
+    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
   });
   resultLinks.addEventListener('click', event => { if (event.target.closest('.search-result')) closeSearch(); });
 
@@ -432,9 +468,9 @@
     } else if (event.key === '/' && !typing && !event.metaKey && !event.ctrlKey && !event.altKey && dialog.hidden) {
       event.preventDefault();
       openSearch();
-    } else if (event.key === 'Escape' && sidebar?.classList.contains('open')) setSidebar(false);
+    } else if (event.key === 'Escape' && sidebar?.classList.contains('open')) { setSidebar(false); menu.focus(); }
   });
-  narrow.addEventListener?.('change', () => setSidebar(false));
+  narrow.addEventListener?.('change', () => { setSidebar(false); updateOutline(); });
 
   showPage();
 })();

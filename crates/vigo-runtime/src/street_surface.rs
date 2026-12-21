@@ -256,81 +256,52 @@ fn reachable_segment<const ENDPOINTS: bool>(
     })
 }
 
-fn raster_segment<const ENDPOINTS: bool>(
-    values: &mut [f64],
-    bounds: &[f64],
-    size: [usize; 2],
+fn raster_edge<const ENDPOINTS: bool>(
     graph: &StreetGraph<'_, ENDPOINTS>,
     input: &StreetSurfaceInput,
     segment: Segment,
-    fractions: &mut Vec<f64>,
-) {
-    let [width, height] = size;
+) -> RasterSurfaceEdge {
     let from = segment.coordinate(graph, segment.start);
     let to = segment.coordinate(graph, segment.end);
-    rasterize_surface_edge_scratch(
-        values,
-        bounds,
-        width,
-        height,
-        RasterSurfaceEdge {
-            from_longitude: from[0],
-            from_latitude: from[1],
-            to_longitude: to[0],
-            to_latitude: to[1],
-            from_duration_minutes: segment.start_minutes,
-            edge_duration_minutes: segment.end_minutes - segment.start_minutes,
-            maximum_duration_minutes: input.maximum_duration_minutes,
-            constant_duration_minutes: input
-                .independent_terminal_walk
-                .then(|| input.seed_durations_minutes[segment.seed as usize]),
-        },
-        fractions,
-    );
+    RasterSurfaceEdge {
+        from_longitude: from[0],
+        from_latitude: from[1],
+        to_longitude: to[0],
+        to_latitude: to[1],
+        from_duration_minutes: segment.start_minutes,
+        edge_duration_minutes: segment.end_minutes - segment.start_minutes,
+        maximum_duration_minutes: input.maximum_duration_minutes,
+        constant_duration_minutes: input
+            .independent_terminal_walk
+            .then(|| input.seed_durations_minutes[segment.seed as usize]),
+    }
 }
 
-pub(super) fn compute(
+pub(crate) fn compute(
     snapshot: &Snapshot,
     reciprocal_edge_flags: &[u8],
     snaps: &mut SurfaceSnapCache,
     reuse: &mut SurfaceReuseCache,
     terminal: Option<&TerminalAccessGraph>,
     endpoint_seeds: Option<&[bool]>,
-    input: StreetSurfaceInput,
+    request: SurfaceRequest,
 ) -> napi::Result<StreetSurfaceResult> {
     // Backwards, private streets only lead the destination to its public
     // exits; the surface itself covers public streets.
-    if input.reverse_direction == Some(true) {
-        compute_graph::<false>(
-            snapshot,
-            reciprocal_edge_flags,
-            snaps,
-            reuse,
-            terminal,
-            endpoint_seeds,
-            input,
-        )
-    } else if terminal.is_some() {
-        compute_graph::<true>(
-            snapshot,
-            reciprocal_edge_flags,
-            snaps,
-            reuse,
-            terminal,
-            endpoint_seeds,
-            input,
-        )
+    let compute = if terminal.is_some() && request.input.reverse_direction != Some(true) {
+        compute_graph::<true>
     } else {
-        compute_graph::<false>(
-            snapshot,
-            reciprocal_edge_flags,
-            snaps,
-            reuse,
-            None,
-            None,
-            input,
-        )
-    }
+        compute_graph::<false>
+    };
+    compute(
+        snapshot,
+        reciprocal_edge_flags,
+        snaps,
+        reuse,
+        terminal,
+        terminal.and(endpoint_seeds),
+        request,
+    )
 }
 
 fn compute_graph<const ENDPOINTS: bool>(
@@ -340,7 +311,7 @@ fn compute_graph<const ENDPOINTS: bool>(
     reuse: &mut SurfaceReuseCache,
     terminal: Option<&TerminalAccessGraph>,
     endpoint_seeds: Option<&[bool]>,
-    input: StreetSurfaceInput,
+    SurfaceRequest { input, map_only }: SurfaceRequest,
 ) -> napi::Result<StreetSurfaceResult> {
     let started = Instant::now();
     if !matches!(
@@ -818,14 +789,19 @@ fn compute_graph<const ENDPOINTS: bool>(
         .as_ref()
         .and_then(|_| reuse.raster(&input, &full_bounds));
     let reused_raster = cached_raster.is_some();
-    let (mut values, mut full_values) = cached_raster.unwrap_or_else(|| {
+    let primary_bounds = if map_only {
+        &full_bounds
+    } else {
+        &input.bounds
+    };
+    let empty_grids = || {
+        let grid = || vec![f64::INFINITY; width * height];
         (
-            vec![f64::INFINITY; width * height],
-            input
-                .expand_bounds_to_reached_edges
-                .then(|| vec![f64::INFINITY; width * height]),
+            grid(),
+            (input.expand_bounds_to_reached_edges && !map_only).then(grid),
         )
-    });
+    };
+    let (mut values, mut full_values) = cached_raster.unwrap_or_else(empty_grids);
     let rasterize = |values: &mut [f64], mut full: Option<&mut [f64]>, range: Range<usize>| {
         let mut fractions = Vec::with_capacity(8);
         for index in range {
@@ -837,23 +813,22 @@ fn compute_graph<const ENDPOINTS: bool>(
             {
                 continue;
             }
-            raster_segment(
+            let edge = raster_edge(&graph, &input, segment);
+            rasterize_surface_edge_scratch(
                 values,
-                &input.bounds,
-                [width, height],
-                &graph,
-                &input,
-                segment,
+                primary_bounds,
+                width,
+                height,
+                edge,
                 &mut fractions,
             );
             if let Some(full) = full.as_deref_mut() {
-                raster_segment(
+                rasterize_surface_edge_scratch(
                     full,
                     &full_bounds,
-                    [width, height],
-                    &graph,
-                    &input,
-                    segment,
+                    width,
+                    height,
+                    edge,
                     &mut fractions,
                 );
             }
@@ -868,21 +843,24 @@ fn compute_graph<const ENDPOINTS: bool>(
     if parts <= 1 {
         rasterize(&mut values, full_values.as_deref_mut(), 0..count);
     } else {
-        let grids: Vec<(Vec<f64>, Option<Vec<f64>>)> = (0..parts)
-            .into_par_iter()
-            .map(|part| {
-                let mut grid = vec![f64::INFINITY; width * height];
-                let mut full = full_values
-                    .as_ref()
-                    .map(|_| vec![f64::INFINITY; width * height]);
-                rasterize(
-                    &mut grid,
-                    full.as_deref_mut(),
-                    part * count / parts..(part + 1) * count / parts,
-                );
-                (grid, full)
-            })
-            .collect();
+        // Use the destination as the first partition, preserving any cached minima.
+        let (_, grids) = rayon::join(
+            || rasterize(&mut values, full_values.as_deref_mut(), 0..count / parts),
+            || {
+                (1..parts)
+                    .into_par_iter()
+                    .map(|part| {
+                        let (mut grid, mut full) = empty_grids();
+                        rasterize(
+                            &mut grid,
+                            full.as_deref_mut(),
+                            part * count / parts..(part + 1) * count / parts,
+                        );
+                        (grid, full)
+                    })
+                    .collect::<Vec<_>>()
+            },
+        );
         for (grid, full) in grids {
             for (value, part) in values.iter_mut().zip(grid) {
                 *value = value.min(part);
@@ -902,7 +880,7 @@ fn compute_graph<const ENDPOINTS: bool>(
         } else {
             label.duration_minutes
         };
-        if let Some(cell) = raster_cell(&input.bounds, width, height, lon, lat) {
+        if let Some(cell) = raster_cell(primary_bounds, width, height, lon, lat) {
             values[cell] = values[cell].min(duration);
             if input.include_nodes {
                 let best = node_evidence

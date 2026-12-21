@@ -27,6 +27,9 @@ try {
     ['destination-gate-locked', { barrier: 'gate', access: 'destination', locked: 'yes' }, 'blocked'],
     ['destination-gate-prohibited', { barrier: 'gate', access: 'destination', foot: 'no' }, 'blocked'],
     ['destination-gate-hours', { barrier: 'gate', access: 'destination', opening_hours: '08:00-18:00' }, 'blocked'],
+    ['conditional-private-gate', { barrier: 'gate', access: 'private', 'access:conditional': 'no @ (sunset-sunrise)' }, 'blocked'],
+    ['conditional-destination-gate', { barrier: 'gate', access: 'destination', 'access:conditional': 'no @ (Sa-Su)' }, 'blocked'],
+    ['conditional-private-path', {}, 'blocked', 5, { 'access:conditional': 'no @ (Sa-Su)' }],
     ['pedestrian-private', { foot: 'private' }, 'ready'],
     ['pedestrian-prohibited', { foot: 'no' }, 'blocked'],
     ['gate-prohibited', { barrier: 'gate', access: 'no' }, 'blocked'],
@@ -47,12 +50,47 @@ try {
       compactNationalOsmRuntimeStore(streets, { requireDrive: false })
       await buildNationalGtfsStore({ zipPath: inputs.gtfsPath, outputPath: transit })
       prepareNationalOsmNativeStore(streets); buildNativeStreetCchIndex(streets)
-      await buildTerminalAccessStore({ pbfPath: inputs.osmPath, streetStorePath: streets, routingStorePath: transit })
-      // Street replacement is covered through the API import test, where
-      // owning routing workers retire before mapped snapshots are replaced.
+      const summary = await buildTerminalAccessStore({ pbfPath: inputs.osmPath, streetStorePath: streets, routingStorePath: transit })
+      assert.equal(summary.sourceNodeIdentityVerified, true, name)
+      const overlay = JSON.parse(fs.readFileSync(path.join(folder, summary.artifact)))
+      // The only forward path from node 5 to public node 1 is 5 → 6 → 1.
+      const forward = (a, b) => overlay.edgeSources.some((from, edge) =>
+        Math.abs(overlay.nodeLons[from] - a) < 1e-9 && Math.abs(overlay.nodeLons[overlay.edgeTargets[edge]] - b) < 1e-9)
+      const connected = forward(-77.0535, -77.052) && forward(-77.052, -77.05)
+      assert.equal(connected, expected === 'ready', name)
+      if (name === 'private-direction-prohibited') assert(forward(-77.05, -77.052), name)
+      if (expected === 'blocked' && tags.barrier) assert(!overlay.authorizedGateNodeIds.includes(nodeId), name)
     } finally { disposeNationalGtfsStore(transit); disposeNationalOsmStore(streets) }
   }
-  console.log(JSON.stringify({ status: 'passed', originalPublicIslandBlocked: true, mappedPrivateAccessRestored: true, sourceIdsPreserved: true, routeMatrixBothTimes: true }))
+  // Damaged or mismatched inputs must never replace an existing valid overlay.
+  const original = fs.readFileSync(path.join(directory, built.artifact))
+  const rebuild = store => buildTerminalAccessStore({ pbfPath: osmPath, streetStorePath: store, routingStorePath })
+  const suffix = '.street-accelerator-v7.bin'
+  const snapshot = fs.readFileSync(streetStorePath + suffix)
+  const header = JSON.parse(snapshot.subarray(0, 4096))
+  for (const [name, mutate, message] of [
+    ['truncated', bytes => bytes.subarray(0, -1), /Street snapshot .* exceeds its file|Invalid public street snapshot/],
+    ['nonfinite', bytes => { bytes.writeDoubleLE(NaN, header.arrays.nodeLats.offset); return bytes }, /Street accelerator snapshot topology is inconsistent|Invalid public street snapshot/],
+    ['misplaced', bytes => { bytes.writeDoubleLE(30, header.arrays.nodeLats.offset); return bytes }, /source-node ordering/],
+    ['short-column', bytes => {
+      const copy = structuredClone(header)
+      copy.arrays.nodeLons.length--
+      bytes.fill(32, 0, 4096).write(JSON.stringify(copy))
+      return bytes
+    }, /Street accelerator snapshot topology is inconsistent|Invalid public street snapshot/],
+  ]) {
+    const store = path.join(directory, name + '.sqlite')
+    fs.copyFileSync(streetStorePath, store)
+    fs.writeFileSync(store + suffix, mutate(Buffer.from(snapshot)))
+    const overlay = store + '.terminal-access-v1.json'
+    fs.writeFileSync(overlay, original)
+    await assert.rejects(rebuild(store), message, name)
+    assert.deepEqual(fs.readFileSync(overlay), original, name)
+  }
+  await assert.rejects(buildTerminalAccessStore({ pbfPath: path.join(directory, 'private-gate', 'fixture.osm.pbf'),
+    streetStorePath, routingStorePath }), /same OSM input/)
+  assert.deepEqual(fs.readFileSync(path.join(directory, built.artifact)), original)
+  console.log('Endpoint overlay passed directed permission, source identity and snapshot integrity checks.')
 } finally {
   disposeNationalGtfsStore(routingStorePath); disposeNationalOsmStore(streetStorePath)
   fs.rmSync(directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })

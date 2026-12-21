@@ -10,6 +10,7 @@ import { once } from 'node:events'
 import { writeCliFixtureInputs } from './helpers/cli-fixture-inputs.mjs'
 
 const root = path.resolve(import.meta.dirname, '..')
+import { checkRealtimeTransfers } from './helpers/realtime-transfers.mjs'
 import { standaloneBinary as binary } from './helpers/standalone-runtime.mjs'
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vigo-rust-check-'))
 const city = path.join(directory, 'city')
@@ -192,6 +193,7 @@ try {
     assert(m.durationsMinutes[0][0] > 0)
   }
   const feedTimestamp = Math.floor(Date.now() / 1000)
+  count += checkRealtimeTransfers(binary, city, base, env)
   const realtimeSnapshot = { incrementality: 'FULL_DATASET', feedTimestamp, tripUpdates: [{ tripId: 'T2', delaySeconds: 600 }] }
   assert.equal(run('route', { ...base, realtimeSnapshot }).arrivalMinutes, 520)
   assert.equal(run('route', { ...base, realtimeSnapshot: { feedTimestamp, tripUpdates: [{ tripId: 'T1', scheduleRelationship: 'CANCELED' }] } }).status, 'blocked')

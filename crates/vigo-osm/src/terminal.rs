@@ -4,13 +4,13 @@ use crate::accelerator::{self, HEADER_BYTES};
 use crate::jsrt::{self, norm_opt};
 use crate::pbf::{self, Block, DenseNodes, Handler, Node, Way};
 use crate::rules::{self, Directions};
-use crate::store::{IdSet, elapsed_ms};
+use crate::store::{IdMap, IdSet, elapsed_ms, segment_m};
 use crate::tags::Tags;
 use crate::{Error, Result};
 use std::collections::HashMap;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use vigo_format::js::Js;
-use vigo_format::js_math;
 
 const GATES: [&str; 5] = [
     "gate",
@@ -31,16 +31,17 @@ fn authorized_tags<'a>(tags: &Tags<'a>) -> Tags<'a> {
     permitted
 }
 
-fn authorized_private_way(tags: &Tags) -> bool {
+fn authorized_private_way(tags: &Tags, refs: &[i64]) -> Option<Directions> {
     let access = norm_opt(tags.get("access"));
     let foot = norm_opt(tags.get("foot"));
-    if access != "private" && foot != "private" {
-        return false;
+    if (access != "private" && foot != "private")
+        || foot == "no"
+        || rules::conditional_access_blocks_authorization(tags)
+    {
+        return None;
     }
-    if foot == "no" || (access == "no" && foot != "private") {
-        return false;
-    }
-    rules::way_walkable(&authorized_tags(tags), &[])
+    let permitted = authorized_tags(tags);
+    rules::way_walkable(&permitted, refs).then(|| rules::walk_directions(&permitted))
 }
 
 /// `authorizedEndpointNodeWalkable(tags)`.
@@ -48,9 +49,7 @@ pub fn authorized_endpoint_node_walkable(tags: &Tags) -> bool {
     let foot = norm_opt(tags.get("foot"));
     let access = norm_opt(tags.get("access"));
     let barrier = norm_opt(tags.get("barrier"));
-    if ["yes", "1", "true"].contains(&norm_opt(tags.get("locked")).as_ref())
-        || !norm_opt(tags.get("locked:conditional")).is_empty()
-    {
+    if rules::locked(tags) {
         return false;
     }
     if [
@@ -68,7 +67,12 @@ pub fn authorized_endpoint_node_walkable(tags: &Tags) -> bool {
     if rules::node_walkable(tags) {
         return true;
     }
-    if foot == "no" || foot == "use_sidepath" || (access == "no" && foot != "private") {
+    // The synthetic foot=yes below must never override a conditional closure.
+    if foot == "no"
+        || foot == "use_sidepath"
+        || (access == "no" && foot != "private")
+        || rules::conditional_access_blocks_authorization(tags)
+    {
         return false;
     }
     let mut permitted = authorized_tags(tags);
@@ -120,18 +124,14 @@ impl Handler for CandidatePass {
             }
             return Ok(());
         }
-        let public = rules::way_walkable(&tags, &[]);
-        let private = !public && authorized_private_way(&tags);
-        let directions = if private {
-            rules::walk_directions(&authorized_tags(&tags))
-        } else {
-            rules::walk_directions(&tags)
-        };
-        if (!public && !private) || !directions.any() {
-            return Ok(());
-        }
-        self.add(&way.refs);
-        if private {
+        if rules::way_walkable(&tags, &way.refs) {
+            if rules::walk_directions(&tags).any() {
+                self.add(&way.refs);
+            }
+        } else if let Some(directions) = authorized_private_way(&tags, &way.refs)
+            && directions.any()
+        {
+            self.add(&way.refs);
             self.private_ways.push(PrivateWay {
                 id: way.id,
                 directions,
@@ -145,7 +145,7 @@ impl Handler for CandidatePass {
 }
 
 struct Graph {
-    by_id: HashMap<i64, usize>,
+    by_id: IdMap<usize>,
     lons: Vec<f64>,
     lats: Vec<f64>,
     public_nodes: Vec<u8>,
@@ -156,16 +156,13 @@ struct Graph {
 
 impl Graph {
     fn save(&mut self, index: usize, id: i64, point: (f64, f64), tags: &Tags) {
-        self.lons[index] = point.0;
-        self.lats[index] = point.1;
+        // Like StreetPass.blocked_walk, retain a denial if an ID is repeated.
         let public = rules::node_walkable(tags);
         let authorized = authorized_endpoint_node_walkable(tags);
-        self.permissions[index] = u8::from(public) | (u8::from(authorized) << 1);
-        if !public
-            && authorized
-            && GATES.contains(&norm_opt(tags.get("barrier")).as_ref())
-            && !self.authorized_gates.contains(&id)
-        {
+        self.permissions[index] &= u8::from(public) | (u8::from(authorized) << 1);
+        self.lons[index] = point.0;
+        self.lats[index] = point.1;
+        if !public && authorized && GATES.contains(&norm_opt(tags.get("barrier")).as_ref()) {
             self.authorized_gates.push(id);
         }
     }
@@ -179,13 +176,10 @@ impl Graph {
             if !self.lons[from].is_finite() || !self.lons[to].is_finite() {
                 continue;
             }
-            let distance = js_math::haversine_km(
-                self.lons[from],
-                self.lats[from],
-                self.lons[to],
-                self.lats[to],
-            ) * 1000.0;
-            if distance > 0.0 && distance < 10_000.0 {
+            if let Some(distance) = segment_m(
+                (self.lats[from], self.lons[from]),
+                (self.lats[to], self.lons[to]),
+            ) {
                 visit(self, from, to, distance);
             }
         }
@@ -200,7 +194,10 @@ impl Handler for Graph {
         true
     }
     fn node(&mut self, block: &Block, node: Node) -> Result<()> {
-        if let Some(&index) = self.by_id.get(&node.id) {
+        // StreetPass skips ordinary PBF nodes with no ID.
+        if node.id != 0
+            && let Some(&index) = self.by_id.get(&node.id)
+        {
             let point = block.coordinate(node.lat, node.lon)?;
             let tags = Tags::from_keys(block, &node.keys, &node.vals)?;
             self.save(index, node.id, point, &tags);
@@ -209,7 +206,9 @@ impl Handler for Graph {
     }
     fn dense_nodes(&mut self, block: &Block, dense: DenseNodes) -> Result<()> {
         for i in 0..dense.ids.len() {
-            if let Some(&index) = self.by_id.get(&dense.ids[i]) {
+            if dense.ids[i] != 0
+                && let Some(&index) = self.by_id.get(&dense.ids[i])
+            {
                 let point = block.coordinate(dense.lats[i], dense.lons[i])?;
                 let tags = Tags::from_dense(block, &dense, i)?;
                 self.save(index, dense.ids[i], point, &tags);
@@ -220,7 +219,7 @@ impl Handler for Graph {
     fn way(&mut self, block: &Block, way: Way) -> Result<()> {
         let tags = Tags::from_keys(block, &way.keys, &way.vals)?;
         let directions = rules::walk_directions(&tags);
-        if rules::way_walkable(&tags, &[]) && directions.any() {
+        if rules::way_walkable(&tags, &way.refs) && directions.any() {
             let mut public_pairs = Vec::new();
             let mut gates = Vec::new();
             self.segments(&way.refs, |graph, from, to, distance| {
@@ -250,27 +249,50 @@ pub fn build_terminal_access_store(
 ) -> Result<Js> {
     let started = std::time::Instant::now();
     let snapshot_path = accelerator::walk_snapshot_path(street_store);
-    let snapshot = std::fs::read(&snapshot_path)?;
-    let header: serde_json::Value = serde_json::from_str(jsrt::trim(&String::from_utf8_lossy(
-        &snapshot[..HEADER_BYTES.min(snapshot.len())],
-    )))
-    .map_err(|error| Error::new(error.to_string()))?;
-    let column = |name: &str| -> Vec<f64> {
+    // Only the two coordinate columns are needed. Do not hold a second copy
+    // of the entire graph or trust array lengths from a damaged snapshot.
+    let file = std::fs::File::open(&snapshot_path)?;
+    let size = file.metadata()?.len();
+    let mut input = BufReader::new(file);
+    let mut bytes = [0; HEADER_BYTES];
+    input.read_exact(&mut bytes)?;
+    let header: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|error| Error::new(error.to_string()))?;
+    let invalid = || Error::new("Invalid public street snapshot for endpoint access.");
+    if header["magic"] != accelerator::WALK_SNAPSHOT_MAGIC
+        || header["version"].as_f64() != Some(accelerator::WALK_SNAPSHOT_VERSION)
+        || header["byteLength"].as_u64() != Some(size)
+    {
+        return Err(invalid());
+    }
+    let node_count = header["nodeCount"].as_u64().ok_or_else(invalid)?;
+    let mut column = |name: &str| -> Result<Vec<f64>> {
         let spec = &header["arrays"][name];
-        let offset = spec["offset"].as_u64().unwrap_or(0) as usize;
-        let length = spec["length"].as_u64().unwrap_or(0) as usize;
-        (0..length)
-            .map(|i| {
-                f64::from_le_bytes(
-                    snapshot[offset + 8 * i..offset + 8 * i + 8]
-                        .try_into()
-                        .unwrap_or_default(),
-                )
+        let offset = spec["offset"].as_u64().ok_or_else(invalid)?;
+        if spec["type"] != "Float64Array"
+            || spec["length"].as_u64() != Some(node_count)
+            || offset < HEADER_BYTES as u64
+            || !offset.is_multiple_of(8)
+            || node_count > size.checked_sub(offset).ok_or_else(invalid)? / 8
+        {
+            return Err(invalid());
+        }
+        input.seek(SeekFrom::Start(offset))?;
+        (0..node_count)
+            .map(|_| {
+                let mut raw = [0; 8];
+                input.read_exact(&mut raw)?;
+                let value = f64::from_le_bytes(raw);
+                if !value.is_finite() {
+                    return Err(invalid());
+                }
+                Ok(value)
             })
             .collect()
     };
-    let source_lons = column("nodeLons");
-    let source_lats = column("nodeLats");
+    let source_lons = column("nodeLons")?;
+    let source_lats = column("nodeLats")?;
+    drop(input);
     let fingerprint = header["identity"]["sourceFingerprint"]
         .as_str()
         .unwrap_or("")
@@ -302,7 +324,7 @@ pub fn build_terminal_access_store(
         lons: vec![f64::NAN; ids.len()],
         lats: vec![f64::NAN; ids.len()],
         public_nodes: vec![0; ids.len()],
-        permissions: vec![0; ids.len()],
+        permissions: vec![3; ids.len()],
         authorized_gates: Vec::new(),
         gate_connections: Vec::new(),
     };
@@ -339,11 +361,20 @@ pub fn build_terminal_access_store(
             graph.public_nodes[to] = 1;
         }
     }
-    let rows = header["spatialRows"].as_f64().unwrap_or(1.0);
-    let columns = header["spatialColumns"].as_f64().unwrap_or(1.0);
-    let min_lat = header["spatialMinLat"].as_f64().unwrap_or(0.0);
-    let min_lon = header["spatialMinLon"].as_f64().unwrap_or(0.0);
-    let cell_degrees = header["spatialCellDegrees"].as_f64().unwrap_or(1.0);
+    let rows = header["spatialRows"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .ok_or_else(invalid)? as f64;
+    let columns = header["spatialColumns"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .ok_or_else(invalid)? as f64;
+    let min_lat = header["spatialMinLat"].as_f64().ok_or_else(invalid)?;
+    let min_lon = header["spatialMinLon"].as_f64().ok_or_else(invalid)?;
+    let cell_degrees = header["spatialCellDegrees"]
+        .as_f64()
+        .filter(|n| *n > 0.0)
+        .ok_or_else(invalid)?;
     let cell = |i: usize| -> f64 {
         let row = jsrt::min(
             rows - 1.0,
@@ -358,9 +389,8 @@ pub fn build_terminal_access_store(
     let mut public_order: Vec<usize> = (0..ids.len())
         .filter(|&i| graph.public_nodes[i] != 0)
         .collect();
-    public_order.sort_by(|&a, &b| cell(a).total_cmp(&cell(b)).then(ids[a].cmp(&ids[b])));
-    let node_count = header["nodeCount"].as_f64().unwrap_or(-1.0);
-    if public_order.len() as f64 != node_count {
+    public_order.sort_unstable_by(|&a, &b| cell(a).total_cmp(&cell(b)).then(ids[a].cmp(&ids[b])));
+    if public_order.len() as u64 != node_count {
         return Err(Error::new(
             "OSM source does not reproduce the public street snapshot node set; rebuild the City from the same inputs.",
         ));
@@ -424,8 +454,10 @@ pub fn build_terminal_access_store(
             "Authorized endpoint access requires a timetable with mapped public street anchors.",
         ));
     }
-    let mut gates = graph.authorized_gates.clone();
+    let mut gates = graph.authorized_gates;
     gates.sort_unstable();
+    gates.dedup();
+    gates.retain(|id| graph.permissions[graph.by_id[id]] & 2 != 0);
     let numbers = |values: &[f64]| Js::Array(values.iter().map(|v| Js::Number(*v)).collect());
     let indices =
         |values: &[usize]| Js::Array(values.iter().map(|v| Js::Number(*v as f64)).collect());
@@ -507,7 +539,7 @@ pub fn build_terminal_access_store(
         .with("directedEdges", sources.len())
         .with("privateWays", private_ways.len())
         .with("publicBoundaryComponents", boundary.len())
-        .with("authorizedGateNodes", graph.authorized_gates.len())
+        .with("authorizedGateNodes", gates.len())
         .with("sourceNodeIdentityVerified", true)
         .with("throughPrivateStreets", false)
         .with("buildMs", elapsed_ms(started)))
@@ -516,6 +548,31 @@ pub fn build_terminal_access_store(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authorizing_private_access_preserves_elevator_geometry() {
+        let tags = Tags::of(&[("highway", "elevator"), ("access", "private")]);
+        assert!(authorized_private_way(&tags, &[1, 2]).is_some());
+        assert!(authorized_private_way(&tags, &[1, 2, 3, 1]).is_none());
+    }
+
+    #[test]
+    fn authorization_respects_conditional_access_and_foot_precedence() {
+        for (foot, key, condition, expected) in [
+            ("private", "access:conditional", "no @ (Su)", false),
+            ("private", "access:conditional", "yes @ (Su)", true),
+            ("private", "foot:conditional", "no @ (Su)", false),
+            ("private", "foot:conditional", "yes @ (Su)", true),
+            ("yes", "access:conditional", "no @ (Su)", true),
+            ("yes", "foot:conditional", "no @ (Su)", false),
+        ] {
+            let mut tags = Tags::of(&[("access", "private"), ("foot", foot), (key, condition)]);
+            tags.set("highway", "footway");
+            assert_eq!(authorized_private_way(&tags, &[1, 2]).is_some(), expected);
+            tags.set("barrier", "gate");
+            assert_eq!(authorized_endpoint_node_walkable(&tags), expected);
+        }
+    }
 
     /// Ported from test/check-terminal-access-store.mjs.
     #[test]

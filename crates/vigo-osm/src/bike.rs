@@ -708,38 +708,6 @@ pub fn weekly_condition(input: &str) -> Option<Vec<(i32, i32)>> {
     Some(merged)
 }
 
-fn clauses(input: &str) -> Option<Vec<&str>> {
-    let mut parts = Vec::new();
-    let mut depth = 0i32;
-    let mut start = 0;
-    for (index, byte) in input.bytes().enumerate() {
-        match byte {
-            b'(' => {
-                depth += 1;
-                if depth > 1 {
-                    return None;
-                }
-            }
-            b')' => {
-                depth -= 1;
-                if depth < 0 {
-                    return None;
-                }
-            }
-            b';' if depth == 0 => {
-                parts.push(&input[start..index]);
-                start = index + 1;
-            }
-            _ => {}
-        }
-    }
-    if depth != 0 {
-        return None;
-    }
-    parts.push(&input[start..]);
-    (parts.len() <= 32).then_some(parts)
-}
-
 /// Ordered `rule -> intervals`, as the JavaScript Map.
 pub type WeeklyValues = Vec<(String, Vec<(i32, i32)>)>;
 
@@ -756,7 +724,7 @@ pub fn compile_weekly_values(
         return None;
     }
     let mut parsed: Vec<(&str, Vec<(i32, i32)>)> = Vec::new();
-    for part in clauses(conditional)? {
+    for part in rules::conditional_clauses(conditional)? {
         // /^\s*([a-z_0-9-]+)\s*@\s*(.*?)\s*$/
         let at = skip_spaces(part, 0);
         let rule_length = part[at..]

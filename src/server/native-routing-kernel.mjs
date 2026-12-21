@@ -909,14 +909,32 @@ export function describeNativePlaces(streetStorePath, routingStorePath, coordina
   return binding.describePlaces(streetStorePath ?? '', routingStorePath ?? '', coordinates.flatMap(([lon, lat]) => [Number(lon), Number(lat)]))
 }
 
-// Geometry executes inside the existing Reach worker/CLI. No JS fallback: a
-// stale addon must fail explicitly instead of silently restoring old topology.
-export function nativeRasterAreas(values, width, height, bounds, cutoffs, surface, cells = false) {
-  if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1 || width * height !== values.length || values.length > 1_048_576) {
-    throw new Error('Invalid Reach raster dimensions')
-  }
+// The Rust kernels borrow the same immutable typed grids for each operation.
+// Reject shared memory before exposing it as a Rust slice.
+function reachGrid(values, width, height) {
+  if (values.length > 1_048_576 || (width !== undefined && (
+    !Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1 || width * height !== values.length
+  ))) throw new Error('Invalid Reach raster dimensions')
   if (typeof SharedArrayBuffer !== 'undefined' && values.buffer instanceof SharedArrayBuffer) throw new Error('Reach boundaries require an owned raster buffer')
-  const raster = values instanceof Float64Array ? values : Float64Array.from(values, value => Number.isFinite(value) ? value : Infinity)
+  return values instanceof Float64Array ? values : Float64Array.from(values, value => Number.isFinite(value) ? value : Infinity)
+}
+
+export function nativeReachComparison(baseline, scenario, cutoffs) {
+  const { counts, stats } = JSON.parse(loadNativeBinding().reachCompare(reachGrid(baseline), reachGrid(scenario), cutoffs))
+  for (const row of stats) row.meanSavedMinutes = Math.round(row.meanSavedMinutes * 1000) / 1000
+  return { counts, stats }
+}
+
+export function nativeReachCounts(values, cutoffs) {
+  return loadNativeBinding().reachCounts(reachGrid(values), cutoffs)
+}
+
+export function nativeReachEncoding(values) {
+  return loadNativeBinding().reachEncode(reachGrid(values))
+}
+
+export function nativeRasterAreas(values, width, height, bounds, cutoffs, surface, cells = false) {
+  const raster = reachGrid(values, width, height)
   const binding = loadNativeBinding()
   if (typeof binding.reachBoundaryAreas !== 'function') throw new Error('Rust routing binding lacks Reach boundaries. Rebuild the native kernel.')
   return JSON.parse(binding.reachBoundaryAreas(raster, width, height, bounds, cutoffs, surface, cells))
@@ -926,10 +944,7 @@ export function nativeRasterAreas(values, width, height, bounds, cutoffs, surfac
 // its fastest such street plus that walk, never through mapped water. Without
 // complete water coverage nothing is shaded.
 export function nativeOffStreetEstimates(values, width, height, bounds, water, walkSpeedKph) {
-  if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1 || width * height !== values.length || values.length > 1_048_576) {
-    throw new Error('Invalid Reach raster dimensions')
-  }
-  const raster = values instanceof Float64Array ? values : Float64Array.from(values, value => Number.isFinite(value) ? value : Infinity)
+  const raster = reachGrid(values, width, height)
   const binding = loadNativeBinding()
   if (typeof binding.reachOffStreetEstimates !== 'function') throw new Error('Rust routing binding lacks Reach off-street shading. Rebuild the native kernel.')
   return binding.reachOffStreetEstimates(raster, width, height, bounds, water ? JSON.stringify(water) : undefined, walkSpeedKph)

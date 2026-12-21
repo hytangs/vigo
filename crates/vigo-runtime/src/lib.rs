@@ -23,7 +23,11 @@ pub use network_overview::node::{NetworkOverviewTask, network_overview};
 #[cfg(any(feature = "node", test))]
 mod reach_boundaries;
 #[cfg(feature = "node")]
+mod reach_metrics;
+#[cfg(feature = "node")]
 pub use reach_boundaries::reach_boundary_areas;
+#[cfg(feature = "node")]
+pub use reach_metrics::{reach_compare, reach_counts, reach_encode};
 #[cfg(any(feature = "node", test))]
 mod reach_off_street;
 #[cfg(feature = "node")]
@@ -4342,7 +4346,15 @@ impl CoordinateKernel {
     #[cfg_attr(feature = "node", napi)]
     pub fn street_surface(
         &mut self,
+        input: StreetSurfaceInput,
+    ) -> napi::Result<StreetSurfaceResult> {
+        self.render_street_surface(input, false)
+    }
+
+    fn render_street_surface(
+        &mut self,
         mut input: StreetSurfaceInput,
+        map_only: bool,
     ) -> napi::Result<StreetSurfaceResult> {
         let reverse = input.reverse_direction == Some(true);
         let mut endpoint_seeds = None;
@@ -4487,7 +4499,7 @@ impl CoordinateKernel {
             &mut self.surface_reuse_cache,
             self.terminal_access.as_deref(),
             endpoint_seeds.as_deref(),
-            input,
+            street_analysis::SurfaceRequest { input, map_only },
         )
     }
 

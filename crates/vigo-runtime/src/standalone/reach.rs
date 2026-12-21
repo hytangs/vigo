@@ -908,7 +908,15 @@ impl City {
             Some(Some(mode @ ("baseline" | "scenario"))) => Some(mode.to_owned()),
             Some(_) => return fail("surfaceReuse must be baseline or scenario"),
         };
-        let mut result = self.street.street_surface(StreetSurfaceInput {
+        let include_nodes = flag(q, "includeNodes", false)?;
+        let map_only = !sample
+            && q["reachFormat"] == "map"
+            && zone_surface.is_none()
+            && grid.is_none()
+            && surface_reuse.is_none()
+            && !include_edges
+            && !include_nodes;
+        let input = StreetSurfaceInput {
             surface_reuse,
             bounds: bounds.clone(),
             width: size as u32,
@@ -921,13 +929,14 @@ impl City {
             walk_speed_kph: number(q, "walkSpeedKph", self.speed, 1., 8.)?,
             maximum_duration_minutes: maximum,
             independent_terminal_walk: false,
-            include_nodes: flag(q, "includeNodes", false)?,
+            include_nodes,
             node_evidence_limit: 30_000,
             include_edges,
             edge_evidence_limit: 0,
             expand_bounds_to_reached_edges: !sample,
             reverse_direction: Some(opt.arrive),
-        })?;
+        };
+        let mut result = self.street.render_street_surface(input, map_only)?;
         if let Some(values) = grid {
             result.reached_pixels = values.iter().filter(|v| v.is_finite()).count() as u32;
             result.full_surface_values = None;

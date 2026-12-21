@@ -407,7 +407,7 @@ pub(crate) fn resolve_updates(
     let date = clock.date;
     // Resolved once: every absolute event time is read on this origin.
     let origin = clock.zone.and_then(|zone| service_epoch(zone, date).ok());
-    let service_seconds = |epoch: i64| origin.map(|origin| (epoch - origin) as f64);
+    let service_seconds = |epoch: i64| origin.and_then(|s| epoch.checked_sub(s)).map(|t| t as f64);
     let trips = names.trip_index();
     let stations = Stations::new(input.stations, &names.stop_ids);
     let resolve = |update: &Value| -> Option<usize> {
@@ -485,6 +485,9 @@ pub(crate) fn resolve_updates(
             .map(|u| u["stopTimeUpdates"].as_array().map_or(0, Vec::len))
             .sum::<usize>()
             <= MAX_STOP_UPDATES;
+    // Avoid scanning every frequency trip for every record in a large feed.
+    let frequency_ids = (headways.len() > 8 && updates.len() > 8)
+        .then(|| headways.iter().map(String::as_str).collect::<HashSet<_>>());
     let batch = |range: &std::ops::Range<usize>| {
         let mut replacements = Vec::new();
         let mut added = Vec::new();
@@ -552,7 +555,11 @@ pub(crate) fn resolve_updates(
                 }
                 Err(reason) => return *reason,
             };
-            if headways.iter().any(|id| id == &names.trip_ids[trip]) {
+            let trip_id = &names.trip_ids[trip];
+            if frequency_ids.as_ref().map_or_else(
+                || headways.contains(trip_id),
+                |ids| ids.contains(trip_id.as_str()),
+            ) {
                 return Outcome::Unsupported;
             }
             if identities[&trip] > 1 {
@@ -696,7 +703,7 @@ pub(crate) fn corrected_calls(
             trip as usize,
             &stations,
             updates.get(index)?,
-            &|epoch| origin.map(|s| (epoch - s) as f64),
+            &|epoch| origin.and_then(|s| epoch.checked_sub(s)).map(|t| t as f64),
             &mut total,
         )
         .ok()?;
@@ -1074,9 +1081,36 @@ fn predict(
         .all(|pair| pair[0].sequence < pair[1].sequence);
     let mut cursor = 0;
     let mut last_sequence = None;
-    // Calls bound by reconciling a disagreeing stop and sequence must still
-    // follow the feed's order.
-    let (mut reconciled, mut ordered, mut last_index) = (false, true, None);
+    // Numbered updates use the cursor. For a long series of unnumbered or
+    // shifted calls, index each exact and local ID once. A loop makes a key
+    // ambiguous even if the earlier visit already received a prediction.
+    let mut by_stop = None;
+    let mut unique_call = |id: &str, calls: &[RealtimeCallInput]| {
+        if calls.len() < 16 || stop_updates.len() < 4 {
+            return only(
+                (0..calls.len()).filter(|&i| same_id(id, &stop_ids[calls[i].stop as usize])),
+            );
+        }
+        let index = by_stop.get_or_insert_with(|| {
+            let mut index = HashMap::with_capacity(calls.len());
+            for (i, call) in calls.iter().enumerate() {
+                let name = stop_ids[call.stop as usize].as_str();
+                let mut insert = |key| {
+                    index
+                        .entry(key)
+                        .and_modify(|entry| *entry = None)
+                        .or_insert(Some(i));
+                };
+                insert(name);
+                if name.contains('\u{1f}') {
+                    insert(local_id(name));
+                }
+            }
+            index
+        });
+        index.get(id).copied().flatten()
+    };
+    let mut last_index = None;
     for u in stop_updates {
         if u.get("scheduleRelationship").is_some_and(|v| {
             v != "SCHEDULED" && v != "SKIPPED" && v != "NO_DATA" && v != 0 && v != 1 && v != 2
@@ -1098,11 +1132,16 @@ fn predict(
             }
             last_sequence = Some(n);
         }
-        let stop_id = u["stopId"].as_str();
+        let stop_id = u
+            .get("stopId")
+            .map(|id| id.as_str().filter(|s| !s.is_empty()).ok_or(Invalid))
+            .transpose()?;
         let stop_matches = |c: &RealtimeCallInput| {
             stop_id.is_none_or(|id| same_id(id, &stop_ids[c.stop as usize]))
         };
-        let exact = if let Some(n) = sequence.filter(|_| increasing) {
+        let exact = if sequence.is_none() {
+            unique_call(stop_id.ok_or(Invalid)?, &calls)
+        } else if let Some(n) = sequence.filter(|_| increasing) {
             while cursor < calls.len() && calls[cursor].sequence < n as f64 {
                 cursor += 1;
             }
@@ -1132,30 +1171,34 @@ fn predict(
             if n as f64 > calls[terminal - 1].sequence
                 && (stop_matches(&calls[terminal]) || stations.shared(id, calls[terminal].stop))
             {
-                reconciled |= !stop_matches(&calls[terminal]);
                 calls[terminal].sequence = n as f64;
                 terminal
             } else {
                 // A disagreement can only resolve to a unique sibling at
                 // that sequence, or a unique stop if no such sequence exists.
-                reconciled = true;
-                let at_sequence = (0..calls.len()).filter(|&i| calls[i].sequence == n as f64);
-                if at_sequence.clone().next().is_some() {
-                    only(at_sequence.filter(|&i| stations.shared(id, calls[i].stop)))
+                if increasing {
+                    if cursor < calls.len() && calls[cursor].sequence == n as f64 {
+                        stations.shared(id, calls[cursor].stop).then_some(cursor)
+                    } else {
+                        unique_call(id, &calls)
+                    }
                 } else {
-                    only((0..calls.len()).filter(|&i| stop_matches(&calls[i])))
+                    let at_sequence = (0..calls.len()).filter(|&i| calls[i].sequence == n as f64);
+                    if at_sequence.clone().next().is_some() {
+                        only(at_sequence.filter(|&i| stations.shared(id, calls[i].stop)))
+                    } else {
+                        unique_call(id, &calls)
+                    }
                 }
                 .ok_or(Invalid)?
             }
         };
-        if matched[index].replace(u).is_some() {
+        // The feed must follow travel order, including mixed and ID-only updates.
+        if last_index.is_some_and(|last| last >= index) {
             return Err(Invalid);
         }
-        ordered &= last_index.is_none_or(|last| last < index);
+        matched[index] = Some(u);
         last_index = Some(index);
-    }
-    if reconciled && !ordered {
-        return Err(Invalid);
     }
     let mut delay = update
         .get("delaySeconds")
