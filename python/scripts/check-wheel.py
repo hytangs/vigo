@@ -51,16 +51,8 @@ with tempfile.TemporaryDirectory(prefix="vigo-wheel-") as directory:
                    if not key.startswith(("VIGO_", "PYTHON"))}
     environment.update(PATH="", NODE_OPTIONS="--invalid-host-option", VIGO_NATIVE_ROUTING_KERNEL="missing-host-kernel")
     code = "import importlib.metadata, vigo; assert importlib.metadata.version('vigo') == vigo.__version__; "
-    guard = """
-import sys
-from pathlib import Path
-def check_process(event, args):
-    if event == "subprocess.Popen":
-        engine = Path(args[0])
-        if engine.name not in {"vigo", "vigo.exe"} or engine.parent.name != "_runtime":
-            raise AssertionError(f"Unexpected process in platform wheel: {engine}")
-sys.addaudithook(check_process)
-"""
+    audit = root_source / "scripts/wheel_process.py"
+    guard = f"import runpy; runpy.run_path({str(audit)!r})['install']()\n"
     if bundled:
         code = guard + code
         code += "runtime = vigo.resolve_runtime(); assert runtime.source == 'bundled'; print('Bundled runtime:', runtime.product_version); "
@@ -71,7 +63,7 @@ sys.addaudithook(check_process)
         # unittest is in the standard library, so the clean venv needs no test packages.
         # Without tqdm, Build progress prints plain stage lines, so every live test runs.
         code = guard + (
-            "import runpy, unittest; "
+            "import unittest; from pathlib import Path; "
             f"tests = Path({str(root_source / 'tests')!r}); "
             "cases = [runpy.run_path(str(tests / name))[case] for name, case in "
             "[('test_live_runtime.py', 'LiveRuntimeTest'), ('test_short_walk_runtime.py', 'ShortWalkRuntimeTest')]]; "

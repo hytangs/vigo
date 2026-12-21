@@ -1,4 +1,45 @@
 {
+  "check:standalone-runtime": [
+    "test/check-format-050.mjs",
+    "test/check-standalone.mjs",
+    "test/check-scenario-collection.mjs",
+    "test/check-scenario-endpoint-access.mjs",
+    "test/check-service-calendar-boundaries.mjs",
+    "test/check-agency-timezones.mjs",
+    "test/check-standalone-prepared.mjs",
+    "test/check-standalone-parity.mjs",
+    "test/check-standalone-station-access.mjs",
+    "test/check-station-transfer-geometry.mjs",
+    "test/check-parent-station-frontiers.mjs",
+    "test/check-station-street-transfers.mjs",
+    "test/check-osm-platform-area.mjs",
+    "test/check-osm-platform-connections.mjs",
+    "test/check-pathway-cost-model.mjs",
+    "test/check-reach-grid.mjs",
+    "test/check-reach-all-day.mjs",
+    "test/check-linked-trips.mjs",
+    "test/check-express-interchanges.mjs",
+    "test/check-service-semantics.mjs",
+    "test/check-monte-carlo.mjs",
+    "test/check-flex.mjs",
+    "test/check-flex-limits.mjs",
+    "test/check-transfer-rule-specificity.mjs",
+    "test/check-flex-interchanges.mjs",
+    "test/check-flex-integrated.mjs",
+    "test/check-planned-flex.mjs",
+    "test/check-reach-arrive-by.mjs",
+    "test/check-wheelchair-routing.mjs",
+    "test/check-bike-search.mjs",
+    "test/check-bike-routing.mjs",
+    "test/check-bike-walk.mjs",
+    "test/check-bike-matrix.mjs",
+    "test/check-transit-isolation.mjs",
+    "test/check-standalone-http.mjs",
+    "test/check-realtime-polling.mjs",
+    "test/check-realtime-alerts.mjs",
+    "test/check-traffic-snapshots.mjs",
+    "test/check-ndw-polling.mjs"
+  ],
   "check:studio": [
     "test/check-package-audit.mjs",
     "test/check-build-memory.mjs",
@@ -85,7 +126,6 @@
     "test/check-cli-package.mjs"
   ],
   "check:packaged": [
-    "test/check-package-audit.mjs",
     "test/check-packaged-studio.mjs"
   ],
   "check:studio-runtime": [

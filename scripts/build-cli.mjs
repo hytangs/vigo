@@ -1,4 +1,4 @@
-import { chmod, mkdir, readFile, rename, rm } from 'node:fs/promises'
+import { access, chmod, mkdir, readFile, rename, rm } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { dirname, join, resolve } from 'node:path'
@@ -10,6 +10,11 @@ const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const outputRoot = join(repoRoot, 'public')
 const outputFile = join(outputRoot, 'vigo.mjs')
 const rolldownCli = join(repoRoot, 'node_modules', 'rolldown', 'bin', 'cli.mjs')
+
+if (process.env.VIGO_USE_BUILT_RUNTIME === '1') {
+  await access(outputFile)
+  process.exit(0)
+}
 
 await readFile(rolldownCli)
 await mkdir(outputRoot, { recursive: true })
