@@ -11,7 +11,7 @@
 //! The port follows the server's functions one by one; keep the two in step.
 //! `test/check-studio-presentation.mjs` compares their bytes, and fails once
 //! the server's file differs from the one ported here:
-//! `src/server/studio-route-plans.mjs` at SHA-256 ac7152eb3da333e6d25aae092b297b33d254764270eb22072828733aae5b975a.
+//! `src/server/studio-route-plans.mjs` at SHA-256 8b3c7aaf375612c75b346340ac49957f2fd466adc4a95118c8e584f7d200d35a.
 //!
 //! Studio measures a coordinate snap's straight hop with JavaScript's
 //! trigonometry, which Rust's does not match bit for bit. The body holds a
@@ -19,8 +19,8 @@
 //! endpoints, for the server to measure and write in.
 
 use serde::Deserialize;
-use serde_json::Value;
 use serde_json::value::RawValue;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -58,8 +58,8 @@ pub(crate) fn present(trace: &Value, inputs: &str) -> Option<Presented> {
     let studio = Studio {
         body: Fields::new(&inputs.body)?,
         context: Fields::new(&inputs.context)?,
-        policy: serde_json::from_str(inputs.walking_policy.get()).ok()?,
-        policy_text: inputs.walking_policy.get(),
+        policy: Cow::Owned(serde_json::from_str(inputs.walking_policy.get()).ok()?),
+        policy_text: Some(inputs.walking_policy.get()),
         direct_walk_limit_km: inputs.direct_walk_limit_km.get(),
         horizon_minutes: inputs.horizon_minutes.get(),
         connectors: RefCell::default(),
@@ -89,6 +89,137 @@ pub(crate) fn present(trace: &Value, inputs: &str) -> Option<Presented> {
     })
 }
 
+/// Build the same plan from native inputs without encoding a Studio request
+/// or round-tripping the answer through a second JSON parser.
+pub(super) fn analysis_plan(
+    body: &Value,
+    raw: &Value,
+    trace: &Value,
+) -> super::Result<Option<Value>> {
+    present_analysis(body, raw, trace, false)
+}
+
+// A failed waypoint leg is a component of the whole ordered query. It
+// reports the leg's search horizon even for a walking or driving query.
+pub(super) fn analysis_failure(body: &Value, leg: &Value) -> super::Result<Option<Value>> {
+    present_analysis(body, leg, leg, true)
+}
+
+fn present_analysis(
+    body: &Value,
+    raw: &Value,
+    trace: &Value,
+    blocked_leg: bool,
+) -> super::Result<Option<Value>> {
+    static POLICY: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(&super::build::policy::POLICY.identity)
+            .expect("walking policy is a JSON object")
+    });
+    let horizon = body["horizonMinutes"].as_f64().unwrap_or(480.);
+    let minutes = if body["timePreference"] == "arrive" {
+        horizon.min(
+            body["arriveMinutes"]
+                .as_f64()
+                .or_else(|| body["timeMinutes"].as_f64())
+                .or_else(|| body["departMinutes"].as_f64())
+                .unwrap_or(480.)
+                .max(0.),
+        )
+    } else {
+        horizon
+    };
+    let distance = if body["allowLongWalk"] == false {
+        body["maxWalkKm"].as_f64().unwrap_or(1.6).clamp(0.2, 5.)
+    } else {
+        body["maxStreetKm"]
+            .as_f64()
+            .unwrap_or(50.)
+            .clamp(0.05, 100.)
+    };
+    let limit = distance.min(minutes / 60. * WALKING_SPEED_KPH);
+    let studio = Studio {
+        body: Fields::Direct(body),
+        context: Fields::Direct(&Value::Null),
+        policy: Cow::Borrowed(&*POLICY),
+        policy_text: None,
+        direct_walk_limit_km: &number_string(limit),
+        horizon_minutes: &number_string(horizon),
+        connectors: RefCell::default(),
+    };
+    let plan = if blocked_leg {
+        studio.blocked_plan(Some(raw), trace).map(Some)
+    } else {
+        studio.studio_plan(raw, trace)
+    }
+    .ok_or("Invalid analytical journey returned by engine")?;
+    let Some(plan) = plan else { return Ok(None) };
+    let mut value = owned(J::Obj(plan), &studio.connectors.borrow())?;
+    if body["routingDataMode"] == "realtime" || trace["dataMode"] == "realtime" {
+        let d = &mut value["diagnostics"];
+        d["routingDataMode"] = json!("realtime");
+        d["routingDataProvenance"]["mode"] = json!("realtime");
+        let live_status = trace["diagnostics"]["realtime"]["status"].as_str();
+        d["routingDataProvenance"]["realtimeApplied"] = json!(
+            trace["dataMode"] == "realtime"
+                && live_status.is_none_or(|status| matches!(
+                    status,
+                    "applied" | "partial" | "cancellations_only"
+                ))
+        );
+        if trace["dataMode"] != "realtime" {
+            d["realtimeRouting"] = json!({"mode":"full-snapshot","status":"scheduled_fallback",
+                "fallbackReason":"realtime_snapshot_unavailable","appliedTrips":0,"canceledTrips":0,
+                "coverage":{"inputUpdates":0,"appliedUpdates":0,"rejectedUpdates":0,"prunedUpdates":0,"complete":false}});
+        } else if trace["diagnostics"]["realtime"].is_object() {
+            let mut live = trace["diagnostics"]["realtime"].clone();
+            let updates = live["feedTripUpdates"].as_u64().unwrap_or(0);
+            if let Some(c) = live["coverage"].as_object_mut() {
+                c.entry("inputUpdates").or_insert(json!(updates));
+                c.entry("prunedUpdates").or_insert(json!(0));
+            }
+            d["realtimeRouting"] = live;
+        }
+    }
+    Ok(Some(value))
+}
+
+/// Preserve the ready-plan ID algorithm for ordered journeys too.
+pub(super) fn ordered_id(payload: &Value) -> String {
+    let mut bytes = Vec::new();
+    stable_value(&mut bytes, payload);
+    hash_id("ordered", &bytes)
+}
+
+fn owned(j: J, connectors: &[[f64; 4]]) -> super::Result<Value> {
+    Ok(match j {
+        J::Undef | J::Null => Value::Null,
+        J::Bool(b) => Value::Bool(b),
+        J::Num(n) => super::analysis::numeric(n),
+        J::Str(s) => Value::String(s.into_owned()),
+        J::Arr(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| owned(item, connectors))
+                .collect::<super::Result<_>>()?,
+        ),
+        J::Obj(object) => {
+            let mut v = serde_json::Map::new();
+            for (key, item) in object.0 {
+                if !matches!(item, J::Undef) {
+                    v.insert(key.to_owned(), owned(item, connectors)?);
+                }
+            }
+            Value::Object(v)
+        }
+        J::Raw(value) => value.clone(),
+        J::Text(text) => serde_json::from_str(text)?,
+        J::Connector(index) => {
+            let [a, b, c, d] = connectors[index];
+            Value::from(vigo_format::js_math::haversine_km(a, b, c, d))
+        }
+    })
+}
+
 /// The server's presentation inputs. Every value keeps the text the server
 /// wrote, so a value it echoes keeps its key order and number spelling.
 #[derive(Deserialize)]
@@ -106,7 +237,10 @@ struct Inputs<'a> {
 }
 
 /// An input object's fields, as text to echo and as values to read.
-struct Fields<'a>(HashMap<Cow<'a, str>, (&'a str, Value)>);
+enum Fields<'a> {
+    Wire(HashMap<Cow<'a, str>, (&'a str, Value)>),
+    Direct(&'a Value),
+}
 
 impl<'a> Fields<'a> {
     fn new(raw: &HashMap<Cow<'a, str>, &'a RawValue>) -> Option<Self> {
@@ -116,21 +250,28 @@ impl<'a> Fields<'a> {
                 Some((key.clone(), (text.get(), value)))
             })
             .collect::<Option<_>>()
-            .map(Self)
+            .map(Self::Wire)
     }
     /// The field's value; `None` is JavaScript's `undefined`.
     fn get(&self, key: &str) -> Option<&Value> {
-        self.0.get(key).map(|(_, value)| value)
+        match self {
+            Self::Wire(values) => values.get(key).map(|(_, value)| value),
+            Self::Direct(values) => values.get(key),
+        }
     }
     /// The field as the server would write it.
     fn echo(&self, key: &str) -> J<'_> {
-        self.0.get(key).map_or(J::Undef, |(text, _)| J::Text(text))
+        match self {
+            Self::Wire(values) => values.get(key).map_or(J::Undef, |(text, _)| J::Text(text)),
+            Self::Direct(values) => J::raw(values.get(key)),
+        }
     }
     /// `field ?? fallback`, as the server would write it.
     fn echo_or<'s>(&'s self, key: &str, fallback: J<'s>) -> J<'s> {
-        match self.0.get(key) {
-            Some((text, value)) if !value.is_null() => J::Text(text),
-            _ => fallback,
+        if self.get(key).is_some_and(|v| !v.is_null()) {
+            self.echo(key)
+        } else {
+            fallback
         }
     }
 }
@@ -302,8 +443,8 @@ const WALKING_SPEED_KPH: f64 = 4.8;
 struct Studio<'a> {
     body: Fields<'a>,
     context: Fields<'a>,
-    policy: Value,
-    policy_text: &'a str,
+    policy: Cow<'a, Value>,
+    policy_text: Option<&'a str>,
     direct_walk_limit_km: &'a str,
     horizon_minutes: &'a str,
     connectors: RefCell<Vec<[f64; 4]>>,
@@ -516,7 +657,7 @@ impl Studio<'_> {
             "serviceDay": body.echo("serviceDay"),
             "timePreference": self.time_preference(),
             "requestedTimeMinutes": requested_time,
-            "walkingPolicy": J::Text(self.policy_text),
+            "walkingPolicy": self.policy_text.map_or(J::Raw(&self.policy),J::Text),
             "searchParameters": J::Obj(search),
             "realtimeApplied": J::Bool(false),
             "cityRevision": J::raw(at(trace_ref, "cityRevision")).or(J::Null),
@@ -1686,7 +1827,11 @@ fn fixed_number(value: f64, digits: usize) -> f64 {
 fn plan_id(prefix: &str, payload: &Obj) -> Option<String> {
     let mut text = Vec::with_capacity(1 << 10);
     stable_object(&mut text, payload)?;
-    let digest = Sha256::digest(&text);
+    Some(hash_id(prefix, &text))
+}
+
+fn hash_id(prefix: &str, text: &[u8]) -> String {
+    let digest = Sha256::digest(text);
     let mut value = u64::from_be_bytes(digest[..8].try_into().unwrap());
     let mut digits = vec![];
     loop {
@@ -1697,7 +1842,7 @@ fn plan_id(prefix: &str, payload: &Obj) -> Option<String> {
         }
     }
     digits.reverse();
-    Some(format!("{prefix}-{}", String::from_utf8(digits).unwrap()))
+    format!("{prefix}-{}", String::from_utf8(digits).unwrap())
 }
 
 /// Studio's `stableJson`: sorted keys, and `undefined` written as such.

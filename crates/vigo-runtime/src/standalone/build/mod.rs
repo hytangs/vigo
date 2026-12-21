@@ -8,7 +8,7 @@ mod access;
 mod cch;
 mod host;
 mod internal;
-mod policy;
+pub(super) mod policy;
 mod publish;
 mod raw;
 mod scenarios;

@@ -550,7 +550,13 @@ impl City {
             let n = t.stop_ids.len();
             let scenario = source_scenario.filter(|_| !linked_view);
             let excluded = scenario_exclusions(scenario, t)?;
-            let excluded_count = excluded.len();
+            let mut excluded_count = if linked_view {
+                self.scenario_view
+                    .as_ref()
+                    .map_or(0, |view| view.excluded_trips)
+            } else {
+                excluded.len()
+            };
             let input = TimetableManyQueryInput {
                 origin_stops: a.stops,
                 origin_walk_seconds: a.seconds,
@@ -589,6 +595,7 @@ impl City {
                     &opt,
                     Self::validated_service_date(q)?,
                 )?;
+                excluded_count = overlay.input.excluded_trips.len();
                 overlay_members = overlay
                     .input
                     .overlay_base_stops
@@ -1080,6 +1087,11 @@ impl City {
             self.latest_boardings(scenario.filter(|_| !linked_view), destination, opt, maximum);
         self.pinned_timetable = false;
         let (latest, mut transit) = searched?;
+        if (planned || linked_view)
+            && let Some(view) = self.scenario_view.as_ref()
+        {
+            transit["excludedTrips"] = json!(view.excluded_trips);
+        }
         let t = self.timetable.as_ref().unwrap();
         let planned_stops = self.scenario_view.as_ref().filter(|_| planned);
         for (i, &departure) in latest.iter().enumerate() {

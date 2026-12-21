@@ -63,16 +63,18 @@ For a packaged installation, download the `VIGO-Python-…` ZIP matching your OS
 python -m pip install "/path/to/vigo-1.0.6-py3-none-PLATFORM.whl[speed]"
 ```
 
-Platform wheels include Node, the headless CLI bundle, the Rust kernel, and the `vigo` engine executable. The optional `speed` extra adds accelerated JSON decoding. Omit the extra for the dependency-free Python package; the packaged Engine is still included. Python 3.10 or newer is required.
+Platform wheels include the Rust engine. Python 3.10 or newer is required. Omit `[speed]` to use the standard JSON decoder.
+
+If an earlier 1.0.6 wheel is installed, verify the new archive's SHA-256, add `--force-reinstall` to this command and restart Python. The version number stays the same. The archive's `runtime-manifest.json` identifies the source commit and the engine payload.
 
 From a source checkout, install the wrapper and select a separately built Engine:
 
 ```sh
 python -m pip install -e ".[speed]"
-export VIGO_RUNTIME=/path/to/headless-runtime
+export VIGO_RUNTIME=/path/to/vigo
 ```
 
-`VIGO_RUNTIME` can name a complete headless directory or a built `vigo.mjs` file. A source `.mjs` needs system Node and its matching native kernel. See [runtime selection](#select-a-runtime) for complete layouts and Windows usage.
+Use the Rust executable from the matching Engine release or its containing directory. See [runtime selection](#select-a-runtime) for the search order and supported layouts.
 
 ### 2. Prepare the City
 
@@ -165,7 +167,7 @@ Query choices such as a walking limit, departure time, or time cutoff are not Sc
 
 VIGO checks a selected combination before running it. It never drops an unsupported change and quietly returns the unchanged City.
 
-Python supports planned service changes in Reach and in Monte Carlo Route, Matrix and Reach, plus supplied traffic in Drive Route/Matrix. Python live-transit Scenarios, realtime transit Matrix, and realtime Reach are unsupported. Supplied traffic uses the shared native driving kernel and requires an engine that advertises that capability.
+For transit, use a [supplied snapshot](#route-with-a-transit-snapshot) for Route, Matrix or Reach. Planned service changes work with transit Reach and Monte Carlo Route, Matrix and Reach. Drive Route and Matrix accept a supplied traffic state. Choose one state per Scenario.
 
 `city.supports(query)` and `scenario.supports(query)` return a `Support` value with a reason and available alternative when the selected context cannot execute a combination. This is not a complete data-validation pass; execution still checks points, dates, and runtime inputs. See the [Python support table](reference.md#scenario).
 
@@ -364,6 +366,34 @@ with vigo.open("./boston") as city:
 A shared destination and deadline share one reverse timetable scan. A shared origin and departure share one forward scan. Keep the City open while changing endpoint groups. A request accepts up to 100,000 pairs; the product of origin and destination counts is the relevant size.
 
 For arrive-by Matrix, `durationMinutes` runs from the latest departure to the requested deadline, including waiting after early arrival. Use `include_journeys=True` when actual arrival and timed legs matter; `include_geometry=True` additionally materializes their paths. These options increase output and assembly work. The [results guide](#matrix-1) explains row status, missing durations, and nested journeys.
+
+### Route with a transit snapshot
+
+Use this workflow to compare the published timetable with the latest predictions. Save a decoded [GTFS-Realtime snapshot](https://github.com/hytangs/vigo/blob/main/docs/guides/rust-standalone.md#transit-snapshot) in `snapshot.json`. The file should contain the snapshot object itself, with `tripUpdates` and the original `feedTimestamp` in Unix seconds. In a multi-feed City, include `sourceScope` to distinguish trips that share an ID. Choose a service date and time covered by your feed.
+
+```python
+import json
+from pathlib import Path
+import vigo
+
+snapshot = json.loads(Path("snapshot.json").read_text(encoding="utf-8"))
+query = vigo.Route(
+    [-71.11902, 42.37334], [-71.05524, 42.35227],
+    depart_at="08:00", service_date="2026-10-05", require_transit_ride=True,
+)
+with vigo.open("./boston") as city:
+    observed = city.scenario("Morning updates", live=snapshot)
+    scheduled = city.run(query)
+    updated = observed.run(query)
+    report = updated.value["diagnostics"]["realtimeRouting"]
+    print(report["status"], report["coverage"])
+    print(scheduled.status, scheduled.duration_minutes)
+    print(updated.status, updated.duration_minutes)
+```
+
+Reuse `observed` for a batch of Route, Matrix or Reach queries. Each resident Rust worker installs the snapshot once and reuses it until you switch live states. Calling `city.run(query)` still uses the schedule. Python never polls a feed. Create another Scenario when new data arrive. The entire installation request must fit in 8 MiB.
+
+Inspect `realtimeRouting` for Route or `result.to_dict()["diagnostics"]["realtime"]` for Matrix and Reach. A status of `partial` means only some updates applied. With `stale_fallback` or `no_matches`, the scheduled timetable remains in effect. Rust checks freshness even when reusing a snapshot. Preserve the source timestamps when investigating a fallback.
 
 ### Compare a service proposal
 
@@ -625,7 +655,7 @@ The input is a saved `result.export("result.json")` file. The script writes `jou
 
 | Install | Engine requirement | Use it for |
 | --- | --- | --- |
-| Platform wheel with bundled runtime | Included Node, headless bundle, native kernel, and engine executable | A self-contained Python environment |
+| Platform wheel | Included Rust executable | A self-contained Python environment |
 | Source checkout or universal development wheel | Select a compatible external Engine | Wrapper development or an independently managed Engine |
 | Python with a complete Studio installation | Select the app or extracted distribution | Reusing the Engine shipped with Studio |
 
@@ -633,7 +663,9 @@ Python requires version 3.10 or newer. Install a local platform wheel with `pyth
 
 For a source install, run `python -m pip install -e .` from the wrapper checkout, then select a compatible runtime explicitly. An adjacent Engine checkout is not automatically selected. Maintainers can [stage and build a headless platform wheel](../CONTRIBUTING.md#build-a-headless-wheel).
 
-The wheel runs the VIGO compiler, `vigo.mjs`, as a resident process with its own private Node; routing runs in the engine's Rust executable and kernels. `vigo.build()` runs the engine executable shipped beside `vigo.mjs` directly, so building starts no Node. It is not a direct Python/Rust extension, and Python needs no system Node or Rust.
+Python starts the Rust executable directly. `vigo.build()` starts a separate build process. The first query opens a resident stream and subsequent queries reuse it. Neither path starts Node.js. The wheel needs no compiler or Studio installation.
+
+When measuring memory, sample the Python process and its live descendants together. At each sample add their resident set sizes (RSS), including each Rust worker, then report the largest total. The Python process alone omits the engine. Adding independent process peaks can combine observations from different times. On Linux, proportional set size (PSS) helps account for shared pages. Record the sampling interval, worker count and which phases you included.
 
 ### From GTFS and OSM to the first answer
 
@@ -713,7 +745,7 @@ Keep the whole City directory when moving or packaging it: it contains the
 street indexes, prepared station-access state, and retained timetable snapshots.
 
 The current VIGO runtime restores these prepared files instead of repeating
-their compilation. Node and the packaged runtime share the same portable
+their compilation. Studio and the Rust executable share the same portable
 timetable format. A new set of active services may need one timetable
 preparation; dates with identical active services share it. The timetable disk
 cache is bounded, so an evicted pattern needs preparation again. Missing or
@@ -741,11 +773,11 @@ Selection follows this order:
 
 1. The explicit `runtime=` argument.
 2. `VIGO_RUNTIME`, then `VIGO_APP`.
-3. The bundled headless runtime.
-4. Installed `VIGO Studio.app` locations on macOS.
+3. The Rust executable bundled with the platform wheel.
+4. `VIGO_STANDALONE_PATH` if set, then installed `VIGO Studio.app` locations on macOS.
 5. `vigo` on `PATH`.
 
-An invalid explicit setting fails rather than selecting another engine. Once a complete bundled layout is selected, a failed capability check also ends discovery. Sibling source checkouts are not discovered implicitly. VIGO Python V1 supports the VIGO V1 engine, API 1.0, capability schema v3, City format 1, Result schema 1, the public commands, and advertised trace output. Other API versions and capability schemas are rejected at runtime selection.
+An invalid explicit selection ends discovery. A bundled engine that fails its compatibility check is also reported. The native engine must advertise `vigo.standalone.capabilities.v1`, City format 1, per-request service dates and the `vigo.analysis.v1` stream. Older engines that lack this stream require an updated executable. Existing prepared Cities remain readable.
 
 Use a path for a complete runtime directory or executable. Use an argument sequence for a custom command; a shell command string is not split into executable and arguments:
 
@@ -755,13 +787,21 @@ with vigo.open("./boston", runtime=runtime) as city:
     print(city.runtime.source, city.runtime.product_version)
 ```
 
-Selecting a source `vigo.mjs` file uses system Node. Build its compatible native kernel and CLI together; the [maintainer build steps](../CONTRIBUTING.md#build-a-headless-wheel) show the required Engine commands.
+For an existing configuration that names `vigo.mjs`, Python looks for the companion Rust executable. It never executes the script. For a source build, set `VIGO_RUNTIME` directly to `target/release/vigo` (or `vigo.exe` on Windows). See the [maintainer build steps](../CONTRIBUTING.md#build-a-headless-wheel).
 
-Platform wheels include a private Node 24.18.0 executable, `vigo.mjs`, the native kernel, the `vigo` engine executable, license notices, and a checksum manifest. Supported build targets are macOS 14+ ARM64/x64, Linux ARM64/x64 with glibc 2.39+ (Ubuntu 24.04 builders), and Windows x64. A wheel must match the target OS and CPU. Source installs and universal development wheels need an external runtime. No import-time or query-time downloads occur.
+Platform wheels contain the Rust executable, license notices and a checksum manifest. The release targets macOS 14+ on Apple silicon, Linux ARM64/x64 with glibc 2.39+ and Windows x64. Match the OS and CPU to the machine running Python. Imports and queries make no runtime downloads.
 
-A headless runtime directory can also be passed to `runtime=`. Keep its files together. To use Studio as the runtime, select a complete macOS `.app`, extracted Studio distribution, or packaged executable with its `resources` directory. Bundled/headless child processes inherit only OS paths and locale settings; provider secrets, Node injection options, and foreign kernel overrides are excluded. Explicit external commands retain the caller's environment.
+Pass the executable or its directory to `runtime=`. To reuse Studio's engine, select a complete macOS `.app`, extracted distribution or packaged executable with its `resources` directory. Python launches the packaged engine directly. Wheel and Studio processes inherit only OS paths and locale settings. Explicit standalone commands retain the caller's environment.
 
-Successful capability checks are retained for up to eight runtime identities. Each lookup checks the command files' and explicitly selected native kernel's metadata, so replacing or rebuilding the runtime triggers a new check. Failed checks are not cached. Returned capability dictionaries are independent copies. Pass a previously resolved `RuntimeInfo` to reuse that selection explicitly.
+Successful capability checks are retained for up to eight runtime identities. Replacing or rebuilding the executable triggers a new check. Failed checks are never cached. Returned capability dictionaries are independent copies. Pass a previously resolved `RuntimeInfo` to reuse that selection.
+
+```python
+import vigo
+
+engine = vigo.resolve_runtime()
+print(engine.path)
+print(engine.capabilities["output"]["analysisSchema"])  # vigo.analysis.v1
+```
 
 Matrix requires advertised resident execution. Supplied traffic for Drive Route/Matrix requires the corresponding advertised capability; traffic is sent in explicit realtime mode. Transfer caps, arrive-by Matrix, journey output, and transit cache controls also require their advertised capabilities. Unsupported combinations raise `UnsupportedQuery`; Python validates these options before sending each query to the resident stream.
 
@@ -859,8 +899,8 @@ Explicit `runtime=`, `VIGO_RUNTIME`, and `VIGO_APP` take precedence over a bundl
 | Symptom | Check and next action |
 | --- | --- |
 | No compatible VIGO runtime | Confirm that the install includes a platform runtime, or select a complete external runtime. Source installs require an external Engine. |
-| Native library cannot load | Check OS, CPU, and platform requirements; keep the Node executable, bundle, and native kernel from the same runtime together. |
-| External `.mjs` cannot run | A source bundle needs compatible system Node and its native kernel. Prefer a complete headless runtime directory or follow Engine's source-build guide. |
+| Engine cannot start | Check the wheel's OS, CPU and system requirements. Reinstall from the matching archive. |
+| Old CLI or missing analysis stream | Point `VIGO_RUNTIME` at the new Rust executable or remove the override to use the bundled one. |
 | Studio installation cannot run as a runtime | Select a complete app or extracted distribution, including its `resources` directory. |
 | API compatibility succeeds but a feature is unsupported | API compatibility and optional Query capabilities are separate. Inspect `city.supports(query)` and the runtime's advertised capabilities. |
 
@@ -872,7 +912,7 @@ If the build destination already exists, use a new directory or intentionally pa
 
 ### Distinguish unsupported from blocked
 
-`UnsupportedQuery` means a requested combination cannot run. Inspect `error.support.reason` and `error.support.available`. Planned service changes support Reach; supplied traffic supports Drive Route/Matrix with the advertised capability; Python live transit is unsupported. `supports()` checks combinations, not every endpoint, date, or data-dependent constraint.
+`UnsupportedQuery` means a requested combination cannot run. Inspect `error.support.reason` and `error.support.available`. Live transit requires a supported transit query and a single snapshot. Keep it separate from traffic, planned service, Flex and Monte Carlo requests. `supports()` checks combinations, not every endpoint, date, or data-dependent constraint.
 
 `InvalidQuery` covers Python-side request checks. Additional invalid requests can fail in Engine and surface as `VigoError`; catch that base class at a batch boundary when every query failure must be retained. See the [batch workflow](#retain-every-batch-outcome).
 

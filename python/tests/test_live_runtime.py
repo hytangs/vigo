@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import unittest
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -22,7 +23,7 @@ def _one_shot(runtime, city, kind, request, arguments, timeout):
     from vigo.runtime import _command_environment
 
     response = subprocess.run(
-        [*runtime.command, kind, f"--city={city}", "--request=-", "--diagnostics=trace", *arguments],
+        [*runtime.command, kind, f"--city={city}", "--request=-", "--format=analysis", *arguments],
         input=json.dumps(request, allow_nan=False), text=True, encoding="utf-8",
         capture_output=True, check=True, timeout=timeout,
         env=_command_environment(runtime.command),
@@ -54,6 +55,131 @@ class LiveRuntimeTest(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls.city.close()
         cls.temporary.cleanup()
+
+    def test_realtime_snapshot_is_pinned_reused_and_isolated(self) -> None:
+        from vigo.model import _QueryStream
+        update = {"tripId": "T1", "startDate": "20260715", "scheduleRelationship": "CANCELED"}
+        source = {"feedTimestamp": int(dt.datetime.now(dt.timezone.utc).timestamp()), "tripUpdates": [update]}
+        cancelled = self.city.scenario("cancel T1", live=source)
+        update["tripId"] = "unknown"  # Mutating the caller's input cannot change a captured state.
+        missed = self.city.scenario("unmatched", live=source)
+        route = {"service_date": "2026-07-15", "max_walk_km": 0.2, "require_transit_ride": True}
+        sent = []
+        exchange = _QueryStream._exchange
+
+        def inspect(stream, request_id, wire, deadline):
+            sent.append(json.loads(wire))
+            return exchange(stream, request_id, wire, deadline)
+
+        with patch.object(_QueryStream, "_exchange", inspect):
+            for clock in ({"depart_at": "07:55"}, {"arrive_by": "08:30"}):
+                options = {**route, **clock}
+                baseline = self.city.route("A", "B", **options)
+                self.assertEqual(baseline.status, "ready")
+                result = cancelled.route("A", "B", **options)
+                self.assertEqual(result.status, "blocked")
+                diagnostics = result.value["diagnostics"]
+                self.assertEqual(diagnostics["realtimeRouting"]["canceledTrips"], 1)
+                self.assertTrue(diagnostics["routingDataProvenance"]["realtimeApplied"])
+                matrix = cancelled.matrix(["A"], ["B"], **options)
+                self.assertEqual(matrix.rows[0]["status"], "blocked")
+                self.assertEqual(matrix.to_dict()["diagnostics"]["realtime"]["canceledTrips"], 1)
+                endpoint = {"origin": "A"} if "depart_at" in clock else {"destination": "B"}
+                reach = cancelled.reach(**endpoint, **clock, service_date="2026-07-15",
+                                        max_walk_km=0.2, raster_size=48, extent_radius_km=2)
+                self.assertEqual(reach.to_dict()["diagnostics"]["realtime"]["canceledTrips"], 1)
+                before = self.city.route("A", "B", **options)
+                self.assertEqual(before.duration_minutes, baseline.duration_minutes)
+                self.assertEqual(before.query["routingDataMode"], "scheduled")
+        installs = [m for m in sent if m["kind"] == "realtimeInstall"]
+        self.assertEqual(len(installs), 1)
+        realtime = [m for m in sent if m.get("routingDataMode") == "realtime"]
+        self.assertEqual(len(realtime), 6)
+        self.assertEqual(len({m["realtimeGeneration"] for m in realtime}), 1)
+        self.assertFalse(any("realtimeSnapshot" in m for m in realtime))
+
+        expected = self.city.route("A", "B", depart_at="07:55", **route)
+        for alternative in (missed, self.city.scenario("old", live={
+            "tripUpdates": [{"tripId": "T1", "startDate": "20260715", "scheduleRelationship": "CANCELED"}],
+            "feedTimestamp": 1,
+        })):
+            answer = alternative.route("A", "B", depart_at="07:55", **route)
+            self.assertEqual(answer.duration_minutes, expected.duration_minutes)
+            report = answer.value["diagnostics"]
+            self.assertIn(report["realtimeRouting"]["status"], ("no_matches", "stale_fallback"))
+            self.assertFalse(report["routingDataProvenance"]["realtimeApplied"])
+        with self.assertRaises(vigo.VigoError):
+            self.city.scenario("invalid", live={}).route("A", "B", depart_at="07:55", **route)
+        self.assertEqual(cancelled.route("A", "B", depart_at="07:55", **route).status, "blocked")
+        self.assertFalse(cancelled.supports(vigo.Route("A", "B", mode="walk")).supported)
+        self.assertFalse(cancelled.supports(vigo.Route("A", "B", flex={})).supported)
+
+    def test_realtime_matrix_uses_the_same_timetable_as_each_journey(self) -> None:
+        options = {"service_date": "2026-07-15", "depart_at": "07:55", "max_walk_km": 0.2,
+                   "require_transit_ride": True}
+        live = self.city.scenario("delay", live={
+            "feedTimestamp": int(dt.datetime.now(dt.timezone.utc).timestamp()),
+            "tripUpdates": [{"tripId": "T1", "startDate": "20260715", "delaySeconds": 120}],
+        })
+        point = live.route("A", "X", **options)
+        reference = self.city.route("A", "X", **options)
+        self.assertAlmostEqual(point.duration_minutes, reference.duration_minutes + 2)
+        for field in ("scannedDepartures", "relaxedStops"):
+            self.assertIs(type(reference.value["diagnostics"][field]), int)
+        matrix = live.matrix(["A"], ["X"], **options, include_journeys=True, include_geometry=True)
+        cell = matrix.rows[0]
+        self.assertAlmostEqual(point.duration_minutes, cell["durationMinutes"])
+        report = cell["journey"]["diagnostics"]
+        self.assertEqual(report["realtimeRouting"]["status"], "applied")
+        self.assertTrue(report["routingDataProvenance"]["realtimeApplied"])
+        self.assertEqual(self.city.route("A", "X", **options).duration_minutes, reference.duration_minutes)
+
+    def test_live_switching_with_two_resident_workers(self) -> None:
+        # Three callers contend for two workers. A scheduled request must
+        # never inherit the cancellation or delay installed by another.
+        with vigo.open(self.city.path) as city, patch.object(city, "_stream_limit", 2):
+            stamp = int(dt.datetime.now(dt.timezone.utc).timestamp())
+            trip = {"tripId": "T1", "startDate": "20260715"}
+            delay = city.scenario("delay", live={"feedTimestamp": stamp, "tripUpdates": [
+                {**trip, "delaySeconds": 120}]})
+            cancel = city.scenario("cancel", live={"feedTimestamp": stamp, "tripUpdates": [
+                {**trip, "scheduleRelationship": "CANCELED"}]})
+            query = vigo.Route("A", "X", depart_at="07:55", service_date="2026-07-15",
+                               max_walk_km=0.2, require_transit_ride=True)
+            reference = city.run(query).duration_minutes
+            self.assertIsNotNone(reference)
+            for result in delay.run([query] * 6, workers=2):
+                self.assertAlmostEqual(result.duration_minutes, reference + 2)
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                states = [city, cancel, delay, delay, cancel, city] * 8
+                for state, result in zip(states, pool.map(lambda item: item.run(query), states), strict=True):
+                    if state is cancel:
+                        self.assertEqual(result.status, "blocked")
+                    else:
+                        self.assertAlmostEqual(result.duration_minutes, reference + (2 if state is delay else 0))
+
+    def test_matrix_pair_limit_and_recovery(self) -> None:
+        options = {"service_date": "2026-07-15", "depart_at": "07:55", "require_transit_ride": True,
+                   "max_walk_km": 0.2}
+        # Endpoint IDs remain distinct even when the underlying stop repeats.
+        matrix = self.city.matrix(["A"] * 400, ["B"] * 250, **options)
+        rows = matrix.iter_rows()
+        first = next(rows)
+        self.assertEqual(first["status"], "ready")
+        self.assertIs(type(first["departMinutes"]), int)
+        self.assertEqual(sum(1 for _ in rows), 99999)
+        with self.assertRaisesRegex(vigo.VigoError, "100000"):
+            self.city.matrix(["A"] * 11, ["B"] * 9091, **options)
+        self.assertEqual(self.city.matrix(["A"], ["B"], **options).rows[0]["status"], "ready")
+
+    def test_street_matrix_respects_the_python_distance_limit(self) -> None:
+        for mode in ("walk", "drive", "bike"):
+            with self.subTest(mode=mode):
+                options = {"service_date": "2026-07-15", "depart_at": "07:55", "mode": mode}
+                small = self.city.matrix(["A"], ["B"], max_distance_km=0.1, **options)
+                large = self.city.matrix(["A"], ["B"], max_distance_km=10, **options)
+                self.assertEqual(small.rows[0]["status"], "blocked")
+                self.assertEqual(large.rows[0]["status"], "ready")
 
     def test_conditional_booking_survives_route_and_matrix(self) -> None:
         inputs = Path(os.environ["VIGO_TEST_INPUTS"])

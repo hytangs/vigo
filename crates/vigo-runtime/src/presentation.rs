@@ -2170,8 +2170,8 @@ pub fn text(result: &Value) -> Option<String> {
     Some(text)
 }
 
-#[cfg(any(feature = "node", test))]
-fn select_detailed_indices(
+#[cfg(any(feature = "node", feature = "standalone", test))]
+pub(crate) fn select_detailed_indices(
     request: &Value,
     mut primary: Value,
     choices: &mut [Value],

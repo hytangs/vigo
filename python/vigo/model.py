@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import csv
 import datetime as dt
+import hashlib
 import json
 import math
 import os
@@ -264,11 +265,15 @@ class _QueryStream:
         self._per_request_date = city.runtime.capabilities.get("output", {}).get("requestServiceDate") is True
         self._lock = threading.Lock()
         self._sequence = 0
+        self._installed: object | None = None
+        self._generation = 0
         self._closed = False
         self._responses: queue.Queue[dict[str, Any] | BaseException] = queue.Queue(maxsize=1)
         self._writes: queue.Queue[bytes | None] = queue.Queue(maxsize=1)
         self._errors: deque[str] = deque(maxlen=40)
+        self._native = city.runtime.capabilities.get("output", {}).get("analysisSchema") == "vigo.analysis.v1"
         output_options = (
+            ["--stream-output=analysis"] if self._native else
             ["--stream-output=detailed"]
             if "detailed" in city.runtime.capabilities.get("output", {}).get("streamFormats", [])
             else ["--diagnostics=trace"]
@@ -368,7 +373,55 @@ class _QueryStream:
     def alive(self) -> bool:
         return not self._closed and self._process.poll() is None
 
-    def query(self, request: Mapping[str, Any]) -> dict[str, Any]:
+    def _exchange(self, request_id: str, encoded: bytes, deadline: float | None) -> dict[str, Any]:
+        if len(encoded) > _MAX_REQUEST_BYTES:
+            raise VigoError("VIGO request exceeds 8 MiB")
+        # The timeout covers both pipe backpressure and computation.
+        try:
+            self._writes.put_nowait(encoded)
+            del encoded
+            response = self._responses.get(timeout=self._timeout if deadline is None else max(0.0, deadline - time.monotonic()))
+        except queue.Full as error:
+            self._stop()
+            raise VigoError("VIGO query writer is unavailable") from error
+        except queue.Empty as error:
+            self._stop()
+            raise VigoTimeoutError(
+                f"VIGO Query exceeded {self._timeout:g} seconds"
+            ) from error
+        if isinstance(response, BaseException):
+            self._stop()
+            raise response
+        if response.get("id") != request_id:
+            self._stop()
+            raise VigoError("VIGO returned a response for the wrong request")
+        if response.get("status") == "error":
+            raise VigoError(
+                str(response.get("error", {}).get("message", "Query failed"))
+            )
+        return response
+
+    def _install(self, scenario: Scenario, deadline: float) -> int:
+        # Remember only a token. The worker must not keep a discarded
+        # Scenario or its full snapshot alive in the Python process.
+        if self._installed is scenario._live_key:
+            return self._generation
+        body = json.dumps(_thaw(scenario.live), allow_nan=False, separators=(",", ":"), sort_keys=True).encode()
+        identity = hashlib.sha256(body).hexdigest()
+        packet = (b'{"kind":"realtimeInstall","warm":false,"id":"' + identity.encode()
+                  + b'","snapshot":' + body + b'}\n')
+        del body
+        self._installed = None
+        reply = self._exchange(identity, packet, deadline)
+        generation = reply.get("generation")
+        if reply.get("installed") is not True or type(generation) is not int or generation < 0:
+            self._stop()
+            raise VigoError("VIGO did not acknowledge the realtime snapshot")
+        self._generation = generation
+        self._installed = scenario._live_key
+        return generation
+
+    def query(self, request: Mapping[str, Any], scenario: Scenario | None = None) -> dict[str, Any]:
         with self._lock:
             if not self.alive:
                 raise VigoError("VIGO query process is not running")
@@ -377,33 +430,19 @@ class _QueryStream:
             message = {**request, "id": request_id}
             if self._per_request_date:
                 message["serviceDate"] = self._request_date
-            assert self._process.stdin is not None
-            encoded = (json.dumps(message, allow_nan=False, separators=(",", ":")) + "\n").encode("utf-8")
-            if len(encoded) > _MAX_REQUEST_BYTES:
-                raise VigoError("VIGO request exceeds 8 MiB")
-            # The timeout covers both pipe backpressure and computation.
-            try:
-                self._writes.put_nowait(encoded)
-                del encoded
-                response = self._responses.get(timeout=self._timeout)
-            except queue.Full as error:
+            deadline = None
+            if scenario is not None and scenario.live is not None:
+                deadline = time.monotonic() + self._timeout
+                message["routingDataMode"] = "realtime"
+                message["realtimeGeneration"] = self._install(scenario, deadline)
+            elif scenario is not None and scenario.traffic is not None:
+                message.update(traffic=_thaw(scenario.traffic), routingDataMode="realtime")
+            response = self._exchange(
+                request_id, (json.dumps(message, allow_nan=False, separators=(",", ":")) + "\n").encode(), deadline
+            )
+            if self._native and response.get("schema") != "vigo.analysis.v1":
                 self._stop()
-                raise VigoError("VIGO query writer is unavailable") from error
-            except queue.Empty as error:
-                self._stop()
-                raise VigoTimeoutError(
-                    f"VIGO Query exceeded {self._timeout:g} seconds"
-                ) from error
-            if isinstance(response, BaseException):
-                self._stop()
-                raise response
-            if response.get("id") != request_id:
-                self._stop()
-                raise VigoError("VIGO returned a response for the wrong request")
-            if response.get("status") == "error":
-                raise VigoError(
-                    str(response.get("error", {}).get("message", "Query failed"))
-                )
+                raise VigoError("Unexpected VIGO analysis protocol")
             trace = response.get("trace")
             if not isinstance(trace, dict):
                 raise VigoError("VIGO returned no detailed Result")
@@ -417,6 +456,7 @@ class _QueryStream:
         if self._closed:
             return
         self._closed = True
+        self._installed = None
         # Terminate before closing buffered stdin: close() can flush into a
         # full pipe and deadlock if the child is not reading.
         if self._process.poll() is None:
@@ -1112,7 +1152,13 @@ class City:
                 )
             )
         if live:
-            return Support(False, "live_transit_python", ("studio",))
+            if isinstance(query, (Route, Matrix)) and query.flex is not None:
+                return Support(False, "live_flex", ("scheduled transit",))
+            if query.mode != "transit":
+                return Support(False, "live_transit_mode", ("transit",))
+            if not capability.get("suppliedTransit") or self.runtime.capabilities.get("output", {}).get("analysisSchema") != "vigo.analysis.v1":
+                return Support(False, "live_transit_python", ("runtime with realtime transit support",))
+            return Support(True)
         if traffic:
             if isinstance(query, (Route, Matrix)) and query.mode == "drive":
                 kind = "route" if isinstance(query, Route) else "matrix"
@@ -1302,14 +1348,9 @@ class City:
             **({"alternatives": query.alternatives} if query.alternatives else {}),
             **({"alternativeRanking": query.alternative_ranking} if query.alternative_ranking is not None else {}),
             **({"alternativeSlackMinutes": query.alternative_slack_minutes} if query.alternative_slack_minutes is not None else {}),
-            **(
-                {"traffic": _thaw(scenario.traffic), "routingDataMode": "realtime"}
-                if scenario and scenario.traffic is not None
-                else {}
-            ),
         }
         with self._stream(service_date) as stream:
-            payload = stream.query({"kind": "route", **request})
+            payload = stream.query({"kind": "route", **request}, scenario)
         payload.setdefault("timing", {})["endToEndMs"] = round(
             (time.perf_counter() - started) * 1000, 3
         )
@@ -1348,14 +1389,9 @@ class City:
                 if query.max_distance_km is not None
                 else {}
             ),
-            **(
-                {"traffic": _thaw(scenario.traffic), "routingDataMode": "realtime"}
-                if scenario and scenario.traffic is not None
-                else {}
-            ),
         }
         with self._stream(service_date) as stream:
-            payload = stream.query(request)
+            payload = stream.query(request, scenario)
         payload.setdefault("timing", {})["endToEndMs"] = round(
             (time.perf_counter() - started) * 1000, 3
         )
@@ -1403,7 +1439,7 @@ class City:
             ),
         }
         with self._stream(service_date) as stream:
-            payload = stream.query({"kind": "reach", **request})
+            payload = stream.query({"kind": "reach", **request}, scenario)
         payload.setdefault("timing", {})["endToEndMs"] = round(
             (time.perf_counter() - started) * 1000, 3
         )
@@ -1445,6 +1481,7 @@ class Scenario:
     services: tuple[Mapping[str, Any], ...]
     without_routes: tuple[str, ...]
     live: Mapping[str, Any] | None
+    _live_key: object = field(init=False, repr=False, compare=False)
     traffic: Mapping[str, Any] | None
     expires_at: dt.datetime | None
 
@@ -1483,6 +1520,7 @@ class Scenario:
         object.__setattr__(self, "services", _freeze(services))
         object.__setattr__(self, "without_routes", tuple(dict.fromkeys(route_ids)))
         object.__setattr__(self, "live", _freeze(live))
+        object.__setattr__(self, "_live_key", object())
         object.__setattr__(self, "traffic", _freeze(traffic))
         object.__setattr__(self, "expires_at", expires_at)
 

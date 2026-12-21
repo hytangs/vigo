@@ -85,7 +85,7 @@ Request bodies for `POST /v1/route`, `/v1/matrix`, `/v1/reach` (and `/v1/isochro
 | `bike` | [BikeOptions](#bikeoptions) |  |  |  |
 | `dataMode` | [DataMode](#datamode) |  |  | Alias of `routingDataMode`. |
 | `deadlineMs` | integer |  |  | 1–3600000. Stop a query that is still searching after this many milliseconds with `deadline_exceeded`. Long bicycle and driving label searches observe it; other stages run to their end. |
-| `destinations` | array of [Point](#point) | Yes |  | 1–65536 items |
+| `destinations` | array of [Point](#point) | Yes |  | 1–100000 items |
 | `diagnostics` | [DiagnosticsLevel](#diagnosticslevel) |  | `"none"` | Added detail: `summary` counters, `profile` timings, or the unstable internal `trace`. Default `none`. |
 | `disableCache` | boolean |  | `false` |  |
 | `flex` | [FlexOptions](#flexoptions) |  |  | Include conditional direct Flex journeys with explicit booking and timing assumptions. |
@@ -102,7 +102,7 @@ Request bodies for `POST /v1/route`, `/v1/matrix`, `/v1/reach` (and `/v1/isochro
 | `minimumTransferBufferMinutes` | integer |  | `0` | 0–60. Default 0. |
 | `mode` | [Mode](#mode) |  | `"transit"` |  |
 | `monteCarlo` | [MonteCarloOptions](#montecarlooptions) |  |  | Seeded departure-window and frequency-schedule distribution. |
-| `origins` | array of [Point](#point) | Yes |  | 1–65536 items |
+| `origins` | array of [Point](#point) | Yes |  | 1–100000 items. The product of origin and destination counts may not exceed 100,000. |
 | `realtimeGeneration` | integer |  |  | ≥ 0. The live snapshot generation this query expects, on a stream whose host installed snapshots with `realtimeInstall`. A query naming another generation is rejected rather than answered from a different snapshot. |
 | `realtimeSnapshot` | [RealtimeSnapshot](#realtimesnapshot) |  |  | Transit Matrix searches the same realtime view as Route. |
 | `requireCompleteServiceCoverage` | boolean |  | `false` |  |
@@ -1684,10 +1684,13 @@ Conditional GTFS service supported by this executable. Absent on older runtimes.
 
 | Field | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
+| `analysisRealtime` | array of string |  |  | Query kinds that accept a pinned transit snapshot in analysis mode. |
+| `analysisSchema` | string |  |  | Protocol used by the native Python interface, if supported. |
 | `clock` | string | Yes |  |  |
 | `diagnostics` | array of string | Yes |  |  |
 | `durationUnit` | string | Yes |  |  |
 | `geometry` | string | Yes |  |  |
+| `requestServiceDate` | boolean |  |  | The resident worker can select its service date per query. |
 | `schemas` | array of string | Yes |  |  |
 | `streamFormats` | array of string | Yes |  |  |
 | `trace` | string | Yes |  |  |

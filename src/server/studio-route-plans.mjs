@@ -224,6 +224,7 @@ const scheduledFallback = {
 // The data and settings a journey depends on, with a key that changes
 // whenever any of them would.
 function provenance(trace, body, context, { serviceDate, requested, realtime, arrive }) {
+  const liveStatus = trace.diagnostics?.realtime?.status
   const record = {
     schemaVersion: 'vigo.routing.data-provenance.v1',
     mode: requested ? 'realtime' : 'scheduled',
@@ -251,7 +252,7 @@ function provenance(trace, body, context, { serviceDate, requested, realtime, ar
       requireCompleteServiceCoverage: true,
       transferSemanticsVersion: context.dataSemantics?.transferSemanticsVersion ?? null,
     },
-    realtimeApplied: realtime,
+    realtimeApplied: realtime && (liveStatus == null || ['applied', 'partial', 'cancellations_only'].includes(liveStatus)),
     cityRevision: trace.cityRevision ?? null,
   }
   return { ...record, reproducibilityKey: trace.queryFingerprint ?? null }

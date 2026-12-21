@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { execFileSync, spawnSync } from 'node:child_process'
 import Papa from 'papaparse'
+import { checkAnalysisStream } from './helpers/analysis-stream.mjs'
 import { writeCliFixtureInputs } from './helpers/cli-fixture-inputs.mjs'
 import { inspectNationalStaticTopologySidecar } from '../src/server/national-gtfs-store.mjs'
 import { DatabaseSync } from 'node:sqlite'
@@ -43,6 +44,8 @@ try {
   assert(fs.existsSync(path.join(cityPath, 'osm', 'street-index.sqlite')))
   assert.equal(inspectNationalStaticTopologySidecar(path.join(cityPath, 'routing', 'project.sqlite')).ready, true,
     'The CLI must publish current topology without needing a repair on the first query.')
+
+  checkAnalysisStream(cityPath, executable, prefix)
 
   const originalManifest = fs.readFileSync(path.join(cityPath, 'network.json'), 'utf8')
   const buildArguments = ['build', `--gtfs=${gtfsPath}`, `--osm=${osmPath}`, `--output=${cityPath}`]

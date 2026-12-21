@@ -185,10 +185,11 @@ impl City {
                 .ok_or("origins must be an array")?
                 .len()
         };
-        let output_width = origins.saturating_mul(destinations);
-        if !surface && (output_width == 0 || output_width > 65_536) {
-            return fail("Matrix must contain 1..65536 pairs");
-        }
+        let output_width = if surface {
+            destinations
+        } else {
+            super::query::matrix_pair_count(origins, destinations)?
+        };
         if output_width.saturating_mul(percentiles.len()) > 1_000_000 {
             return fail(
                 "monteCarlo output exceeds one million percentile values; reduce destinations or percentiles",

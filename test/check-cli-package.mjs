@@ -84,6 +84,7 @@ try {
   // Source-side inspection helpers use this same extracted native library.
   env.VIGO_CLI_PATH = cli
   env.VIGO_NATIVE_ROUTING_KERNEL = path.join(runtime, 'vigo-routing-kernel.node')
+  env.VIGO_STANDALONE_PATH = path.join(runtime, executable)
   for (const test of ['check-cli-interface.mjs', 'check-cli.mjs']) {
     try {
       const result = await run(node, [path.join(root, 'test', test)], { ...options, timeout: 600000 })

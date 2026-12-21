@@ -63,10 +63,9 @@ def _app_command(app: Path) -> tuple[str, ...] | None:
     )
     for executable in executables:
         resources = _app_resources(executable)
-        program = resources / "app" / "public" / "vigo.mjs"
-        kernel = resources / "app" / "server" / "vigo-routing-kernel.node"
-        if executable.is_file() and program.is_file() and kernel.is_file():
-            return (str(executable), str(program))
+        engine = resources / "app" / "server" / ("vigo.exe" if executable.suffix == ".exe" else "vigo")
+        if executable.is_file() and engine.is_file():
+            return (str(engine.resolve()),)
     return None
 
 
@@ -87,29 +86,44 @@ def _closed_environment(environment: Mapping[str, str]) -> dict[str, str]:
     }
 
 
+_ENGINE = "vigo.exe" if os.name == "nt" else "vigo"
+_SCRIPT_HOSTS = {"node", "nodejs", "npm", "npx", "electron", "vigo studio"}
+_SCRIPT_EXTENSIONS = {".js", ".cjs", ".mjs", ".bat", ".cmd"}
+
+
+def _script_host(program: str) -> bool:
+    path = Path(program)
+    return path.stem.casefold() in _SCRIPT_HOSTS or path.suffix.casefold() in _SCRIPT_EXTENSIONS
+
+
+def _check_command(command: Sequence[str]) -> None:
+    """Reject script hosts before executing even a capabilities probe."""
+    if not command or any(_script_host(arg) for arg in command):
+        raise VigoError("VIGO Python requires the native Rust executable")
+    executable = Path(shutil.which(command[0]) or command[0]).resolve()
+    if _script_host(str(executable)):
+        raise VigoError("Use the Rust vigo executable, not a script launcher")
+    if executable.is_file():
+        with executable.open("rb") as stream:
+            header = stream.read(512)
+        if header.startswith(b"#!") and (
+            re.search(rb"\b(?:node(?:js)?|electron|npm|npx)\b", header.split(b"\n")[0], re.IGNORECASE)
+            or re.search(rb"\b(?:ba|da|z|k)?sh\b", header.split(b"\n")[0])
+        ):
+            raise VigoError("A script launcher cannot provide the native VIGO runtime")
+
+
 def _command_environment(command: Sequence[str]) -> dict[str, str]:
-    environment = os.environ.copy()
-    executable = Path(command[0])
-    # A colocated headless payload is a closed runtime. Host injection/provider
-    # settings must not substitute a different Node module or native kernel.
-    if len(command) == 2 and executable.name in {"node", "node.exe"}:
-        program = Path(command[1])
-        kernel = program.parent / "vigo-routing-kernel.node"
-        if program.name == "vigo.mjs" and executable.parent == program.parent and kernel.is_file():
-            environment = _closed_environment(environment)
-            environment["VIGO_NATIVE_ROUTING_KERNEL"] = str(kernel)
-            return environment
-    app_command = _app_command(executable)
-    if app_command and tuple(command[:2]) == app_command:
-        environment = _closed_environment(environment)
-        environment["ELECTRON_RUN_AS_NODE"] = "1"
-        environment["VIGO_NATIVE_ROUTING_KERNEL"] = str(
-            _app_resources(executable)
-            / "app"
-            / "server"
-            / "vigo-routing-kernel.node"
-        )
-    return environment
+    _check_command(command)
+    executable = Path(command[0]).resolve()
+    # Keep the platform wheel, desktop and headless packages self-contained.
+    if (executable.parent == _BUNDLED_RUNTIME.resolve()
+            or executable.parent.parts[-2:] == ("app", "server")
+            or (executable.parent / "vigo.mjs").is_file() and (executable.parent / "node").with_suffix(
+                ".exe" if os.name == "nt" else ""
+            ).is_file()):
+        return _closed_environment(os.environ)
+    return os.environ.copy()
 
 
 def _path_command(value: str | os.PathLike[str]) -> tuple[str, ...] | None:
@@ -117,18 +131,32 @@ def _path_command(value: str | os.PathLike[str]) -> tuple[str, ...] | None:
     if packaged := _app_command(path):
         return packaged
     if path.is_dir():
-        executable = path / ("node.exe" if os.name == "nt" else "node")
-        program = path / "vigo.mjs"
-        if all(file.is_file() for file in (executable, program, path / "vigo-routing-kernel.node")):
-            return (str(executable.resolve()), str(program.resolve()))
+        path = path / _ENGINE
+    if not path.is_file():
         return None
-    if path.is_file():
-        if path.name in {"VIGO Studio", "VIGO Studio.exe"}:
-            return None
-        if path.suffix == ".mjs" and (node := shutil.which("node")):
-            return (node, str(path.resolve()))
-        return (str(path.resolve()),)
-    return None
+    if path.name == "vigo.mjs":
+        # Older applications often save the CLI entry point as a locator.
+        # Only the adjacent executable is launched, never this file.
+        directory = path.resolve().parent
+        options = [directory / _ENGINE]
+        if directory.name == "public":
+            options.extend([directory.parent / "server" / _ENGINE,
+                            directory.parent / "target" / "release" / _ENGINE])
+        return next(((str(item.resolve()),) for item in options if item.is_file()), None)
+    if _script_host(str(path)):
+        return None
+    return (str(path.resolve()),)
+
+
+def _explicit_command(command: tuple[str, ...]) -> tuple[str, ...] | None:
+    if len(command) == 1 and Path(command[0]).expanduser().exists():
+        return _path_command(command[0])
+    if (len(command) == 2 and Path(command[0]).stem.casefold() in {"node", "nodejs"}
+            and Path(command[1]).name == "vigo.mjs"):
+        return _path_command(command[1])
+    if not command or any(_script_host(part) for part in command):
+        return None
+    return command
 
 
 def _candidates(
@@ -139,8 +167,8 @@ def _candidates(
             explicit, (str, bytes, os.PathLike)
         ):
             command = tuple(str(part) for part in explicit)
-            if command:
-                yield "explicit", command
+            if candidate_command := _explicit_command(command):
+                yield "explicit", candidate_command
             return
         candidate = _path_command(cast(str | os.PathLike[str], explicit))
         if candidate:
@@ -164,6 +192,12 @@ def _candidates(
     bundled = _path_command(_BUNDLED_RUNTIME)
     if bundled:
         yield "bundled", bundled
+        return
+
+    configured_engine = os.environ.get("VIGO_STANDALONE_PATH")
+    if configured_engine:
+        if selected := _path_command(configured_engine):
+            yield "environment", selected
         return
 
     for app in (
@@ -206,9 +240,7 @@ def _run(
 def _command_identity(command: tuple[str, ...]) -> tuple[tuple[object, ...], ...]:
     identities = []
     executable = shutil.which(command[0]) or command[0]
-    environment = _command_environment(command)
-    kernel = environment.get("VIGO_NATIVE_ROUTING_KERNEL")
-    for part in (executable, *command[1:], *((kernel,) if kernel else ())):
+    for part in (executable, *command[1:]):
         path = Path(part)
         try:
             stat = path.stat()
@@ -227,6 +259,61 @@ def _command_identity(command: tuple[str, ...]) -> tuple[tuple[object, ...], ...
     return tuple(identities)
 
 
+def _native_capabilities(raw: dict[str, Any]) -> dict[str, Any]:
+    """Adapt the advertised standalone features to City.supports()."""
+    commands = raw.get("commands")
+    output = raw.get("output")
+    if (
+        raw.get("runtime") != "rust" or raw.get("standalone") is not True
+        or raw.get("cityFormat") != "vigo.city.v1"
+        or not re.fullmatch(r"1\.0\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", str(raw.get("version", "")))
+        or not isinstance(commands, list)
+        or not all(name in commands for name in ("build", "info", "route", "matrix", "reach", "stream", "capabilities"))
+        or not isinstance(output, dict) or output.get("analysisSchema") != "vigo.analysis.v1"
+        or not isinstance(output.get("streamFormats"), list) or "analysis" not in output["streamFormats"]
+        or output.get("requestServiceDate") is not True
+        or not all(isinstance(raw.get(k), dict) for k in ("build", "route", "matrix", "reach", "flex", "monteCarlo"))
+    ):
+        raise VigoError("VIGO Python requires a native runtime with vigo.analysis.v1")
+    for capability in ("flex", "monteCarlo"):
+        if not isinstance(raw[capability].get("commands", []), list):
+            raise VigoError(f"Invalid native {capability} capabilities")
+    live = output.get("analysisRealtime", [])
+    if not isinstance(live, list):
+        raise VigoError("Invalid native realtime capabilities")
+    queries = []
+    for kind in ("route", "matrix", "reach"):
+        entry = raw[kind]
+        modes = entry.get("modes", raw.get("modes", []))
+        times = entry.get("timePreferences", raw.get("timePreferences", []))
+        if not isinstance(modes, list) or not isinstance(times, list):
+            raise VigoError(f"Invalid native {kind} capabilities")
+        query: dict[str, Any] = {
+            "id": kind,
+            "modes": {"available": modes},
+            "time": {"available": times},
+            "resident": True,
+            "suppliedTransit": kind in live,
+            "bike": "bike" in modes,
+            "flex": kind in raw["flex"].get("commands", ()),
+            "maxTransfers": raw["route"].get("transferControls") is True,
+            "transitStreetCacheControl": kind != "reach",
+            "suppliedTraffic": kind != "reach" and raw["matrix"].get("traffic") is True,
+        }
+        if kind in raw["monteCarlo"].get("commands", ()):
+            query["monteCarlo"] = {"schema": "vigo.distribution.v1"}
+        if kind == "matrix":
+            query.update(journeys=entry.get("journeys"), journeyModes=entry.get("journeyModes", []))
+        if kind == "route" and isinstance(entry.get("requestedAlternatives"), dict):
+            query["alternatives"] = {**entry["requestedAlternatives"], "detailedChoices": True}
+        queries.append(query)
+    return {
+        **raw, "productVersion": raw["version"], "apiVersion": API_VERSION,
+        "cityFormatVersion": CITY_FORMAT_VERSION, "resultSchemaVersion": RESULT_SCHEMA_VERSION,
+        "city": raw["build"], "queries": queries,
+    }
+
+
 @lru_cache(maxsize=8)
 def _runtime_capabilities(
     command: tuple[str, ...],
@@ -238,8 +325,13 @@ def _runtime_capabilities(
         capabilities = json.loads(response.stdout) if response.returncode == 0 else None
     except json.JSONDecodeError:
         capabilities = None
+    if isinstance(capabilities, dict) and capabilities.get("schemaVersion") == "vigo.standalone.capabilities.v1":
+        return _native_capabilities(capabilities)
+    # Preserve explicit multi-argument protocol adapters. A discovered
+    # executable must advertise the Rust analysis stream.
     if (
-        not isinstance(capabilities, dict)
+        len(command) == 1
+        or not isinstance(capabilities, dict)
         or capabilities.get("schemaVersion") != "vigo.capabilities.v3"
         or capabilities.get("apiVersion") != API_VERSION
         or not re.fullmatch(r"(?:0\.5|1\.0)\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", str(capabilities.get("productVersion", "")))
@@ -250,7 +342,7 @@ def _runtime_capabilities(
             name not in capabilities["publicCliCommands"] for name in PUBLIC_COMMANDS
         )
     ):
-        raise VigoError("VIGO Python requires an Engine 0.5 or 1.0 runtime with the current stream API")
+        raise VigoError("VIGO Python requires the native analysis stream or a compatible explicit adapter")
     output = capabilities.get("output")
     if (
         not isinstance(output, dict)
@@ -269,15 +361,18 @@ def resolve_runtime(
     """Find a VIGO runtime whose public API is compatible with this package."""
 
     if isinstance(runtime, RuntimeInfo):
+        if runtime.command:
+            _check_command(runtime.command)
         return runtime
     if isinstance(runtime, (str, os.PathLike)) and not Path(runtime).expanduser().exists():
         raise VigoError(
-            f"No VIGO runtime at {Path(runtime).expanduser()}: pass a vigo.mjs file, a headless "
-            "runtime directory, a VIGO Studio app, or the vigo executable."
+            f"No VIGO runtime at {Path(runtime).expanduser()}: pass a native executable, a headless "
+            "runtime directory or a VIGO Studio app."
         )
     failures: list[str] = []
     for source, command in _candidates(runtime):
         if not verify:
+            _check_command(command)
             return RuntimeInfo("unknown", API_VERSION, source, command[-1], command, {})
         try:
             capabilities = copy.deepcopy(
@@ -298,67 +393,8 @@ def resolve_runtime(
     detail = f" Checked: {', '.join(failures)}." if failures else ""
     raise VigoError(
         "No compatible VIGO runtime with the current stream API is available. "
-        "Install a VIGO platform wheel or set VIGO_RUNTIME to an Engine 0.5 or 1.0 runtime." + detail
+        "Install the current platform wheel or set VIGO_RUNTIME to the Rust vigo executable with vigo.analysis.v1." + detail
     )
-
-
-def _engine_candidates(runtime: RuntimeInfo, environment: Mapping[str, str]) -> list[Path]:
-    # The places vigo.mjs looks for the engine executable it runs.
-    configured = environment.get("VIGO_STANDALONE_PATH", "").strip()
-    if configured:
-        return [Path(configured)]
-    program = Path(runtime.command[-1])
-    if program.name != "vigo.mjs":
-        return []
-    name = "vigo.exe" if os.name == "nt" else "vigo"
-    directory = program.parent
-    return [
-        directory / name,
-        directory.parent / name,
-        directory.parent / "server" / name,
-        directory.parent / "target" / "release" / name,
-        directory.parent.parent.parent / "target" / "release" / name,
-    ]
-
-
-@lru_cache(maxsize=8)
-def _engine_builds(
-    command: tuple[str, ...],
-    identity: tuple[tuple[object, ...], ...],
-    environment: tuple[tuple[str, str], ...],
-) -> bool:
-    try:
-        response = _run(command, "capabilities", environment=dict(environment))
-        capabilities = json.loads(response.stdout) if response.returncode == 0 else None
-    except (OSError, VigoError, json.JSONDecodeError):
-        return False
-    return isinstance(capabilities, dict) and "build" in (capabilities.get("commands") or [])
-
-
-def build_command(runtime: RuntimeInfo) -> tuple[str, ...]:
-    """The command that builds Cities for ``runtime``.
-
-    A compiler runtime ships the engine executable that compiles its Cities;
-    building runs it directly. Runtimes whose engine cannot build, such as
-    Engine 0.5, build through the runtime itself.
-    """
-
-    environment = _command_environment(runtime.command)
-    for candidate in _engine_candidates(runtime, environment):
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            command = (str(candidate),)
-            frozen = tuple(sorted(environment.items()))
-            if _engine_builds(command, _command_identity(command), frozen):
-                return command
-            break
-    return runtime.command
-
-
-def _parent_pipe(runtime: RuntimeInfo, command: tuple[str, ...]) -> bool:
-    # Every engine that builds Cities accepts --parent-pipe.
-    if command != runtime.command:
-        return True
-    return "build" in (runtime.capabilities.get("commands") or [])
 
 
 def run_build(
@@ -368,16 +404,16 @@ def run_build(
     timeout: float,
     progress: bool = False,
 ) -> None:
-    """Build with ``runtime``'s engine, or with the runtime itself.
+    """Build with the same executable that runs the City queries.
 
     A timeout or interruption stops the build and waits while it cleans up;
     see ``_process``. The engine also stops the build if this process ends.
     """
 
-    command = build_command(runtime)
+    command = runtime.command
     invocation = [*command, *arguments]
     environment = _command_environment(runtime.command)
-    parent_pipe = _parent_pipe(runtime, command)
+    parent_pipe = "build" in (runtime.capabilities.get("commands") or [])
     try:
         if progress:
             from .progress import run_with_progress

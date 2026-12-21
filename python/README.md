@@ -17,7 +17,15 @@ python -m pip install "/path/to/vigo-1.0.6-py3-none-PLATFORM.whl[speed]"
 python -c "import vigo; print(vigo.__version__, vigo.resolve_runtime().product_version)"
 ```
 
-Platform wheels include the headless engine (its `vigo` executable, native kernel and a private Node), so they need no Studio, system Node, or Rust. The optional extras are `speed` (faster JSON decoding with orjson) and `progress` (build progress with tqdm). From a source checkout, `python -m pip install -e .` installs the wrapper alone; point `VIGO_RUNTIME` at a VIGO V1 runtime, or [build a platform wheel](CONTRIBUTING.md#build-a-headless-wheel). [Runtime selection](docs/guide.md#select-a-runtime) covers every option.
+The platform wheel includes one Rust executable. Python runs it directly for builds and keeps it open for repeated queries. No Node.js, Studio or Rust installation is required. The optional `speed` and `progress` extras add faster JSON decoding and a build progress bar.
+
+**Updating an earlier 1.0.6 wheel?** Download the replacement archive, verify its SHA-256 and add `--force-reinstall` to the install command. Restart Python or your notebook kernel. To verify the active engine, run
+
+```bash
+python -c "import vigo; print(vigo.resolve_runtime().capabilities['output']['analysisSchema'])"
+```
+
+The new engine reports `vigo.analysis.v1`. A source install with `python -m pip install -e .` provides the wrapper alone. Point `VIGO_RUNTIME` at the matching Rust executable or [build a platform wheel](CONTRIBUTING.md#build-a-headless-wheel). See [runtime selection](docs/guide.md#select-a-runtime).
 
 ## Your first journey
 
@@ -78,7 +86,9 @@ with vigo.open("./boston") as city:
 | `city.route(origin, destination, ...)` | A journey with timed legs; `arrive_by`, waypoints, and `alternatives` are options |
 | `city.matrix(origins, destinations, ...)` | One row per pair with its own `ready` or `blocked` status; journeys are optional |
 | `city.reach(origin, ...)` | A travel-time surface with GeoJSON contours; `destination=` with `arrive_by=` maps where a place is reached from by a deadline |
-| `city.scenario(name, services=...)` | Planned service for Reach, or supplied traffic for driving Route and Matrix |
+| `city.scenario(name, live=snapshot)` | [Supplied transit updates](docs/guide.md#route-with-a-transit-snapshot) for Route, Matrix and Reach |
+| `city.scenario(name, services=...)` | Planned transit changes for Reach and Monte Carlo queries |
+| `city.scenario(name, traffic=...)` | Supplied traffic for Drive Route and Matrix |
 | `before.compare(after)` | Changes between two compatible Results, without routing again |
 | `city.iter_run(queries, workers=2)` | Complete Results in input order with bounded concurrency |
 | `result.export_tables(directory)` | `journeys.csv`, `legs.csv`, and a provenance record |

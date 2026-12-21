@@ -163,7 +163,7 @@ impl Links {
     }
 }
 
-fn has_table(db: &Connection, name: &str) -> Result<bool> {
+pub(super) fn has_table(db: &Connection, name: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)",
         [name],

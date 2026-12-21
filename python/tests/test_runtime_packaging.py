@@ -1,7 +1,6 @@
 """Exercise license collection with Cargo's real platform dependency resolver."""
 from __future__ import annotations
 
-import json
 import platform
 import runpy
 import shutil
@@ -34,22 +33,15 @@ class RuntimeLicenseTests(unittest.TestCase):
                 )
                 (root / "LICENSE").write_text(f"License text for {name}\n")
 
-            crate("vigo-routing-kernel", '\n[features]\nnode = []\nstandalone = ["dep:standalone-only"]\n'
+            crate("vigo-routing-kernel", '\n[features]\nnode = ["dep:node-only"]\nstandalone = ["dep:standalone-only"]\n'
                   '\n[dependencies]\nshared = { path = "shared" }\n'
+                  'node-only = { path = "node-only", optional = true }\n'
                   'standalone-only = { path = "standalone-only", optional = true }\n'
                   '\n[target.\'cfg(windows)\'.dependencies]\nwindows-only = { path = "windows-only" }\n'
                   '\n[target.\'cfg(unix)\'.dependencies]\nunix-only = { path = "unix-only" }\n')
             crate("shared", '\n[dependencies]\ntransitive = { path = "../transitive" }\n')
-            for name in ("transitive", "windows-only", "unix-only", "standalone-only"):
+            for name in ("transitive", "windows-only", "unix-only", "standalone-only", "node-only"):
                 crate(name)
-            for name in ("jszip", "papaparse", "pbf", "js-transitive"):
-                root = engine / "node_modules" / name
-                root.mkdir(parents=True)
-                (root / "package.json").write_text(json.dumps({
-                    "name": name, "version": "1.0.0", "license": "MIT",
-                    "dependencies": {"js-transitive": "1.0.0"} if name == "jszip" else {},
-                }))
-                (root / "LICENSE").write_text(f"License text for {name}\n")
             subprocess.run([CARGO, "generate-lockfile", "--offline"], cwd=kernel,
                            check=True, capture_output=True, timeout=60)
             lock = (kernel / "Cargo.lock").read_bytes()
@@ -63,12 +55,12 @@ class RuntimeLicenseTests(unittest.TestCase):
                 with self.subTest(target=target):
                     notices = PREPARE["third_party_notices"](engine, target)
                     # The staged `vigo` executable links feature-only crates too.
-                    for name in ("shared", "transitive", "standalone-only", included,
-                                 "jszip", "papaparse", "pbf", "js-transitive"):
+                    for name in ("shared", "transitive", "standalone-only", included):
                         self.assertIn(f"{name} 1.0.0 (MIT)", notices)
                         self.assertIn(f"License text for {name}\n", notices)
                     self.assertNotIn(excluded, notices)
-                    self.assertEqual(notices.count("License text for js-transitive\n"), 1)
+                    self.assertNotIn("node-only", notices)
+                    self.assertEqual(notices.count("License text for transitive\n"), 1)
                     self.assertEqual((kernel / "Cargo.lock").read_bytes(), lock)
 
 

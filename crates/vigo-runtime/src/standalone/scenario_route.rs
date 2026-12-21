@@ -17,6 +17,8 @@ pub(crate) struct ScenarioPresentation {
     pub stops: HashMap<String, Stop>,
     pub appended: Vec<(u32, [f64; 2])>,
     pub services: HashMap<String, Value>,
+    /// Distinct resident trips removed by exclusions or replacements.
+    pub excluded_trips: usize,
     /// Whether the view has non-exact frequency runs a draw samples.
     pub random_runs: bool,
 }
@@ -346,6 +348,7 @@ impl City {
         let seconds = |values: &[f64]| -> Vec<u32> {
             values.iter().map(|v| v.round().max(0.) as u32).collect()
         };
+        let excluded_trips = canceled.iter().filter(|&&flag| flag != 0).count();
         let plan = ScenarioPlan {
             added_stop_count: appended.len() as u32,
             canceled: canceled.into(),
@@ -416,6 +419,7 @@ impl City {
                 .unwrap_or(format!("Planned service {}", planned.run_services[run] + 1))
         };
         let mut presentation = ScenarioPresentation {
+            excluded_trips,
             random_runs: planned.random.iter().any(|&random| random),
             stops: HashMap::new(),
             appended: vec![],

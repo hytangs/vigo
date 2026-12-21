@@ -362,10 +362,12 @@ distribution and a single-time result raises `ValueError`.
 | No changes | The City's supported Queries |
 | `services` and/or `without_routes` | Transit Reach, plus Monte Carlo Route, Matrix and Reach; street-only queries reject planned transit changes |
 | `traffic` | Drive Route and Matrix, with advertised supplied-traffic capability |
-| `live` | Unavailable through Python |
+| `live` | Transit Route, Matrix and Reach with an engine advertising `suppliedTransit` |
 | Combined planned, live, or traffic states | Unsupported |
 
 `services` accepts mappings following the Engine's [service change contract](https://github.com/hytangs/vigo/blob/main/docs/guide.md#scenarios). `without_routes` accepts exact route IDs. `traffic` is a supplied snapshot; constructing a Scenario does not fetch observations or establish their validity. The runtime validates the snapshot when executing a supported query. Python sends traffic in explicit realtime mode for Drive Route and Matrix; scheduled transit remains separate.
+
+`live` takes one decoded [transit snapshot](guide.md#route-with-a-transit-snapshot) with `tripUpdates`. Python sends it to each worker on first use and pins subsequent requests to the acknowledged generation. A new live Scenario replaces the resident snapshot on that worker. Scheduled requests ignore installed observations. Live transit cannot be combined with Flex or Monte Carlo sampling.
 
 Nested Scenario inputs are copied and frozen. `expires_at` is an optional datetime checked before execution; expired Scenarios raise `VigoError`. A Scenario does not alter the City's baseline. Follow the [service proposal workflow](guide.md#compare-a-service-proposal) for a complete example.
 

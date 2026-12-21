@@ -56,6 +56,27 @@ fn round_trip<T: DeserializeOwned + Serialize>(value: &Value) -> Result<Vec<Stri
 }
 
 #[test]
+fn capabilities_without_analysis_still_round_trip() {
+    let mut record = common::records()
+        .into_iter()
+        .find(|record| record["case"] == "standard/capabilities")
+        .unwrap();
+    let output = record["result"]["output"].as_object_mut().unwrap();
+    for field in ["analysisSchema", "analysisRealtime", "requestServiceDate"] {
+        assert!(output.remove(field).is_some());
+    }
+    output.insert(
+        "streamFormats".into(),
+        serde_json::json!(["public", "detailed"]),
+    );
+    assert!(
+        round_trip::<Capabilities>(&record["result"])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn corpus_round_trips_through_the_model() {
     let mut checked = 0;
     let mut rejected_requests = 0;

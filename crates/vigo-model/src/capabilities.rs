@@ -94,6 +94,15 @@ pub struct FlexCapabilities {
 pub struct OutputCapabilities {
     pub schemas: Vec<String>,
     pub stream_formats: Vec<String>,
+    /// Protocol used by the native Python interface, if supported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis_schema: Option<String>,
+    /// Query kinds that accept a pinned transit snapshot in analysis mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis_realtime: Option<Vec<String>>,
+    /// The resident worker can select its service date per query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_service_date: Option<bool>,
     pub diagnostics: Vec<String>,
     pub clock: String,
     pub duration_unit: String,

@@ -1,7 +1,7 @@
 //! Preserve JavaScript toFixed's decimal tie rule at migrated display boundaries.
 
 /// `Number(value.toFixed(digits))`, keeping the sign of a zero.
-#[cfg(any(feature = "node", test))]
+#[cfg(any(feature = "node", feature = "standalone", test))]
 pub(crate) fn rounded(value: f64, digits: usize) -> f64 {
     assert!(digits <= 12);
     if value.is_finite()

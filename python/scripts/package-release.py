@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import re
+import runpy
 import subprocess
 import zipfile
 from email.parser import BytesParser
@@ -35,6 +36,11 @@ def validate_wheel(wheel: Path, commit: str, engine_version: str, python_version
             archive.read(f"vigo-{python_version}.dist-info/METADATA"), headersonly=True)
         if metadata.get_all("Version") != [python_version]:
             raise ValueError("Wheel metadata differs from the Python release version")
+        payload = Path(__file__).resolve().parents[1] / "vigo/_payload.py"
+        expected = runpy.run_path(str(payload))["runtime_files"](manifest)
+        names = [p.removeprefix("vigo/_runtime/") for p in archive.namelist() if p.startswith("vigo/_runtime/")]
+        if len(names) != len(expected) or set(names) != expected:
+            raise ValueError("Unexpected wheel runtime files")
         for name, digest in manifest["files"].items():
             if hashlib.sha256(archive.read("vigo/_runtime/" + name)).hexdigest() != digest:
                 raise ValueError("Wheel runtime checksum mismatch: " + name)
@@ -60,7 +66,7 @@ def main() -> None:
         archive.write(wheel, wheel.name)
         archive.writestr("runtime-manifest.json", json.dumps(manifest, indent=2) + "\n")
         archive.writestr("INSTALL.txt", f"VIGO Python {version[1]}, Engine {engine_version}\n"
-                         f"Source: {commit}\n\npython -m pip install ./{wheel.name}\n")
+                         f"Source: {commit}\nRuns the included Rust executable directly.\n\npython -m pip install --force-reinstall ./{wheel.name}\n")
     output.with_suffix(".zip.sha256").write_text(
         f"{hashlib.sha256(output.read_bytes()).hexdigest()}  {output.name}\n")
     print(output)

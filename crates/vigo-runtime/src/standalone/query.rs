@@ -5,6 +5,16 @@ use serde_json::{Value, json};
 use std::rc::Rc;
 use std::time::Instant;
 
+pub(super) fn matrix_pair_count(origins: usize, destinations: usize) -> Result<usize> {
+    let pairs = origins.saturating_mul(destinations);
+    if !(1..=MAXIMUM_MATRIX_PAIRS).contains(&pairs) {
+        return fail(format!(
+            "Matrix must contain 1..{MAXIMUM_MATRIX_PAIRS} pairs"
+        ));
+    }
+    Ok(pairs)
+}
+
 #[derive(Clone)]
 pub(crate) struct Point {
     pub coordinate: [f64; 2],
@@ -80,7 +90,7 @@ impl Options {
             },
         )
     }
-    fn parse_limited(q: &Value, maximum_minutes: f64) -> Result<Self> {
+    pub(super) fn parse_limited(q: &Value, maximum_minutes: f64) -> Result<Self> {
         let time = if let Some(s) = q["time"].as_str() {
             let pieces: Vec<_> = s.split(':').collect();
             if !(2..=3).contains(&pieces.len()) {
@@ -1844,12 +1854,7 @@ impl City {
         };
         let origins = points("origins")?;
         let destinations = points("destinations")?;
-        if origins.is_empty()
-            || destinations.is_empty()
-            || origins.len().saturating_mul(destinations.len()) > 65_536
-        {
-            return fail("Matrix must contain 1..65536 pairs");
-        }
+        matrix_pair_count(origins.len(), destinations.len())?;
         let (origins, ai) = Self::distinct_points(&origins);
         let (destinations, bi) = Self::distinct_points(&destinations);
         let width = destinations.len();
@@ -1956,24 +1961,19 @@ impl City {
             return self.matrix_with_flex(q, evidence);
         }
         let opt = Options::parse(q)?;
-        let origins = q["origins"]
-            .as_array()
-            .ok_or("origins must be an array")?
-            .iter()
-            .map(|p| self.point(p))
-            .collect::<Result<Vec<_>>>()?;
+        let origins = q["origins"].as_array().ok_or("origins must be an array")?;
         let destinations = q["destinations"]
             .as_array()
-            .ok_or("destinations must be an array")?
+            .ok_or("destinations must be an array")?;
+        matrix_pair_count(origins.len(), destinations.len())?;
+        let origins = origins
             .iter()
             .map(|p| self.point(p))
             .collect::<Result<Vec<_>>>()?;
-        if origins.is_empty()
-            || destinations.is_empty()
-            || origins.len().saturating_mul(destinations.len()) > 65_536
-        {
-            return fail("Matrix must contain 1..65536 pairs");
-        }
+        let destinations = destinations
+            .iter()
+            .map(|p| self.point(p))
+            .collect::<Result<Vec<_>>>()?;
         let mode = q["mode"].as_str().unwrap_or("transit");
         if mode != "transit" {
             return self.street_matrix(q, &origins, &destinations, &opt, mode);

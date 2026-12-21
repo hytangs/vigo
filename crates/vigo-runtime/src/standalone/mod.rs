@@ -2,6 +2,7 @@
 mod access;
 mod accessibility;
 mod alternatives;
+mod analysis;
 pub mod build;
 mod calendar;
 mod city;
@@ -147,7 +148,7 @@ pub fn capabilities() -> Value {
         "http":{"boundedConnections":true,"boundedQueue":true,"workerTerminationOnDeadline":true,"maxRequestBytes":8388608,"maxWorkerResponseBytes":67108864},
         "compatibility":{"studioResultEnvelope":false,"automaticEditorBranchRetiming":false},
         "nativeOperations":["places.describe","timetable.identifiers","timetable.prepare","timetable.route","timetable.arrive_by","timetable.matrix","timetable.many","timetable.arrive_by_many","timetable.pareto","timetable.overlay","access.endpoint","access.endpoints","street.prepare","bike.prepare","drive.prepare","street.path","street.matrix","street.surface","street.connectors","drive.route","drive.matrix","realtime.compile"],
-        "output":{"streamFormats":["public","detailed"],"schemas":["vigo.route.v1","vigo.matrix.v1","vigo.reach.v1","vigo.distribution.v1"],"diagnostics":["none","summary","profile","trace"],"durationUnit":"seconds","clock":"service-day HH:MM:SS; hours can exceed 23","geometry":"opt-in includeGeometry","trace":"unstable internal ABI"},
+        "output":{"streamFormats":["public","detailed","analysis"],"analysisSchema":"vigo.analysis.v1","analysisRealtime":["route","matrix","reach"],"requestServiceDate":true,"schemas":["vigo.route.v1","vigo.matrix.v1","vigo.reach.v1","vigo.distribution.v1"],"diagnostics":["none","summary","profile","trace"],"durationUnit":"seconds","clock":"service-day HH:MM:SS; hours can exceed 23","geometry":"opt-in includeGeometry","trace":"unstable internal ABI"},
         "dataPreparation":"Build a City from GTFS and OSM with vigo build, then load it.",
         "build":{"streetModes":["walk","walk,drive","walk,bike","walk,drive,bike"],"privateAccess":["public","endpoints"],"wheelchairStreets":["inferred","verified"],"multipleFeeds":true,"prepareDates":true,"sharedStreets":true}})
 }

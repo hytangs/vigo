@@ -223,20 +223,19 @@ class VigoPythonTest(unittest.TestCase):
         bundle = self.root.resolve() / "headless"
         bundle.mkdir()
         import os
-        executable = bundle / ("node.exe" if os.name == "nt" else "node")
-        program, kernel = bundle / "vigo.mjs", bundle / "vigo-routing-kernel.node"
-        for file in (executable, program, kernel):
-            file.touch()
+        engine = bundle / ("vigo.exe" if os.name == "nt" else "vigo")
+        engine.touch()
         with patch.dict("os.environ", {"NODE_OPTIONS": "--bad-option", "VIGO_NATIVE_ROUTING_KERNEL": "wrong",
+                                      "VIGO_STANDALONE_PATH": str(self.root / "wrong"),
                                       "PROVIDER_SECRET": "private", "PATH": "", "HOME": str(self.root)}, clear=True), \
              patch("vigo.runtime._BUNDLED_RUNTIME", bundle):
             runtime = vigo.resolve_runtime(verify=False)
             self.assertEqual(runtime.source, "bundled")
-            self.assertEqual(runtime.command, (str(executable), str(program)))
+            self.assertEqual(runtime.command, (str(engine),))
             environment = _command_environment(runtime.command)
             self.assertNotIn("NODE_OPTIONS", environment)
             self.assertNotIn("PROVIDER_SECRET", environment)
-            self.assertEqual(environment["VIGO_NATIVE_ROUTING_KERNEL"], str(kernel))
+            self.assertNotIn("VIGO_NATIVE_ROUTING_KERNEL", environment)
             self.assertEqual(environment["HOME"], str(self.root))
 
     def test_traffic_requires_an_advertised_runtime_capability(self) -> None:
@@ -250,9 +249,8 @@ class VigoPythonTest(unittest.TestCase):
         from vigo.runtime import _command_environment
         app = self.root.resolve() / "Relocated Studio.app"
         executable = app / "Contents/MacOS/VIGO Studio"
-        program = app / "Contents/Resources/app/public/vigo.mjs"
-        kernel = app / "Contents/Resources/app/server/vigo-routing-kernel.node"
-        for file in (executable, program, kernel):
+        engine = app / "Contents/Resources/app/server/vigo"
+        for file in (executable, engine):
             file.parent.mkdir(parents=True, exist_ok=True)
             file.touch()
         with patch.dict("os.environ", {
@@ -262,10 +260,9 @@ class VigoPythonTest(unittest.TestCase):
             "PATH": "", "HOME": str(self.root), "LANG": "en_US.UTF-8",
         }, clear=True):
             runtime = vigo.resolve_runtime(app, verify=False)
-            self.assertEqual(runtime.command, (str(executable), str(program)))
+            self.assertEqual(runtime.command, (str(engine),))
             self.assertEqual(_command_environment(runtime.command), {
                 "PATH": "", "HOME": str(self.root), "LANG": "en_US.UTF-8",
-                "ELECTRON_RUN_AS_NODE": "1", "VIGO_NATIVE_ROUTING_KERNEL": str(kernel),
             })
 
     def test_runtime_output_is_utf8(self) -> None:
@@ -290,7 +287,7 @@ class VigoPythonTest(unittest.TestCase):
 
     def test_old_runtime_requires_current_engine(self) -> None:
         self.cli.write_text(self.cli.read_text().replace('"0.5.0"', '"0.4.4"'))
-        with self.assertRaisesRegex(vigo.VigoError, "Engine 0.5 or 1.0 runtime"):
+        with self.assertRaisesRegex(vigo.VigoError, "Rust vigo executable"):
             vigo.resolve_runtime(self.command)
 
     def test_runtime_accepts_compatible_release_versions(self) -> None:
@@ -574,37 +571,83 @@ class VigoPythonTest(unittest.TestCase):
             here = pathlib.Path(__file__).resolve().parent
             if sys.argv[1:] == ["capabilities"]:
                 print(json.dumps({{"schemaVersion": "vigo.standalone.capabilities.v1",
+                                  "runtime":"rust", "version":"1.0.6", "standalone":True, "cityFormat":"vigo.city.v1",
+                                  "output":{{"analysisSchema":"vigo.analysis.v1","streamFormats":["analysis"],"requestServiceDate":True}},
+                                  "build":{{}}, "route":{{}}, "matrix":{{}}, "reach":{{}}, "flex":{{}}, "monteCarlo":{{}},
                                   "commands": json.loads((here / "commands.json").read_text())}}))
                 raise SystemExit
             (here / "engine-calls.json").write_text(json.dumps(sys.argv[1:]))
-            sys.argv = [str(here / "vigo.mjs"), *sys.argv[1:]]
+            sys.argv = [str(here / "fake_engine.py"), *sys.argv[1:]]
             runpy.run_path(sys.argv[0], run_name="__main__")
             """)
-        for name, commands in (("current", ["build", "route"]), ("query-only", ["route"])):
+        commands = ["build", "info", "route", "matrix", "reach", "stream", "capabilities"]
+        for name, advertised in (("current", commands), ("query-only", commands[1:])):
             payload = self.root / name
             payload.mkdir()
-            (payload / "vigo.mjs").write_text(textwrap.dedent(FAKE_VIGO), encoding="utf-8")
+            (payload / "fake_engine.py").write_text(textwrap.dedent(FAKE_VIGO), encoding="utf-8")
+            (payload / "vigo.mjs").write_text("throw new Error('must never run')", encoding="utf-8")
             (payload / "vigo").write_text(engine, encoding="utf-8")
             (payload / "vigo").chmod(0o755)
-            (payload / "commands.json").write_text(json.dumps(commands))
+            (payload / "commands.json").write_text(json.dumps(advertised))
             output = self.root / f"{name}-city"
+            locator = ("node", str(payload / "vigo.mjs"))
+            if name != "current":
+                with self.assertRaises(vigo.VigoError):
+                    vigo.build(output, gtfs=gtfs, osm=osm, runtime=locator)
+                self.assertFalse((payload / "engine-calls.json").exists())
+                continue
             with vigo.build(output, gtfs=gtfs, osm=osm, street_modes="walk",
                             prepare_dates=["2026-09-04", dt.date(2026, 9, 5)],
-                            runtime=(sys.executable, str(payload / "vigo.mjs"))):
+                            runtime=locator):
                 self.assertEqual(json.loads((output / "network.json").read_text())["streetModes"], "walk")
             calls = payload / "engine-calls.json"
-            if name == "current":
-                arguments = json.loads(calls.read_text())
-                self.assertEqual(arguments[0], "build")
-                # The engine stops the build if this process ends.
-                self.assertEqual(arguments[-1], "--parent-pipe")
-                self.assertIn("--street-modes=walk", arguments)
-                self.assertIn(f"--output={output.resolve()}", arguments)
-                self.assertIn("--prepare-date=2026-09-04", arguments)
-                self.assertIn("--prepare-date=2026-09-05", arguments)
-            else:
-                # An engine that cannot build (Engine 0.5) leaves building to the runtime.
-                self.assertFalse(calls.exists())
+            arguments = json.loads(calls.read_text())
+            self.assertEqual(arguments[0], "build")
+            # The engine stops the build if this process ends.
+            self.assertEqual(arguments[-1], "--parent-pipe")
+            self.assertIn("--street-modes=walk", arguments)
+            self.assertIn(f"--output={output.resolve()}", arguments)
+            self.assertIn("--prepare-date=2026-09-04", arguments)
+            self.assertIn("--prepare-date=2026-09-05", arguments)
+
+    def test_javascript_locators_cannot_run_node(self) -> None:
+        import os
+        script = self.root.resolve() / "vigo.mjs"
+        script.touch()
+        engine = script.with_name("vigo.exe" if os.name == "nt" else "vigo")
+        with patch("vigo.runtime._run") as probe:
+            for invalid in (script, ("node", str(script)), ("node", "-e", "1"), ("electron", str(script))):
+                with self.assertRaises(vigo.VigoError):
+                    vigo.resolve_runtime(invalid)
+            probe.assert_not_called()
+        engine.touch()
+        for locator in (script, ("node", str(script)), engine.parent, engine):
+            self.assertEqual(vigo.resolve_runtime(locator, verify=False).command, (str(engine),))
+        for header in ("#!/usr/bin/env node", "#!/bin/sh\nexec node vigo.mjs", "#!/usr/bin/env nodejs"):
+            engine.write_text(header + "\n", encoding="utf-8")
+            with self.assertRaises(vigo.VigoError):
+                vigo.resolve_runtime(script, verify=False)
+        with patch("vigo.runtime.subprocess.run") as probe:
+            for name in ("node", "node.exe", "electron", "vigo.cmd", "engine.js"):
+                launcher = self.root / name
+                launcher.touch()
+                with self.assertRaises(vigo.VigoError):
+                    vigo.resolve_runtime(launcher)
+            probe.assert_not_called()
+
+    def test_rejects_invalid_native_handshake(self) -> None:
+        from vigo.runtime import _native_capabilities
+        base = {
+            "runtime": "rust", "version": "1.0.6", "standalone": True, "cityFormat": "vigo.city.v1",
+            "output": {"streamFormats": ["analysis"], "analysisSchema": "vigo.analysis.v1", "requestServiceDate": True},
+            "commands": ["build", "info", "route", "matrix", "reach", "stream", "capabilities"],
+            "build": {}, "route": {}, "matrix": {}, "reach": {}, "flex": {}, "monteCarlo": {},
+        }
+        self.assertEqual(_native_capabilities(base)["productVersion"], "1.0.6")
+        for bad in ({"runtime": "node"}, {"output": {}}, {"output": {**base["output"], "streamFormats": None}},
+                    {"modes": None}, {"flex": {"commands": None}}, {"route": None}, {"commands": [{}]}):
+            with self.subTest(bad=bad), self.assertRaises(vigo.VigoError):
+                _native_capabilities({**base, **bad})
 
     def test_build_checks_inputs_and_existing_city_before_starting(self) -> None:
         gtfs = self.root / "feed.zip"
@@ -1013,18 +1056,17 @@ class VigoPythonTest(unittest.TestCase):
             with self.subTest(platform=platform):
                 app = self.root.resolve() / platform / "VIGO Studio.app"
                 executable = app / executable_path
-                program = app / resources_path / "app" / "public" / "vigo.mjs"
-                kernel = program.parent.parent / "server" / "vigo-routing-kernel.node"
-                for artifact in (executable, program, kernel):
+                engine = app / resources_path / "app" / "server" / ("vigo.exe" if platform == "windows" else "vigo")
+                for artifact in (executable, engine):
                     artifact.parent.mkdir(parents=True, exist_ok=True)
                     artifact.touch()
                 for selected in (app, executable):
                     runtime = vigo.resolve_runtime(selected, verify=False)
-                    self.assertEqual(runtime.command, (str(executable), str(program)))
+                    self.assertEqual(runtime.command, (str(engine),))
                     environment = _command_environment(runtime.command)
-                    self.assertEqual(environment["ELECTRON_RUN_AS_NODE"], "1")
-                    self.assertEqual(Path(environment["VIGO_NATIVE_ROUTING_KERNEL"]), kernel)
-                kernel.unlink()
+                    self.assertNotIn("ELECTRON_RUN_AS_NODE", environment)
+                    self.assertNotIn("VIGO_NATIVE_ROUTING_KERNEL", environment)
+                engine.unlink()
                 for selected in (app, executable):
                     with self.assertRaises(vigo.VigoError):
                         vigo.resolve_runtime(selected, verify=False)

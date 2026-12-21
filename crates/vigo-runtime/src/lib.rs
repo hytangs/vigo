@@ -20,7 +20,7 @@ mod network_overview;
 mod network_tiles;
 #[cfg(feature = "node")]
 pub use network_overview::node::{NetworkOverviewTask, network_overview};
-#[cfg(any(feature = "node", test))]
+#[cfg(any(feature = "node", feature = "standalone", test))]
 mod reach_boundaries;
 #[cfg(feature = "node")]
 mod reach_metrics;

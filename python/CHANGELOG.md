@@ -3,7 +3,13 @@
 ## 1.0.6 — 2026-12-21
 
 VIGO Python 1.0.6 bundles Engine 1.0.6 with fixes for endpoint-access builds
-and conditional gate restrictions. The Python API is unchanged.
+and conditional gate restrictions. The replacement wheels run the Rust
+executable directly for builds, Route, Matrix and Reach. The public Python
+query API is unchanged. An external engine must support `vigo.analysis.v1`.
+Reinstall the replacement wheel with `--force-reinstall` and restart Python.
+
+Transit Route, Matrix and Reach now accept a captured live Scenario. Matrix
+honors the documented 100,000-pair limit and street distance bounds.
 
 ## 1.0.5 — 2026-12-19
 

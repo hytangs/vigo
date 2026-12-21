@@ -2407,7 +2407,7 @@
             "items": {
               "$ref": "#/components/schemas/Point"
             },
-            "maxItems": 65536,
+            "maxItems": 100000,
             "minItems": 1,
             "type": "array"
           },
@@ -2491,10 +2491,11 @@
             "description": "Seeded departure-window and frequency-schedule distribution."
           },
           "origins": {
+            "description": "The product of origin and destination counts may not exceed 100,000.",
             "items": {
               "$ref": "#/components/schemas/Point"
             },
-            "maxItems": 65536,
+            "maxItems": 100000,
             "minItems": 1,
             "type": "array"
           },
@@ -2962,6 +2963,17 @@
       },
       "OutputCapabilities": {
         "properties": {
+          "analysisRealtime": {
+            "description": "Query kinds that accept a pinned transit snapshot in analysis mode.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "analysisSchema": {
+            "description": "Protocol used by the native Python interface, if supported.",
+            "type": "string"
+          },
           "clock": {
             "type": "string"
           },
@@ -2976,6 +2988,10 @@
           },
           "geometry": {
             "type": "string"
+          },
+          "requestServiceDate": {
+            "description": "The resident worker can select its service date per query.",
+            "type": "boolean"
           },
           "schemas": {
             "items": {

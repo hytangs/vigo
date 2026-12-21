@@ -511,9 +511,10 @@ query_request! {
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
         #[schemars(extend("default" = false))]
         pub include_geometry: Option<bool>,
-        #[schemars(length(min = 1, max = 65536))]
+        /// The product of origin and destination counts may not exceed 100,000.
+        #[schemars(length(min = 1, max = 100000))]
         pub origins: Vec<Point>,
-        #[schemars(length(min = 1, max = 65536))]
+        #[schemars(length(min = 1, max = 100000))]
         pub destinations: Vec<Point>,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
         #[schemars(extend("default" = false))]
