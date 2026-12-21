@@ -270,6 +270,7 @@ struct StreetPass<'a> {
     required: &'a IdSet,
     nodes: NodeStore,
     blocked_walk: IdSet,
+    blocked_drive: IdSet,
     walk_nodes: IdSet,
     drive_nodes: IdSet,
     basemap: &'a mut BasemapWriter,
@@ -288,6 +289,9 @@ impl StreetPass<'_> {
     ) -> Result<()> {
         if !self.rules.node_allowed(&tags) {
             self.blocked_walk.insert(id);
+        }
+        if self.rules.options.include_driving && !rules::node_drivable(&tags) {
+            self.blocked_drive.insert(id);
         }
         if let Some(bike) = self.bike.as_deref_mut() {
             bike.node(id, &tags)?;
@@ -348,8 +352,11 @@ impl Handler for StreetPass<'_> {
 
     fn dense_nodes(&mut self, block: &Block, dense: DenseNodes) -> Result<()> {
         for index in 0..dense.ids.len() {
-            self.counters.node_count += 1.0;
             let id = dense.ids[index];
+            if id == 0 {
+                continue;
+            }
+            self.counters.node_count += 1.0;
             if !self.required.contains(&id) {
                 continue;
             }
@@ -476,7 +483,10 @@ impl Handler for StreetPass<'_> {
                     self.counters.transaction_rows += added as usize;
                     walk_indexed = true;
                 }
-                if drive.any() {
+                if drive.any()
+                    && !self.blocked_drive.contains(&previous_id)
+                    && !self.blocked_drive.contains(&node_id)
+                {
                     let mut insert = self
                         .db
                         .prepare_cached("INSERT INTO drive_edges VALUES(?,?,?,?,?,?)")?;
@@ -848,6 +858,7 @@ fn compile(
         required: &required,
         nodes: NodeStore::default(),
         blocked_walk: IdSet::default(),
+        blocked_drive: IdSet::default(),
         walk_nodes: IdSet::default(),
         drive_nodes: IdSet::default(),
         basemap: &mut basemap,

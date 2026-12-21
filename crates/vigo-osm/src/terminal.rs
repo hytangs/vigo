@@ -49,9 +49,7 @@ pub fn authorized_endpoint_node_walkable(tags: &Tags) -> bool {
     let foot = norm_opt(tags.get("foot"));
     let access = norm_opt(tags.get("access"));
     let barrier = norm_opt(tags.get("barrier"));
-    if ["yes", "1", "true"].contains(&norm_opt(tags.get("locked")).as_ref())
-        || !norm_opt(tags.get("locked:conditional")).is_empty()
-    {
+    if rules::locked(tags) {
         return false;
     }
     if [
@@ -208,7 +206,9 @@ impl Handler for Graph {
     }
     fn dense_nodes(&mut self, block: &Block, dense: DenseNodes) -> Result<()> {
         for i in 0..dense.ids.len() {
-            if let Some(&index) = self.by_id.get(&dense.ids[i]) {
+            if dense.ids[i] != 0
+                && let Some(&index) = self.by_id.get(&dense.ids[i])
+            {
                 let point = block.coordinate(dense.lats[i], dense.lons[i])?;
                 let tags = Tags::from_dense(block, &dense, i)?;
                 self.save(index, dense.ids[i], point, &tags);

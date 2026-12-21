@@ -845,6 +845,8 @@ A City built with OSM answers Walk, Drive and Bike Route and Matrix, and gives t
 
 A free coordinate attaches to its nearest pedestrian vertex or two-way edge. If that attachment belongs to a fragment with no transit access, VIGO can recover to the nearest connected component within 80 m. The connector counts toward walking time and limits, and the returned line includes it. Reach origins use the same rule.
 
+Drive checks motor vehicle access at nodes as well as on roads. A barrier such as a locked gate cuts the two adjacent driving segments. A foot permission alone cannot admit a car. Specific car access takes priority over general vehicle restrictions. Drive uses a static network. It excludes reversible lanes, roads with limited opening hours and timed gates. For a conditional one-way rule it retains only directions allowed throughout the day. Rebuild existing Cities to apply these street rules.
+
 Drive attaches a free coordinate to the nearest drivable road and enters or leaves it mid-segment, in its own direction. The straight gap is a walk at walking speed, returned as its own leg and counted against `maxWalkKm`; with no road within that limit the Result is `not_found`. Roads within 25 m of the nearest stay as alternatives, which keeps both carriageways of a divided road available. A traffic closure makes a road impassable; it does not move the point.
 
 Stops keep their prepared positions. Recovery never adds a street edge or a transfer, and a connector is an assumption, not evidence of a surveyed entrance or a safe crossing. A point with no eligible street within the radius stays unreachable.

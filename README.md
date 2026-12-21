@@ -145,7 +145,7 @@ One searchable, offline guide, [`docs/guide.html`](docs/guide.html): the page th
 
 ## VIGO 1.0.6
 
-VIGO 1.0.6 fixes authorized endpoint builds on closed elevator outlines and long street segments. Rebuild endpoint-enabled Cities to apply the corrected paths and gate restrictions. Public-only Cities need no action. The engine, compiler, Studio and Python package ship together. API 1.0, City format 1 and Result schema 1 are unchanged.
+VIGO 1.0.6 fixes authorized endpoint builds on closed elevator outlines and long street segments. Existing Cities still open. Rebuild from the original inputs to apply the updated gate, direction and vehicle access rules. The engine, compiler, Studio and Python package ship together. API 1.0, City format 1 and Result schema 1 are unchanged.
 
 [Release notes](docs/releases/1.0.6.md) · [Changelog](CHANGELOG.md) · [Prepared-data contract](docs/reference/city-format.md)
 

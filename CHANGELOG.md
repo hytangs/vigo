@@ -5,7 +5,8 @@
 [Release notes](docs/releases/1.0.6.md) · API 1.0 · City format 1 · Result schema 1
 
 - Single-City and shared-street endpoint builds now exclude closed elevator outlines and keep open elevator ways ([#114](https://github.com/hytangs/vigo/issues/114)). Public node verification also handles long mapped segments and missing ordinary node IDs consistently.
-- Endpoint permission preserves conditional closures on private paths and gates. Rebuild endpoint-enabled Cities to apply the updated access rules.
+- Endpoint permission preserves conditional closures on private paths and gates. Rebuild from the original inputs to apply the updated street rules.
+- Drive excludes blocked motor vehicle nodes and respects car-specific one-way tags. The PBF reader rejects missing node coordinates and overflowing deltas.
 - Endpoint preparation reads and validates the street snapshot's coordinate columns without loading the full snapshot into a second buffer.
 - Studio accepts a dropped PBF when adding streets and requires an explicit replacement for an existing network. The offline guide opens on Studio tasks and preserves the reading position when expanded.
 - Studio validates replacement streets before switching and keeps the previous network on validation failure. Feed errors offer a way to check a GTFS ZIP in VTFS.
