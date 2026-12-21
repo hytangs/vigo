@@ -1,5 +1,15 @@
 # Version history
 
+## 1.0.6 — 2026-12-21
+
+[Release notes](docs/releases/1.0.6.md) · API 1.0 · City format 1 · Result schema 1
+
+- Single-City and shared-street endpoint builds now exclude closed elevator outlines and keep open elevator ways ([#114](https://github.com/hytangs/vigo/issues/114)). Public node verification also handles long mapped segments and missing ordinary node IDs consistently.
+- Endpoint permission preserves conditional closures on private paths and gates. Rebuild endpoint-enabled Cities to apply the updated access rules.
+- Endpoint preparation reads and validates the street snapshot's coordinate columns without loading the full snapshot into a second buffer.
+- Studio accepts a dropped PBF when adding streets and requires an explicit replacement for an existing network. The offline guide opens on Studio tasks and preserves the reading position when expanded.
+- The routing accuracy suite checks departures and arrivals against an independent search, including unreachable pairs and boarding restrictions.
+
 ## 1.0.5 — 2026-12-19
 
 [Release notes](docs/releases/1.0.5.md) · API 1.0 · City format 1 · Result schema 1

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.6 — 2026-12-21
+
+VIGO Python 1.0.6 bundles Engine 1.0.6 with fixes for endpoint-access builds
+and conditional gate restrictions. The Python API is unchanged.
+
 ## 1.0.5 — 2026-12-19
 
 VIGO Python 1.0.5 bundles Engine 1.0.5 and keeps the same Python API.

@@ -1,10 +1,10 @@
-# VIGO 1.0.5 guide
+# VIGO 1.0.6 guide
 
 The source of the [VIGO guide](guide.html), one offline page that also contains the [engine reference](guides/rust-standalone.md), the [public results reference](reference/results.md), [how VIGO computes answers](reference/methodology.md), [VIGO Python](../python/docs/guide.md) and the [developer guide](developer.md). `docs/navigation.json` arranges the chapters into pages. Edit a chapter, then run `npm run docs:build`.
 
 ## Build a network. Answer a transport question.
 
-VIGO 1.0.5 turns GTFS timetables and OpenStreetMap streets into a reusable City, then answers three questions about it: how to make a journey, how long every trip takes, and how far people can get. It runs on your own machine, explains each answer, and never needs an internet connection to route.
+VIGO 1.0.6 turns GTFS timetables and OpenStreetMap streets into a reusable City, then answers three questions about it: how to make a journey, how long every trip takes, and how far people can get. It runs on your own machine, explains each answer, and never needs an internet connection to route.
 
 ### Start here
 
@@ -57,7 +57,7 @@ Every answer carries its evidence. A Route Result says whether each walk follows
 
 ### Get help
 
-Search this guide with `/`. Check [Troubleshooting](#troubleshooting) and [Known limits](#known-limits) first. Report reproducible problems on [GitHub issues](https://github.com/hytangs/vigo/issues), following [Report a reproducible issue](#report-a-reproducible-issue), and report vulnerabilities through the [security policy](../SECURITY.md). Release history is in the [release notes](releases/1.0.5.md) and the [changelog](../CHANGELOG.md).
+Search this guide with `/`. Check [Troubleshooting](#troubleshooting) and [Known limits](#known-limits) first. Report reproducible problems on [GitHub issues](https://github.com/hytangs/vigo/issues), following [Report a reproducible issue](#report-a-reproducible-issue), and report vulnerabilities through the [security policy](../SECURITY.md). Release history is in the [release notes](releases/1.0.6.md) and the [changelog](../CHANGELOG.md).
 
 ## Install VIGO
 
@@ -855,6 +855,8 @@ Builds default to public pedestrian access: private paths stay outside the walki
 
 For people authorized to use internal roads at their own homes and destinations, such as a campus or gated community, build with `--private-access=endpoints`. In Studio, choose **City → Street network → Pedestrian access → Authorized endpoints** before importing the OSM PBF. Mapped private streets are then usable only within the origin's or destination's own internal area, up to the first public street with transit access. The public middle of the journey and transfers never use them, all internal walking counts toward the limit, and `access=destination` gates are allowed. Transit diagnostics report `walkingAccessPermission: "authorized_endpoints"`. This assumes the traveler is authorized; it does not infer ownership, gate hours or missing links.
 
+Endpoint permission does not override a lock or unresolved pedestrian closure. The builder excludes closed elevator outlines from both public and private walking paths. Rebuild a City with authorized endpoints to pick up changes to these rules.
+
 ### Names for map points
 
 Studio labels map clicks with local street names, intersections, named areas or nearby stops. Names describe a point; they never move it or change routing. They come from optional tables written during OSM import; Cities without them fall back to stop names. The native operation `places.describe` exposes the same lookup.
@@ -1091,15 +1093,32 @@ Python's `Result.to_dict()` keeps its own minute-valued payload; read it with th
 
 ## VIGO Studio
 
-VIGO Studio puts Network, Route, Analyze and City views over the same routing engine. It keeps its own project library and works offline once a City is imported.
+Start with a timetable and streets for the same area. Once Studio has prepared both, you can plan journeys and map access offline.
 
-### Settings and documentation
-
-Open **Settings → Documentation** from the City library or the sidebar to read this guide offline. Press `/` to search; links to external pages open in your browser. Reading documentation does not open a City.
+- **[Build a City](#open-a-city)** Import timetables and streets.
+- **[Plan a journey](#plan)** Set a departure or arrival time.
+- **[Map travel time](#reach)** Explore an area with Reach.
+- **[Resolve an issue](#studio-troubleshooting)** Check dates, paths and progress.
 
 ### Open a City
 
-Select a project in the Studio library and import GTFS and OSM. Rebuild when the feed or street extract changes. Studio stores projects in its own library format and cannot open City directories built by the compiler in this release. Opening a City prepares walking; driving opens when you select Drive. **Background tasks** shows preparation progress.
+Select a City in the library. **Prepared** filters the list to Cities with both timetables and streets. For an unfinished City, open its card to continue setup. Studio uses its own library and cannot open a compiler-built City directory directly.
+
+#### Your first import
+
+1. Choose **New City**, enter a name and select **Create City**.
+2. Under **Timetables**, choose **Add GTFS** and select the agency’s ZIP. Wait for **Ready**. Open the timetable row to review source notes, dates and stop counts.
+3. Under **Street network**, choose **Pedestrian access** before **Add streets**. Select the OpenStreetMap `.osm.pbf` that covers your trips. Follow preparation in **Background tasks**.
+
+#### Which paths can I use?
+
+**Public paths only** is the default. Choose **Authorized endpoints** when travelers have permission to walk private approaches at the start or end of a trip. A prepared timetable enables this option. Neither option opens locked gates. See [authorized endpoint access](#authorized-endpoint-access) for details.
+
+Changing the selector does not change a prepared network. Choose **Replace** and select the source PBF again to apply a change. All timetable groups share the street network.
+
+### Settings and documentation
+
+Open **Settings → Documentation** from the library or sidebar. **Expand** gives the guide more room. **Studio guide** takes you back here. Press `/` inside the guide to search, use the arrow keys to select a result and press Enter to open it. The guide and API schema are bundled. External links open in your browser.
 
 ### Network
 
@@ -1109,7 +1128,7 @@ Use **Network** for reporting coverage and service events, and **Routes** for tr
 
 #### Plan
 
-Pick an origin and destination on the map. **Add point** inserts a via point before the destination, up to eight points in total; click a row to pick it again, use the arrows to reorder it, or remove it. **Reverse** flips the order. You can also type a coordinate command in **Search VIGO**, such as `route 38.90, -77.05 to 38.91, -77.03 at 08:00`, then choose **Plan this journey**. The route form does not search place or station names.
+Open **Route** and pick your origin and destination on the map. **Add point** inserts a stop before the destination, with up to eight points in total. Select a row to pick its location again, or use the arrows to reorder it. **Reverse** flips the order. You can also type a coordinate command in **Search VIGO**, such as `route 38.90, -77.05 to 38.91, -77.03 at 08:00`, then choose **Plan this journey**. The route form does not search place or station names.
 
 Choose a travel mode. Realtime transit departs now; Scheduled shows the date, time and depart-at or arrive-by controls. Transfer caps are disabled while via points are present. **Rerun route** submits the same points again, and **New route** clears them.
 
@@ -1162,6 +1181,10 @@ Choose appearance, storage location and map preferences. The default City folder
 **Local OSM** is the default basemap: main roads, rivers, lakes and coast from the City's own PBF, with no tile service, API key or network connection. Cities imported before the local map index need one fresh OSM import. Online OpenStreetMap and CARTO styles are optional.
 
 ### Studio troubleshooting
+
+#### Street preparation reports a node mismatch
+
+With 1.0.6, retry **Add streets** or **Replace** using the original OSM file. Earlier versions could disagree about closed elevator outlines and long street segments. If the error persists, check that the file stayed unchanged during preparation. Keep the original GTFS and OSM files so you can reproduce the build.
 
 #### Playback shows no trips
 
@@ -1240,7 +1263,7 @@ Run the engine as the HTTP service. It opens a prepared City or scenario collect
 From the repository root with Docker installed:
 
 ```sh
-docker build -f deploy/Dockerfile -t vigo:1.0.5 .
+docker build -f deploy/Dockerfile -t vigo:1.0.6 .
 ```
 
 The image contains the engine with this guide embedded, license notices and a Debian glibc runtime, and runs as UID/GID 65532. Its compiler matches `rust-toolchain.toml`; City data, JavaScript dependencies, desktop bundles and build caches are excluded. Check the image before using it:
@@ -1248,7 +1271,7 @@ The image contains the engine with this guide embedded, license notices and a De
 ```sh
 npm ci
 npm run build:cli-runtime
-npm run check:deployment -- --image vigo:1.0.5
+npm run check:deployment -- --image vigo:1.0.6
 ```
 
 The check builds public synthetic inputs and exercises the real Compose service: a read-only City, authentication, Route, Matrix, Reach, scenario switching, readiness, restart and resource limits, and it confirms that queries never change City files. CI runs it on Linux x64 and ARM64. The small fixture is not a metropolitan memory or latency result: measure your own City and requests before choosing production limits.
@@ -1258,7 +1281,7 @@ The check builds public synthetic inputs and exercises the real Compose service:
 Make the City directory readable by UID 65532, and keep every referenced directory inside the mounted City or collection.
 
 ```sh
-export VIGO_IMAGE=vigo:1.0.5
+export VIGO_IMAGE=vigo:1.0.6
 export VIGO_CITY=/absolute/path/to/prepared-city
 # Set VIGO_API_TOKEN through your shell or deployment secret store (16+ characters).
 docker compose -f deploy/compose.yml up -d --wait
@@ -1359,7 +1382,7 @@ vigo info --city ./city-next
 vigo route --city ./city-next --request route.json
 ```
 
-The runtime checks timetable, transfer, street, access and index formats separately, so the outer `vigo.city.v1` manifest is not enough, and editing a format marker cannot migrate contents. Some fixes, such as improved station or wheelchair preparation, apply only to Cities built after them; the [release notes](releases/1.0.5.md) say when to rebuild.
+The runtime checks timetable, transfer, street, access and index formats separately, so the outer `vigo.city.v1` manifest is not enough, and editing a format marker cannot migrate contents. Some fixes, such as improved station or wheelchair preparation, apply only to Cities built after them; the [release notes](releases/1.0.6.md) say when to rebuild.
 
 ### Validate, switch and recover
 
