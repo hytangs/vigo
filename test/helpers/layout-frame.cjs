@@ -48,4 +48,13 @@ async function resizeLayout(window, width, height) {
   }
 }
 
-module.exports = { layoutFrame, resizeLayout }
+// A queued paint can still belong to the previous view. Wait for layout,
+// then request the current composited pixels without showing a desktop window.
+async function captureLayout(window) {
+  await layoutFrame(window)
+  const image = await window.webContents.capturePage(undefined, { stayHidden: true })
+  if (image.isEmpty()) throw new Error('Layout fixture screenshot is empty')
+  return image
+}
+
+module.exports = { layoutFrame, resizeLayout, captureLayout }

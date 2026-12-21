@@ -90,30 +90,27 @@ try {
   const screenshot = path.join(directory, 'journey-stops.png')
   const main = path.join(directory, 'main.cjs')
   await fs.writeFile(main, `const {app,BrowserWindow}=require('electron');
-// Xvfb has no GPU compositor; capturePage must use software rendering.
-if(process.platform==='linux') app.disableHardwareAcceleration();
+const {captureLayout}=require(${JSON.stringify(path.resolve(import.meta.dirname, 'helpers/layout-frame.cjs'))});
+app.disableHardwareAcceleration();
 app.setPath('userData',${JSON.stringify(path.join(directory, 'profile'))});
 app.whenReady().then(async()=>{try{
-const w=new BrowserWindow({width:620,height:760,show:true,webPreferences:{sandbox:true,contextIsolation:true}});
+const w=new BrowserWindow({width:620,height:760,show:false,webPreferences:{offscreen:true,backgroundThrottling:false,sandbox:true,contextIsolation:true}});
 await w.loadURL(${JSON.stringify(`http://127.0.0.1:${server.httpServer.address().port}/journey-check`)});
 await w.webContents.executeJavaScript(\`document.querySelector('.journey-stops summary').click();\`);
 const open=await w.webContents.executeJavaScript(\`document.querySelector('.journey-stops').open && document.querySelectorAll('.journey-stops li').length===3\`);
 if(!open)throw Error('Stop list did not expand');
-await new Promise(r=>setTimeout(r,500));
-require('node:fs').writeFileSync(${JSON.stringify(screenshot)},(await w.webContents.capturePage()).toPNG());
+require('node:fs').writeFileSync(${JSON.stringify(screenshot)},(await captureLayout(w)).toPNG());
 await w.loadURL(${JSON.stringify(`http://127.0.0.1:${server.httpServer.address().port}/linked-check`)});
 const linked=await w.webContents.executeJavaScript(\`document.body.textContent.includes('Stay aboard') && document.body.textContent.includes('onboard layover') && !document.body.textContent.includes('No time between vehicles')\`);
 if(!linked)throw Error('In-seat continuation instruction missing');
-await new Promise(r=>setTimeout(r,500));
-require('node:fs').writeFileSync(${JSON.stringify(path.join(directory,'linked-trip.png'))},(await w.webContents.capturePage()).toPNG());
+require('node:fs').writeFileSync(${JSON.stringify(path.join(directory,'linked-trip.png'))},(await captureLayout(w)).toPNG());
 await w.loadURL(${JSON.stringify(`http://127.0.0.1:${server.httpServer.address().port}/fare-check`)});
 await w.webContents.executeJavaScript(\`document.querySelector('.routing-fares > summary').click();\`);
 const fareCheck=await w.webContents.executeJavaScript(\`document.querySelectorAll('.routing-fare-group').length===2 && [...document.querySelectorAll('.routing-fare-options')].every(d=>!d.open) && document.querySelector('.routing-fare-note').textContent.includes('Transfers not calculated')\`);
 if(!fareCheck)throw Error('Fare summary or collapsed details incorrect');
-await new Promise(r=>setTimeout(r,500));
 const styled=await w.webContents.executeJavaScript(\`getComputedStyle(document.querySelector('.routing-fare-price')).display==='flex'\`);
 if(!styled)throw Error('Fare styles did not load');
-require('node:fs').writeFileSync(${JSON.stringify(path.join(directory, 'fare-summary.png'))},(await w.webContents.capturePage()).toPNG());
+require('node:fs').writeFileSync(${JSON.stringify(path.join(directory, 'fare-summary.png'))},(await captureLayout(w)).toPNG());
 await w.webContents.executeJavaScript(\`document.querySelector('.routing-fare-options > summary').click();\`);
 const paymentOpen=await w.webContents.executeJavaScript(\`document.querySelector('.routing-fare-options').open && document.querySelector('.routing-fare-options').textContent.includes('CharlieTicket')\`);
 if(!paymentOpen)throw Error('Payment details cannot be expanded');
