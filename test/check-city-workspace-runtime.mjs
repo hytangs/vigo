@@ -16,7 +16,7 @@ const server = await createServer({ root, cacheDir: path.join(directory, 'vite-c
   configureServer(vite) { vite.middlewares.use(async (req, res, next) => {
     if (!['/navigation-fixture.html', '/app-settings-fixture.html'].includes(req.url)) return next()
     res.setHeader('Content-Type', 'text/html')
-    res.end(await vite.transformIndexHtml(req.url, '<div id="root"></div><script type="module" src="'+(req.url === '/app-settings-fixture.html' ? '/app-settings-fixture.js' : '/navigation-fixture.js')+'"></script>'))
+    res.end(await vite.transformIndexHtml(req.url, '<!doctype html><html lang="en"><head><title>VIGO Studio</title></head><body><div id="root"></div><script type="module" src="'+(req.url === '/app-settings-fixture.html' ? '/app-settings-fixture.js' : '/navigation-fixture.js')+'"></script></body></html>'))
   }) },
 }], server: { host: '127.0.0.1', port: 0 }, optimizeDeps: { include: ['react', 'react-dom/client'] } })
 await server.listen()
@@ -33,6 +33,8 @@ app.whenReady().then(async()=>{try{
  const window=new BrowserWindow({show:false,width:1280,height:900,webPreferences:{offscreen:true,backgroundThrottling:false,sandbox:true,contextIsolation:true,nodeIntegration:false}});
  await window.loadURL(${JSON.stringify(`http://127.0.0.1:${server.httpServer.address().port}/navigation-fixture.html`)});
  await window.webContents.executeJavaScript('new Promise((resolve,reject)=>{const timer=setInterval(()=>{if(window.checkCities){clearInterval(timer);resolve()}},20);setTimeout(()=>{clearInterval(timer);reject(Error("Fixture timed out"))},15000)})');
+ // The first offscreen paint can still show the previous tab after a view switch.
+ const captureView=async()=>{await layoutFrame(window);return window.webContents.capturePage(undefined,{stayHidden:true})};
  const behavior={cities:await window.webContents.executeJavaScript('window.checkCities()'),settings:await window.webContents.executeJavaScript('window.checkSettings()'),streetAccess:await window.webContents.executeJavaScript('window.checkStreetAccess()')};
  const results=[];
  for(const [width,height] of [[320,640],[390,844],[760,708],[1280,900]]){
@@ -41,14 +43,14 @@ app.whenReady().then(async()=>{try{
   for(const dark of [false,true])results.push(await window.webContents.executeJavaScript('window.checkDocumentation('+dark+')'));
  }
  await window.webContents.executeJavaScript('window.checkLayout("cities")');
- fs.writeFileSync(${JSON.stringify(path.join(directory, 'cities.png'))},(await layoutFrame(window)).toPNG());
+ fs.writeFileSync(${JSON.stringify(path.join(directory, 'cities.png'))},(await captureView()).toPNG());
  await window.webContents.executeJavaScript('window.checkLayout("settings",true)');
- const screenshot=await layoutFrame(window);
+ const screenshot=await captureView();
  if(screenshot.isEmpty())throw Error('Layout fixture screenshot is empty');
  fs.writeFileSync(${JSON.stringify(path.join(directory, 'settings-dark.png'))},screenshot.toPNG());
  await resizeLayout(window,390,844);
  await window.webContents.executeJavaScript('window.checkLayout("imports",true)');
- fs.writeFileSync(${JSON.stringify(path.join(directory, 'street-access-dark.png'))},(await layoutFrame(window)).toPNG());
+ fs.writeFileSync(${JSON.stringify(path.join(directory, 'street-access-dark.png'))},(await captureView()).toPNG());
  await window.loadURL(${JSON.stringify(`http://127.0.0.1:${server.httpServer.address().port}/app-settings-fixture.html`)});
  await window.webContents.executeJavaScript('new Promise((resolve,reject)=>{const timer=setInterval(()=>{if(window.checkAppSettings){clearInterval(timer);resolve()}},20);setTimeout(()=>{clearInterval(timer);reject(Error("App fixture timed out"))},15000)})');
  const appBehavior=await window.webContents.executeJavaScript('window.checkAppSettings()');

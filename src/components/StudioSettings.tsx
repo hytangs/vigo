@@ -67,7 +67,7 @@ export function StudioSettings({ appearance, basemap, localBasemapAvailable, run
   }
   return <div className="studio-settings">
     <div className="settings-navigation" role="tablist" aria-label="Settings categories">
-      {settingPages.map(({ id, label, icon: Icon }, index) => <button key={id} ref={node => { tabRefs.current[index] = node }} type="button" role="tab" id={`settings-tab-${id}`} aria-selected={page === id} aria-controls={`settings-panel-${id}`} tabIndex={page === id ? 0 : -1} onClick={() => setPage(id)} onKeyDown={event => handleKey(event, index)}><Icon size={17} />{label}</button>)}
+      {settingPages.map(({ id, label, icon: Icon }, index) => <button key={id} ref={node => { tabRefs.current[index] = node }} type="button" role="tab" id={`settings-tab-${id}`} aria-selected={page === id} aria-controls={page === id ? `settings-panel-${id}` : undefined} tabIndex={page === id ? 0 : -1} onClick={() => setPage(id)} onKeyDown={event => handleKey(event, index)}><Icon size={17} />{label}</button>)}
       <p>Applies throughout Studio.</p>
     </div>
     <div className="settings-content" role="tabpanel" id={`settings-panel-${page}`} aria-labelledby={`settings-tab-${page}`} tabIndex={0}>
@@ -103,9 +103,8 @@ export function StudioSettings({ appearance, basemap, localBasemapAvailable, run
           <dl className="settings-about-pillars">
             <div><dt>Passage</dt><dd>Find the way through a City, door to door, from its published timetables and streets.</dd></div>
             <div><dt>Connection</dt><dd>See how a network joins up, and what a planned line or a remix of timetables would connect.</dd></div>
-            <div><dt>Foundation</dt><dd>Build on exact data: each City is prepared once on this computer, then every answer is offline and reproducible.</dd></div>
+            <div><dt>Foundation</dt><dd>Prepare timetables and streets locally. Reuse the same City for scheduled routes and accessibility studies.</dd></div>
           </dl>
-          <p className="settings-note">This is the VIGO 1 Poros development preview (2026), named for an island in the Saronic Gulf whose name means a passage, a way through.</p>
           <p className="settings-note">Timetables, streets, and routing stay on this computer. Live feeds and online maps use the internet.</p>
         </section>
         <section className="settings-section" aria-labelledby="settings-acknowledgements-title">

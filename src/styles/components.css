@@ -602,7 +602,7 @@
 .operation-progress.is-compact { margin-top: 6px; }
 
 /* The journey is one timeline; route color identifies a leg, never its text. */
-.city-walking-access { display: grid; gap: 6px; margin: 10px 0; }
+.city-walking-access { display: grid; gap: 8px; padding: 14px 4px 8px; color: var(--text-2); }
 .city-walking-access label { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
-.city-walking-access select { max-width: 100%; min-height: 32px; padding: 5px 8px; color: var(--text-1); background: var(--ink-3); border: 1px solid var(--line-2); border-radius: 6px; }
-.city-walking-access small { color: var(--text-3); line-height: 1.45; }
+.city-walking-access select { max-width: 100%; min-height: 38px; padding: 5px 8px; color: var(--text-1); background: var(--ink-3); border: 1px solid var(--line-2); border-radius: 6px; }
+.city-walking-access small { max-width: 70ch; color: var(--text-3); font-size: 12px; line-height: 1.55; }

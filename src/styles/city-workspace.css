@@ -179,8 +179,8 @@
 /* First run: what a City is, and the three steps to one. */
 .city-first-run-brand { display: block; width: min(200px, 70%); height: auto; margin-bottom: 8px; }
 .app-shell.appearance-dark .city-first-run-brand { filter: brightness(3); }
-.city-library-empty.is-first-run { gap: 14px; padding: 48px 24px 52px; border-style: solid; border-color: var(--line-1); background: radial-gradient(120% 100% at 50% 0%, var(--ink-2), var(--ink-1)); }
-.city-first-run-art { width: min(300px, 70%); height: auto; margin-bottom: 6px; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+.city-library-empty.is-first-run { gap: 10px; padding: clamp(24px, 5vh, 48px) 24px; border-style: solid; border-color: var(--line-1); background: radial-gradient(120% 100% at 50% 0%, var(--ink-2), var(--ink-1)); }
+.city-first-run-art { width: min(260px, 70%); height: auto; margin-bottom: 6px; fill: none; stroke-linecap: round; stroke-linejoin: round; }
 .city-first-run-art path { stroke-width: 4; stroke-dasharray: 320; stroke-dashoffset: 320; animation: city-line-draw 1.6s var(--ease-emphasis) forwards; }
 .city-first-run-art .is-a { stroke: var(--signal); }
 .city-first-run-art .is-b { stroke: #36c2b4; animation-delay: 0.18s; }
@@ -188,9 +188,9 @@
 .city-first-run-art circle { fill: var(--ink-1); stroke: var(--text-2); stroke-width: 2; }
 .city-first-run-art .is-transfer { fill: var(--ink-1); stroke: var(--text-1); stroke-width: 3; }
 @keyframes city-line-draw { to { stroke-dashoffset: 0; } }
-.city-first-run-steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; width: min(640px, 100%); margin: 4px 0 10px; padding: 0; list-style: none; text-align: left; }
-.city-first-run-steps li { display: flex; align-items: flex-start; gap: 10px; padding: 12px; border: 1px solid var(--line-1); border-radius: var(--radius-md); background: var(--ink-3); }
-.city-first-run-steps b { display: grid; place-items: center; flex: 0 0 22px; height: 22px; border-radius: 50%; color: var(--text-1); background: var(--ink-5, var(--ink-4)); font-size: var(--type-2xs); }
+.city-first-run-steps { position: relative; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; width: min(720px, 100%); margin: 10px 0 16px; padding: 0; list-style: none; text-align: left; }
+.city-first-run-steps li { display: flex; align-items: flex-start; gap: 10px; padding: 12px 10px; }
+.city-first-run-steps b { display: grid; place-items: center; flex: 0 0 22px; height: 22px; border-radius: 50%; color: var(--ink-1); background: var(--text-1); font-size: var(--type-2xs); }
 .city-first-run-steps span { display: grid; gap: 2px; min-width: 0; }
 .city-first-run-steps strong { color: var(--text-1); font-size: var(--type-sm); font-weight: 620; }
 .city-first-run-steps small { color: var(--text-3); font-size: var(--type-xs); line-height: 1.4; }
@@ -226,11 +226,18 @@
 .city-surface:has(.settings-documentation) { width: min(1600px, 100%); padding: 20px clamp(16px, 2.5vw, 40px) 28px; }
 .city-surface:has(.settings-documentation) .city-surface-title :is(.eyebrow, p) { display: none; }
 .city-surface:has(.settings-documentation) .city-surface-title h1 { margin: 0; font-size: 22px; }
-.settings-documentation .settings-section-heading { align-items: flex-start; flex-wrap: wrap; gap: 10px 20px; margin-bottom: 14px; }
-.settings-docs-toolbar { display: flex; align-items: center; font-size: 12px; }
-.settings-docs-toolbar a { display: inline-flex; align-items: center; min-height: 32px; padding: 5px 10px; border: 1px solid var(--line-2); border-radius: 6px; color: var(--text-1); text-decoration: none; white-space: nowrap; }
-.settings-docs-toolbar a:hover { background: var(--ink-4); }
-.settings-docs-frame { display: block; width: 100%; height: max(420px, calc(100dvh - 220px)); border: 1px solid var(--line-2); border-radius: 8px; background: var(--ink-3); }
+.settings-docs-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; margin-bottom: 10px; }
+.settings-docs-toolbar :is(a, button) { display: inline-flex; gap: 7px; align-items: center; min-height: 36px; padding: 6px 10px; border: 0; border-radius: 8px; color: var(--text-2); background: transparent; font: inherit; font-size: 12px; text-decoration: none; white-space: nowrap; cursor: pointer; }
+.settings-docs-toolbar button:first-child { margin-right: auto; font-weight: 620; font-size: 14px; color: var(--text-1); }
+.settings-docs-toolbar :is(a, button):hover { background: var(--ink-4); }
+.settings-docs-toolbar button:disabled { color: var(--text-3); cursor: default; }
+.settings-docs-frame { display: block; width: 100%; height: max(380px, calc(100dvh - 205px)); border: 1px solid var(--line-2); border-radius: 12px; background: var(--ink-3); }
+.settings-docs-frame[hidden] { display: none; }
+/* Keep the same iframe alive through layout changes, including its search and scroll position. */
+.studio-settings:has(.settings-documentation[data-expanded=true]) { grid-template-columns: minmax(0, 1fr); gap: 10px; padding-top: 0; }
+.studio-settings:has(.settings-documentation[data-expanded=true]) .settings-navigation { display: flex; flex-wrap: wrap; position: static; }
+.studio-settings:has(.settings-documentation[data-expanded=true]) .settings-navigation > p { display: none; }
+.settings-documentation[data-expanded=true] .settings-docs-frame { height: max(420px, calc(100dvh - 224px)); }
 .settings-section { min-width: 0; padding: 0 0 30px; margin-bottom: 30px; border-bottom: 1px solid var(--line-2); }
 .settings-section:last-child { margin-bottom: 0; border-bottom: 0; }
 .settings-section-heading { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-bottom: 20px; }

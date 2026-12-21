@@ -33,17 +33,18 @@ function updatedLabel(updatedAt: string, now = new Date()) {
 
 /** The City's own network, drawn by the local server from its map preview. */
 export function NetworkSignature({ projectId, revision, empty = false }: { projectId: string; revision: string; empty?: boolean }) {
-  const [failed, setFailed] = useState(false)
+  const [failedUrl, setFailedUrl] = useState('')
+  const url = `/api/projects/${encodeURIComponent(projectId)}/signature?v=2:${encodeURIComponent(revision)}`
   if (empty) return <span className="city-signature-fallback is-empty"><Map size={24} strokeWidth={1.3} aria-hidden="true" /><small>No timetable yet</small></span>
-  if (failed) return <span className="city-signature-fallback" aria-hidden="true"><Map size={26} strokeWidth={1.3} /></span>
+  if (failedUrl === url) return <span className="city-signature-fallback"><Map size={24} strokeWidth={1.3} aria-hidden="true" /><small>Preview unavailable</small></span>
   return (
     <img
       className="city-signature"
-      src={`/api/projects/${encodeURIComponent(projectId)}/signature?v=2:${encodeURIComponent(revision)}`}
+      src={url}
       alt=""
       decoding="async"
       draggable={false}
-      onError={() => setFailed(true)}
+      onError={() => setFailedUrl(url)}
     />
   )
 }
@@ -189,13 +190,13 @@ export function ProjectsPage({
             <img className="city-first-run-brand" src="/vigo-landing-wordmark.png" alt="VIGO" width="2172" height="724" />
             <FirstRunNetwork />
           </>}
-          <h2>{projects.length ? 'No matching Cities' : 'Transit routing. In milliseconds.'}</h2>
-          <p>{projects.length ? 'Try another name or show all Cities.' : 'From a single journey to a city’s worth of possibilities.'}</p>
+          <h2>{projects.length ? 'No matching Cities' : 'Build your first network'}</h2>
+          <p>{projects.length ? 'Try another name or show all Cities.' : 'Start with two files covering the same area. Studio prepares both on this computer.'}</p>
           {projects.length ? null : (
             <ol className="city-first-run-steps">
-              <li><b>1</b><span><strong>Choose your city</strong><small>Create a City, name it, and choose its folder.</small></span></li>
-              <li><b>2</b><span><strong>Add GTFS data</strong><small>A timetable ZIP from the local transit agency.</small></span></li>
-              <li><b>3</b><span><strong>Add OSM PBF data</strong><small>An OpenStreetMap .osm.pbf file covering the same area.</small></span></li>
+              <li><b>1</b><span><strong>Name your City</strong><small>Choose a name for this network in your library.</small></span></li>
+              <li><b>2</b><span><strong>Add a timetable</strong><small>Use the GTFS ZIP from your transit agency.</small></span></li>
+              <li><b>3</b><span><strong>Add streets</strong><small>Choose an OpenStreetMap .osm.pbf extract.</small></span></li>
             </ol>
           )}
           {projects.length ? <button type="button" className="button button-secondary" onClick={() => { setFilter('all'); onQueryChange('') }}>Clear filters</button> : <button type="button" className="button button-primary" onClick={onCreateProject}><FolderPlus size={16} />Create your first City</button>}
