@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
-import { reachChangeCounts, reachChangeStats } from '../src/server/reach-comparison.mjs'
+import { nativeReachComparison, nativeReachCounts, nativeReachEncoding } from '../src/server/native-routing-kernel.mjs'
+
+const reachChangeCounts = (...args) => nativeReachComparison(...args).counts
+const reachChangeStats = (...args) => nativeReachComparison(...args).stats
 
 const before = new Float64Array([10, 20, 30, Infinity, 25.01, Infinity])
 const after = new Float64Array([9, 40, Infinity, 20, 25, Infinity])
@@ -19,4 +22,7 @@ assert.deepEqual(reachChangeStats(before, after, [15, 30]), [
   { cutoffMinutes: 30, newPixels: 1, lostPixels: 2, commonPixels: 2, meanSavedMinutes: 0.505 },
 ])
 assert.deepEqual(reachChangeStats([Infinity], [Infinity], [15]), [{ cutoffMinutes: 15, newPixels: 0, lostPixels: 0, commonPixels: 0, meanSavedMinutes: 0 }])
+assert.deepEqual(nativeReachCounts(before, [15, 30, 45]), [1, 4, 4])
+const encoded = Buffer.from(nativeReachEncoding([-1, 0, 0.05, 3.75, 6553.5, Infinity, NaN]), 'base64')
+assert.deepEqual(Array.from({ length: 7 }, (_, i) => encoded.readUInt16LE(i * 2)), [0, 0, 1, 38, 65534, 65535, 65535])
 console.log('Reach comparisons retain cutoff-specific gains/losses, no-data cells, the existing tolerance, and raw precision before display quantization.')

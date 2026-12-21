@@ -23,7 +23,11 @@ pub use network_overview::node::{NetworkOverviewTask, network_overview};
 #[cfg(any(feature = "node", test))]
 mod reach_boundaries;
 #[cfg(feature = "node")]
+mod reach_metrics;
+#[cfg(feature = "node")]
 pub use reach_boundaries::reach_boundary_areas;
+#[cfg(feature = "node")]
+pub use reach_metrics::{reach_compare, reach_counts, reach_encode};
 #[cfg(any(feature = "node", test))]
 mod reach_off_street;
 #[cfg(feature = "node")]

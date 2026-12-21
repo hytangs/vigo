@@ -116,11 +116,13 @@ function typedArray(values = [], Type = Float64Array) {
   return typed
 }
 
-// A base64 array is little-endian f64 already; copy it into aligned memory.
+// Reuse aligned decoded bytes. The grid is read-only during composition.
 function minutesArray(values) {
   if (typeof values !== 'string') return typedArray(values ?? [])
   const bytes = Buffer.from(values, 'base64')
-  return new Float64Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength))
+  if (bytes.byteLength % 8) throw new Error('Incomplete native Reach raster')
+  if (bytes.byteOffset % 8) return new Float64Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength))
+  return new Float64Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 8)
 }
 
 function packed(values, Type) {
@@ -151,14 +153,15 @@ function edgeBundle(edges) {
 
 export function nativeSurface(result) {
   const surface = result.surface ?? {}
+  const values = minutesArray(surface.values)
   return {
     schemaVersion: rasterSchema,
     sampling: surface.sampling,
     width: surface.width,
     height: surface.height,
     bounds: surface.bounds,
-    values: minutesArray(surface.values),
-    fullValues: minutesArray(surface.fullValues ?? surface.values),
+    values,
+    fullValues: surface.fullValues == null ? values : minutesArray(surface.fullValues),
     fullBounds: surface.fullBounds ?? surface.bounds,
     nodes: [],
     edges: edgeBundle(surface.edges),
