@@ -489,10 +489,16 @@ OsmSource = TypedDict(
 OutputCapabilities = TypedDict(
     "OutputCapabilities",
     {
+        # Query kinds that accept a pinned transit snapshot in analysis mode.
+        "analysisRealtime": NotRequired[list[str]],
+        # Protocol used by the native Python interface, if supported.
+        "analysisSchema": NotRequired[str],
         "clock": str,
         "diagnostics": list[str],
         "durationUnit": str,
         "geometry": str,
+        # The resident worker can select its service date per query.
+        "requestServiceDate": NotRequired[bool],
         "schemas": list[str],
         "streamFormats": list[str],
         "trace": str,
@@ -1687,6 +1693,7 @@ MatrixRequest = TypedDict(
         "mode": NotRequired[Mode],
         # Seeded departure-window and frequency-schedule distribution.
         "monteCarlo": NotRequired[MonteCarloOptions],
+        # The product of origin and destination counts may not exceed 100,000.
         "origins": list[Point],
         # The live snapshot generation this query expects, on a stream
         # whose host installed snapshots with `realtimeInstall`. A query

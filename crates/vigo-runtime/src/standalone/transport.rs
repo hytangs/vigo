@@ -72,8 +72,9 @@ const HELP: &str = "VIGO — standalone Rust City compiler, routing and isochron
   vigo native --city ./city --request kernel-query.json
 
 Use --format text|json (automatic terminal view by default).
+Route, Matrix and Reach also accept --format analysis for analytical JSON.
 Use --request - for stdin; --output FILE saves JSON; --pretty indents JSON.
-Stream: --stream-output public|detailed (default: public; detailed is an internal ABI)
+Stream: --stream-output public|detailed|analysis (default: public; detailed is an internal ABI)
 Output: --diagnostics none|summary|profile|trace (default: none)
         --include-geometry --include-limitations
 Common flags: --service-date YYYY-MM-DD --time HH:MM --mode transit|walk|drive
@@ -348,8 +349,20 @@ fn run() -> Result<()> {
         if let Some(day) = transit_day(&command, &request, None, None) {
             let _ = first_day.set(day);
         }
+        let start = std::time::Instant::now();
         let mut city = Runtime::open_store(&city_path, store, Some(&first_day))?;
-        let result = city.execute_public(&command, &request)?;
+        let result = if options.get("format").is_some_and(|f| f == "analysis") {
+            request["kind"] = json!(command);
+            super::analysis::execute(
+                &mut city,
+                &command,
+                &mut request,
+                1,
+                start.elapsed().as_secs_f64() * 1000.,
+            )?
+        } else {
+            city.execute_public(&command, &request)?
+        };
         output(&result, &options)?;
         // The OS reclaims this one-shot process's City in one pass at exit.
         std::mem::forget(city);
@@ -430,7 +443,9 @@ fn run_stream(command: &str, city_path: &str, options: &HashMap<String, String>)
         )
     };
     let prefetch = (command == "stream").then(start_reader).transpose()?;
+    let open_started = std::time::Instant::now();
     let mut city = Runtime::open_store(city_path, store, Some(&first_day))?;
+    let mut analysis_open_ms = open_started.elapsed().as_secs_f64() * 1000.;
     opened.store(true, std::sync::atomic::Ordering::Release);
     if command == "_worker" {
         print_out(&format!("{}\n", json!({"ready":true,"info":city.info()})))?;
@@ -451,8 +466,8 @@ fn run_stream(command: &str, city_path: &str, options: &HashMap<String, String>)
         .get("stream-output")
         .map(String::as_str)
         .unwrap_or("public");
-    if !["public", "detailed"].contains(&stream_output) {
-        return fail("stream-output must be public or detailed");
+    if !["public", "detailed", "analysis"].contains(&stream_output) {
+        return fail("stream-output must be public, detailed or analysis");
     }
     // Bound serialization scratch even for huge matrices. Larger chunks
     // reduce pipe writes without retaining a second complete response.
@@ -587,7 +602,15 @@ fn run_stream(command: &str, city_path: &str, options: &HashMap<String, String>)
                 let studio = q.as_object_mut().and_then(|fields| fields.remove("studio"));
                 let mut result = apply_flags(&mut q, options)
                     .and_then(|()| {
-                        if stream_output == "detailed" {
+                        if stream_output == "analysis" {
+                            super::analysis::execute(
+                                &mut city,
+                                &kind,
+                                &mut q,
+                                sequence,
+                                std::mem::take(&mut analysis_open_ms),
+                            )
+                        } else if stream_output == "detailed" {
                             city.execute_detailed(&kind, &q)
                         } else {
                             city.execute_public(&kind, &q)
@@ -742,7 +765,9 @@ fn serialized_chunks(items: &[Value], per_item: usize) -> Vec<Vec<u8>> {
 }
 fn output(value: &Value, options: &HashMap<String, String>) -> Result<()> {
     let format = options.get("format").map(String::as_str).unwrap_or("auto");
-    if !["auto", "text", "json"].contains(&format) {
+    if !["auto", "text", "json"].contains(&format)
+        && !(format == "analysis" && value["schema"] == "vigo.analysis.v1")
+    {
         return fail("format must be text or json");
     }
     if !options.contains_key("output")

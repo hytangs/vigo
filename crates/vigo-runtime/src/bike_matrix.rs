@@ -49,7 +49,7 @@ impl BikeKernel {
     ) -> Result<BikeMatrixResult, String> {
         if origins.is_empty()
             || destinations.is_empty()
-            || origins.len().saturating_mul(destinations.len()) > 100_000
+            || origins.len().saturating_mul(destinations.len()) > crate::MAXIMUM_MATRIX_PAIRS
         {
             return Err("Bicycle Matrix must contain 1..100000 pairs".into());
         }

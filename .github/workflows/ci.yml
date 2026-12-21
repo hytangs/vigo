@@ -103,6 +103,6 @@ jobs:
       - run: python -m pip install './python[progress,speed]' pytest
       - run: node python/scripts/prepare-integration.mjs
       - name: Check Python against the built engine
-        run: python -m pytest python/tests/test_live_runtime.py -q
+        run: python -m pytest python/tests/test_live_runtime.py python/tests/test_short_walk_runtime.py -q
         env:
-          VIGO_RUNTIME: ${{ github.workspace }}/public/vigo.mjs
+          VIGO_RUNTIME: ${{ github.workspace }}/target/release/vigo

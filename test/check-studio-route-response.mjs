@@ -50,3 +50,11 @@ console.log('Studio preserves every Rust drive leg, road-access verification, di
 
 const identified = studioRouteResponse({ ...driveTrace, queryFingerprint: 'engine-query-identity' }, driveBody).choices[0]
 assert.equal(identified.diagnostics.routingDataProvenance.reproducibilityKey, 'engine-query-identity')
+
+for (const status of ['applied', 'partial', 'cancellations_only', 'no_matches', 'stale_fallback', 'scheduled_fallback']) {
+  const trace = { ...driveTrace, mode: 'transit', dataMode: 'realtime', diagnostics: { realtime: { status } } }
+  const { diagnostics } = studioRouteResponse(trace, { ...limited, routingDataMode: 'realtime' }).choices[0]
+  assert.equal(diagnostics.routingDataMode, 'realtime')
+  assert.equal(diagnostics.realtimeRouting.status, status)
+  assert.equal(diagnostics.routingDataProvenance.realtimeApplied, ['applied', 'partial', 'cancellations_only'].includes(status))
+}

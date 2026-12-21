@@ -72,7 +72,13 @@ impl City {
             excluded_trips,
             ..
         } = self.planned(scenario, date)?;
-        base.excluded_trips.extend(excluded_trips);
+        // A caller may also explicitly exclude a replaced route. Cancel
+        // and report each affected resident trip only once.
+        if !excluded_trips.is_empty() {
+            base.excluded_trips.extend(excluded_trips);
+            base.excluded_trips.sort_unstable();
+            base.excluded_trips.dedup();
+        }
         let n = self.timetable.as_ref().unwrap().stop_ids.len();
         let m = points.len();
         let mut transfers: Vec<HashMap<u32, u32>> = vec![HashMap::new(); n + m];

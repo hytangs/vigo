@@ -53,6 +53,30 @@ def publish_artifacts(replacements, backup):
     shutil.rmtree(backup)
 
 
+def dependency_notices(metadata):
+    """Resolve only the Rust runtime and build dependencies used on this target."""
+    packages = {p["id"]: p for p in metadata["packages"]}
+    graph = {n["id"]: n for n in metadata["resolve"]["nodes"]}
+    root = next(p["id"] for p in metadata["packages"] if p["name"] == "vigo-routing-kernel")
+    selected, pending = set(), [root]
+    while pending:
+        item = pending.pop()
+        if item in selected:
+            continue
+        selected.add(item)
+        pending.extend(d["pkg"] for d in graph[item]["deps"] if any(k["kind"] != "dev" for k in d["dep_kinds"]))
+    if any(packages[p]["name"] in ("napi", "napi-derive") for p in selected):
+        raise RuntimeError("Standalone dependency graph unexpectedly includes Node-API")
+    version = packages[root]["version"]
+    notices = ["VIGO Rust standalone dependency licenses\n"]
+    for package in sorted((packages[p] for p in selected if p != root), key=lambda p: (p["name"], p["version"])):
+        notices.append(f"\n{package['name']} {package['version']} ({package.get('license') or 'see source'})\n")
+        for file in sorted(Path(package["manifest_path"]).parent.iterdir()):
+            if file.is_file() and re.match(r"(?i)^(license|licence|copying|notice)", file.name):
+                notices.append(file.read_text(encoding="utf-8", errors="replace"))
+    return version, notices
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", help="Rust target triple; defaults to the build host")
@@ -85,25 +109,7 @@ def main():
     # Fresh runners may lack source crates required by metadata resolution even
     # after compiling this target. Keep versions locked, but allow fetching them.
     metadata = json.loads(run([cargo, "metadata", *common, "--filter-platform", target, "--format-version", "1"], stdout=subprocess.PIPE, encoding="utf-8").stdout)
-    packages = {p["id"]: p for p in metadata["packages"]}
-    graph = {n["id"]: n for n in metadata["resolve"]["nodes"]}
-    root = next(p["id"] for p in metadata["packages"] if p["name"] == "vigo-routing-kernel")
-    selected, pending = set(), [root]
-    while pending:
-        item = pending.pop()
-        if item in selected:
-            continue
-        selected.add(item)
-        pending.extend(d["pkg"] for d in graph[item]["deps"] if any(k["kind"] != "dev" for k in d["dep_kinds"]))
-    if any(packages[p]["name"] in ("napi", "napi-derive") for p in selected):
-        raise RuntimeError("Standalone dependency graph unexpectedly includes Node-API")
-    version = packages[root]["version"]
-    notices = ["VIGO Rust standalone dependency licenses\n"]
-    for package in sorted((packages[p] for p in selected if p != root), key=lambda p: (p["name"], p["version"])):
-        notices.append(f"\n{package['name']} {package['version']} ({package.get('license') or 'see source'})\n")
-        for file in sorted(Path(package["manifest_path"]).parent.iterdir()):
-            if file.is_file() and re.match(r"(?i)^(license|licence|copying|notice)", file.name):
-                notices.append(file.read_text(encoding="utf-8", errors="replace"))
+    version, notices = dependency_notices(metadata)
     if args.notices_only:
         args.notices_only.write_text("\n".join(notices), encoding="utf-8")
         return

@@ -30,7 +30,7 @@ A **Scenario** changes the service one query sees, such as a new line or a remov
 | **Engine** (`vigo`) | Queries, resident streams and the HTTP API | One native executable; no Node, Python or network access |
 | **Compiler** (`vigo.mjs`) | Building Cities and scenario collections; it can also query them | Node.js 24.18 or newer, with its bundled native kernel |
 | **Studio** | Inspecting service, planning journeys, and exploring Reach and scenarios | The desktop application |
-| **Python** (`import vigo`) | Studies, batches, notebooks and journey tables | A platform wheel with a headless engine |
+| **Python** (`import vigo`) | Studies, batches, notebooks and journey tables | A platform wheel with the Rust executable |
 
 The engine, the compiler and Python open the same City directories, and for the same City and request the engine and the compiler return the same public JSON Result.
 
@@ -128,7 +128,7 @@ From a source checkout, point them at `target/release/vigo` and `public/vigo.mjs
 
 **VIGO Studio** is the desktop workspace. It imports GTFS and OSM into its own project library and opens this guide offline under **Settings → Documentation**. See [VIGO Studio](#vigo-studio). macOS Studio builds are ad hoc signed, not notarized: if macOS blocks the first launch, verify the download's checksum, then choose **Open Anyway** under **System Settings → Privacy & Security**.
 
-**VIGO Python** is versioned separately and its platform wheels include a headless engine. Follow [your first Python query](../python/docs/guide.md#your-first-python-query).
+**VIGO Python** is versioned separately. Platform wheels run the included Rust executable directly. If you installed an earlier 1.0.6 wheel, [reinstall the updated package](../python/docs/releases/1.0.6.md). Follow [your first Python query](../python/docs/guide.md#your-first-python-query).
 
 ### Supported platforms
 
@@ -345,11 +345,11 @@ A Result is the immutable answer to one Query: status, values, warnings, the Cit
 | --- | --- | --- | --- |
 | Route | Transit | Depart-at or arrive-by; via points and windows have their own rules | Realtime Trip Updates and Alerts; a planned-service Scenario in the engine |
 | Route | Walk, Drive or Bike | Either direction; a dated Bike route checks timed roads and turns | Traffic for Drive |
-| Matrix | Transit | A shared departure or deadline | Realtime Trip Updates in the engine |
+| Matrix | Transit | A shared departure or deadline | Realtime Trip Updates in the engine and Python |
 | Matrix | Walk, Drive or Bike | Street travel times; a dated Bike matrix checks timed roads and turns | Traffic for Drive |
-| Reach | Transit with walking, Walk, Drive or Bike | Depart-at from an origin or arrive-by at a destination | A planned-service Scenario and realtime Trip Updates for transit in the engine |
+| Reach | Transit with walking, Walk, Drive or Bike | Depart-at from an origin or arrive-by at a destination | Planned service or supplied Trip Updates for transit in the engine and Python |
 
-"In the engine" means the `vigo` executable and its HTTP API; the compiler and Python reject that combination. `vigo capabilities` describes the build you run. Queries default to scheduled data. Traffic needs both the `traffic` object and `routingDataMode: "realtime"`; VIGO never fetches a traffic provider unless `vigo serve` is told to poll one. A visible vehicle, an alert or an added trip is not by itself a routing update.
+"In the engine" means the `vigo` executable and its HTTP API. Python also supports supplied transit snapshots and planned transit Reach. `vigo capabilities` describes the build you run. Queries default to scheduled data. Traffic needs both the `traffic` object and `routingDataMode: "realtime"`; VIGO never fetches a traffic provider unless `vigo serve` is told to poll one. A visible vehicle, an alert or an added trip is not by itself a routing update.
 
 ### Outcomes
 
@@ -582,11 +582,11 @@ For arrive-by, every pair shares the deadline, and a duration runs from the late
 
 The Route rules apply: a direct walk competes unless `requireTransitRide: true`; `maxWalkKm` bounds each walk to and from transit; `maxTransfers` accepts 0–31; `horizonMinutes` bounds the timetable search, not the trip. `allowStreetTransfers`, `minimumTransferBufferMinutes` and `arrivalBufferMinutes` behave as in [Route](#transfers-and-time-reserves).
 
-Transit Matrix uses the scheduled timetable, or a realtime snapshot in the engine. Drive Matrix can use supplied traffic; see [Streets and traffic](#streets-and-traffic).
+Transit Matrix uses the scheduled timetable by default. The engine and Python also accept a supplied realtime snapshot. Drive Matrix can use supplied traffic; see [Streets and traffic](#streets-and-traffic).
 
 ### Share work across pairs
 
-Results keep input order, including repeated endpoints. The engine accepts up to 65,536 pairs in an 8 MiB request; the compiler accepts up to 100,000 pairs in 16 MiB. Pairs share timetable searches:
+Results keep input order, including repeated endpoints. A request accepts up to 100,000 pairs. The request size limit is 8 MiB for the engine and Python, and 16 MiB for the compiler. Pairs share timetable searches:
 
 | Workload | Timetable searches |
 | --- | --- |
@@ -620,7 +620,7 @@ Reach finds the streets and areas reachable from one origin within a time budget
 vigo reach --city ./boston --request reach.json --output reach-result.json
 ```
 
-`mode: "walk"` maps walking alone and needs no service date. `mode: "drive"` routes to each cell center over the directed road network with free-flow speeds; it takes no traffic or transit scenario. `mode: "bike"` needs a City with bicycle streets. The engine can also run transit Reach on a realtime snapshot; the compiler and Python keep Reach scheduled.
+`mode: "walk"` maps walking alone and needs no service date. `mode: "drive"` routes to each cell center over the directed road network with free-flow speeds; it takes no traffic or transit scenario. `mode: "bike"` needs a City with bicycle streets. The engine and Python can run transit Reach with a realtime snapshot. The compiler keeps Reach scheduled.
 
 For arrive-by Reach, send a `destination` instead of an origin, with `"timePreference": "arrive_by"` and the deadline as `time`. Each value is how long before the deadline a traveler must leave that place, including any wait after an early arrival. Walking keeps each street's permitted direction toward the destination.
 
@@ -767,7 +767,7 @@ Compare reports **after minus before**. `counts` splits cells reachable in both 
 
 ## Realtime transit
 
-Transit Route can use GTFS-Realtime Trip Updates and Service Alerts, and in the engine so can transit Matrix and Reach. This chapter explains how predictions are admitted and how to read the outcome; the [realtime input reference](guides/rust-standalone.md#transit-snapshot) lists every field.
+Transit Route can use GTFS-Realtime Trip Updates and Service Alerts, and the engine and Python also support supplied snapshots for transit Matrix and Reach. This chapter explains how predictions are admitted and how to read the outcome; the [realtime input reference](guides/rust-standalone.md#transit-snapshot) lists every field.
 
 ### Connect live feeds in Studio
 
@@ -789,6 +789,8 @@ Studio allows up to **16 endpoints**. A refresh has a 30-second deadline, 20 MB 
 ### Supply observations to the engine
 
 One-off commands never open feed URLs. A request carries a `realtimeSnapshot` with `routingDataMode: "realtime"`, or `vigo serve --realtime-poll` [polls the feeds](guides/rust-standalone.md#automatic-gtfs-rt-polling) and routes on its latest snapshot. In a multi-feed City, each record can carry `sourceScope`, the feed's build scope; a single-feed City uses raw GTFS IDs.
+
+In [VIGO Python](https://github.com/hytangs/vigo/blob/main/python/docs/guide.md#route-with-a-transit-snapshot), pass the decoded snapshot to `city.scenario("Morning updates", live=snapshot)`. Run queries on the Scenario to reuse the snapshot on each resident worker. Run the same queries on the City for a scheduled baseline.
 
 Keep source timestamps intact. Rewriting them to look current changes the input and is not a replay of the observation.
 
@@ -1453,7 +1455,7 @@ VIGO models the City revision and query it is given. It does not certify real-wo
 
 ### Realtime
 
-- Realtime transit needs explicit realtime selection and a snapshot, supplied or polled. It applies to Route in every runtime and to transit Matrix and Reach only in the engine. Vehicle Positions never change routing. In the engine, a fresh `NO_SERVICE` [Service Alert](guides/rust-standalone.md#service-alerts) closes what it selects; other alerts are reported on legs.
+- Realtime transit needs explicit realtime selection and a snapshot, supplied or polled. It applies to Route in every runtime and to transit Matrix and Reach in the engine and Python. Vehicle Positions never change routing. In the engine, a fresh `NO_SERVICE` [Service Alert](guides/rust-standalone.md#service-alerts) closes what it selects; other alerts are reported on legs.
 - Only `FULL_DATASET` feeds are decoded. Added trips are routed only on their reported calls; duplicated and unscheduled trips are unsupported for routing. Non-revenue trips are recognized only when marked.
 - Feed and record timestamps must be at most 180 seconds old and 60 seconds ahead. Missing timestamps do not establish freshness.
 
@@ -1514,7 +1516,7 @@ vigo-build help route
 | `walkSpeedKph applies to …` | Transit Route and Matrix use the City's walking policy; send `walkSpeedKph` only to Walk, Drive, Bike or Reach |
 | Transfer cap with transit via points | Unsupported; omit the cap |
 | Realtime or Scenario rejected by Matrix or Reach | See [supported combinations](#choose-a-supported-combination) |
-| Matrix too large | The engine allows 65,536 pairs in 8 MiB, the compiler 100,000 in 16 MiB |
+| Matrix too large | Split requests over 100,000 pairs or over 8 MiB for the engine and Python (16 MiB for the compiler) |
 | A piped request seems to wait | `--request -` waits for standard input to close |
 
 Invalid requests exit with status 2 and explain the failure on standard error. A failed run leaves an old `--output` file unchanged; do not mistake it for a fresh Result.

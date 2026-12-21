@@ -4,6 +4,9 @@
 
 [Release notes](docs/releases/1.0.6.md) · API 1.0 · City format 1 · Result schema 1
 
+- Replacement Python wheels run the Rust executable directly for Build, Route, Matrix and Reach. Existing 1.0.6 users can [reinstall the wheel](python/docs/releases/1.0.6.md).
+- Transit queries in Python accept a supplied realtime snapshot and reuse it across Route, Matrix and Reach. Stale or unmatched Trip Updates no longer count as applied in route diagnostics.
+- Matrix accepts up to 100,000 pairs in the Rust engine. Python street matrices honor `max_distance_km`.
 - Single-City and shared-street endpoint builds now exclude closed elevator outlines and keep open elevator ways ([#114](https://github.com/hytangs/vigo/issues/114)). Public node verification also handles long mapped segments and missing ordinary node IDs consistently.
 - Endpoint permission preserves conditional closures on private paths and gates. Rebuild from the original inputs to apply the updated street rules.
 - Drive excludes blocked motor vehicle nodes and respects car-specific one-way tags. The PBF reader rejects missing node coordinates and overflowing deltas.

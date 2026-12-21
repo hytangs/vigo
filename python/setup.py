@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import runpy
 import shutil
 from pathlib import Path
 
@@ -26,7 +27,7 @@ class BuildPython(build_py):
             shutil.rmtree(target)
         if bundle:
             manifest = json.loads((bundle / "manifest.json").read_text())
-            expected = set(manifest["files"]) | {"manifest.json"}
+            expected = runpy.run_path(str(Path(__file__).parent / "vigo/_payload.py"))["runtime_files"](manifest)
             if {p.name for p in bundle.iterdir()} != expected:
                 raise ValueError("Unexpected staged runtime files")
             for name, digest in manifest["files"].items():

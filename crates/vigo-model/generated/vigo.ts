@@ -762,6 +762,7 @@ export interface MatrixRequest {
   mode?: Mode;
   /** Seeded departure-window and frequency-schedule distribution. */
   monteCarlo?: MonteCarloOptions;
+  /** The product of origin and destination counts may not exceed 100,000. */
   origins: Point[];
   /** The live snapshot generation this query expects, on a stream */
   /** whose host installed snapshots with `realtimeInstall`. A query */
@@ -918,10 +919,16 @@ export interface OsmSource {
 }
 
 export interface OutputCapabilities {
+  /** Query kinds that accept a pinned transit snapshot in analysis mode. */
+  analysisRealtime?: string[];
+  /** Protocol used by the native Python interface, if supported. */
+  analysisSchema?: string;
   clock: string;
   diagnostics: string[];
   durationUnit: string;
   geometry: string;
+  /** The resident worker can select its service date per query. */
+  requestServiceDate?: boolean;
   schemas: string[];
   streamFormats: string[];
   trace: string;

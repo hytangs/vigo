@@ -100,7 +100,7 @@ The request format is the engine's, documented in the [engine reference](rust-st
 
 | Feature | Compiler | Engine |
 | --- | --- | --- |
-| Matrix size | 100,000 pairs in 16 MiB | 65,536 pairs in 8 MiB |
+| Matrix size | 100,000 pairs in 16 MiB | 100,000 pairs in 8 MiB |
 | Departure windows | `departureWindowMinutes`, centered ±0–30 | `windowMinutes`, later departures or earlier deadlines |
 | Realtime | Route only | Route, Matrix and Reach |
 | Planned scenarios | Reach | Reach and transit Route |

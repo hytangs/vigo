@@ -82,11 +82,11 @@ Flags override the matching fields of the JSON request. `stream` applies them to
 | `--request FILE` | `route`, `matrix`, `reach`, `compare`, `native` | JSON request; `-` reads standard input |
 | `--output FILE` | One-shot commands | Save the JSON instead of printing it; `-` prints |
 | `--pretty` | One-shot commands | Indent JSON |
-| `--format text\|json` | One-shot commands | `text` prints a short summary; the default is text in a terminal and JSON otherwise |
+| `--format text\|json\|analysis` | One-shot commands | `text` prints a short summary; the default is text in a terminal and JSON otherwise. Route, Matrix and Reach also accept `analysis` |
 | `--diagnostics LEVEL` | Query commands | `none` (default), `summary`, `profile` or `trace`; see [public results](../reference/results.md) |
 | `--include-geometry` | Query commands | Route geometry is on by default; `--include-geometry=false` omits it. Matrix geometry is opt-in |
 | `--include-limitations` | Query commands | Add the City's dataset limitations to the Result |
-| `--stream-output public\|detailed` | `stream` | `public` Results (default) or the internal `vigo.stream.detail.v1` envelope |
+| `--stream-output public\|detailed\|analysis` | `stream` | `public` Results (default), the internal `vigo.stream.detail.v1` envelope, or the Python `vigo.analysis.v1` protocol |
 | `--service-date YYYY-MM-DD` | `route`, `matrix`, `reach`, `native`, `stream` | Service date |
 | `--time HH:MM[:SS]` | `route`, `matrix`, `reach`, `stream` | Clock; replaces `timeMinutes` |
 | `--mode transit\|walk\|drive\|bike` | `route`, `matrix`, `reach`, `stream` | Travel mode |
@@ -445,7 +445,7 @@ Matrix returns travel times between every origin and destination in one request,
 
 ### Build a matrix
 
-Supply `origins` and `destinations`, each at least one point. Rows follow origins and columns follow destinations. A request holds up to 65,536 pairs. For public output, `arrayEncoding: "base64"` packs durations into a row-major array of signed little-endian 32-bit seconds. Each unreachable cell occupies one integer with value -1.
+Supply `origins` and `destinations`, each at least one point. Rows follow origins and columns follow destinations. A request holds up to 100,000 pairs. For public output, `arrayEncoding: "base64"` packs durations into a row-major array of signed little-endian 32-bit seconds. Each unreachable cell occupies one integer with value -1.
 
 ```json query=matrix
 {
@@ -1344,6 +1344,12 @@ Every line needs `kind`: `route`, `matrix`, `reach` (or `isochrone`), `compare`,
 When the stream opens, it prepares modes in the background as `VIGO_PREPARE` selects; a first request waits only for the part it needs. A request's `deadlineMs` stops a long bicycle or driving search; the stream has no restart, so use `serve` or your own supervisor for that. `--stream-output=detailed` returns `vigo.stream.detail.v1` envelopes holding the internal trace; check that `capabilities.output.streamFormats` lists `detailed` first.
 
 Measure a fresh process's first answer separately from later answers in a resident process.
+
+### Python analysis stream
+
+Python runs `vigo stream --stream-output=analysis` directly against one City. The equivalent one-shot option is `--format analysis`. Check `output.analysisSchema` in `vigo capabilities` for `vigo.analysis.v1` before selecting this protocol. Each Route, Matrix or Reach message can supply its own `serviceDate`. Python reuses the open City and only changes its active timetable when necessary.
+
+A successful envelope has `status: "ok"` and carries the Python Result under `trace`. Route and Matrix report travel times in minutes. A blocked journey remains a valid answer. Use the [Python Result reference](https://github.com/hytangs/vigo/blob/main/python/docs/reference.md) for the fields in this envelope. The default public CLI and HTTP formats continue to report durations in seconds.
 
 ### Live snapshots on a stream
 
