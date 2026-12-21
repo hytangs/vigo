@@ -1182,9 +1182,15 @@ Choose appearance, storage location and map preferences. The default City folder
 
 ### Studio troubleshooting
 
+#### What can a City use?
+
+Check the [GTFS support matrix](developer.md#gtfs-support-matrix) before relying on a feed feature. For example, an inexact headway is modeled as a sequence of departures. It cannot predict the actual wait. Live updates must identify one trip on its service date. Within a trip, list stops in travel order and use a sequence number for repeated stops.
+
+OSM permissions are compiled when you prepare streets. A conditional pedestrian closure blocks the affected direction even when the path might be open at the time of a query. Check local conditions before depending on a gate or elevator.
+
 #### A GTFS ZIP fails to import
 
-Start with the file and field named in the error. If several tables disagree, open the original ZIP in [VTFS](https://github.com/hytangs/vtfs/releases/latest) and run its feed checker. On macOS, choose **Open ZIP in VTFS** and select the file yourself. If the app opens without the feed, use **Import GTFS** in VTFS.
+Start with the file and field named in the error. In `calendar.txt`, enter 0 or 1 for each weekday. In `transfers.txt`, a type 2 transfer needs an explicit `min_transfer_time` in seconds. Check stop coordinates and make sure the IDs used to join tables are present. If several tables disagree, open the original ZIP in [VTFS](https://github.com/hytangs/vtfs/releases/latest) and run its feed checker. On macOS, choose **Open ZIP in VTFS** and select the file yourself. If the app opens without the feed, use **Import GTFS** in VTFS.
 
 Check the affected trips and stops. If your version offers **Repair GTFS**, review each proposed change. Export a separate ZIP, then import that copy in Studio. Keep the original for comparison.
 
