@@ -64,10 +64,25 @@ export function checkAnalysisStream(city, executable, prefix) {
     .replace('"maxWalkKm":3,', '"maxWalkKm":3.0,') + '\n').join('')
   const args = ['stream', '--city=' + city]
   const options = { input, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }
-  const read = s => s.trimEnd().split('\n').map(line => JSON.parse(line))
-  const expected = read(execFileSync(executable, [...prefix, ...args, '--stream-output=detailed'], options))
-  const actual = read(execFileSync(standaloneBinary, [...args, '--stream-output=analysis'],
-    { ...options, env: { PATH: '', NODE_PATH: '' } }))
+  function read(command, argv, config) {
+    const start = Math.floor(Date.now() / 1000)
+    const output = execFileSync(command, argv, config)
+    const end = Math.floor(Date.now() / 1000)
+    return output.trimEnd().split('\n').map(line => {
+      const response = JSON.parse(line)
+      const live = response.trace?.result?.diagnostics?.realtimeRouting
+      // Separate processes can observe the same feed in different seconds.
+      // Validate each timestamp against its own run before comparing the reports.
+      if (live?.observedAt !== undefined || live?.status === 'applied') {
+        assert(Number.isInteger(live.observedAt) && start <= live.observedAt && live.observedAt <= end)
+        live.observedAt = 'within run'
+      }
+      return response
+    })
+  }
+  const expected = read(executable, [...prefix, ...args, '--stream-output=detailed'], options)
+  const actual = read(standaloneBinary, [...args, '--stream-output=analysis'],
+    { ...options, env: { PATH: '', NODE_PATH: '' } })
   assert.equal(actual.length, requests.length)
   assert.equal(expected.length, requests.length)
   for (const [i, result] of actual.entries()) {
