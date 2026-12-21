@@ -58,8 +58,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       # Pinned so a new linter release cannot fail an unchanged release.
-      - run: python -m pip install mypy==2.4.1 pytest ruff==0.17.4 tqdm
-      - run: python -m ruff check vigo tests scripts examples
+      - run: python -m pip install mypy==2.4.1 pytest tqdm
       - run: python -m mypy vigo
       - run: python -m pytest -q
         env:
@@ -68,9 +67,14 @@ jobs:
         run: |
           python -m pip install ".[speed]"
           python -m pytest -q
-      - run: python scripts/build-docs.py --check
-      - run: python scripts/check-notebooks.py
-      - run: python scripts/check-public-release.py
+      - name: Check Python sources, documentation and notebooks once
+        if: matrix.os == 'ubuntu-24.04' && matrix.python-version == '3.12'
+        run: |
+          python -m pip install ruff==0.17.4
+          python -m ruff check vigo tests scripts examples
+          python scripts/build-docs.py --check
+          python scripts/check-notebooks.py
+          python scripts/check-public-release.py
       - run: python -m pip wheel --no-deps --wheel-dir dist .
       - run: python scripts/check-wheel.py dist
 
@@ -89,12 +93,12 @@ jobs:
       - run: |
           echo "VIGO_USE_BUILT_RUNTIME=1" >> "$GITHUB_ENV"
           node scripts/install-electron.mjs
-      - run: cargo test --no-default-features --features standalone --manifest-path crates/vigo-runtime/Cargo.toml
+      - run: cargo test --locked --no-default-features --features standalone --manifest-path crates/vigo-runtime/Cargo.toml
       - run: xvfb-run -a npm run check:release
-      - run: npm run build:studio-assets
+      - run: npm run bundle:studio
       - run: xvfb-run -a npm run check:studio-runtime
       - run: npm run check:corpus
-      - run: npm run check:standalone
+      - run: npm run check:standalone-runtime
       - run: npm run package:cli
       - run: npm run check:cli-package
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0

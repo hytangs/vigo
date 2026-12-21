@@ -106,8 +106,9 @@ try {
     const archive = await produce()
     await consume(archive, 0)
     await consume(await timestampNamedArchive(archive), 1)
-    if (process.argv[2] === '--write') {
-      const output = path.resolve(process.argv[3])
+    const destination = process.argv[2] === '--write' ? process.argv[3] : process.env.VIGO_PORTABLE_CITY_OUTPUT
+    if (process.argv[2] === '--write' || destination) {
+      const output = path.resolve(destination)
       fs.mkdirSync(path.dirname(output), { recursive: true })
       fs.writeFileSync(output, archive)
     }

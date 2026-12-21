@@ -46,12 +46,29 @@ jobs:
     with:
       release: true
 
-  build:
+  # These tests compile their own debug binaries. They share no output with
+  # the release builds and must pass before any artifact can be attested.
+  standalone-tests:
     needs: version-identity
-    strategy:
+    strategy: &platforms
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/setup
+        with:
+          node: 'false'
+      - run: cargo test --locked --no-default-features --features standalone --manifest-path crates/vigo-runtime/Cargo.toml
+      - uses: ./.github/actions/save-rust-cache
+
+  build:
+    needs: version-identity
+    strategy: *platforms
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
@@ -67,34 +84,10 @@ jobs:
       - run: npm run build:cli-runtime
       - uses: ./.github/actions/save-rust-cache
       - run: echo "VIGO_USE_BUILT_RUNTIME=1" >> "$GITHUB_ENV"
-      # Standalone runs first: it catches Windows file-lifecycle and protocol
-      # failures before the longer engine checks.
-      - run: npm run check:standalone
-      - run: node scripts/install-electron.mjs
-      - run: $XVFB npm run check:release
-      - run: cargo test --no-default-features --features standalone --manifest-path crates/vigo-runtime/Cargo.toml
-      - run: npm run check:corpus
-      - name: Package and verify standalone Rust
-        run: python scripts/package-standalone.py
-      - run: python test/check-standalone-package.py
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-rust-${{ matrix.os }}
-          path: |
-            release/rust/*.tar.gz
-            release/rust/*.tar.gz.sha256
-          compression-level: 0
-          if-no-files-found: error
-      - run: npm run build:studio-assets
-      - run: $XVFB npm run check:studio-runtime
-      - name: Build and archive CLI only
-        id: cli
-        run: npm run package:cli
-      - run: npm run check:cli-package
+      # Exercise the isolated wheel as soon as the Rust executable is ready.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - run: python -m pip install './python[progress,speed]' pytest
       - name: Verify the tag names this engine and commit
         if: github.ref_type == 'tag'
         working-directory: python
@@ -125,6 +118,38 @@ jobs:
             release/python/*.sha256
           compression-level: 0
           if-no-files-found: error
+
+      - run: npm run check:standalone-runtime
+      - run: node scripts/install-electron.mjs
+      # Save the City already built and read by check:portability.
+      - run: $XVFB npm run check:release
+        env:
+          VIGO_PORTABLE_CITY_OUTPUT: temp/portable-city.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: city-${{ matrix.os }}
+          path: temp/portable-city.zip
+          retention-days: 1
+          if-no-files-found: error
+      - run: npm run check:corpus
+      - name: Package and verify standalone Rust
+        run: python scripts/package-standalone.py
+      - run: python test/check-standalone-package.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-rust-${{ matrix.os }}
+          path: |
+            release/rust/*.tar.gz
+            release/rust/*.tar.gz.sha256
+          compression-level: 0
+          if-no-files-found: error
+      # check:release already type-checked these sources.
+      - run: npm run bundle:studio
+      - run: $XVFB npm run check:studio-runtime
+      - name: Build and archive CLI only
+        id: cli
+        run: npm run package:cli
+      - run: npm run check:cli-package
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-cli-${{ matrix.os }}
@@ -153,19 +178,10 @@ jobs:
           name: runtime-${{ matrix.os }}
           path: temp/runtime.tar.gz
           retention-days: 1
-      - run: node test/check-city-portability.mjs --write temp/portable-city.zip
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: city-${{ matrix.os }}
-          path: temp/portable-city.zip
-          retention-days: 1
 
   portability:
     needs: build
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2022]
+    strategy: *platforms
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -214,7 +230,7 @@ jobs:
       - run: npm run check:deployment -- --image vigo-engine-check
 
   attest:
-    needs: [checks, build, deployment, portability]
+    needs: [checks, standalone-tests, build, deployment, portability]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
