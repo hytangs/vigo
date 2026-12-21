@@ -1,4 +1,4 @@
-# VIGO 1.0.5 developer guide
+# VIGO 1.0.6 developer guide
 
 The developer chapters of the [VIGO guide](guide.html): how VIGO is built, how to measure it, and how to check that it routes correctly. Edit a chapter, then run `npm run docs:build`.
 
@@ -534,7 +534,7 @@ Accuracy has two parts: the search must solve the declared model, and the model 
 ### Reproducible independent checks
 
 ```bash
-npm run build:rust-routing-kernel
+npm run build:cli-runtime
 npm run check:accuracy
 # Extend the same checks to 100 deterministic generated networks:
 VIGO_ACCURACY_SEEDS=100 npm run check:accuracy
@@ -544,7 +544,7 @@ VIGO_ACCURACY_SEEDS=100 npm run check:accuracy
 
 - **Floyd–Warshall**, implemented independently from VIGO's routing and contraction code, to check every directed walking distance and driving travel time on weighted graphs. Alternating graphs allow only forward edges, so unreachable OD pairs are checked as well. Drive witnesses are checked edge by edge against the input weights.
 - **Whole-trip enumeration** from generated raw GTFS, independently of VIGO's compiled connection scan, to check earliest arrival and latest departure. The fixtures exercise pickup/drop-off restrictions, staying aboard restricted stops, dwell, midnight, inactive dates, missed connections, published same-stop minimums and forbidden transfers. Zero-duration trips are deliberately placed in reverse dependency order; all scans resolve same-time connections to a fixed point.
-- **Every stop-to-stop OD at each boarding-time boundary** on the generated transit networks. This covers each distinct exact-stop departure interval in those fixtures. Separate queries check Matrix permutations, duplicate endpoints, scalar Route parity and materialized ride times and permissions.
+- **Every stop pair at each legal boarding and alighting time** on the generated networks. Depart-at matrices use the enumerated arrival times. Arrive-by matrices use the same enumeration on reversed trips with negated clocks. Rows and columns include duplicate stops in different orders. Separate Route queries check boarding permissions, actual ride times and transfer minimums.
 
 Separate raw GTFS fixtures verify 0-, 30-, 90- and 300-second platform transfer rules, parent-station expansion, and forbidden transfers through Route, Matrix and arrive-by queries.
 

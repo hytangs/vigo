@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import JSZip from 'jszip'
 import { nativeGridFixture, loadGridStreetIndex } from './helpers/native-grid-fixture.mjs'
-import { buildNationalGtfsStore } from '../src/server/national-gtfs-store.mjs'
+import { standaloneBinary } from './helpers/standalone-runtime.mjs'
 
 // The parent owns cleanup so Windows never unlinks a live native memory map.
 if (process.argv[2] !== '--worker') {
@@ -91,11 +91,59 @@ function enumerateDeparture(trips, origin, destination, deadline, count, minimum
     ?? -Infinity
 }
 
+// Query the production engine in one resident stream per fixture. Only a
+// valid blocked result represents no itinerary. Compiler and query errors fail.
+function queryFixture(zipPath, requests) {
+  const city = zipPath + '.city'
+  execFileSync(standaloneBinary, ['build', '--gtfs', zipPath, '--osm',
+    path.join(import.meta.dirname, 'fixtures/format-0.5.0/fixture.osm.pbf'),
+    '--street-modes', 'walk', '--output', city], { stdio: ['ignore', 'ignore', 'pipe'], timeout: 60000 })
+  const defaults = { kind: 'route', serviceDate: '2026-07-15', maxWalkKm: 0,
+    minimumTransferBufferMinutes: 0, requireTransitRide: true, includeGeometry: false }
+  const output = execFileSync(standaloneBinary, ['stream', '--city', city, '--stream-output=detailed'], {
+    encoding: 'utf8', timeout: 120000, maxBuffer: 32 * 1024 * 1024,
+    input: requests.map(q => JSON.stringify({ ...defaults, ...q })).join('\n') + '\n',
+  }).trim().split('\n')
+  assert.equal(output.length, requests.length)
+  return output.map((line, i) => {
+    const item = JSON.parse(line)
+    assert.equal(item.sequence, i + 1)
+    assert.equal(item.status, 'ok', `${zipPath}: ${line.slice(0, 500)}`)
+    return item.trace
+  })
+}
+
+function verifyJourney(result, expected, reverse, trips, minimums, request, label) {
+  assert.equal(result.status, Number.isFinite(expected) ? 'ready' : 'blocked', label)
+  if (!Number.isFinite(expected)) return 0
+  assert.equal(reverse ? result.departureMinutes : result.arrivalMinutes, expected, label)
+  const rides = result.legs.filter(leg => leg.kind === 'ride')
+  assert(rides.length > 0, label)
+  let stop = request.origin.stopId
+  let ready = reverse ? expected : request.timeMinutes
+  for (const leg of rides) {
+    assert.equal(leg.fromStopId, stop, label)
+    const trip = trips[Number(leg.tripId.slice(1))]
+    const board = trip.findIndex(call => 'S' + call.stop === stop)
+    const exit = trip.findIndex(call => 'S' + call.stop === leg.toStopId)
+    assert(board >= 0 && exit > board && trip[board].pickup && trip[exit].dropoff, label)
+    assert.equal(leg.departureMinutes, trip[board].departure, label)
+    assert.equal(leg.arrivalMinutes, trip[exit].arrival, label)
+    assert(leg.departureMinutes >= ready, label)
+    ready = leg.arrivalMinutes + (minimums[trip[exit].stop] ?? 0)
+    stop = leg.toStopId
+  }
+  assert.equal(stop, request.destination.stopId, label)
+  assert.equal(rides.at(-1).arrivalMinutes, result.arrivalMinutes, label)
+  if (reverse) assert(result.arrivalMinutes <= request.timeMinutes, label)
+  return rides.length
+}
+
 async function checkAccuracy(directory) {
   const seeds = Number(process.env.VIGO_ACCURACY_SEEDS ?? 8)
   assert(Number.isInteger(seeds) && seeds >= 1 && seeds <= 100)
   const binding = createRequire(import.meta.url)('../crates/vigo-runtime/vigo-routing-kernel.node')
-  const counts = { streetDistances: 0, driveDurations: 0, unreachableDriveCells: 0, driveWitnesses: 0, blockedDriveQueries: 0, transitDepart: 0, transitArrive: 0, transitWitnesses: 0, calendarChecks: 0, blockedTransit: 0 }
+  const counts = { streetDistances: 0, driveDurations: 0, unreachableDriveCells: 0, driveWitnesses: 0, blockedDriveQueries: 0, transitDepart: 0, transitArrive: 0, transitWitnesses: 0, departCells: 0, arriveCells: 0, calendarChecks: 0, blockedTransit: 0 }
   for (let iteration = 0; iteration < seeds; iteration += 1) {
     const seed = 20260904 + iteration
     const random = randomGenerator(seed)
@@ -216,27 +264,60 @@ async function checkAccuracy(directory) {
     const permission = (allowed, index) => allowed ? (index % 2 ? 3 : 0) : (index % 2 ? 2 : 1)
     table('stop_times.txt', 'trip_id,stop_id,stop_sequence,arrival_time,departure_time,pickup_type,drop_off_type',
       trips.flatMap((trip, i) => trip.map((stop, j) => `T${i},S${stop.stop},${j + 1},${clock(stop.arrival)},${clock(stop.departure)},${permission(stop.pickup, i + j)},${permission(stop.dropoff, i + j + 1)}`)))
-    const gtfsPath = path.join(fixtureDirectory, 'oracle.zip'), storePath = path.join(fixtureDirectory, 'routing.sqlite')
+    const gtfsPath = path.join(fixtureDirectory, 'oracle.zip')
     fs.writeFileSync(gtfsPath, await zip.generateAsync({ type: 'nodebuffer' }))
     fs.writeFileSync(path.join(fixtureDirectory, 'oracle-trips.json'), JSON.stringify(trips))
-    await buildNationalGtfsStore({ zipPath: gtfsPath, outputPath: storePath })
+    const requests = [], checks = []
+    const point = n => ({ stopId: 'S' + n })
+    const add = (query, verify) => { requests.push(query); checks.push(verify) }
     for (let sample = 0; sample < 24; sample += 1) {
       const from = sample < 2 ? 0 : random(stopCount), to = sample === 0 ? 3 : sample === 1 ? 6 : random(stopCount)
       if (from === to) continue
-      const departure = baseMinutes + (sample < 2 ? 0 : random(160))
-      const expected = enumerateArrival(trips, from, to, departure, stopCount, sameStopMinimum)
-      if (Number.isFinite(expected)) {
-        let previousRide = null
+      for (const reverse of [false, true]) {
+        const timeMinutes = baseMinutes + (reverse ? (sample === 1 ? 4 : random(165)) : (sample < 2 ? 0 : random(160)))
+        const expected = (reverse ? enumerateDeparture : enumerateArrival)(trips, from, to, timeMinutes, stopCount, sameStopMinimum)
+        const request = { origin: point(from), destination: point(to), timeMinutes, timePreference: reverse ? 'arrive_by' : 'depart_at' }
+        add(request, result => {
+          counts.transitWitnesses += verifyJourney(result, expected, reverse, trips, sameStopMinimum, request, `seed=${seed} ${JSON.stringify(request)}`)
+          if (!Number.isFinite(expected)) counts.blockedTransit += 1
+          if (reverse) counts.transitArrive += 1
+          else counts.transitDepart += 1
+        })
       }
-      else counts.blockedTransit += 1
-      counts.transitDepart += 1
-      const deadline = baseMinutes + (sample === 1 ? 4 : random(165))
-      const expectedDeparture = enumerateDeparture(trips, from, to, deadline, stopCount, sameStopMinimum)
-      counts.transitArrive += 1
+    }
+    const stops = Array.from({ length: stopCount }, (_, i) => i)
+    const destinations = [...stops.toReversed(), 3]
+    const origins = [...stops, 2]
+    // Reversing complete trips and negating clocks turns each alighting
+    // deadline into a boarding boundary for the same independent enumerator.
+    const backward = trips.map(trip => trip.toReversed().map(call => ({
+      stop: call.stop, departure: -call.arrival, arrival: -call.departure,
+      pickup: call.dropoff, dropoff: call.pickup,
+    })))
+    for (const reverse of [false, true]) {
+      const timetable = reverse ? backward : trips
+      const boundaries = new Set(timetable.flatMap(trip => trip.slice(0, -1).filter(call => call.pickup).map(call => call.departure)))
+      for (const start of boundaries) {
+        const query = { kind: 'matrix', timeMinutes: reverse ? -start : start, timePreference: reverse ? 'arrive_by' : 'depart_at',
+          origins: origins.map(point), destinations: destinations.map(point) }
+        add(query, result => {
+          const times = stops.map(from => enumerateArrivals(timetable, from, start, stopCount, sameStopMinimum))
+          const expected = origins.map(from => destinations.map(to => {
+            const end = reverse ? times[to][from] : times[from][to]
+            return Number.isFinite(end) ? end - start : null
+          }))
+          assert.deepEqual(result.durationsMinutes, expected, `Matrix seed=${seed} ${query.timePreference}=${query.timeMinutes}`)
+          counts[reverse ? 'arriveCells' : 'departCells'] += origins.length * destinations.length
+        })
+      }
     }
     for (const serviceDate of ['2026-07-16', '2026-07-15', '2026-07-16']) {
-      counts.calendarChecks += 1
+      add({ serviceDate, timeMinutes: baseMinutes, origin: point(0), destination: point(2) }, result => {
+        assert.equal(result.status, serviceDate === '2026-07-15' ? 'ready' : 'blocked', `Calendar seed=${seed} date=${serviceDate}`)
+        counts.calendarChecks += 1
+      })
     }
+    queryFixture(gtfsPath, requests).forEach((result, i) => checks[i](result))
   }
   counts.publishedPlatformRules = await checkPublishedPlatformTransfers(directory)
   const report = { status: 'passed', seedStart: 20260904, seeds, counts,
@@ -271,13 +352,20 @@ async function checkPublishedPlatformTransfers(directory) {
     zip.file('transfers.txt', `from_stop_id,to_stop_id,transfer_type,min_transfer_time\n${from},${to},${Number.isFinite(minimum) ? 2 : 3},${Number.isFinite(minimum) ? minimum : 0}`)
     zip.file('calendar_dates.txt', 'service_id,date,exception_type\nS,20260715,1')
     const zipPath = path.join(directory, `platform-${index}.zip`)
-    const storePath = path.join(directory, `platform-${index}.sqlite`)
     fs.writeFileSync(zipPath, await zip.generateAsync({ type: 'nodebuffer' }))
-    await buildNationalGtfsStore({ zipPath, outputPath: storePath })
-    const origin = { stopId: 'O', source: 'stop', coordinate: [-77, 38] }
-    const destination = { stopId: 'D', source: 'stop', coordinate: [-76.8, 38] }
+    const origin = { stopId: 'O' }, destination = { stopId: 'D' }
     const expected = [[30, 500], [120, 502], [360, 506]].find(([gap]) => gap >= minimum)?.[1] ?? null
-    checks += 2
+    const [forward, reverse, matrix] = queryFixture(zipPath, [
+      { origin, destination, timeMinutes: 480 },
+      { origin, destination, timeMinutes: 506, timePreference: 'arrive_by' },
+      { kind: 'matrix', origins: [origin], destinations: [destination], timeMinutes: 480 },
+    ])
+    for (const result of [forward, reverse]) {
+      assert.equal(result.status, expected === null ? 'blocked' : 'ready', `Platform rule ${minimum}`)
+      if (expected !== null) assert.equal(result.arrivalMinutes, expected)
+    }
+    assert.deepEqual(matrix.durationsMinutes, [[expected === null ? null : expected - 480]])
+    checks += 3
   }
   return checks
 }
