@@ -79,6 +79,25 @@ try {
     } finally { db.close() }
   })
 
+  await checkCase('routing inputs cannot silently become zero or join on blank IDs', async () => {
+    const transfer = 'from_stop_id,to_stop_id,transfer_type,min_transfer_time\nA,A,2,'
+    for (const [name, file, value, error] of [
+      ['empty-weekday', 'calendar.txt', feed['calendar.txt'].replace('WK,1,1,1', 'WK,1,1,'), /wednesday/],
+      ['missing-minimum', 'transfers.txt', transfer + '\n', /min_transfer_time/],
+      ['missing-service', 'trips.txt', feed['trips.txt'].replace('WK', ''), /service_id/],
+      ['missing-trip', 'trips.txt', feed['trips.txt'].replace('WK,T', 'WK,'), /trip_id/],
+      ['missing-route', 'routes.txt', feed['routes.txt'].replace('R,R,3', ',R,3'), /route_id/],
+      ['latitude', 'stops.txt', feed['stops.txt'].replace('38.9', '91'), /stop_lat/],
+      ['longitude', 'stops.txt', feed['stops.txt'].replace('-77.0', '-181'), /stop_lon/],
+      ['nonfinite', 'stops.txt', feed['stops.txt'].replace('38.9', 'NaN'), /stop_lat/],
+      ['missing-lat', 'stops.txt', feed['stops.txt'].replace('38.9', ''), /stop_lat/],
+      ['unsafe-sequence', 'stop_times.txt', feed['stop_times.txt'].replace('A,1', 'A,9007199254740993'), /stop_sequence/],
+    ]) {
+      await rejects(name, await writeZip(name + '.zip', { ...feed, [file]: value }), error)
+    }
+    await build('explicit-zero', await writeZip('zero.zip', { ...feed, 'transfers.txt': transfer + '0\n' }))
+  })
+
   await checkCase('valid-looking CSV with corrupt ZIP contents is rejected', async () => {
     const zipPath = await writeZip('corrupt-crc.zip', feed, { compression: 'STORE' })
     const bytes = await fs.readFile(zipPath)

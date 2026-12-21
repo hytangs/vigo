@@ -334,10 +334,16 @@ pub fn walk_directions(tags: &Tags) -> Directions {
         forward = false;
         backward = false;
     }
-    if restricted(&tag(tags, "foot:forward")) {
+    // A static graph cannot promise passage during a directional closure.
+    // Leave the other direction and purely permissive conditions unchanged.
+    if restricted(&tag(tags, "foot:forward"))
+        || !only_permissive_conditions(tags.get("foot:forward:conditional"))
+    {
         forward = false;
     }
-    if restricted(&tag(tags, "foot:backward")) {
+    if restricted(&tag(tags, "foot:backward"))
+        || !only_permissive_conditions(tags.get("foot:backward:conditional"))
+    {
         backward = false;
     }
     Directions { forward, backward }
@@ -905,6 +911,18 @@ mod tests {
         assert_eq!(walk(&[("conveying", "yes")]), both(false, false));
         assert_eq!(walk(&[("conveying", "reversible")]), both(false, false));
         assert_eq!(walk(&[("foot:backward", "no")]), both(true, false));
+        assert_eq!(
+            walk(&[("foot:forward:conditional", "no @ (Su)")]),
+            both(false, true)
+        );
+        assert_eq!(
+            walk(&[("foot:backward:conditional", "private @ (PH)")]),
+            both(true, false)
+        );
+        assert_eq!(
+            walk(&[("foot:backward:conditional", "yes @ (PH)")]),
+            both(true, true)
+        );
         assert!(
             way(&[
                 ("highway", "path"),

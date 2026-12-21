@@ -69,6 +69,14 @@ try {
     const inputs = await writeCliFixtureInputs(folder, options)
     assert.equal(buildNative(inputs, path.join(folder, name), 'endpoints').publicNodeCount, count, name)
   }
+  for (const direction of ['forward', 'backward']) {
+    const inputs = await writeCliFixtureInputs(folder, { terminalAccess: true,
+      terminalWayTags: { 13: { [`foot:${direction}:conditional`]: 'no @ (Su)' } } })
+    const paths = buildNative(inputs, path.join(folder, 'restricted-' + direction), 'endpoints')
+    assert.deepEqual(paths.edgeWayIds, [12, 12, 13])
+    const start = paths.nodeLons[paths.edgeSources[2]]
+    assert(Math.abs(start - (direction === 'forward' ? -77.05 : -77.052)) < 1e-9)
+  }
   const gate = { barrier: 'gate', access: 'private' }
   const locked = { ...gate, locked: 'yes' }
   for (const [order, declarations] of [[0, [gate, locked]], [1, [locked, gate]]]) {
