@@ -105,9 +105,13 @@ function writeOsmFixture(filePath, terminalAccess, unreferencedNodes, nodeIdOffs
           { id: 5, lat: 389_000_000, lon: -770_535_000 },
           { id: 6, lat: 389_000_000, lon: -770_520_000 },
         ] : []),
-      ].map((node) => ({ ...tagged(node, terminalNodeTags?.[node.id]),
-        ...(terminalNodeCoordinates?.[node.id] ? {lon:Math.round(terminalNodeCoordinates[node.id][0]*1e7),lat:Math.round(terminalNodeCoordinates[node.id][1]*1e7)} : {}),
-        id: node.id + nodeIdOffset })),
+      ].flatMap(node => {
+        const tags = terminalNodeTags?.[node.id]
+        const point = terminalNodeCoordinates?.[node.id]
+        const entry = { ...node, id: node.id + nodeIdOffset,
+          ...(point ? { lon: Math.round(point[0] * 1e7), lat: Math.round(point[1] * 1e7) } : {}) }
+        return Array.isArray(tags) ? tags.map(set => tagged(entry, set)) : tagged(entry, tags)
+      }),
       ways: [
         { id: 10, keys: wheelchair ? [1, 11] : [1], values: wheelchair ? [2, 10] : [2], refs: bikeConditionalTurn || bikeAccessDetour ? [1, 1] : [1, 1, 1] },
         ...(bikeAccessDetour ? [

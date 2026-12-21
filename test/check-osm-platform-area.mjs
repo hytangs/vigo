@@ -69,5 +69,13 @@ try {
     const inputs = await writeCliFixtureInputs(folder, options)
     assert.equal(buildNative(inputs, path.join(folder, name), 'endpoints').publicNodeCount, count, name)
   }
+  const gate = { barrier: 'gate', access: 'private' }
+  const locked = { ...gate, locked: 'yes' }
+  for (const [order, declarations] of [[0, [gate, locked]], [1, [locked, gate]]]) {
+    const inputs = await writeCliFixtureInputs(folder, { terminalAccess: true, terminalNodeTags: { 6: declarations } })
+    const gates = buildNative(inputs, path.join(folder, 'duplicate-gate-' + order), 'endpoints')
+    assert.deepEqual(gates.edgeWayIds, [], 'A second declaration cannot reopen a locked gate')
+    assert.deepEqual(gates.authorizedGateNodeIds, [])
+  }
   console.log('Platform and elevator outlines cannot trap coordinate walking; both runtimes retain the mapped street route.')
 } finally { fs.rmSync(folder, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }) }
