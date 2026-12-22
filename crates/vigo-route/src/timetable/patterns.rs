@@ -25,11 +25,31 @@ struct Pattern {
 // both the pending interval and its index. A one-off query never builds it.
 #[derive(Default)]
 pub(super) struct Cache {
-    pending: Option<(u32, u32)>,
+    pending: Option<PendingWindow>,
     index: Option<Index>,
 }
 
+struct PendingWindow {
+    bounds: (u32, u32),
+    repeated: bool,
+}
+
 impl Cache {
+    // Two unrelated departures can round to the same half-hour window.
+    // Wait for a third consecutive miss before paying for a synchronous
+    // build. Keep serving the existing index until its replacement qualifies.
+    fn should_build(&mut self, bounds: (u32, u32)) -> bool {
+        let previous = self.pending.take().filter(|p| p.bounds == bounds);
+        if previous.as_ref().is_some_and(|p| p.repeated) {
+            return true;
+        }
+        self.pending = Some(PendingWindow {
+            bounds,
+            repeated: previous.is_some(),
+        });
+        false
+    }
+
     pub(super) fn byte_length(&self) -> usize {
         self.index.as_ref().map_or(0, Index::byte_length)
     }
@@ -625,7 +645,7 @@ impl TimetableKernel {
             .as_ref()
             .is_none_or(|x| start < x.lower || end > x.upper)
         {
-            if cache.pending.replace((start, end)) != Some((start, end)) {
+            if !cache.should_build((start, end)) {
                 return None;
             }
             let a = self.scan_times.partition_point(|&t| t < start);
@@ -634,7 +654,6 @@ impl TimetableKernel {
             if volume < self.stop_count.max(8192) {
                 return None;
             }
-            // Replace only after a second request for the same interval.
             cache.index = None;
             let index = Index::build(self, start, end);
             self.query.forward_workspace.patterns.index = Some(index);
@@ -776,11 +795,35 @@ mod tests {
     }
 
     #[test]
+    fn short_bursts_do_not_build_or_displace_an_index() {
+        let mut k = service(false);
+        let a = query();
+        let b = TimetableQueryInput {
+            horizon: 1801.,
+            ..query()
+        };
+        for q in [&a, &a, &b, &b, &a, &a] {
+            assert!(k.point_bound(q, 4).is_none());
+        }
+        assert!(k.point_bound(&a, 4).is_some());
+        for _ in 0..2 {
+            assert!(k.point_bound(&b, 4).is_none());
+            assert!(k.point_bound(&b, 4).is_none());
+            // A hit on the current index breaks the pending streak.
+            assert!(k.point_bound(&a, 4).is_some());
+        }
+        assert!(k.point_bound(&b, 4).is_none());
+        assert!(k.point_bound(&b, 4).is_none());
+        assert!(k.point_bound(&b, 4).is_some());
+        assert!(k.point_bound(&a, 4).is_some());
+    }
+
+    #[test]
     fn compare_bridge_times_at_the_end_of_the_index() {
         // The first two runs reach stop 1 in order, but resume at 2 in
         // reverse order. Neither following arrival fits in the index.
         let mut k = service(true);
-        for _ in 0..2 {
+        for _ in 0..3 {
             let result = k
                 .route_scalar_csa(TimetableQueryInput {
                     origin_stops: vec![0],
@@ -801,6 +844,9 @@ mod tests {
         let mut k = service(false);
         let a = k.route_scalar_csa(query()).unwrap();
         assert_eq!(k.query.forward_workspace.patterns.byte_length(), 0);
+        let second = k.route_scalar_csa(query()).unwrap();
+        assert_eq!(second.chain_trip_or_candidate, a.chain_trip_or_candidate);
+        assert_eq!(k.query.forward_workspace.patterns.byte_length(), 0);
         let b = k.route_scalar_csa(query()).unwrap();
         assert!(k.query.forward_workspace.patterns.byte_length() > 0);
         assert_eq!(b.best_arrival, Some(28.5));
@@ -819,7 +865,7 @@ mod tests {
         };
         assert!(k.retime_segments(&[update], &mut TimetableBlockPool::default()));
         assert_eq!(k.query.forward_workspace.patterns.byte_length(), 0);
-        for _ in 0..2 {
+        for _ in 0..3 {
             let r = k.route_scalar_csa(query()).unwrap();
             assert_eq!(r.best_arrival, Some(28.5));
             assert_eq!(r.chain_trip_or_candidate, [6, 1]);
