@@ -742,7 +742,7 @@ Pickup and drop-off permissions are compiled per connection: a forbidden boardin
 | Duplicate stop names | Yes | Identity is `stop_id`, not name. | Supported. |
 | Parent stations and platforms | Yes | Explicit parent transfer rules expand to child service platforms; selected stations expand to service members. Without an explicit rule, service members share a modeled 120-second connection, reported as `parent_station_fallback` with schematic geometry. | Supported for `location_type` 0/1; fallback time is not a measured station pathway. |
 | Deeper `location_type` hierarchy | Prepared | Station membership includes descendants. Boarding areas connect to their parent platform for boarding/alighting; a platform cannot create an unproved shortcut between its areas. | Pathway-based access supported; unlocated boarding areas cannot be selected directly. |
-| `pathways.txt` direction and traversal time | Yes | Creates directed transfer edges; explicit traversal times take precedence. Stairs with a stair count and fare/exit gates receive labeled estimated costs when time is omitted. Bidirectional rows create the reverse edge. Parallel pathways use the lowest available traversal cost; unpriced paths without enough data remain excluded. | Supported within the prepared pathway graph. |
+| `pathways.txt` direction and traversal time | Yes | Creates directed transfer edges. Positive whole seconds take precedence. Build rejects fractional seconds. A zero time triggers a warning and follows the missing-time rules. VIGO estimates costs for stairs with a stair count and for fare and exit gates. Bidirectional rows add a reverse edge except at exit gates, which always keep the declared direction. Parallel pathways use the lowest available traversal cost; unpriced paths without enough data remain excluded. | Supported within the prepared pathway graph. |
 | Pathway wheelchair/slope/width attributes | Profile dependent | Applied during `build --wheelchair`; ordinary Cities inventory them without filtering. | See [Wheelchair routing](guide.md#wheelchair-routing). |
 | Transfer type 0 | Yes | Directed recommended transfer using declared/default duration. | Supported within transfer model. |
 | Transfer type 1 timed transfer | Yes | A stop-level rule with no minimum time. The guarantee, holding a vehicle for a late connection, is not represented. | Supported without the guarantee; limitation `timed_transfer_guarantee`. |
@@ -843,7 +843,7 @@ Nonblocking `routingLimitations` keep the City routable in `supported_scheduled_
 | `scoped_transfer_rules` | Route- or trip-scoped transfer rules, kept but not applied |
 | `timed_transfer_guarantee` | `transfer_type=1` rows; the guarantee to hold a vehicle is not represented |
 | `in_seat_transfer_rules`, `block_interlining` | Continuations VIGO cannot represent exactly |
-| `pathway_accessibility`, `unpriced_pathways`, `station_entrances`, `station_level_hierarchy` | Station data the walking graph cannot fully use |
+| `pathway_accessibility`, `zero_pathway_traversal_time`, `bidirectional_exit_gate`, `unpriced_pathways`, `station_entrances`, `station_level_hierarchy` | Station data the walking graph cannot fully use |
 | `wheelchair_accessibility`, `bicycle_accessibility` | Trip and stop accessibility attributes outside the active profile |
 | `feature_inventory_incomplete` | The import could not inventory every feature |
 

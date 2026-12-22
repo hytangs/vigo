@@ -158,6 +158,19 @@ try {
     }
   })
 
+  await checkCase('pathway times use whole seconds and failed imports leave no store', async () => {
+    for (const value of ['0.25', '-1', 'NaN', '9007199254740992']) {
+      const name = 'invalid-pathway-' + value
+      const zipPath = await writeZip(name + '.zip', {
+        ...feed,
+        'stops.txt': feed['stops.txt'] + 'B,Bravo,38.91,-77.0\n',
+        'pathways.txt': 'pathway_id,from_stop_id,to_stop_id,pathway_mode,is_bidirectional,traversal_time\n'
+          + 'hall,A,B,1,0,' + value + '\n',
+      })
+      await rejects(name, zipPath, /Invalid GTFS pathway traversal_time: hall/)
+    }
+  })
+
   await checkCase('CSV header column counts are bounded', async () => {
     const headers = Array.from({ length: 257 }, (_, index) => `field_${index}`)
     const zipPath = await writeZip('column-limit.zip', { ...feed, 'stops.txt': `${headers.join(',')}\n${headers.map(() => '').join(',')}\n` })

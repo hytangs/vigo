@@ -58,6 +58,8 @@ const supportedScheduledCoreLimitationCodes = new Set([
   'in_seat_transfer_rules',
   'block_interlining',
   'pathway_accessibility',
+  'zero_pathway_traversal_time',
+  'bidirectional_exit_gate',
   'unpriced_pathways',
   'wheelchair_accessibility',
   'bicycle_accessibility',

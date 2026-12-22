@@ -1400,6 +1400,18 @@ fn import_into(
     );
     limit(
         &mut limitations,
+        "zero_pathway_traversal_time",
+        inv.get("zeroPathwayTimeCount"),
+        "A zero traversal time in pathways.txt is treated as missing. Where possible, VIGO estimates the cost from other pathway data.",
+    );
+    limit(
+        &mut limitations,
+        "bidirectional_exit_gate",
+        inv.get("bidirectionalExitGateCount"),
+        "An exit gate in pathways.txt is marked bidirectional. VIGO uses only its declared from_stop_id to to_stop_id direction.",
+    );
+    limit(
+        &mut limitations,
         "unpriced_pathways",
         inv.get("unpricedPathwayCount"),
         "Pathways without traversal time, length, or distinct located endpoints are excluded. Their declared station connectivity still suppresses inferred shortcuts.",
@@ -1655,7 +1667,19 @@ fn import_pathways(
             }
             Ok(Some(cost))
         };
-        let published = optional_cost("traversal_time")?;
+        // GTFS requires a positive traversal time when present. Apply the
+        // missing-time policy to zero before comparing parallel pathways.
+        let time = optional_cost("traversal_time")?;
+        if time.is_some_and(|t| !jsval::is_safe_integer(t)) {
+            return Err(Error::new(format!(
+                "Invalid GTFS pathway traversal_time: {pathway_id}. Expected whole seconds."
+            )));
+        }
+        let zero_time = time == Some(0.0);
+        if zero_time {
+            inventory.add("zeroPathwayTimeCount");
+        }
+        let published = time.filter(|t| *t > 0.0);
         let estimated = if published.is_none() {
             estimated_pathway_seconds(row)?
         } else {
@@ -1684,15 +1708,6 @@ fn import_pathways(
         if wheelchair && seconds.is_none() {
             inventory.add("wheelchairExcludedPathwayCount");
         }
-        let provenance = if wheelchair {
-            wheelchair_cost
-                .as_ref()
-                .map_or("gtfs_pathway", |c| c.provenance)
-        } else if estimated.is_none() {
-            "gtfs_pathway"
-        } else {
-            "gtfs_pathway_estimated"
-        };
         let mut location = |id: Option<&str>| -> Result<Option<(Option<f64>, Option<f64>)>> {
             check_bindable(&[V::field(id)])?;
             Ok(stop_location
@@ -1721,11 +1736,21 @@ fn import_pathways(
             };
             match wheelchair_length {
                 Some(length) => Some(length),
-                None => match optional_cost("length")? {
-                    Some(length) => Some(length),
-                    None => chord.filter(|c| *c > 0.0),
-                },
+                None => optional_cost("length")?
+                    // Horizontal length can be zero on a vertical link. It
+                    // cannot, on its own, establish an instantaneous transfer.
+                    .filter(|m| *m > 0.0 || seconds.is_some())
+                    .or_else(|| chord.filter(|c| *c > 0.0)),
             }
+        };
+        let provenance = if wheelchair {
+            wheelchair_cost
+                .as_ref()
+                .map_or("gtfs_pathway", |c| c.provenance)
+        } else if estimated.is_some() || (zero_time && distance.is_some()) {
+            "gtfs_pathway_estimated"
+        } else {
+            "gtfs_pathway"
         };
         if seconds.is_none() && distance.is_none() {
             inventory.add("unpricedPathwayCount");
@@ -1840,7 +1865,13 @@ fn import_pathways(
         };
         add(from_id, to_id)?;
         if numeric(row.get("is_bidirectional"), 0.0) == 1.0 {
-            add(to_id, from_id)?;
+            // A GTFS exit gate is one-way. Never synthesize entry through
+            // it, even when a slower legal entrance connects the same stops.
+            if jsval::number(row.get("pathway_mode")) == 7.0 {
+                inventory.add("bidirectionalExitGateCount");
+            } else {
+                add(to_id, from_id)?;
+            }
         }
         inventory.add("pathwayCount");
         if [

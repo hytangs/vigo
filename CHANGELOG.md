@@ -3,6 +3,8 @@
 ## 1.0.7 (in development)
 
 - Direct walking journeys round elapsed time once and preserve the requested departure or arrival. Matrix details use the same seconds as the matching cell. Legs on either side of a waypoint share one clock.
+- A zero GTFS pathway time triggers a warning and uses the missing-time rules. Build rejects fractional seconds. A lift with zero horizontal length and no timing or distance evidence no longer allows an instant transfer.
+- Exit gates keep their declared direction even when a feed marks them bidirectional. Build reports the conflict. Rebuild a City from its source feeds to apply the pathway fixes. Existing Cities retain their prepared connections.
 
 ## 1.0.6 — 2026-12-21
 
