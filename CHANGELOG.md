@@ -1,5 +1,9 @@
 # Version history
 
+## 1.0.7 (in development)
+
+- Direct walking journeys round elapsed time once and preserve the requested departure or arrival. Matrix details use the same seconds as the matching cell. Legs on either side of a waypoint share one clock.
+
 ## 1.0.6 — 2026-12-21
 
 [Release notes](docs/releases/1.0.6.md) · API 1.0 · City format 1 · Result schema 1

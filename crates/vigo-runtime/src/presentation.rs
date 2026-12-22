@@ -365,30 +365,45 @@ fn leg(v: &mut Value, geometry: bool) -> Value {
     }
     out
 }
+#[derive(Clone, Copy)]
+struct JourneyView {
+    geometry: bool,
+    arrive_by: bool,
+}
+
+impl JourneyView {
+    fn new(q: &Value, geometry: bool) -> Self {
+        Self {
+            geometry,
+            arrive_by: matches!(q["timePreference"].as_str(), Some("arrive" | "arrive_by")),
+        }
+    }
+}
+
 // Matrix cells are independent after routing. Reuse the bounded routing pool
 // to project large rows/columns in parallel, retaining their exact order.
 fn project_values(
     values: &mut [Value],
-    geometry: bool,
-    project: fn(&mut Value, bool) -> Value,
+    view: JourneyView,
+    project: fn(&mut Value, JourneyView) -> Value,
 ) -> Vec<Value> {
     if values.len() < 64 {
         return values
             .iter_mut()
-            .map(|value| project(value, geometry))
+            .map(|value| project(value, view))
             .collect();
     }
     let (left, right) = values.split_at_mut(values.len() / 2);
     let (mut left, right) = crate::join_endpoint_access(
-        || project_values(left, geometry, project),
-        || project_values(right, geometry, project),
+        || project_values(left, view, project),
+        || project_values(right, view, project),
     );
     left.extend(right);
     left
 }
-fn journey_row(row: &mut Value, geometry: bool) -> Value {
+fn journey_row(row: &mut Value, view: JourneyView) -> Value {
     row.as_array_mut().map_or(Value::Null, |cells| {
-        Value::Array(project_values(cells, geometry, journey))
+        Value::Array(project_values(cells, view, journey))
     })
 }
 // Routing records one walk per pathway or street edge. A rider walks the
@@ -535,29 +550,59 @@ fn merge_walks(legs: Vec<Value>) -> Vec<Value> {
     }
     out
 }
-fn journey(v: &mut Value, geometry: bool) -> Value {
+fn journey_clocks(v: &Value) -> Option<(i64, i64)> {
     if v.is_null() || v["status"] == "blocked" {
-        return Value::Null;
+        return None;
     }
-    let departure = seconds(v, &["departure"], &["departureMinutes", "departMinutes"]);
-    let arrival = seconds(v, &["arrival"], &["arrivalMinutes", "arriveMinutes"]);
-    if departure.is_null() || arrival.is_null() {
-        return Value::Null;
-    }
-    // Each waypoint segment merges its own walks; a requested stop stays a boundary.
-    let mut legs: Vec<_> = merge_walks(
+    Some((
+        seconds(v, &["departure"], &["departureMinutes", "departMinutes"]).as_i64()?,
+        seconds(v, &["arrival"], &["arrivalMinutes", "arriveMinutes"]).as_i64()?,
+    ))
+}
+
+// A waypoint owns one clock for both adjacent pieces. Project only the legs
+// of a piece so its endpoints are never rounded as separate direct walks.
+fn journey_legs(v: &mut Value, geometry: bool) -> Vec<Value> {
+    let mut legs = merge_walks(
         v["legs"]
             .as_array_mut()
-            .map(|a| a.iter_mut().map(|v| leg(v, geometry)).collect())
+            .map(|items| items.iter_mut().map(|item| leg(item, geometry)).collect())
             .unwrap_or_default(),
     );
     if let Some(segments) = v["segments"].as_array_mut() {
         for segment in segments {
-            if let Value::Array(part) = journey(segment, geometry)["legs"].take() {
-                legs.extend(part);
+            if journey_clocks(segment).is_some() {
+                legs.extend(journey_legs(segment, geometry));
             }
         }
     }
+    legs
+}
+
+fn journey(v: &mut Value, view: JourneyView) -> Value {
+    let Some((mut departure, mut arrival)) = journey_clocks(v) else {
+        return Value::Null;
+    };
+    // A direct walk has one fixed clock and one continuous duration. Round
+    // the duration exactly as Matrix does. Rounding the other clock instead
+    // loses half-second ties on arrive-by trips and on some minute sums.
+    if v["mode"] == "walk"
+        && v["segments"].is_null()
+        && let Some(duration) = v["durationMinutes"].as_f64().and_then(duration_seconds)
+        && arrival - departure != duration
+        && let Some([walk]) = v["legs"].as_array_mut().map(Vec::as_mut_slice)
+        && walk["kind"] == "walk"
+        && walk["durationMinutes"].as_f64().and_then(duration_seconds) == Some(duration)
+    {
+        if view.arrive_by {
+            departure = arrival - duration;
+            walk["departure"] = json!(departure);
+        } else {
+            arrival = departure + duration;
+            walk["arrival"] = json!(arrival);
+        }
+    }
+    let legs = journey_legs(v, view.geometry);
     let boardings = v["boardings"]
         .as_f64()
         .map(|n| n as u64)
@@ -566,8 +611,8 @@ fn journey(v: &mut Value, geometry: bool) -> Value {
                 .filter(|l| l["type"] == "transit" && l["continuation"].is_null())
                 .count() as u64
         });
-    let mut out = json!({"departureTime":clock(&departure),"arrivalTime":clock(&arrival),
-        "durationSeconds":arrival.as_i64().unwrap()-departure.as_i64().unwrap(),
+    let mut out = json!({"departureTime":clock(&json!(departure)),"arrivalTime":clock(&json!(arrival)),
+        "durationSeconds":arrival - departure,
         "walkingSeconds":seconds(v,&["walkingSeconds"],&["walkMinutes"]),
         "waitingSeconds":seconds(v,&["waitingSeconds"],&["waitMinutes"]),
         "ridingSeconds":seconds(v,&["rideSeconds"],&["rideMinutes"]),
@@ -637,9 +682,9 @@ fn projected_ride_index(raw: &Value, projected: &Value, index: &Value) -> Option
         .nth(ordinal)
         .map(|(index, _)| index)
 }
-fn route_journey(v: &mut Value, q: &Value, geometry: bool) -> Value {
+fn route_journey(v: &mut Value, q: &Value, view: JourneyView) -> Value {
     let mut shared = v["sharedLegAlternatives"].take();
-    let mut result = journey(v, geometry);
+    let mut result = journey(v, view);
     if result.is_object() && v["expandedWalkingLimitKm"].is_number() {
         result["expandedWalkingLimitKm"] = v["expandedWalkingLimitKm"].clone();
     }
@@ -649,7 +694,7 @@ fn route_journey(v: &mut Value, q: &Value, geometry: bool) -> Value {
             for option in options {
                 let raw_index = option["legIndex"].clone();
                 let plan = &mut option["plan"];
-                let alternative = route_journey(plan, q, geometry);
+                let alternative = route_journey(plan, q, view);
                 let index = projected_ride_index(plan, &alternative, &raw_index);
                 option.as_object_mut().unwrap().remove("plan");
                 option["journey"] = alternative;
@@ -1054,9 +1099,7 @@ fn convert_minutes(v: &Value) -> Value {
     if let Some(a) = v.as_array() {
         Value::Array(a.iter().map(convert_minutes).collect())
     } else {
-        v.as_f64()
-            .filter(|n| *n >= 0.)
-            .map_or(Value::Null, |n| json!((n * 60.).round() as i64))
+        Value::from(v.as_f64().and_then(duration_seconds))
     }
 }
 /// Move the raster into the public result and convert its cells in place.
@@ -1129,6 +1172,7 @@ pub fn format_owned(kind: &str, request: &Value, mut raw: Value) -> Value {
     let geometry = request["includeGeometry"]
         .as_bool()
         .unwrap_or(kind == "route");
+    let view = JourneyView::new(q, geometry);
     // One scope for every runtime: service-date activation, search and
     // materialization. Node reports its activation separately as openMs.
     let compute = pick(&raw["timing"], &["computeMs", "totalMs"])
@@ -1160,7 +1204,7 @@ pub fn format_owned(kind: &str, request: &Value, mut raw: Value) -> Value {
         let t = seconds(q, &[], &["timeMinutes", "time"]);
         clock(&if t.is_null() { json!(28800) } else { t })
     };
-    let mut query = json!({"serviceDate":pick(q,&["serviceDate"]),"timePreference":if ["arrive","arrive_by"].iter().any(|s|q["timePreference"]==*s) {"arrive_by"} else {"depart_at"},"requestedTime":requested});
+    let mut query = json!({"serviceDate":pick(q,&["serviceDate"]),"timePreference":if view.arrive_by {"arrive_by"} else {"depart_at"},"requestedTime":requested});
     if query["serviceDate"].is_null() {
         query["serviceDate"] = raw["serviceDate"].clone();
     }
@@ -1212,7 +1256,7 @@ pub fn format_owned(kind: &str, request: &Value, mut raw: Value) -> Value {
                 .as_array()
                 .map_or(vec![], |items| items.iter().map(|c| c == &*plan).collect());
             let best_found = plan["diagnostics"]["distanceLimitSearch"] == "best_found";
-            out["journey"] = route_journey(plan, &endpoints, geometry);
+            out["journey"] = route_journey(plan, &endpoints, view);
             if out["journey"].is_null() {
                 out["status"] = json!("not_found");
                 if plan["access"].is_object() {
@@ -1245,7 +1289,7 @@ pub fn format_owned(kind: &str, request: &Value, mut raw: Value) -> Value {
                     if selected {
                         continue;
                     }
-                    let candidate = route_journey(choice, &endpoints, geometry);
+                    let candidate = route_journey(choice, &endpoints, view);
                     if !candidate.is_null()
                         && candidate != out["journey"]
                         && !alternatives.contains(&candidate)
@@ -1331,7 +1375,7 @@ pub fn format_owned(kind: &str, request: &Value, mut raw: Value) -> Value {
                             let grid = journeys.get_or_insert_with(|| {
                                 vec![vec![Value::Null; destination_count]; origin_count]
                             });
-                            grid[i as usize][j as usize] = journey(v, geometry);
+                            grid[i as usize][j as usize] = journey(v, view);
                         }
                     }
                 }
@@ -1343,7 +1387,7 @@ pub fn format_owned(kind: &str, request: &Value, mut raw: Value) -> Value {
                 }
             }
             if let Some(rows) = raw["journeys"].as_array_mut() {
-                out["journeys"] = Value::Array(project_values(rows, geometry, journey_row));
+                out["journeys"] = Value::Array(project_values(rows, view, journey_row));
             }
             let mut journeys = out.as_object_mut().unwrap().remove("journeys");
             let endpoints = &out["query"];
@@ -1573,6 +1617,113 @@ mod tests {
     }
 
     #[test]
+    fn direct_walk_uses_the_matrix_duration_at_half_seconds() {
+        // At 08:00 the absolute clock can round down even though elapsed
+        // minutes round up. Reverse searches must keep the arrival fixed.
+        let minutes = 2734. / 4.8 * 3.6 / 60.;
+        for (preference, start, end, departure, arrival) in [
+            ("depart_at", 480., 480. + minutes, "08:00:00", "08:34:11"),
+            ("arrive_by", 480. - minutes, 480., "07:25:49", "08:00:00"),
+        ] {
+            let plan = json!({"mode":"walk","departureMinutes":start,
+                "arrivalMinutes":end,"durationMinutes":minutes,"legs":[{
+                    "kind":"walk","departureMinutes":start,"arrivalMinutes":end,
+                    "durationMinutes":minutes,"distanceMeters":2734.}]});
+            let mut q = json!({"origins":[{}],"destinations":[{}],"time":"08:00",
+                "timePreference":preference,"includeJourneys":true,"diagnostics":"trace"});
+            let raw = json!({"durationsMinutes":[[minutes]],"journeys":[[plan]]});
+            let result = format("matrix", &q, &raw);
+            assert_eq!(result["trace"], raw);
+            assert_eq!(result["durationsSeconds"][0][0], 2051);
+            let walk = &result["journeys"][0][0];
+            assert_eq!(walk["walkingSeconds"], 2051);
+            assert_eq!(walk["waitingSeconds"], 0);
+            for part in [walk, &walk["legs"][0]] {
+                assert_eq!(part["durationSeconds"], 2051);
+                assert_eq!(part["departureTime"], departure);
+                assert_eq!(part["arrivalTime"], arrival);
+            }
+            q["arrayEncoding"] = json!("base64");
+            let packed = format("matrix", &q, &raw);
+            assert_eq!(
+                packed["durationsSeconds"],
+                STANDARD.encode(2051_i32.to_le_bytes())
+            );
+            assert_eq!(packed["journeys"][0][0], *walk);
+            let route = format("route", &q, &plan);
+            assert_eq!(route["journey"]["durationSeconds"], 2051);
+            assert_eq!(route["trace"], plan);
+        }
+    }
+
+    #[test]
+    fn waypoint_walks_share_the_same_clock_at_the_boundary() {
+        // Each half is 2,050.5 s. Rounding each piece up would invent a second.
+        let span = 2734. / 4.8 * 3.6 / 60.;
+        let piece = |start: f64| {
+            json!({
+                "mode":"walk", "departureMinutes":start, "arrivalMinutes":start+span,
+                "durationMinutes":span, "legs":[{"kind":"walk", "departureMinutes":start,
+                    "arrivalMinutes":start+span, "durationMinutes":span}]
+            })
+        };
+        for (pref, start) in [("depart_at", 480.), ("arrive_by", 480. - 2. * span)] {
+            let plan = json!({"mode":"walk","departureMinutes":start,
+                "arrivalMinutes":start+2.*span,"durationMinutes":2.*span,
+                "segments":[piece(start),piece(start+span)]});
+            let request = json!({"time":"08:00","timePreference":pref,"via":[{}]});
+            let result = format("route", &request, &plan);
+            let journey = &result["journey"];
+            let legs = journey["legs"].as_array().unwrap();
+            assert_eq!(legs.len(), 2);
+            assert_eq!(journey["durationSeconds"], 4101);
+            assert_eq!(journey["walkingSeconds"], 4101);
+            assert_eq!(journey["waitingSeconds"], 0);
+            assert_eq!(legs[0]["departureTime"], journey["departureTime"]);
+            assert_eq!(legs[0]["arrivalTime"], legs[1]["departureTime"]);
+            assert_eq!(legs[1]["arrivalTime"], journey["arrivalTime"]);
+        }
+    }
+
+    #[test]
+    fn direct_walk_keeps_the_requested_clock_across_midnight() {
+        for (preference, fixed, expected) in [
+            ("depart_at", "departureTime", "23:59:59"),
+            ("arrive_by", "arrivalTime", "24:00:01"),
+        ] {
+            for ticks in [0, 1, 2, 3, 4, 7, 10, 14, 62, 123, 767, 4_999, 8_234] {
+                let span = f64::from(ticks) / 4. / 60.;
+                let (begin, end) = if preference == "depart_at" {
+                    let t = 86399. / 60.;
+                    (t, t + span)
+                } else {
+                    let t = 86401. / 60.;
+                    (t - span, t)
+                };
+                let plan = json!({"mode":"walk", "departureMinutes":begin,
+                  "arrivalMinutes":end, "durationMinutes":span, "legs":[{"kind":"walk",
+                  "departureMinutes":begin,"arrivalMinutes":end,"durationMinutes":span}]});
+                let raw = json!({"durationsMinutes":[[span]],"journeys":[[plan]]});
+                let q = json!({"origins":[{}],"destinations":[{}],"time":expected,
+                              "timePreference":preference,"includeJourneys":true});
+                let projected = format("matrix", &q, &raw);
+                let travel = &projected["journeys"][0][0];
+                assert_eq!(travel[fixed], expected);
+                assert_eq!(
+                    travel["durationSeconds"],
+                    projected["durationsSeconds"][0][0]
+                );
+                assert_eq!(
+                    travel["durationSeconds"],
+                    travel["legs"][0]["durationSeconds"]
+                );
+                assert_eq!(travel["durationSeconds"], travel["walkingSeconds"]);
+                assert_eq!(travel["waitingSeconds"], 0);
+            }
+        }
+    }
+
+    #[test]
     fn duration_rows_create_a_journey_grid_only_for_journey_results() {
         let query = json!({"origins":[{},{}],"destinations":[{},{}]});
         let mut raw =
@@ -1702,7 +1853,7 @@ mod tests {
             "options":[{"legIndex":2,"plan":alternative}],
             "frequencies":[{"legIndex":2,"departureCount":2}]
         });
-        let result = route_journey(&mut raw, &json!({}), true);
+        let result = route_journey(&mut raw, &json!({}), JourneyView::new(&json!({}), true));
         assert_eq!(result["legs"].as_array().unwrap().len(), 2);
         assert_eq!(
             result["sharedLegAlternatives"]["frequencies"][0]["legIndex"],
@@ -1719,6 +1870,7 @@ mod tests {
     fn parallel_matrix_projection_preserves_order_nulls_and_geometry() {
         for (rows, columns) in [(128, 1), (1, 128), (17, 17)] {
             for geometry in [false, true] {
+                let view = JourneyView::new(&Value::Null, geometry);
                 let mut input = (0..rows).map(|row| Value::Array((0..columns).map(|column| {
                     let i = row * columns + column;
                     if i % 7 == 0 { return Value::Null; }
@@ -1735,12 +1887,12 @@ mod tests {
                             row.as_array_mut()
                                 .unwrap()
                                 .iter_mut()
-                                .map(|cell| journey(cell, geometry))
+                                .map(|cell| journey(cell, view))
                                 .collect(),
                         )
                     })
                     .collect::<Vec<_>>();
-                assert_eq!(project_values(&mut input, geometry, journey_row), expected);
+                assert_eq!(project_values(&mut input, view, journey_row), expected);
             }
         }
     }
@@ -2179,10 +2331,11 @@ pub(crate) fn select_detailed_indices(
 ) -> Result<(Vec<usize>, Value), String> {
     let options = crate::route_alternatives::parse(request)?.ok_or("alternatives are required")?;
     let search = options.descriptor(status);
-    let primary = route_journey(&mut primary, request, true);
+    let view = JourneyView::new(request, true);
+    let primary = route_journey(&mut primary, request, view);
     let mut projected = Vec::with_capacity(choices.len());
     for (index, choice) in choices.iter_mut().enumerate() {
-        let mut public = route_journey(choice, request, true);
+        let mut public = route_journey(choice, request, view);
         if public.is_null() || public == primary {
             continue;
         }
