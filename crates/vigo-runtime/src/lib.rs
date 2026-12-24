@@ -409,15 +409,7 @@ impl TileWorkspace {
             .last()
             .map(|range| range.local_start + (range.global_end - range.global_start) as usize)
             .unwrap_or(0);
-        if self.distances.len() < self.local_len {
-            self.distances.resize(self.local_len, 0.0);
-            self.origin_snap_distances.resize(self.local_len, 0.0);
-            self.generations.resize(self.local_len, 0);
-            self.predecessors.resize(self.local_len, NO_PREDECESSOR);
-            self.predecessor_first_nodes
-                .resize(self.local_len, NO_PREDECESSOR);
-            self.target_generations.resize(self.local_len, 0);
-        }
+        self.reserve_local_len(self.local_len);
         self.generation = self.generation.wrapping_add(1);
         if self.generation == 0 {
             self.generations.fill(0);
@@ -433,17 +425,27 @@ impl TileWorkspace {
         Ok(self.generation)
     }
 
+    /// Makes room for a window of `local_len` nodes before its search begins.
+    /// An entry counts only under the generation written beside it, so a wider
+    /// window starts from new zeroed arrays. Nothing is copied, and pages that
+    /// no search reaches stay untouched.
     fn reserve_local_len(&mut self, local_len: usize) {
+        fn renew<T: Clone + Default>(values: &mut Vec<T>, len: usize) {
+            // Release the old array first, so the two never coexist.
+            *values = Vec::new();
+            *values = vec![T::default(); len];
+        }
         if self.distances.len() >= local_len {
             return;
         }
-        self.distances.resize(local_len, 0.0);
-        self.origin_snap_distances.resize(local_len, 0.0);
-        self.generations.resize(local_len, 0);
-        self.predecessors.resize(local_len, NO_PREDECESSOR);
-        self.predecessor_first_nodes
-            .resize(local_len, NO_PREDECESSOR);
-        self.target_generations.resize(local_len, 0);
+        // Slightly wider windows then keep fitting.
+        let len = local_len + local_len / 8;
+        renew(&mut self.distances, len);
+        renew(&mut self.origin_snap_distances, len);
+        renew(&mut self.generations, len);
+        renew(&mut self.predecessors, len);
+        renew(&mut self.predecessor_first_nodes, len);
+        renew(&mut self.target_generations, len);
     }
 
     #[inline(always)]
