@@ -3237,3 +3237,55 @@ mod reserve_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod window_reuse_tests {
+    use super::*;
+
+    /// A journey whose vehicle leaves at `ride` after a five minute walk.
+    fn journey(ride: f64) -> Value {
+        json!({"status":"ready","mode":"transit","arrivalMinutes":ride + 20.,"legs":[
+            {"kind":"walk","durationMinutes":5.},
+            {"kind":"ride","departureMinutes":ride,"arrivalMinutes":ride + 20.}]})
+    }
+    fn sample(primary: f64, choices: &[Value]) -> Value {
+        let mut result = journey(primary);
+        result["choices"] = json!(choices);
+        result["diagnostics"] = json!({"search":{"endSeconds":(primary + 20.) * 60. + 900.}});
+        result
+    }
+    fn whole_minute(result: &Value) -> Option<f64> {
+        City::reusable_departure(result).map(f64::floor)
+    }
+
+    #[test]
+    fn a_sample_is_reused_until_its_first_choice_leaves() {
+        let (early, late) = (journey(490.), journey(500.));
+        let walk =
+            json!({"status":"ready","mode":"walk","legs":[{"kind":"walk","durationMinutes":90.}]});
+        let alone = std::slice::from_ref(&late);
+        // A start that only just meets the vehicle keeps its own search.
+        assert_eq!(whole_minute(&sample(500., alone)), Some(494.));
+        assert_eq!(
+            whole_minute(&sample(500., &[late.clone(), walk.clone()])),
+            Some(494.)
+        );
+        // The alternative leaves first: the next journey may take its place.
+        assert_eq!(
+            whole_minute(&sample(500., &[late.clone(), early])),
+            Some(484.)
+        );
+
+        // Arrivals within the slack must fit the horizon.
+        let mut short = sample(500., alone);
+        short["diagnostics"]["search"]["endSeconds"] = json!(520. * 60. + 899.);
+        assert_eq!(whole_minute(&short), None);
+        let mut walking = walk;
+        walking["choices"] = json!([]);
+        assert_eq!(whole_minute(&walking), None);
+        assert_eq!(
+            whole_minute(&json!({"status":"blocked","mode":"transit"})),
+            None
+        );
+    }
+}

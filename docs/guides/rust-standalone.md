@@ -397,7 +397,9 @@ Transit via requests require a boarding on every segment. They reject `maxTransf
 
 ### Journey windows
 
-`windowMinutes` (0–240, default 0) repeats the search every `windowStepMinutes` (1–60, default 1) from the requested time: depart-at moves to later departures, arrive-by to earlier deadlines. Up to five distinct, nondominated journeys are kept, ordered by arrival (depart-at) or departure (arrive-by), then boardings and walking. The first is in `journey`; the rest are in `alternatives`. `alternativeSearch` records `minutes`, `stepMinutes`, `searches` and `direction`.
+`windowMinutes` (0–240, default 0) repeats the search every `windowStepMinutes` (1–60, default 1) from the requested time: depart-at moves to later departures, arrive-by to earlier deadlines. Up to five distinct, nondominated journeys are kept, ordered by arrival (depart-at) or departure (arrive-by), then boardings and walking. The first is in `journey`; the rest are in `alternatives`. `alternativeSearch` records `minutes`, `stepMinutes`, `searches`, `reusedSamples` and `direction`.
+
+A sampled time is not searched again while an earlier search still answers it: every depart-at choice can still be caught, or the arrive-by journey still meets the deadline. `searches` counts the times searched and `reusedSamples` the times answered that way.
 
 A window samples whole minutes; it is not a continuous profile of every departure. Via points take precedence and remove window sampling from their segments.
 
@@ -1103,7 +1105,7 @@ Walk legs keep their access cost. When it includes a station connection, `access
 
 Direct Walk Results have one street leg; Drive Results have a drive leg with walk legs where a point lies off its road. Both report `distanceMeters`, clocks and `transfers: 0`, and omit transit totals. A transit request with `requireTransitRide: false` can return `mode: "walk"`: display the returned mode.
 
-Via routes have ordered `segments` and a total duration, without a flattened `legs` array or aggregate totals. Window routes have the selected journey at the top level and up to five choices in `choices`; `window.searches` counts sampled times, not choices.
+Via routes have ordered `segments` and a total duration, without a flattened `legs` array or aggregate totals. Window routes have the selected journey at the top level and up to five choices in `choices`; `window.searches` and `window.reusedSamples` count sampled times, not choices.
 
 Reversing the fixture route to B → A gives exactly:
 

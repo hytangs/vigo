@@ -5,6 +5,10 @@
 - Direct walking journeys round elapsed time once and preserve the requested departure or arrival. Matrix details use the same seconds as the matching cell. Legs on either side of a waypoint share one clock.
 - A zero GTFS pathway time triggers a warning and uses the missing-time rules. Build rejects fractional seconds. A lift with zero horizontal length and no timing or distance evidence no longer allows an instant transfer.
 - Exit gates keep their declared direction even when a feed marks them bidirectional. Build reports the conflict. Rebuild a City from its source feeds to apply the pathway fixes. Existing Cities retain their prepared connections.
+- Departure windows search a sampled minute only when a choice from the previous search can no longer be caught. `alternativeSearch.reusedSamples` counts the rest. The journeys are unchanged.
+- Point routes and departure windows bound later searches with a grouped index of the timetable, built while the first requests run.
+- The first request on a City opens its files in parallel and reads street files ahead of validation. This matters most when the files are not in the system's file cache.
+- Long-lived processes use less memory: kernels on one street network share its hierarchy order, and walking transfers and search scratch take less space.
 
 ## 1.0.6 — 2026-12-21
 
