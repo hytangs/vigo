@@ -168,13 +168,9 @@ impl Builder {
 
     fn step(&mut self, k: &TimetableKernel, mut budget: usize, limit: usize) -> bool {
         use std::hash::BuildHasher;
-        let dep = k.departure_seconds.view();
-        let arr = k.arrival_seconds.view();
-        let from = k.from_stop.view();
-        let to = k.to_stop.view();
-        let board = k.can_board.view();
-        let alight = k.can_alight.view();
-        let gap = k.continuity_break.view();
+        let calls = &*k.calls;
+        let dep = |i: usize| calls.departure(i);
+        let arr = |i: usize| calls.at(i).arrival;
 
         let lower = self.index.lower;
         let upper = self.index.upper;
@@ -185,28 +181,41 @@ impl Builder {
                 return false;
             }
             let run = k.scan_events[self.cursor].run();
-            let start = k.scan_segments[self.cursor] as usize;
+            let start = (k.run_start[run] + k.scan_arrivals[self.cursor].place()) as usize;
             self.cursor += 1;
             budget -= 1;
-            if (start > k.run_start[run] as usize && dep[start - 1] >= lower) || arr[start] > upper
+            if (start > k.run_start[run] as usize && dep(start - 1) >= lower) || arr(start) > upper
             {
                 continue;
             }
             let mut end = k.run_end[run] as usize;
-            if arr[end - 1] > upper {
-                end = first_matching(start, end, |i| arr[i] > upper);
+            if arr(end - 1) > upper {
+                end = first_matching(start, end, |i| arr(i) > upper);
             }
             let len = end - start;
             budget = budget.saturating_sub(len);
             let shape = &mut self.shape;
             shape.clear();
-            for i in start..end {
-                let bridge =
-                    i + 1 < k.run_end[run] as usize && gap[i + 1] == 0 && to[i] != from[i + 1];
+            let after = (end + 1).min(k.run_end[run] as usize);
+            let mut ride = calls.segments(start..after).peekable();
+            while let Some((i, segment)) = ride.next() {
+                if i == end {
+                    break;
+                }
+                let next = ride.peek().map(|s| s.1);
+                let bridge = next.filter(|next| !next.gap && segment.to != next.from);
                 shape.push(Call {
-                    board: if board[i] != 0 { from[i] } else { NEVER },
-                    exit: if alight[i] != 0 { to[i] } else { NEVER },
-                    bridge: if bridge { from[i + 1] } else { NEVER },
+                    board: if segment.can_board {
+                        segment.from
+                    } else {
+                        NEVER
+                    },
+                    exit: if segment.can_alight {
+                        segment.to
+                    } else {
+                        NEVER
+                    },
+                    bridge: bridge.map_or(NEVER, |next| next.from),
                 });
             }
             let lines = &mut self.index.lines;
@@ -218,9 +227,9 @@ impl Builder {
                 let last = *line.starts.last().unwrap() as usize;
                 // An exit on a bridge may use a departure past the window.
                 if line.calls == *shape
-                    && (shape[len - 1].bridge == NEVER || dep[last + len] <= dep[end])
+                    && (shape[len - 1].bridge == NEVER || dep(last + len) <= dep(end))
                     && (0..len)
-                        .all(|i| dep[last + i] <= dep[start + i] && arr[last + i] <= arr[start + i])
+                        .all(|i| dep(last + i) <= dep(start + i) && arr(last + i) <= arr(start + i))
                 {
                     break;
                 }
@@ -276,8 +285,8 @@ impl Builder {
                     list.push((
                         key.0,
                         key.1,
-                        dep[line.starts[0] as usize + pos],
-                        dep[*line.starts.last().unwrap() as usize + pos],
+                        dep(line.starts[0] as usize + pos),
+                        dep(*line.starts.last().unwrap() as usize + pos),
                     ));
                     index.inner_bytes += column_bytes(list) - before;
                 }
@@ -409,24 +418,24 @@ impl<'a> Search<'a> {
     // Mark only the first reachable position of each candidate pattern.
     #[inline]
     fn mark(&mut self, active: &mut Vec<usize>, prev: &[u32], cutoff: u32, last: bool) {
-        let dep = self.kernel.departure_seconds.view();
+        let dep = |i: usize| self.kernel.calls.departure(i);
         if last {
             for &id in &self.final_lines {
                 let line = &self.index.lines[id as usize];
                 let mut pos = 0;
                 let upper = (self.ends[id as usize].min(self.used[id as usize])) as usize;
                 let base = *line.starts.last().unwrap() as usize;
-                if upper == 0 || dep[base + upper - 1] < self.departure {
+                if upper == 0 || dep(base + upper - 1) < self.departure {
                     continue;
                 }
                 if line.starts.len() == 1 {
-                    pos = first_matching(0, upper, |j| dep[base + j] >= self.departure);
+                    pos = first_matching(0, upper, |j| dep(base + j) >= self.departure);
                 }
                 for j in pos..upper {
                     let call = &line.calls[j];
                     if call.board != NEVER
-                        && prev[call.board as usize] <= dep[base + j]
-                        && dep[line.starts[0] as usize + j] <= cutoff
+                        && prev[call.board as usize] <= dep(base + j)
+                        && dep(line.starts[0] as usize + j) <= cutoff
                     {
                         self.first[id as usize] = j as u32;
                         break;
@@ -452,8 +461,8 @@ impl<'a> Search<'a> {
 
     #[inline]
     fn scan(&mut self, prev: &[u32], cutoff: u32, last: bool) -> Vec<u32> {
-        let dep = self.kernel.departure_seconds.view();
-        let arr = self.kernel.arrival_seconds.view();
+        let dep = |i: usize| self.kernel.calls.departure(i);
+        let arr = |i: usize| self.kernel.calls.at(i).arrival;
         let n = self.kernel.stop_count;
         let mut reach = vec![NEVER; n];
         self.changed.clear();
@@ -483,14 +492,14 @@ impl<'a> Search<'a> {
                 let limit = limit.min(self.used[id] as usize);
                 self.used[id] = start as u32;
                 for (pos, &call) in line.calls.iter().enumerate().take(limit).skip(start) {
-                    let at = arr[base + pos];
+                    let at = arr(base + pos);
                     if at > cutoff {
                         break;
                     }
                     self.scans += 1;
                     record(call.exit, at);
                     if call.bridge != NEVER {
-                        record(call.bridge, dep[base + pos + 1]);
+                        record(call.bridge, dep(base + pos + 1));
                     }
                 }
                 continue;
@@ -503,18 +512,18 @@ impl<'a> Search<'a> {
                 self.scans += 1;
                 if call.board != NEVER && on != 0 {
                     let t = prev[call.board as usize];
-                    if t <= cutoff && dep[line.starts[on - 1] as usize + pos] >= t {
-                        on = line.starts[..on - 1].partition_point(|&s| dep[s as usize + pos] < t);
+                    if t <= cutoff && dep(line.starts[on - 1] as usize + pos) >= t {
+                        on = line.starts[..on - 1].partition_point(|&s| dep(s as usize + pos) < t);
                         base = line.starts[on] as usize;
                     }
                 }
                 if on == line.starts.len() {
                     continue;
                 }
-                let at = arr[base + pos];
+                let at = arr(base + pos);
                 record(call.exit, at);
                 if call.bridge != NEVER {
-                    record(call.bridge, dep[base + pos + 1]);
+                    record(call.bridge, dep(base + pos + 1));
                 }
             }
         }
@@ -531,7 +540,7 @@ impl<'a> Search<'a> {
         final_transfer: bool,
     ) -> Vec<u32> {
         let k = self.kernel;
-        let dep = k.departure_seconds.view();
+        let dep = |i: usize| k.calls.departure(i);
         let n = k.stop_count;
         let mut next = vec![NEVER; n];
         let buffer = k.minimum_transfer_buffer_seconds;
@@ -545,10 +554,10 @@ impl<'a> Search<'a> {
                 let base = *line.starts.last().unwrap() as usize;
                 let end = self.ends[id as usize].min(self.used[id as usize]) as usize;
                 for j in (0..end).rev() {
-                    if dep[base + j] < self.departure {
+                    if dep(base + j) < self.departure {
                         break;
                     }
-                    if dep[line.starts[0] as usize + j] > cutoff {
+                    if dep(line.starts[0] as usize + j) > cutoff {
                         continue;
                     }
                     let c = &line.calls[j];
@@ -678,9 +687,6 @@ fn backward(
     let mut exits = 0u64;
     let mut segments = 0u64;
     let mut edges = 0u64;
-    let dep = k.departure_seconds.view();
-    let from = k.from_stop.view();
-    let allowed = k.can_board.view();
     for layer in (0..rides).rev() {
         let times = &arrivals[layer];
         let latest = deadlines.last().unwrap();
@@ -710,20 +716,20 @@ fn backward(
             let end = std::mem::take(&mut through[run]) as usize;
             let start = k.run_start[run] as usize;
             let mut used = false;
-            for i in (start..end).rev() {
+            for (_, segment) in k.calls.segments(start..end).rev() {
                 segments += 1;
-                if f64::from(dep[i]) < q.departure {
+                if f64::from(segment.departure) < q.departure {
                     break;
                 }
-                if allowed[i] == 0 {
+                if !segment.can_board {
                     continue;
                 }
-                let s = from[i] as usize;
-                if prior[s] > dep[i] {
+                let s = segment.from as usize;
+                if prior[s] > segment.departure {
                     continue;
                 }
                 used = true;
-                let deadline = dep[i] + 1;
+                let deadline = segment.departure + 1;
                 if next[s] == 0 {
                     stops.push(s);
                 }
@@ -1060,7 +1066,7 @@ mod tests {
                 upper: 1800,
                 ..Index::default()
             },
-            end: k.scan_segments.len(),
+            end: k.scan_events.len(),
             ..Builder::default()
         };
         while builder.cursor < builder.end {
@@ -1091,7 +1097,7 @@ mod tests {
             departure: 22,
             arrival: 26,
         };
-        assert!(k.retime_segments(&[update], &mut TimetableBlockPool::default()));
+        assert!(k.retime_segments(&[update]));
         assert!(matches!(
             k.query.forward_workspace.patterns.state,
             State::Empty
@@ -1182,15 +1188,12 @@ mod tests {
     #[test]
     fn frontier_retains_the_later_ride_with_less_walking() {
         let mut k = service(false);
-        assert!(k.retime_segments(
-            &[SegmentClock {
-                trip: 3,
-                offset: 1,
-                departure: 22,
-                arrival: 28,
-            }],
-            &mut TimetableBlockPool::default()
-        ));
+        assert!(k.retime_segments(&[SegmentClock {
+            trip: 3,
+            offset: 1,
+            departure: 22,
+            arrival: 28,
+        }],));
         let q = TimetableQueryInput {
             horizon: 50.,
             ..query()
@@ -1305,12 +1308,11 @@ mod tests {
             departure: 22,
             arrival: 26,
         };
-        let mut pool = TimetableBlockPool::default();
-        assert!(!k.retime_segments(&[change], &mut pool));
+        assert!(!k.retime_segments(&[change]));
         let old = fork.grouped_window_sample(&query(), 3.).unwrap().unwrap();
         assert_eq!(old.chain_trip_or_candidate, first.chain_trip_or_candidate);
         drop(fork);
-        assert!(k.retime_segments(&[change], &mut pool));
+        assert!(k.retime_segments(&[change]));
         assert!(shared_index(&k).is_none());
         let new = first_grouped_sample(&mut k, &query(), 3.);
         assert_eq!(first.chain_trip_or_candidate, [7, 3]);
@@ -1346,7 +1348,7 @@ mod tests {
             departure: 22,
             arrival: 26,
         };
-        assert!(k.retime_segments(&[update], &mut TimetableBlockPool::default()));
+        assert!(k.retime_segments(&[update]));
         assert_eq!(k.query.forward_workspace.patterns.byte_length(), 0);
         for _ in 0..4 {
             let r = k.route_scalar_csa(query()).unwrap();

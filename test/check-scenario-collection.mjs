@@ -102,9 +102,6 @@ try {
   assert.equal(info.memory.mappedFileBytes, ledgers[0].street.sharedMappedFileBytes
     + ledgers.reduce((sum,s) => sum + s.street.accessMappedFileBytes + s.contextMappedFileBytes, 0),
     'The shared mapped network is counted once; scenario-specific mappings remain separate')
-  assert(info.residency.timetableSharedBlockBytes > 0)
-  assert(info.residency.timetableBlockReferences > info.residency.timetableUniqueBlocks,
-    'Scenario views must reference shared immutable blocks; small fixtures need not save bytes after block overhead')
   assert(info.residency.timetableWorkspaceBytes > 0)
   assert(info.residency.scenarios.every(s => s.memory.timetable == null || s.memory.timetable.workspaceBytes === 0),
     'Inactive scenario schedules must not retain query workspaces')

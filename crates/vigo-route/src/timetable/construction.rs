@@ -65,6 +65,11 @@ impl TimetableKernel {
         let run_count = input.run_count as usize;
         let segment_count = input.departure_seconds.len();
         let trip_count = input.trip_start.len().saturating_sub(1);
+        if input.stop_count > SCAN_STOP_MASK || input.run_count > SCAN_RUN_MASK {
+            return Err(Error::from_reason(format!(
+                "A service day can hold at most {SCAN_STOP_MASK} stops and {SCAN_RUN_MASK} vehicle runs."
+            )));
+        }
         if !crate::timetable_validation::kernel_input_is_valid(
             &input,
             SCAN_RUN_MASK,
@@ -143,11 +148,12 @@ impl TimetableKernel {
                 run_start: &run_start,
             })
         };
-        let scan = || forward_index(&input, &segment_flags, derive_departures);
-        let (forward, (exit_event_offset, exit_events)) = if segment_count >= 65_536 {
-            executor.join(scan, exits)
+        let scan = || forward_index(&input, &segment_flags, &run_start, derive_departures);
+        let rest = || (exits(), Calls::new(&input));
+        let (forward, ((exit_event_offset, exit_events), calls)) = if segment_count >= 65_536 {
+            executor.join(scan, rest)
         } else {
-            (scan(), exits())
+            (scan(), rest())
         };
         let transfer_edges = input
             .transfer_to
@@ -178,17 +184,8 @@ impl TimetableKernel {
         Ok(Self {
             stop_count,
             run_count,
-            departure_seconds: Arc::new(input.departure_seconds.into()),
-            arrival_seconds: Arc::new(input.arrival_seconds.into()),
-            from_stop: Arc::new(input.from_stop.into()),
-            to_stop: Arc::new(input.to_stop.into()),
-            sequence: Arc::new(input.sequence.into()),
-            segment_trip: Arc::new(input.segment_trip.into()),
-            segment_run: Arc::new(input.segment_run.into()),
-            continuity_break: Arc::new(input.continuity_break.into()),
-            can_board: Arc::new(input.can_board.into()),
-            can_alight: Arc::new(input.can_alight.into()),
-            trip_start: Arc::new(input.trip_start.into()),
+            calls: Arc::new(calls),
+            trip_start: Arc::new(input.trip_start.to_vec()),
             departure_offset: Arc::new(forward.departure_offset),
             departure_events: Arc::new(forward.departure_events),
             transfer_offset: Arc::new(input.transfer_offset.to_vec()),
@@ -205,7 +202,6 @@ impl TimetableKernel {
             scan_time_offsets: Arc::new(forward.scan_time_offsets),
             scan_time_needs_closure: Arc::new(forward.scan_time_needs_closure),
             scan_arrivals: Arc::new(forward.scan_arrivals),
-            scan_segments: Arc::new(forward.scan_segments),
             run_start: Arc::new(run_start),
             run_end: Arc::new(run_end),
             reverse_transfer_offset: Arc::new(reverse_transfer_offset),
@@ -218,7 +214,6 @@ impl TimetableKernel {
 }
 
 struct ForwardIndex {
-    scan_segments: Vec<u32>,
     scan_events: Vec<ScanEvent>,
     scan_times: Vec<u32>,
     scan_time_offsets: Vec<u32>,
@@ -231,6 +226,7 @@ struct ForwardIndex {
 fn forward_index(
     input: &TimetableKernelInput,
     segment_flags: &[u8],
+    run_start: &[u32],
     derive_departures: bool,
 ) -> ForwardIndex {
     let stop_count = input.stop_count as usize;
@@ -250,7 +246,7 @@ fn forward_index(
     let mut departures =
         derive_departures.then(|| DepartureBuckets::new(stop_count, from_stop, can_board));
     let mut prior_departure = None;
-    for &segment in &scan_segments {
+    for segment in scan_segments {
         let index = segment as usize;
         let departure = departure_seconds[index];
         if prior_departure != Some(departure) {
@@ -266,19 +262,18 @@ fn forward_index(
         if arrival_seconds[index] == departure || flags & SCAN_BRIDGE_EXIT != 0 {
             *scan_time_needs_closure.last_mut().unwrap() = true;
         }
+        let run = segment_run[index];
         if let Some(buckets) = &mut departures
             && flags & SCAN_CAN_BOARD != 0
         {
-            buckets.push(from_stop[index], departure, segment_run[index]);
+            buckets.push(from_stop[index], departure, run);
         }
-        let run_flags = segment_run[index] | u32::from(flags) << 29;
-        scan_events.push(ScanEvent(
-            u64::from(from_stop[index]) | u64::from(run_flags) << 32,
+        scan_events.push(ScanEvent::new(from_stop[index], run, flags));
+        scan_arrivals.push(ScanArrival::new(
+            to_stop[index],
+            arrival_seconds[index] - departure,
+            segment - run_start[run as usize],
         ));
-        scan_arrivals.push(ScanArrival {
-            arrival: arrival_seconds[index],
-            to: to_stop[index],
-        });
     }
     scan_time_offsets.push(scan_events.len() as u32);
     let (departure_offset, departure_events) = if let Some(buckets) = departures {
@@ -289,10 +284,7 @@ fn forward_index(
             .iter()
             .map(|&segment| {
                 let index = segment as usize;
-                DepartureEvent {
-                    departure: departure_seconds[index],
-                    run: segment_run[index],
-                }
+                DepartureEvent::new(departure_seconds[index], segment_run[index])
             })
             .collect();
         (input.departure_offset.to_vec(), events)
@@ -301,7 +293,6 @@ fn forward_index(
     scan_time_offsets.shrink_to_fit();
     scan_time_needs_closure.shrink_to_fit();
     ForwardIndex {
-        scan_segments,
         scan_events,
         scan_times,
         scan_time_offsets,
@@ -329,13 +320,7 @@ impl DepartureBuckets {
             offsets[stop + 1] += offsets[stop];
         }
         let cursor = offsets[..stops].to_vec();
-        let events = vec![
-            DepartureEvent {
-                departure: 0,
-                run: 0
-            };
-            offsets[stops] as usize
-        ];
+        let events = vec![DepartureEvent::new(0, 0); offsets[stops] as usize];
         Self {
             offsets,
             cursor,
@@ -344,7 +329,7 @@ impl DepartureBuckets {
     }
     fn push(&mut self, stop: u32, departure: u32, run: u32) {
         let next = &mut self.cursor[stop as usize];
-        self.events[*next as usize] = DepartureEvent { departure, run };
+        self.events[*next as usize] = DepartureEvent::new(departure, run);
         *next += 1;
     }
 }
@@ -586,7 +571,7 @@ mod tests {
             kernel
                 .departure_events
                 .iter()
-                .map(|e| e.run)
+                .map(|e| e.run())
                 .collect::<Vec<_>>(),
             [1, 0]
         );
@@ -607,7 +592,7 @@ mod tests {
         // A supplied index can specify its own tie order, but still has
         // to include every boardable segment exactly once.
         assert_eq!(
-            TimetableKernel::new(supplied).unwrap().departure_events[0].run,
+            TimetableKernel::new(supplied).unwrap().departure_events[0].run(),
             0
         );
         let mut duplicate = input();
@@ -659,7 +644,7 @@ mod tests {
             assert_eq!(events.len(), order.len());
             for (event, index) in events.iter().zip(order) {
                 assert_eq!(
-                    (event.departure, event.run),
+                    (event.departure(), event.run() as u32),
                     (times[index as usize], runs[index as usize])
                 );
             }

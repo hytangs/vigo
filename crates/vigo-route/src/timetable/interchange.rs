@@ -18,14 +18,28 @@ struct PlatformChange {
     ride_delta: f64,
 }
 
+/// Whether the vehicle goes from `previous` straight into `next`.
+fn follows(previous: Option<calls::Segment>, next: calls::Segment) -> bool {
+    !next.gap && previous.is_some_and(|previous| previous.to == next.from)
+}
+
 impl TimetableKernel {
+    fn trip_segments(&self, trip: u32) -> std::ops::Range<usize> {
+        let trip = trip as usize;
+        self.trip_start[trip] as usize..self.trip_start[trip + 1] as usize
+    }
+
+    /// The segment of `trip` numbered `sequence`.
+    fn numbered_segment(&self, trip: u32, sequence: f64) -> Option<usize> {
+        self.calls
+            .segments(self.trip_segments(trip))
+            .find(|(_, s)| f64::from(s.sequence) == sequence)
+            .map(|(i, _)| i)
+    }
+
     fn ride_span(&self, leg: &TimetableMatrixLeg) -> Option<RideSpan> {
-        let (trip, board, exit) = (leg.trip?, leg.board_sequence?, leg.alight_sequence?);
-        let sequence = self.sequence.view();
-        let starts = self.trip_start.view();
-        let range = starts[trip as usize] as usize..starts[trip as usize + 1] as usize;
-        let find = |value: f64| range.clone().find(|&i| f64::from(sequence[i]) == value);
-        let (board, exit) = (find(board)?, find(exit)?);
+        let board = self.numbered_segment(leg.trip?, leg.board_sequence?)?;
+        let exit = self.numbered_segment(leg.trip?, leg.alight_sequence?)?;
         (board <= exit).then_some(RideSpan { board, exit })
     }
 
@@ -38,17 +52,9 @@ impl TimetableKernel {
     /// its extra walking takes less time than the ride it removes. Choose the
     /// change that leaves the least riding and walking, then the most slack.
     fn interchange_before_return(&self, journey: &mut TimetableMatrixJourney) -> bool {
-        let sequence = self.sequence.view();
-        let from = self.from_stop.view();
-        let to = self.to_stop.view();
-        let dep = self.departure_seconds.view();
-        let arr = self.arrival_seconds.view();
-        let board = self.can_board.view();
-        let alight = self.can_alight.view();
-        let breaks = self.continuity_break.view();
-        let contiguous = |i: usize| breaks[i] == 0 && from[i] == to[i - 1];
         let mut changed = false;
-        let mut passes: Vec<(u32, usize)> = Vec::new();
+        // The stop, segment and departure of each later boarding.
+        let mut passes: Vec<(u32, usize, u32)> = Vec::new();
         let mut a = 0;
         while let Some(first) = (a..journey.legs.len()).find(|&i| journey.legs[i].trip.is_some()) {
             let Some(next) =
@@ -69,34 +75,43 @@ impl TimetableKernel {
             };
             // The onward vehicle's later boardings, latest pass of each stop.
             passes.clear();
-            for j in new.board + 1..=new.exit {
-                if !contiguous(j) {
+            let mut ride = self.calls.segments(new.board..new.exit + 1);
+            let mut previous = ride.next().map(|(_, s)| s);
+            for (j, segment) in ride {
+                if !follows(previous.replace(segment), segment) {
                     break;
                 }
-                if board[j] == 1 {
-                    passes.push((from[j], j));
+                if segment.can_board {
+                    passes.push((segment.from, j, segment.departure));
                 }
             }
             if passes.is_empty() {
                 continue;
             }
-            passes.sort_unstable_by_key(|&(stop, j)| (stop, std::cmp::Reverse(j)));
+            passes.sort_unstable_by_key(|&(stop, j, _)| (stop, std::cmp::Reverse(j)));
             passes.dedup_by_key(|pass| pass.0);
             let walked: f64 = between.iter().map(|l| l.arrival - l.departure).sum();
             let mut best: Option<(f64, f64, usize, usize, u32)> = None;
-            let mut i = old.exit;
-            while i > old.board && contiguous(i) {
-                i -= 1;
-                if alight[i] != 1 {
+            let mut ride = self.calls.segments(old.board..old.exit + 1).rev();
+            let mut after = ride.next().map(|(_, s)| s);
+            for (i, segment) in ride {
+                if after
+                    .replace(segment)
+                    .is_some_and(|next| !follows(Some(segment), next))
+                {
+                    break;
+                }
+                if !segment.can_alight {
                     continue;
                 }
-                let arrival = f64::from(arr[i]);
-                for (stop, walk) in std::iter::once((to[i], 0)).chain(self.transfer_walks(to[i])) {
+                let arrival = f64::from(segment.arrival);
+                let exits = std::iter::once((segment.to, 0));
+                for (stop, walk) in exits.chain(self.transfer_walks(segment.to)) {
                     let Ok(k) = passes.binary_search_by_key(&stop, |pass| pass.0) else {
                         continue;
                     };
-                    let j = passes[k].1;
-                    let departure = f64::from(dep[j]);
+                    let (_, j, departure) = passes[k];
+                    let departure = f64::from(departure);
                     let Some(ready) =
                         self.same_stop_transfer_ready(stop, arrival + f64::from(walk))
                     else {
@@ -126,17 +141,18 @@ impl TimetableKernel {
             {
                 continue;
             }
-            let (exit_stop, enter_stop) = (to[i], from[j]);
-            let (arrival, departure) = (f64::from(arr[i]), f64::from(dep[j]));
+            let (exit, enter) = (self.calls.at(i), self.calls.at(j));
+            let (exit_stop, enter_stop) = (exit.to, enter.from);
+            let (arrival, departure) = (f64::from(exit.arrival), f64::from(enter.departure));
             journey.ride_seconds -= left.arrival - arrival + departure - right.departure;
             journey.walking_seconds += f64::from(walk) - walked;
             let left = &mut journey.legs[first];
             left.to_stop = Some(exit_stop);
-            left.alight_sequence = Some(f64::from(sequence[i]));
+            left.alight_sequence = Some(f64::from(exit.sequence));
             left.arrival = arrival;
             let right = &mut journey.legs[next];
             right.from_stop = Some(enter_stop);
-            right.board_sequence = Some(f64::from(sequence[j]));
+            right.board_sequence = Some(f64::from(enter.sequence));
             right.departure = departure;
             let walk_leg = (exit_stop != enter_stop).then(|| TimetableMatrixLeg {
                 in_seat_seconds: None,
@@ -192,56 +208,51 @@ impl TimetableKernel {
         {
             return None;
         }
-        let trip = first.trip? as usize;
-        let onward = next.trip? as usize;
-        let exit = first.alight_sequence?;
-        let enter = next.board_sequence?;
         let end = next.alight_sequence?;
-        let starts = self.trip_start.view();
-        let sequence = self.sequence.view();
-        let from = self.from_stop.view();
-        let to = self.to_stop.view();
-        let dep = self.departure_seconds.view();
-        let arr = self.arrival_seconds.view();
-        let board = self.can_board.view();
-        let alight = self.can_alight.view();
-        let breaks = self.continuity_break.view();
-        let left = starts[trip] as usize..starts[trip + 1] as usize;
-        let right = starts[onward] as usize..starts[onward + 1] as usize;
-        let old_exit = left.clone().find(|&i| f64::from(sequence[i]) == exit)?;
-        let old_enter = right.clone().find(|&i| f64::from(sequence[i]) == enter)?;
+        let old_exit = self.numbered_segment(first.trip?, first.alight_sequence?)?;
+        let old_enter = self.numbered_segment(next.trip?, next.board_sequence?)?;
+        let mut left = self
+            .calls
+            .segments(old_exit..self.trip_segments(first.trip?).end);
+        let mut right = self
+            .calls
+            .segments(old_enter..self.trip_segments(next.trip?).end);
+        let mut previous = left.next()?.1;
         // Only extend a contiguous, non-looping ride. Do not manufacture
         // continuity across a source gap, cancellation or repeated stop.
         // A stop without alighting permission still closes a loop on a repeat.
-        let mut calls = HashMap::from([(to[old_exit], None)]);
-        for i in old_exit + 1..left.end {
-            if breaks[i] != 0 || from[i] != to[i - 1] {
+        let mut calls = HashMap::from([(previous.to, None)]);
+        for (i, segment) in left {
+            if !follows(Some(std::mem::replace(&mut previous, segment)), segment) {
                 break;
             }
-            let Entry::Vacant(call) = calls.entry(to[i]) else {
+            let Entry::Vacant(call) = calls.entry(segment.to) else {
                 break;
             };
-            call.insert((alight[i] == 1).then_some(i));
+            call.insert(segment.can_alight.then_some((i, segment.arrival)));
         }
         let mut best = None;
-        for j in old_enter + 1..right.end {
-            if f64::from(sequence[j]) > end || breaks[j] != 0 || from[j] != to[j - 1] {
+        let mut previous = right.next()?.1;
+        for (j, segment) in right {
+            if f64::from(segment.sequence) > end
+                || !follows(Some(std::mem::replace(&mut previous, segment)), segment)
+            {
                 break;
             }
-            let Some(&Some(i)) = calls.get(&from[j]) else {
+            let stop = segment.from;
+            let Some(&Some((i, arrival))) = calls.get(&stop) else {
                 continue;
             };
-            let stop = from[j];
+            let (arrival, departure) = (f64::from(arrival), f64::from(segment.departure));
             // The later transfer must satisfy the rule, same-stop minimum
             // and buffer the search would apply to these two vehicles.
             // Never infer platform permission from station names,
             // coordinates, or a matching public line.
-            let ride_delta =
-                f64::from(arr[i]) - first.arrival - (f64::from(dep[j]) - next.departure);
-            if board[j] != 1
+            let ride_delta = arrival - first.arrival - (departure - next.departure);
+            if !segment.can_board
                 || self
-                    .same_stop_transfer_ready(stop, f64::from(arr[i]))
-                    .is_none_or(|ready| ready > f64::from(dep[j]))
+                    .same_stop_transfer_ready(stop, arrival)
+                    .is_none_or(|ready| ready > departure)
                 || i - old_exit >= j - old_enter
                 || ride_delta > 0.
             {
@@ -261,10 +272,6 @@ impl TimetableKernel {
             return false;
         }
         let mut changed = self.interchange_before_return(journey);
-        let sequence = self.sequence.view();
-        let to = self.to_stop.view();
-        let dep = self.departure_seconds.view();
-        let arr = self.arrival_seconds.view();
         let mut previous = None;
         for b in 0..journey.legs.len() {
             if journey.legs[b].trip.is_none() {
@@ -281,21 +288,22 @@ impl TimetableKernel {
             {
                 changed = true;
                 journey.ride_seconds += ride_delta;
-                let stop = to[i];
+                let (exit, enter) = (self.calls.at(i), self.calls.at(j));
+                let stop = exit.to;
                 let first = &mut journey.legs[a];
                 first.to_stop = Some(stop);
-                first.alight_sequence = Some(f64::from(sequence[i]));
-                first.arrival = f64::from(arr[i]);
+                first.alight_sequence = Some(f64::from(exit.sequence));
+                first.arrival = f64::from(exit.arrival);
                 for walk in &mut journey.legs[a + 1..b] {
                     walk.from_stop = Some(stop);
                     walk.to_stop = Some(stop);
-                    walk.departure = f64::from(arr[i]);
+                    walk.departure = f64::from(exit.arrival);
                     walk.arrival = walk.departure;
                 }
                 let next = &mut journey.legs[b];
                 next.from_stop = Some(stop);
-                next.board_sequence = Some(f64::from(sequence[j]));
-                next.departure = f64::from(dep[j]);
+                next.board_sequence = Some(f64::from(enter.sequence));
+                next.departure = f64::from(enter.departure);
             }
         }
         journey.waiting_seconds =
@@ -352,7 +360,17 @@ mod tests {
         dropoff: u8,
         arrival: u32,
     ) -> TimetableKernel {
-        TimetableKernel::new(TimetableKernelInput {
+        TimetableKernel::new(input(buffer, forbidden, minimum, pickup, dropoff, arrival)).unwrap()
+    }
+    fn input(
+        buffer: u32,
+        forbidden: bool,
+        minimum: u32,
+        pickup: u8,
+        dropoff: u8,
+        arrival: u32,
+    ) -> TimetableKernelInput {
+        TimetableKernelInput {
             stop_count: 6,
             run_count: 2,
             departure_seconds: vec![0, 10, 12, 20, 30, 40].into(),
@@ -380,8 +398,7 @@ mod tests {
             forbidden_same_stop: vec![0, 0, 0, 0, u8::from(forbidden), 0].into(),
             same_stop_transfer_minimum: Some(vec![0, 0, 0, 0, minimum, 0].into()),
             minimum_transfer_buffer_seconds: Some(buffer),
-        })
-        .unwrap()
+        }
     }
     fn journey() -> TimetableMatrixJourney {
         TimetableMatrixJourney {
@@ -512,8 +529,11 @@ mod tests {
         let mut j = journey();
         k.improve_interchanges(&mut j);
         assert_eq!(j.legs[0].to_stop, Some(1), "Keep the shorter total ride");
-        let mut k = kernel(0, false, 0, 1, 1, 35);
-        k.continuity_break = Arc::new(vec![1, 1, 1, 0, 0, 0].into());
+        let mut broken = input(0, false, 0, 1, 1, 35);
+        broken.run_count = 3;
+        broken.segment_run = vec![0, 1, 2, 2, 2, 2].into();
+        broken.continuity_break = vec![1, 1, 1, 0, 0, 0].into();
+        let k = TimetableKernel::new(broken).unwrap();
         let mut j = journey();
         k.improve_interchanges(&mut j);
         assert_eq!(j.legs[0].to_stop, Some(1), "Never bridge a service gap");

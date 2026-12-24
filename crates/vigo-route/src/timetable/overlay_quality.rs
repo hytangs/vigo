@@ -48,39 +48,33 @@ pub(super) fn certify(
     for run in 0..base.run_count {
         let start = base.run_start[run] as usize;
         let end = base.run_end[run] as usize;
-        if start == end || excluded[base.segment_trip[start] as usize] {
+        let base_trip = base.calls.run_trip(run);
+        if start == end || excluded[base_trip as usize] {
             continue;
         }
-        let bound = |value: f64, inclusive: bool| {
-            let (mut lo, mut hi) = (start, end);
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                let time = f64::from(base.departure_seconds[mid]);
-                if time < value || (inclusive && time == value) {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
-            }
-            lo
-        };
-        let first = bound(input.departure, false);
-        let last = bound(last_departure, true);
+        // Clocks are whole seconds: the first at or after a time is the first
+        // at or after its ceiling.
+        let first = base
+            .calls
+            .departing(start..end, input.departure.ceil() as u32);
+        let last = base
+            .calls
+            .departing(start..end, (last_departure.floor() + 1.).max(0.) as u32);
         if first == last {
             continue;
         }
         let trip = original_trips.len() as u32;
-        original_trips.push(base.segment_trip[start] as i32);
-        for index in first..last {
-            segments.departure.push(base.departure_seconds[index]);
-            segments.arrival.push(base.arrival_seconds[index]);
-            segments.from.push(base.from_stop[index]);
-            segments.to.push(base.to_stop[index]);
-            segments.sequence.push(base.sequence[index]);
+        original_trips.push(base_trip as i32);
+        for (_, segment) in base.calls.segments(first..last) {
+            segments.departure.push(segment.departure);
+            segments.arrival.push(segment.arrival);
+            segments.from.push(segment.from);
+            segments.to.push(segment.to);
+            segments.sequence.push(segment.sequence);
             segments.trip.push(trip);
-            segments.continuity.push(base.continuity_break[index]);
-            segments.board.push(base.can_board[index]);
-            segments.alight.push(base.can_alight[index]);
+            segments.continuity.push(u8::from(segment.gap));
+            segments.board.push(u8::from(segment.can_board));
+            segments.alight.push(u8::from(segment.can_alight));
         }
         trip_start.push(segments.departure.len() as u32);
     }

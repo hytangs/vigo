@@ -106,10 +106,9 @@ impl TimetableCache {
         entry.value
     }
 
-    /// Returns whether a schedule was discarded and weak block owners may expire.
-    pub(crate) fn insert(&mut self, mut timetable: Timetable) -> bool {
+    pub(crate) fn insert(&mut self, mut timetable: Timetable) {
         if self.budget == 0 {
-            return true;
+            return;
         }
         // Scratch must never be multiplied by the number of retained dates.
         drop(timetable.kernel.take_query_workspace());
@@ -120,16 +119,14 @@ impl TimetableCache {
             self.budget = self.budget.max(bytes.saturating_mul(2).min(limit));
         }
         if bytes > self.budget {
-            return true;
+            return;
         }
-        let mut released = false;
         if let Some(index) = self
             .entries
             .iter()
             .position(|e| e.value.key == timetable.key)
         {
             self.remove_entry(index);
-            released = true;
         }
         if !scheduled(&timetable) {
             // A view rebuilds from its retained source in a fraction of a
@@ -141,16 +138,16 @@ impl TimetableCache {
                 .map(|e| e.bytes)
                 .sum();
             if bytes > self.budget.saturating_sub(self.bytes - views) {
-                return true;
+                return;
             }
             if self.entries.iter().filter(|e| !scheduled(&e.value)).count() >= MAX_VIEWS {
-                released |= self.evict_view();
+                self.evict_view();
             }
         }
         while self.entries.len() >= MAX_ENTRIES {
-            released |= self.evict_view() || self.evict_scheduled();
+            let _ = self.evict_view() || self.evict_scheduled();
         }
-        released |= self.reserve(bytes);
+        self.reserve(bytes);
         self.bytes += bytes;
         let used = self.tick();
         self.entries.push_back(Entry {
@@ -158,7 +155,6 @@ impl TimetableCache {
             bytes,
             used,
         });
-        released
     }
 
     /// The retained source read for `key`, marked most recently used.
@@ -170,21 +166,19 @@ impl TimetableCache {
         Some(entry.value.clone())
     }
 
-    /// Retains a source when it fits; returns whether anything was evicted.
-    pub(crate) fn insert_source(&mut self, source: Arc<ScheduleSource>) -> bool {
+    /// Retains a source when it fits.
+    pub(crate) fn insert_source(&mut self, source: Arc<ScheduleSource>) {
         let bytes = size_of::<ScheduleSource>() + source.heap_bytes();
         if self.budget == 0 || bytes > self.budget {
-            return false;
+            return;
         }
-        let mut released = false;
         if let Some(index) = self.sources.iter().position(|e| e.value.key == source.key) {
             self.bytes -= self.sources.remove(index).unwrap().bytes;
-            released = true;
         }
         if self.sources.len() >= MAX_SOURCES {
-            released |= self.evict_source();
+            self.evict_source();
         }
-        released |= self.reserve(bytes);
+        self.reserve(bytes);
         self.bytes += bytes;
         let used = self.tick();
         self.sources.push_back(Entry {
@@ -192,7 +186,6 @@ impl TimetableCache {
             bytes,
             used,
         });
-        released
     }
 
     pub(crate) fn source_heap_bytes(&self) -> usize {
@@ -207,16 +200,8 @@ impl TimetableCache {
     /// Frees room for `bytes`, which the caller has checked fits on its own.
     /// Superseded realtime views are the cheapest to rebuild, so they go first;
     /// scheduled timetables and sources then leave least recently used first.
-    fn reserve(&mut self, bytes: usize) -> bool {
-        let mut released = false;
-        while self.bytes > self.budget - bytes {
-            let evicted = self.evict_oldest();
-            if !evicted {
-                break;
-            }
-            released = true;
-        }
-        released
+    fn reserve(&mut self, bytes: usize) {
+        while self.bytes > self.budget - bytes && self.evict_oldest() {}
     }
 
     /// Release optional retained work before a collection evicts an entire City.

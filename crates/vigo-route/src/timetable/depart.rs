@@ -312,16 +312,7 @@ impl TimetableKernel {
         let Self {
             stop_count,
             run_count: _,
-            departure_seconds: _,
-            arrival_seconds: _,
-            from_stop: _,
-            to_stop: _,
-            sequence,
-            segment_trip,
-            segment_run: _,
-            continuity_break: _,
-            can_board: _,
-            can_alight: _,
+            calls,
             trip_start: _,
             departure_offset,
             departure_events,
@@ -335,8 +326,7 @@ impl TimetableKernel {
             scan_time_offsets,
             scan_time_needs_closure,
             scan_arrivals,
-            scan_segments,
-            run_start: _,
+            run_start,
             run_end: _,
             reverse_transfer_offset: _,
             reverse_transfer_edges: _,
@@ -352,8 +342,6 @@ impl TimetableKernel {
                     terminals: _,
                 },
         } = self;
-        let sequence = sequence.view();
-        let segment_trip = segment_trip.view();
         let forbidden_same_stop = forbidden_same_stop.as_ref();
         forward_workspace.scalar_identity = None;
         // The set of active runs is exactly the reachability envelope.
@@ -478,7 +466,6 @@ impl TimetableKernel {
             let end = scan_time_offsets[time_index + 1] as usize;
             let bucket_events = &scan_events[start..end];
             let bucket_arrivals = &scan_arrivals[start..end];
-            let bucket_segments = &scan_segments[start..end];
             // Within a zero-time bucket, a later segment can be boarded first.
             // Its lower boarding count does not dominate a newly reachable
             // earlier segment. Retain both until this timestamp is closed.
@@ -543,7 +530,8 @@ impl TimetableKernel {
                         // than this visit; its own run changes are not.
                         workspace.instant_stamp = workspace.closure_tick + 1;
                     }
-                    let segment = bucket_segments[offset];
+                    let arrival = bucket_arrivals[offset];
+                    let place = arrival.place();
                     let mut boarding_state = NO_STATE;
                     // Outside a zero-time bucket an active run was boarded at
                     // a strictly earlier event. No later segment can move its
@@ -551,7 +539,7 @@ impl TimetableKernel {
                     let boarding_dominated = can_reach_boarding
                         && run_active
                         && !closure
-                        && segment >= forward_workspace.scalar_first_boarding[run]
+                        && place >= forward_workspace.scalar_first_boarding[run]
                         && workspace.labels[workspace.run_predecessor_state[run] as usize]
                             .boardings
                             <= workspace.minimum_stop_boardings[stop];
@@ -635,8 +623,8 @@ impl TimetableKernel {
                                 true,
                                 ScanStep::Ride {
                                     state: predecessor,
-                                    board: scan_segments[boarding],
-                                    alight: segment - 1,
+                                    board: run_start[run] + scan_arrivals[boarding].place(),
+                                    alight: run_start[run] + place - 1,
                                     bridge: true,
                                 },
                             );
@@ -658,8 +646,8 @@ impl TimetableKernel {
                         }
                     }
                     if boarding_state >= 0 {
-                        if segment < forward_workspace.scalar_first_boarding[run] {
-                            forward_workspace.scalar_first_boarding[run] = segment;
+                        if place < forward_workspace.scalar_first_boarding[run] {
+                            forward_workspace.scalar_first_boarding[run] = place;
                             workspace.run_closure_tick[run] = workspace.closure_tick;
                         }
                         let candidate_boardings = workspace.labels[boarding_state as usize]
@@ -726,15 +714,14 @@ impl TimetableKernel {
                     else {
                         continue;
                     };
-                    let arrival = bucket_arrivals[offset];
-                    let connection_arrival = arrival.arrival as f64;
+                    let connection_arrival = connection_departure + f64::from(arrival.duration());
                     if scan_flags & SCAN_CAN_ALIGHT == 0
                         || connection_arrival > input.horizon
                         || connection_arrival > best.arrival
                     {
                         continue;
                     }
-                    let alight_stop = arrival.to as usize;
+                    let alight_stop = arrival.to();
                     // A feasible run can have many unusable exits. Staying on
                     // board is still legal when a particular exit misses its deadline.
                     if bounds.is_some_and(|b| connection_arrival > b.exit[alight_stop])
@@ -754,8 +741,8 @@ impl TimetableKernel {
                         true,
                         ScanStep::Ride {
                             state: predecessor,
-                            board: scan_segments[boarding],
-                            alight: segment,
+                            board: run_start[run] + scan_arrivals[boarding].place(),
+                            alight: run_start[run] + place,
                             bridge: false,
                         },
                     );
@@ -856,9 +843,10 @@ impl TimetableKernel {
                         } => (
                             2,
                             state,
-                            segment_trip[board as usize] as i32,
-                            f64::from(sequence[board as usize]),
-                            f64::from(sequence[alight as usize]) + if bridge { 0.5 } else { 0. },
+                            calls.trip(board as usize) as i32,
+                            f64::from(calls.at(board as usize).sequence),
+                            f64::from(calls.at(alight as usize).sequence)
+                                + if bridge { 0.5 } else { 0. },
                             0,
                         ),
                         ScanStep::Unreached => unreachable!(),

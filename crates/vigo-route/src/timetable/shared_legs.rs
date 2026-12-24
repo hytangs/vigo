@@ -350,30 +350,29 @@ impl TimetableKernel {
         {
             return Err(Error::from_reason("Invalid shared-leg query"));
         }
-        let starts = self.trip_start.view();
-        let sequence = self.sequence.view();
-        let from = self.from_stop.view();
-        let to = self.to_stop.view();
-        let dep = self.departure_seconds.view();
-        let arr = self.arrival_seconds.view();
-        let board = self.can_board.view();
-        let alight = self.can_alight.view();
-        let breaks = self.continuity_break.view();
-        let trips = self.segment_trip.view();
-        let span = starts[q.trip as usize] as usize..starts[q.trip as usize + 1] as usize;
-        let first = span
-            .clone()
-            .find(|&i| f64::from(sequence[i]) == q.board_sequence);
-        let last = span
-            .clone()
-            .find(|&i| f64::from(sequence[i]) == q.alight_sequence);
+        let calls = &self.calls;
+        let span = self.trip_start[q.trip as usize] as usize
+            ..self.trip_start[q.trip as usize + 1] as usize;
+        let numbered = |sequence: f64| {
+            calls
+                .segments(span.clone())
+                .find(|(_, s)| f64::from(s.sequence) == sequence)
+                .map(|(i, _)| i)
+        };
+        let first = numbered(q.board_sequence);
+        let last = numbered(q.alight_sequence);
         let (Some(first), Some(last)) = (first, last) else {
             return Ok(());
         };
-        if first > last || (first + 1..=last).any(|i| breaks[i] != 0 || from[i] != to[i - 1]) {
+        if first > last {
+            return Ok(());
+        }
+        let ride: Vec<_> = calls.segments(first..last + 1).map(|s| s.1).collect();
+        let unbroken = |pair: &[calls::Segment]| !pair[1].gap && pair[0].to == pair[1].from;
+        if !ride.windows(2).all(unbroken) {
             return Ok(()); // Do not equate untimed gaps with verified stopping patterns.
         }
-        let stop = from[first] as usize;
+        let stop = ride[0].from as usize;
         let latest = if let (Some(departure), Some(stop)) = (q.onward_departure, q.onward_stop) {
             // Conservatively retain the same-stop minimum even with a zero-time
             // transfer leg. Positive transfers already carry their path cost.
@@ -392,8 +391,9 @@ impl TimetableKernel {
         let events = &self.departure_events
             [self.departure_offset[stop] as usize..self.departure_offset[stop + 1] as usize];
         let begin =
-            events.partition_point(|event| f64::from(event.departure) < q.earliest_departure);
-        let end = events.partition_point(|event| f64::from(event.departure) <= q.latest_departure);
+            events.partition_point(|event| f64::from(event.departure()) < q.earliest_departure);
+        let end =
+            events.partition_point(|event| f64::from(event.departure()) <= q.latest_departure);
         let mut seen = std::collections::HashSet::new();
         for offset in 0..end.saturating_sub(begin) {
             let index = if reverse {
@@ -402,46 +402,44 @@ impl TimetableKernel {
                 begin + offset
             };
             let event = &events[index];
-            let run = event.run as usize;
+            let run = event.run();
             let run_end = self.run_end[run] as usize;
             // Construction certifies chronological runs. Locate every segment
             // at this event's time, including equal-time calls and revisits,
             // instead of rescanning the whole through run for each event.
-            let (mut begin, mut end) = (self.run_start[run] as usize, run_end);
-            while begin < end {
-                let middle = begin + (end - begin) / 2;
-                if dep[middle] < event.departure {
-                    begin = middle + 1;
-                } else {
-                    end = middle;
-                }
-            }
+            let begin = calls.departing(self.run_start[run] as usize..run_end, event.departure());
             for start in begin..run_end {
-                if dep[start] != event.departure {
+                let boarded = calls.at(start);
+                if boarded.departure != event.departure() {
                     break;
                 }
-                if from[start] != stop as u32 || board[start] == 0 {
+                if boarded.from != stop as u32 || !boarded.can_board {
                     continue;
                 }
                 let end = start + (last - first);
-                if end >= self.run_end[run] as usize || alight[end] == 0 || !seen.insert(start) {
+                if end >= run_end || !calls.at(end).can_alight || !seen.insert(start) {
                     continue;
                 }
-                if (first..=last).zip(start..=end).any(|(a, b)| {
-                    from[a] != from[b]
-                        || to[a] != to[b]
-                        || board[a] != board[b]
-                        || alight[a] != alight[b]
-                        || (b > start && (breaks[b] != 0 || from[b] != to[b - 1]))
-                }) {
+                let mut arrival = 0;
+                let mut same = true;
+                for (a, (i, b)) in ride.iter().zip(calls.segments(start..end + 1)) {
+                    same = (a.from, a.to, a.can_board, a.can_alight)
+                        == (b.from, b.to, b.can_board, b.can_alight)
+                        && (i == start || !b.gap);
+                    if !same {
+                        break;
+                    }
+                    arrival = b.arrival;
+                }
+                if !same {
                     continue;
                 }
                 let candidate = SharedRideOption {
-                    trip: trips[start],
-                    board_sequence: sequence[start] as f64,
-                    alight_sequence: sequence[end] as f64,
-                    departure: dep[start] as f64,
-                    arrival: arr[end] as f64,
+                    trip: calls.run_trip(run),
+                    board_sequence: f64::from(boarded.sequence),
+                    alight_sequence: f64::from(calls.at(end).sequence),
+                    departure: f64::from(boarded.departure),
+                    arrival: f64::from(arrival),
                 };
                 if !visit(candidate, latest) {
                     return Ok(());

@@ -80,11 +80,6 @@ try {
   assert(retained.timetableCache.retainedBytes<=retained.timetableCache.budgetBytes)
   assert(retained.ledger.inactiveTimetableHeapBytes>0)
   assert(retained.calendarIndexBytes>0, 'Calendar rules are indexed once per City')
-  assert(retained.timetableSharedColumns.uniqueBytes>0)
-  assert(retained.timetableSharedColumns.references>retained.timetableSharedColumns.uniqueBlocks,
-    'Retained service dates share equal immutable columns')
-  assert.equal((await uncached({kind:'info'})).memory.timetableSharedColumns.uniqueBlocks,0,
-    'Retention-disabled queries keep the contiguous source layout')
   assert.equal((await uncached({kind:'info'})).memory.timetableCache.entries,0)
   // Transfer policies are part of identity, even on the same date.
   for(const q of [dates[0],{...dates[0],allowStreetTransfers:false},{...dates[0],minimumTransferBufferMinutes:5},dates[0]]) {

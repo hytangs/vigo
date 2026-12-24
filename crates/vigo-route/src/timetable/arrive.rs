@@ -259,16 +259,7 @@ impl TimetableKernel {
         let Self {
             stop_count: _,
             run_count: _,
-            departure_seconds: _,
-            arrival_seconds: _,
-            from_stop: _,
-            to_stop: _,
-            sequence: _,
-            segment_trip: _,
-            segment_run: _,
-            continuity_break: _,
-            can_board: _,
-            can_alight: _,
+            calls: _,
             trip_start: _,
             departure_offset: _,
             departure_events: _,
@@ -282,7 +273,6 @@ impl TimetableKernel {
             scan_time_offsets,
             scan_time_needs_closure,
             scan_arrivals,
-            scan_segments: _,
             run_start: _,
             run_end: _,
             reverse_transfer_offset,
@@ -430,7 +420,8 @@ impl TimetableKernel {
                     if bounds.through[run] < connection as i32 {
                         let arrival = scan_arrivals[connection];
                         let direct = flags & SCAN_CAN_ALIGHT != 0
-                            && f64::from(arrival.arrival) <= bounds.exit[arrival.to as usize];
+                            && departure + f64::from(arrival.duration())
+                                <= bounds.exit[arrival.to()];
                         if !direct {
                             if flags & SCAN_BRIDGE_EXIT != 0
                                 && departure <= bounds.exit[stop]

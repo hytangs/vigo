@@ -106,13 +106,7 @@
         "retainedBytes": 0
       },
       "timetableCoverageEndSeconds": null,
-      "timetablePreparations": 0,
-      "timetableSharedColumns": {
-        "indexBytes": 0,
-        "references": 0,
-        "uniqueBlocks": 0,
-        "uniqueBytes": 0
-      }
+      "timetablePreparations": 0
     },
     "name": "city",
     "resourcePolicy": {

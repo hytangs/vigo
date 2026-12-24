@@ -149,7 +149,7 @@ try {
   assert.equal(prepared.engine, 'rust_exact_connection_scan')
   assert.equal(prepared.heuristicMode, 'none')
   assert.equal(context.nativeTimetableKernel?.algorithm, 'exact_connection_scan_no_heuristic')
-  assert.equal(context.nativeTimetableKernel?.zeroCopyArrays, true)
+  assert.equal(context.nativeTimetableKernel?.zeroCopyArrays, false)
   assert(
     Number.isFinite(prepared.nativeMemoryBudget?.usedBytes)
       && (

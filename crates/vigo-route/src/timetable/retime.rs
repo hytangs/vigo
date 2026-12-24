@@ -13,15 +13,8 @@ pub struct SegmentClock {
 impl TimetableKernel {
     /// Patch a bounded number of segments without changing their run, stops
     /// or permissions. False leaves the old timetable completely intact.
-    pub fn retime_segments(
-        &mut self,
-        changes: &[SegmentClock],
-        pool: &mut TimetableBlockPool,
-    ) -> bool {
-        if changes.len() > 256
-            || self.departure_seconds.is_external()
-            || self.arrival_seconds.is_external()
-        {
+    pub fn retime_segments(&mut self, changes: &[SegmentClock]) -> bool {
+        if changes.len() > 256 {
             return false;
         }
         let mut plan = Vec::with_capacity(changes.len());
@@ -41,8 +34,9 @@ impl TimetableKernel {
                 return false;
             }
             let i = seg as usize;
-            let old = self.departure_seconds[i];
-            if old == c.departure && self.arrival_seconds[i] == c.arrival {
+            let segment = self.calls.at(i);
+            let old = segment.departure;
+            if old == c.departure && segment.arrival == c.arrival {
                 continue;
             }
             let lo = self
@@ -62,12 +56,12 @@ impl TimetableKernel {
             return false;
         }
         for (k, &(i, c)) in plan.iter().enumerate() {
-            let run = self.segment_run[i] as usize;
+            let run = self.calls.run(i) as usize;
             if i > self.run_start[run] as usize {
                 let prev = if k > 0 && plan[k - 1].0 == i - 1 {
                     plan[k - 1].1.arrival
                 } else {
-                    self.arrival_seconds[i - 1]
+                    self.calls.at(i - 1).arrival
                 };
                 if prev > c.departure {
                     return false;
@@ -75,7 +69,7 @@ impl TimetableKernel {
             }
             if i + 1 < self.run_end[run] as usize
                 && plan.get(k + 1).is_none_or(|p| p.0 != i + 1)
-                && c.arrival > self.departure_seconds[i + 1]
+                && c.arrival > self.calls.departure(i + 1)
             {
                 return false;
             }
@@ -85,30 +79,39 @@ impl TimetableKernel {
             if $(Arc::get_mut(&mut self.$field).is_none())||+ {return false;}
         }}
         unique!(
-            departure_seconds,
-            arrival_seconds,
+            calls,
             scan_times,
             scan_time_offsets,
             scan_time_needs_closure,
             scan_events,
             scan_arrivals,
-            scan_segments,
             exit_events,
             departure_events
         );
+        let clocks: Vec<_> = plan
+            .iter()
+            .map(|(i, c)| (*i, c.departure, c.arrival))
+            .collect();
+        if !Arc::get_mut(&mut self.calls)
+            .unwrap()
+            .reserve_clocks(&clocks)
+        {
+            return false;
+        }
         for (i, c) in plan {
-            self.retime_one(i, c, pool);
+            self.retime_one(i, c);
         }
         self.query
             .rebind(self.stop_count, self.run_count, self.trip_start.len() - 1);
         true
     }
 
-    fn retime_one(&mut self, i: usize, c: SegmentClock, pool: &mut TimetableBlockPool) {
-        let old = self.departure_seconds[i];
-        let run = self.segment_run[i];
-        let from = self.from_stop[i] as usize;
-        let to = self.to_stop[i] as usize;
+    fn retime_one(&mut self, i: usize, c: SegmentClock) {
+        let segment = self.calls.at(i);
+        let old = segment.departure;
+        let run = self.calls.run(i);
+        let from = segment.from as usize;
+        let to = segment.to as usize;
         let lo = self
             .scan_times
             .partition_point(|&t| t < old.min(c.departure));
@@ -117,16 +120,31 @@ impl TimetableKernel {
             .partition_point(|&t| t <= old.max(c.departure));
         let start = self.scan_time_offsets[lo] as usize;
         let end = self.scan_time_offsets[hi] as usize;
-        let segments = Arc::get_mut(&mut self.scan_segments).unwrap();
+        let mut times = Vec::with_capacity(end - start);
+        for bucket in lo..hi {
+            let size = self.scan_time_offsets[bucket + 1] - self.scan_time_offsets[bucket];
+            times.extend(std::iter::repeat_n(self.scan_times[bucket], size as usize));
+        }
         let events = Arc::get_mut(&mut self.scan_events).unwrap();
         let arrivals = Arc::get_mut(&mut self.scan_arrivals).unwrap();
         // Within a second the segment ID is the stable tie breaker.
-        let at = start
-            + segments[start..end]
-                .binary_search_by_key(&(old, i as u32), |&s| {
-                    (self.departure_seconds[s as usize], s)
-                })
-                .unwrap();
+        let position = |time: u32| {
+            let first = times.partition_point(|&t| t < time);
+            let after = times.partition_point(|&t| t <= time);
+            let (mut low, mut high) = (start + first, start + after);
+            while low < high {
+                let middle = low + (high - low) / 2;
+                let place = arrivals[middle].place();
+                if self.run_start[events[middle].run()] + place < i as u32 {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
+            }
+            low
+        };
+        let at = position(old);
+        let moved = position(c.departure);
         let flags = events[at].flags();
         let run_base = self.run_start[run as usize];
         let exits = Arc::get_mut(&mut self.exit_events).unwrap();
@@ -144,7 +162,7 @@ impl TimetableKernel {
             slice.sort_unstable_by_key(construction::exit_order);
         };
         if flags & SCAN_CAN_ALIGHT != 0 {
-            replace_exit(to, i as u32, self.arrival_seconds[i], c.arrival);
+            replace_exit(to, i as u32, segment.arrival, c.arrival);
         }
         if flags & SCAN_BRIDGE_EXIT != 0 {
             replace_exit(from, i as u32 - 1, old, c.departure);
@@ -153,44 +171,30 @@ impl TimetableKernel {
             let deps = Arc::get_mut(&mut self.departure_events).unwrap();
             let slice = &mut deps
                 [self.departure_offset[from] as usize..self.departure_offset[from + 1] as usize];
-            let key = |e: &DepartureEvent| (e.departure, self.run_start[e.run as usize]);
+            let key = |e: &DepartureEvent| (e.departure(), self.run_start[e.run()]);
             let index = slice
                 .iter()
                 .position(|e| key(e) == (old, run_base))
                 .unwrap();
-            slice[index].departure = c.departure;
+            slice[index] = DepartureEvent::new(c.departure, run);
             slice.sort_unstable_by_key(key);
         }
-        arrivals[at].arrival = c.arrival;
-        if old != c.departure {
-            let pos = start
-                + segments[start..end].partition_point(|&s| {
-                    (self.departure_seconds[s as usize], s) < (c.departure, i as u32)
-                });
-            macro_rules! relocate { ($($column:ident),+) => {
-                if pos>at { $($column[at..pos].rotate_left(1);)+ }
-                else if pos<at { $($column[pos..=at].rotate_right(1);)+ }
-            }}
-            relocate!(segments, events, arrivals);
-            pool.set_clock(
-                Arc::get_mut(&mut self.departure_seconds).unwrap(),
-                i,
-                c.departure,
-            );
-        }
-        if self.arrival_seconds[i] != c.arrival {
-            pool.set_clock(
-                Arc::get_mut(&mut self.arrival_seconds).unwrap(),
-                i,
-                c.arrival,
-            );
-        }
+        arrivals[at] = ScanArrival::new(segment.to, c.arrival - c.departure, arrivals[at].place());
+        times[at - start] = c.departure;
+        macro_rules! relocate { ($($column:expr, $base:expr);+) => {
+            if moved > at { $($column[at - $base..moved - $base].rotate_left(1);)+ }
+            else if moved < at { $($column[moved - $base..=at - $base].rotate_right(1);)+ }
+        }}
+        relocate!(times, start; events, 0; arrivals, 0);
+        Arc::get_mut(&mut self.calls)
+            .unwrap()
+            .set_clock(i, c.departure, c.arrival);
         // Outside this time interval the segment positions and offsets are
         // unchanged. Recompute closure even for arrival-only corrections.
         let mut buckets = Vec::new();
         for j in start..end {
-            let time = self.departure_seconds[segments[j] as usize];
-            let close = arrivals[j].arrival == time || events[j].flags() & SCAN_BRIDGE_EXIT != 0;
+            let time = times[j - start];
+            let close = arrivals[j].duration() == 0 || events[j].flags() & SCAN_BRIDGE_EXIT != 0;
             match buckets.last_mut() {
                 Some((t, _, needs)) if *t == time => *needs |= close,
                 _ => buckets.push((time, j as u32, close)),
@@ -254,41 +258,32 @@ mod tests {
         .unwrap()
     }
     fn compare(a: &TimetableKernel, b: &TimetableKernel) {
-        assert_eq!(a.scan_segments, b.scan_segments);
         assert_eq!(a.scan_times, b.scan_times);
         assert_eq!(a.scan_time_offsets, b.scan_time_offsets);
         assert_eq!(a.scan_time_needs_closure, b.scan_time_needs_closure);
         assert_eq!(a.departure_offset, b.departure_offset);
         assert_eq!(a.exit_event_offset, b.exit_event_offset);
-        for i in 0..a.scan_segments.len() {
-            assert_eq!(a.departure_seconds[i], b.departure_seconds[i]);
-            assert_eq!(a.arrival_seconds[i], b.arrival_seconds[i]);
-            assert_eq!(a.scan_events[i].0, b.scan_events[i].0);
-            assert_eq!(a.scan_arrivals[i].arrival, b.scan_arrivals[i].arrival);
-            assert_eq!(a.scan_arrivals[i].to, b.scan_arrivals[i].to);
+        for i in 0..a.calls.len() {
+            let (x, y) = (a.calls.at(i), b.calls.at(i));
+            assert_eq!((x.departure, x.arrival), (y.departure, y.arrival));
+            assert_eq!(a.scan_events[i].0.get(), b.scan_events[i].0.get());
+            assert_eq!(a.scan_arrivals[i].0, b.scan_arrivals[i].0);
         }
         for (x, y) in a.exit_events.iter().zip(b.exit_events.iter()) {
             assert_eq!(x.0, y.0);
         }
         for (x, y) in a.departure_events.iter().zip(b.departure_events.iter()) {
-            assert_eq!((x.departure, x.run), (y.departure, y.run));
+            assert_eq!(x.0.get(), y.0.get());
         }
     }
 
     #[test]
-    fn edits_match_rebuilds_with_bridges_ties_and_shared_columns() {
+    fn edits_match_rebuilds_with_bridges_and_ties() {
         let mut times = (0..1024)
             .map(|i| (i % 4 * 10, i % 4 * 10 + 4))
             .collect::<Vec<_>>();
         let mut k = kernel(&times);
-        let mut pool = TimetableBlockPool::default();
-        let mut peer = kernel(&times);
         for step in 0..120 {
-            if step == 60 {
-                peer = kernel(&times);
-                peer.share_source_columns(&mut pool);
-                k.share_source_columns(&mut pool);
-            }
             let mut plan = vec![];
             for j in 0..3 {
                 let trip = (step * 17 + j * 31) % 256;
@@ -304,9 +299,7 @@ mod tests {
                     });
                 }
             }
-            let other = peer.departure_seconds[plan[0].trip as usize * 4];
-            assert!(k.retime_segments(&plan, &mut pool));
-            assert_eq!(peer.departure_seconds[plan[0].trip as usize * 4], other);
+            assert!(k.retime_segments(&plan));
             compare(&k, &kernel(&times));
         }
     }
@@ -315,7 +308,6 @@ mod tests {
     fn rejected_edits_leave_every_index_intact() {
         let times = [(1, 2), (3, 4), (5, 6), (7, 8)];
         let mut k = kernel(&times);
-        let mut pool = TimetableBlockPool::default();
         let valid = SegmentClock {
             trip: 0,
             offset: 0,
@@ -323,7 +315,7 @@ mod tests {
             arrival: 2,
         };
         let fork = k.fork(None);
-        assert!(!k.retime_segments(&[valid], &mut pool));
+        assert!(!k.retime_segments(&[valid]));
         drop(fork);
         for invalid in [
             valid,
@@ -341,7 +333,7 @@ mod tests {
                 ..valid
             },
         ] {
-            assert!(!k.retime_segments(&[valid, invalid], &mut pool));
+            assert!(!k.retime_segments(&[valid, invalid]));
             compare(&k, &kernel(&times));
         }
     }

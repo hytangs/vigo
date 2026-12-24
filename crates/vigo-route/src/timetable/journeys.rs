@@ -27,30 +27,24 @@ pub struct RideVisit {
 }
 impl TimetableKernel {
     pub fn ride_calls(&self, trip: u32) -> Vec<RideCall> {
-        let source_departure_seconds = self.departure_seconds.view();
-        let source_arrival_seconds = self.arrival_seconds.view();
-        let source_from_stop = self.from_stop.view();
-        let source_to_stop = self.to_stop.view();
-        let source_trip_start = self.trip_start.view();
-
         let trip = trip as usize;
         let mut calls: Vec<RideCall> = vec![];
-        for i in source_trip_start[trip] as usize..source_trip_start[trip + 1] as usize {
-            if let Some(last) = calls
-                .last_mut()
-                .filter(|last| last.stop == source_from_stop[i])
-            {
-                last.departure = Some(source_departure_seconds[i]);
+        for (_, s) in self
+            .calls
+            .segments(self.trip_start[trip] as usize..self.trip_start[trip + 1] as usize)
+        {
+            if let Some(last) = calls.last_mut().filter(|last| last.stop == s.from) {
+                last.departure = Some(s.departure);
             } else {
                 calls.push(RideCall {
-                    stop: source_from_stop[i],
+                    stop: s.from,
                     arrival: None,
-                    departure: Some(source_departure_seconds[i]),
+                    departure: Some(s.departure),
                 });
             }
             calls.push(RideCall {
-                stop: source_to_stop[i],
-                arrival: Some(source_arrival_seconds[i]),
+                stop: s.to,
+                arrival: Some(s.arrival),
                 departure: None,
             });
         }
@@ -65,11 +59,11 @@ impl TimetableKernel {
         }
         let lo = self.trip_start[trip] as usize;
         let hi = self.trip_start[trip + 1] as usize;
-        if lo == hi || self.segment_run[lo] != self.segment_run[hi - 1] {
+        if lo == hi || self.calls.run(lo) != self.calls.run(hi - 1) {
             return lo..hi;
         }
-        let start = self.sequence[lo];
-        let end = self.sequence[hi - 1];
+        let start = self.calls.at(lo).sequence;
+        let end = self.calls.at(hi - 1).sequence;
         if first > end || last < start {
             return 0..0;
         }
@@ -81,7 +75,7 @@ impl TimetableKernel {
             let (mut left, mut right) = (lo, hi);
             while left < right {
                 let mid = left + (right - left) / 2;
-                if self.sequence[mid] < key {
+                if self.calls.at(mid).sequence < key {
                     left = mid + 1;
                 } else {
                     right = mid;
@@ -101,14 +95,13 @@ impl TimetableKernel {
         last: u32,
     ) -> impl DoubleEndedIterator<Item = RideSegment> + '_ {
         let range = self.segment_range(trip as usize, first, last);
-        range.filter_map(move |i| {
-            let sequence = self.sequence[i];
-            (first..=last).contains(&sequence).then(|| RideSegment {
-                sequence,
-                departure: self.departure_seconds[i],
-                arrival: self.arrival_seconds[i],
-                from: self.from_stop[i],
-                to: self.to_stop[i],
+        self.calls.segments(range).filter_map(move |(_, s)| {
+            (first..=last).contains(&s.sequence).then_some(RideSegment {
+                sequence: s.sequence,
+                departure: s.departure,
+                arrival: s.arrival,
+                from: s.from,
+                to: s.to,
             })
         })
     }
@@ -117,22 +110,16 @@ impl TimetableKernel {
     /// elsewhere), whether a rider may leave there, and whether a rider may
     /// board there to continue the ride; the last stop needs no boarding.
     pub fn ride_visits(&self, trip: u32, board: f64, alight: f64) -> Vec<RideVisit> {
-        let source_departure_seconds = self.departure_seconds.view();
-        let source_arrival_seconds = self.arrival_seconds.view();
-        let source_from_stop = self.from_stop.view();
-        let source_to_stop = self.to_stop.view();
-        let source_sequence = self.sequence.view();
-        let source_can_board = self.can_board.view();
-        let source_can_alight = self.can_alight.view();
-        let source_trip_start = self.trip_start.view();
-
         let trip = trip as usize;
         let mut visits: Vec<RideVisit> = vec![];
         if trip + 1 >= self.trip_start.len() {
             return visits;
         }
-        for i in source_trip_start[trip] as usize..source_trip_start[trip + 1] as usize {
-            let sequence = f64::from(source_sequence[i]);
+        for (_, s) in self
+            .calls
+            .segments(self.trip_start[trip] as usize..self.trip_start[trip + 1] as usize)
+        {
+            let sequence = f64::from(s.sequence);
             if sequence < board {
                 continue;
             }
@@ -140,18 +127,18 @@ impl TimetableKernel {
                 break;
             }
             match visits.last_mut() {
-                Some(previous) => previous.board = source_can_board[i] == 1,
+                Some(previous) => previous.board = s.can_board,
                 None => visits.push(RideVisit {
-                    stop: source_from_stop[i],
-                    time: f64::from(source_departure_seconds[i]),
+                    stop: s.from,
+                    time: f64::from(s.departure),
                     leave: false,
-                    board: source_can_board[i] == 1,
+                    board: s.can_board,
                 }),
             }
             visits.push(RideVisit {
-                stop: source_to_stop[i],
-                time: f64::from(source_arrival_seconds[i]),
-                leave: source_can_alight[i] == 1,
+                stop: s.to,
+                time: f64::from(s.arrival),
+                leave: s.can_alight,
                 board: true,
             });
         }
@@ -172,26 +159,25 @@ impl TimetableKernel {
     }
     /// Whether a rider may board `trip` on its segment numbered `board`.
     pub fn ride_can_board(&self, trip: u32, board: f64) -> bool {
-        let source_sequence = self.sequence.view();
-        let source_can_board = self.can_board.view();
-        self.segment_range(trip as usize, board as u32, board as u32)
-            .find(|&i| f64::from(source_sequence[i]) == board)
-            .is_some_and(|i| source_can_board[i] == 1)
+        self.boarding_segment(trip, board)
+            .is_some_and(|s| s.can_board)
+    }
+    fn boarding_segment(&self, trip: u32, board: f64) -> Option<calls::Segment> {
+        let range = self.segment_range(trip as usize, board as u32, board as u32);
+        self.calls
+            .segments(range)
+            .map(|s| s.1)
+            .find(|s| f64::from(s.sequence) == board)
     }
     pub fn minimum_transfer_buffer_seconds(&self) -> u32 {
         self.minimum_transfer_buffer_seconds
     }
     pub fn ride_departure(&self, trip: u32, board: f64) -> Result<f64> {
-        let source_departure_seconds = self.departure_seconds.view();
-        let source_sequence = self.sequence.view();
-        for i in self.segment_range(trip as usize, board as u32, board as u32) {
-            if f64::from(source_sequence[i]) == board {
-                return Ok(f64::from(source_departure_seconds[i]));
-            }
-        }
-        Err(Error::from_reason(
-            "Journey boarding is not present in its active timetable",
-        ))
+        self.boarding_segment(trip, board)
+            .map(|s| f64::from(s.departure))
+            .ok_or_else(|| {
+                Error::from_reason("Journey boarding is not present in its active timetable")
+            })
     }
 
     // Materialize the active (including realtime) stop sequence without copying
@@ -199,31 +185,28 @@ impl TimetableKernel {
     /// Untimed gaps the ride bridges between consecutive source segments,
     /// counted on the same selected span as the public leg reconstruction.
     pub fn ride_bridged_gaps(&self, trip: u32, board: f64, alight: f64) -> u32 {
-        let source_from_stop = self.from_stop.view();
-        let source_to_stop = self.to_stop.view();
-        let source_sequence = self.sequence.view();
-        let source_continuity_break = self.continuity_break.view();
-        let source_trip_start = self.trip_start.view();
-
         let trip = trip as usize;
         if trip + 1 >= self.trip_start.len() {
             return 0;
         }
-        let (mut count, mut started, mut previous) = (0, false, None::<usize>);
-        for i in source_trip_start[trip] as usize..source_trip_start[trip + 1] as usize {
-            let sequence = f64::from(source_sequence[i]);
+        let (mut count, mut started, mut previous) = (0, false, None::<calls::Segment>);
+        for (_, s) in self
+            .calls
+            .segments(self.trip_start[trip] as usize..self.trip_start[trip + 1] as usize)
+        {
+            let sequence = f64::from(s.sequence);
             if sequence < board {
-                previous = Some(i);
+                previous = Some(s);
                 continue;
             }
-            if source_continuity_break[i] != 0 && started {
+            if s.gap && started {
                 break;
             }
             if let Some(p) = previous
-                && source_continuity_break[i] == 0
-                && source_to_stop[p] != source_from_stop[i]
+                && !s.gap
+                && p.to != s.from
             {
-                let bridge = f64::from(source_sequence[p]) + 0.5;
+                let bridge = f64::from(p.sequence) + 0.5;
                 if bridge >= board {
                     count += 1;
                     if bridge >= alight {
@@ -235,7 +218,7 @@ impl TimetableKernel {
             if sequence >= alight {
                 break;
             }
-            previous = Some(i);
+            previous = Some(s);
         }
         count
     }
@@ -259,68 +242,67 @@ impl TimetableKernel {
         alight: f64,
         span: Option<[f64; 2]>,
     ) -> Result<(Vec<RideCall>, usize, usize)> {
-        let source_from_stop = self.from_stop.view();
-        let source_to_stop = self.to_stop.view();
-        let departures = self.departure_seconds.view();
-        let arrivals = self.arrival_seconds.view();
-        let source_sequence = self.sequence.view();
-        let source_segment_run = self.segment_run.view();
-        let source_continuity_break = self.continuity_break.view();
-        let source_trip_start = self.trip_start.view();
-
         let trip = trip as usize;
         if trip + 1 >= self.trip_start.len() {
             return Err(Error::from_reason("Unknown journey trip"));
         }
-        let whole = source_trip_start[trip] as usize..source_trip_start[trip + 1] as usize;
         let range = if let Some([start, end]) = span {
-            let mut range = self.segment_range(trip, start as u32, end as u32);
+            let range = self.segment_range(trip, start as u32, end as u32);
+            let numbered =
+                |(_, s): &(usize, calls::Segment), number| f64::from(s.sequence) == number;
             // A disruption can split the trip into several runs. In that
             // case segment_range conservatively returns the whole trip.
-            let Some(first) = range.find(|&i| f64::from(source_sequence[i]) == start) else {
+            let Some((first, _)) = self
+                .calls
+                .segments(range.clone())
+                .find(|s| numbered(s, start))
+            else {
                 return Err(Error::from_reason("Missing linked trip start"));
             };
-            let Some(last) = (first..range.end).rfind(|&i| f64::from(source_sequence[i]) == end)
+            let Some((last, _)) = self
+                .calls
+                .segments(first..range.end)
+                .rfind(|s| numbered(s, end))
             else {
                 return Err(Error::from_reason("Missing linked trip end"));
             };
             first..last + 1
         } else {
-            whole
+            self.trip_start[trip] as usize..self.trip_start[trip + 1] as usize
         };
         let mut calls: Vec<RideCall> = Vec::with_capacity(range.len() + 1);
         let (mut first, mut last) = (None, None);
-        let start = range.start;
-        for i in range {
-            if let Some(previous) = calls.last_mut().filter(|c| c.stop == source_from_stop[i]) {
-                previous.departure = Some(departures[i]);
+        let mut before: Option<calls::Segment> = None;
+        for (i, s) in self.calls.segments(range) {
+            if let Some(previous) = calls.last_mut().filter(|c| c.stop == s.from) {
+                previous.departure = Some(s.departure);
             } else {
                 calls.push(RideCall {
-                    stop: source_from_stop[i],
+                    stop: s.from,
                     arrival: None,
-                    departure: Some(departures[i]),
+                    departure: Some(s.departure),
                 });
             }
             // The kernel represents an alighting at the next segment's origin
             // with the preceding sequence plus 0.5. It is an actual selected
             // continuity bridge, not a missing integer GTFS sequence.
-            if i > start
-                && source_continuity_break[i] == 0
-                && source_segment_run[i] == source_segment_run[i - 1]
-                && source_from_stop[i] != source_to_stop[i - 1]
-                && f64::from(source_sequence[i - 1]) + 0.5 == alight
+            if let Some(before) = before.replace(s)
+                && !s.gap
+                && s.from != before.to
+                && f64::from(before.sequence) + 0.5 == alight
+                && self.calls.run(i) == self.calls.run(i - 1)
             {
                 last = Some(calls.len() - 1);
             }
-            if source_sequence[i] as f64 == board {
+            if f64::from(s.sequence) == board {
                 first = Some(calls.len() - 1);
             }
             calls.push(RideCall {
-                stop: source_to_stop[i],
-                arrival: Some(arrivals[i]),
+                stop: s.to,
+                arrival: Some(s.arrival),
                 departure: None,
             });
-            if source_sequence[i] as f64 == alight {
+            if f64::from(s.sequence) == alight {
                 last = Some(calls.len() - 1);
             }
         }
@@ -895,15 +877,6 @@ impl TimetableKernel {
             } else if !OPPOSITE_BOUNDS {
                 labels.opposite_times.clear();
             }
-            let source_departure_seconds = self.departure_seconds.view();
-            let source_arrival_seconds = self.arrival_seconds.view();
-            let source_from_stop = self.from_stop.view();
-            let source_to_stop = self.to_stop.view();
-            let source_sequence = self.sequence.view();
-            let source_continuity_break = self.continuity_break.view();
-            let source_can_board = self.can_board.view();
-            let source_can_alight = self.can_alight.view();
-
             let initial_transfers = if reverse {
                 input
                     .allow_post_ride_transfers
@@ -934,6 +907,7 @@ impl TimetableKernel {
             }
             let maximum = input.maximum_boardings.unwrap_or(u32::MAX);
             let mut previous = 0..labels.arena.len();
+            let mut ride: Vec<calls::Segment> = Vec::new();
             for round in 1..=maximum {
                 // Freeze the previous round: zero-time connections and trip
                 // order cannot consume two boardings in a single round.
@@ -1013,10 +987,10 @@ impl TimetableKernel {
                         for event in
                             &self.departure_events[start..self.departure_offset[stop + 1] as usize]
                         {
-                            if f64::from(event.departure) > latest {
+                            if f64::from(event.departure()) > latest {
                                 break;
                             }
-                            mark(event.run as usize);
+                            mark(event.run());
                         }
                     }
                 }
@@ -1024,49 +998,42 @@ impl TimetableKernel {
                 let round_start = labels.arena.len();
                 output.expanded_trip_runs += runs.len() as f64;
                 for &run in runs.iter() {
-                    let first = self.run_start[run] as usize;
-                    let last = self.run_end[run] as usize;
+                    // Stops outside the time window cannot be ridden, nor
+                    // matter to a bridge at its edge.
+                    let whole = self.run_start[run] as usize..self.run_end[run] as usize;
+                    let first = self
+                        .calls
+                        .departing(whole.clone(), minimum_time.ceil() as u32);
+                    let last = self
+                        .calls
+                        .departing(first..whole.end, (maximum_time.floor() + 1.).max(0.) as u32);
+                    ride.clear();
+                    ride.extend(self.calls.segments(first..last).map(|s| s.1));
+                    output.scanned_departures += ride.len() as f64;
                     let mut boarding: Option<(usize, usize, f64, f64)> = None;
-                    for step in 0..last - first {
-                        let c = if reverse {
-                            last - step - 1
-                        } else {
-                            first + step
-                        };
-                        let dep = f64::from(source_departure_seconds[c]);
-                        let arr = f64::from(source_arrival_seconds[c]);
-                        if dep < minimum_time || dep > maximum_time {
-                            continue;
-                        }
-                        output.scanned_departures += 1.0;
-                        let bridge = c > first
-                            && source_continuity_break[c] == 0
-                            && source_to_stop[c - 1] != source_from_stop[c];
+                    for step in 0..ride.len() {
+                        let c = if reverse { ride.len() - step - 1 } else { step };
+                        let s = ride[c];
+                        let dep = f64::from(s.departure);
+                        let arr = f64::from(s.arrival);
+                        let sequence = f64::from(s.sequence);
+                        let bridge = c > 0 && !s.gap && ride[c - 1].to != s.from;
                         if !reverse && bridge {
                             self.journey_exit(
                                 labels,
                                 boarding,
-                                source_from_stop[c] as usize,
+                                s.from as usize,
                                 dep,
-                                f64::from(source_sequence[c - 1]) + 0.5,
+                                f64::from(ride[c - 1].sequence) + 0.5,
                                 round,
                                 false,
                             )?;
                         }
-                        let (stop, time, seq, allowed) = if reverse {
-                            (
-                                source_to_stop[c] as usize,
-                                -arr,
-                                f64::from(source_sequence[c]),
-                                source_can_alight[c] != 0 && arr <= maximum_time,
-                            )
+                        let can_alight = s.can_alight && arr <= maximum_time;
+                        let (stop, time, allowed) = if reverse {
+                            (s.to as usize, -arr, can_alight)
                         } else {
-                            (
-                                source_from_stop[c] as usize,
-                                dep,
-                                f64::from(source_sequence[c]),
-                                source_can_board[c] != 0,
-                            )
+                            (s.from as usize, dep, s.can_board)
                         };
                         if allowed {
                             self.journey_board(
@@ -1074,40 +1041,30 @@ impl TimetableKernel {
                                 &boarding_labels[stop],
                                 stop,
                                 time,
-                                seq,
-                                c,
+                                sequence,
+                                run,
                                 &mut boarding,
                             );
                         }
                         let (exit, time, allowed) = if reverse {
-                            (source_from_stop[c] as usize, dep, source_can_board[c] != 0)
+                            (s.from as usize, dep, s.can_board)
                         } else {
-                            (
-                                source_to_stop[c] as usize,
-                                arr,
-                                source_can_alight[c] != 0 && arr <= maximum_time,
-                            )
+                            (s.to as usize, arr, can_alight)
                         };
                         if allowed {
                             self.journey_exit(
-                                labels,
-                                boarding,
-                                exit,
-                                time,
-                                f64::from(source_sequence[c]),
-                                round,
-                                reverse,
+                                labels, boarding, exit, time, sequence, round, reverse,
                             )?;
                         }
                         if reverse && bridge {
-                            let stop = source_from_stop[c] as usize;
+                            let stop = s.from as usize;
                             self.journey_board(
                                 labels,
                                 &boarding_labels[stop],
                                 stop,
                                 -dep,
-                                f64::from(source_sequence[c - 1]) + 0.5,
-                                c - 1,
+                                f64::from(ride[c - 1].sequence) + 0.5,
+                                run,
                                 &mut boarding,
                             );
                         }
@@ -1313,7 +1270,7 @@ impl TimetableKernel {
         stop: usize,
         time: f64,
         sequence: f64,
-        connection: usize,
+        run: usize,
         boarding: &mut Option<(usize, usize, f64, f64)>,
     ) {
         for &i in candidates {
@@ -1349,7 +1306,7 @@ impl TimetableKernel {
                 label.walking < previous.walking
                     || (labels.reverse && label.walking == previous.walking && end < old_end)
             }) {
-                *boarding = Some((i, connection, time, sequence));
+                *boarding = Some((i, run, time, sequence));
             }
         }
     }
@@ -1365,7 +1322,7 @@ impl TimetableKernel {
         round: u32,
         reverse: bool,
     ) -> Result<()> {
-        let Some((parent, connection, board_time, board_sequence)) = boarding else {
+        let Some((parent, run, board_time, board_sequence)) = boarding else {
             return Ok(());
         };
         let previous = &labels.arena[parent];
@@ -1373,7 +1330,7 @@ impl TimetableKernel {
             ride: true,
             from_stop: Some(if reverse { stop } else { previous.stop } as u32),
             to_stop: Some(if reverse { previous.stop } else { stop } as u32),
-            trip: Some(self.segment_trip[connection]),
+            trip: Some(self.calls.run_trip(run)),
             board_sequence: Some(if reverse { sequence } else { board_sequence }),
             alight_sequence: Some(if reverse { board_sequence } else { sequence }),
             departure: if reverse { time } else { board_time },
@@ -1474,14 +1431,14 @@ mod workspace_tests {
     }
     #[test]
     fn selected_continuity_bridge_keeps_its_active_stop_sequence() {
-        let mut kernel = TimetableKernel::new(TimetableKernelInput {
+        let input = |sequence: Vec<u32>| TimetableKernelInput {
             stop_count: 4,
             run_count: 1,
             departure_seconds: vec![10, 30].into(),
             arrival_seconds: vec![20, 40].into(),
             from_stop: vec![0, 2].into(),
             to_stop: vec![1, 3].into(),
-            sequence: vec![1, 2].into(),
+            sequence: sequence.into(),
             segment_trip: vec![0, 0].into(),
             segment_run: vec![0, 0].into(),
             continuity_break: vec![1, 0].into(),
@@ -1496,8 +1453,8 @@ mod workspace_tests {
             forbidden_same_stop: vec![0, 0, 0, 0].into(),
             same_stop_transfer_minimum: None,
             minimum_transfer_buffer_seconds: None,
-        })
-        .unwrap();
+        };
+        let mut kernel = TimetableKernel::new(input(vec![1, 2])).unwrap();
         for reverse in [false, true] {
             let mut request = query(reverse, true);
             request.destination_stops = vec![2];
@@ -1521,7 +1478,7 @@ mod workspace_tests {
         assert_eq!((calls[0].departure, calls[1].arrival), (Some(30), Some(40)));
         assert!(kernel.ride_leg_calls(0, 2., 2., Some([1., 3.])).is_err());
         assert_eq!(kernel.ride_segments(0, 2, 1).count(), 0);
-        kernel.sequence = Arc::new(vec![1, u32::MAX].into());
+        let kernel = TimetableKernel::new(input(vec![1, u32::MAX])).unwrap();
         assert_eq!(kernel.ride_segments(0, 2, 3).count(), 0);
         assert_eq!(
             kernel

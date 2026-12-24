@@ -650,7 +650,6 @@ pub struct City {
     pub(super) profile_point_search: bool,
     pub(super) omit_leg_lines: bool,
     pub(super) omit_intermediate_stops: bool,
-    pub(crate) timetable_blocks: Option<TimetableBlockPool>,
     pub(crate) speed: f64,
     pub(crate) padding: f64,
     pub(crate) overhead: f64,
@@ -1308,7 +1307,6 @@ impl City {
             profile_point_search: false,
             omit_leg_lines: false,
             omit_intermediate_stops: false,
-            timetable_blocks: Some(Default::default()),
             speed,
             padding,
             overhead,
@@ -1327,10 +1325,6 @@ impl City {
             "timetable":self.timetable.as_ref().map(|t| t.kernel.diagnostics()),
             "timetablePreparations":self.timetable_preparations,
             "calendarIndexBytes":self.calendar.get().map_or(0, |c| c.heap_bytes()),
-            "timetableSharedColumns":self.timetable_blocks.as_ref().map(|p| json!({
-                "uniqueBytes":p.unique_bytes(), "indexBytes":p.index_bytes(),
-                "uniqueBlocks":p.unique_blocks(),
-                "references":self.timetable.iter().chain(self.timetable_cache.entries()).map(|t| t.kernel.source_block_references()).sum::<usize>()})),
             "timetableCache":{"entries":self.timetable_cache.entries().count(),
                 "retainedBytes":self.timetable_cache.bytes,"budgetBytes":self.timetable_cache.budget,
                 "hits":self.timetable_cache.hits,"evictions":self.timetable_cache.evictions},
@@ -2160,11 +2154,7 @@ impl City {
                     let source =
                         self.read_schedule(services, instances, coverage_end, source_key, slot)?;
                     let base = Arc::new(source);
-                    if self.timetable_cache.insert_source(base.clone())
-                        && let Some(pool) = &mut self.timetable_blocks
-                    {
-                        pool.prune();
-                    }
+                    self.timetable_cache.insert_source(base.clone());
                     base
                 }
             };
@@ -2227,23 +2217,18 @@ impl City {
             let context: [u8; 32] = hash.clone().finalize().into();
             let publication_key = publication.map(|l| l.cache_key);
             if let Some((delta, reading)) = correction
-                && let (Some(active), Some(pool)) =
-                    (&mut self.timetable, &mut self.timetable_blocks)
+                && let Some(active) = &mut self.timetable
                 && let Some(n) = active.with_predictions(|previous, view| {
                     let n = previous.correct(
                         context,
                         (delta, &input, clock),
                         &base.schedule(),
                         view,
-                        pool,
                     )?;
                     previous.publication = publication_key;
                     Some(n)
                 })
             {
-                if active.kernel.source_block_references() > 0 {
-                    pool.prune();
-                }
                 active.key = key;
                 active.realtime_validity = Some(RealtimeValidity {
                     observed_at: now,
@@ -2290,15 +2275,11 @@ impl City {
             let mut patched = None;
             if !reused
                 && eligible
-                && let (Some(active), Some(pool)) =
-                    (&mut self.timetable, &mut self.timetable_blocks)
+                && let Some(active) = &mut self.timetable
             {
                 patched = active.with_predictions(|previous, view| {
-                    previous.patch(context, &changes, &base.schedule(), view, pool)
+                    previous.patch(context, &changes, &base.schedule(), view)
                 });
-                if patched.is_some() && active.kernel.source_block_references() > 0 {
-                    pool.prune();
-                }
             }
             if reused || patched.is_some() {
                 let resident = self.timetable.as_mut().unwrap();
@@ -2741,29 +2722,10 @@ impl City {
             if self.query_workspace.is_none() {
                 self.query_workspace = Some(workspace);
             }
-            if self.timetable_cache.budget > 0
-                && timetable.coverage_end.is_some()
-                && let Some(pool) = &mut self.timetable_blocks
-            {
-                timetable.kernel.share_source_columns(pool);
-            }
-            let released = self.timetable_cache.insert(timetable);
-            if released && let Some(pool) = &mut self.timetable_blocks {
-                pool.prune();
-            }
+            self.timetable_cache.insert(timetable);
         }
     }
     pub(super) fn install_query_workspace(&mut self) {
-        if let Some(pool) = &mut self.timetable_blocks {
-            // Keep the first-date hot path contiguous. Sharing starts only
-            // when another date is retained and may reuse these columns.
-            if self.timetable_cache.entries().next().is_some()
-                && let Some(timetable) = &mut self.timetable
-                && timetable.kernel.share_source_columns(pool)
-            {
-                pool.prune();
-            }
-        }
         if let (Some(timetable), Some(query)) = (&mut self.timetable, self.query_workspace.take()) {
             timetable.kernel.install_query_workspace(query);
         }

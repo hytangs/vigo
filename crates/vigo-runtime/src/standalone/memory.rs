@@ -209,7 +209,7 @@ impl City {
             .entries()
             .map(|t| {
                 t.heap_bytes()
-                    + t.kernel.owned_source_bytes()
+                    + t.kernel.source_bytes()
                     + t.kernel.diagnostics().native_index_bytes as usize
             })
             .sum::<usize>();
@@ -231,8 +231,7 @@ impl City {
                 .map(crate::fares::FareEngine::estimated_bytes)
                 .sum::<usize>();
         json!({"street":street,"cityDictionaryHeapBytes":dictionary,
-            "timetableSourceOwnedHeapBytes":tt.map_or(0, |t|t.kernel.owned_source_bytes())
-                + self.timetable_blocks.as_ref().map_or(0, |p| p.unique_bytes() + p.index_bytes()),
+            "timetableSourceOwnedHeapBytes":tt.map_or(0, |t|t.kernel.source_bytes()),
             "timetableIndexHeapBytes":tt.map_or(0, |t|t.kernel.diagnostics().native_index_bytes as usize),
             "timetableWorkspaceHeapBytes":tt.map_or(0, |t|t.kernel.diagnostics().workspace_bytes as usize)
                 + self.query_workspace.as_ref().map_or(0, crate::timetable::TimetableQueryWorkspace::byte_length),

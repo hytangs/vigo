@@ -43,7 +43,6 @@ pub(crate) struct Collection {
     opens: usize,
     evictions: usize,
     query_workspace: Option<crate::timetable::TimetableQueryWorkspace>,
-    timetable_blocks: crate::timetable::TimetableBlockPool,
     timetable_budget: usize,
     resident_heap_budget: usize,
     last_query_timing: Value,
@@ -295,7 +294,6 @@ impl Runtime {
             opens: 0,
             evictions: 0,
             query_workspace: None,
-            timetable_blocks: Default::default(),
             timetable_budget: super::timetable_cache::TimetableCache::from_env()?.budget,
             last_query_timing: Value::Null,
             load_ms: 0.,
@@ -367,14 +365,6 @@ impl Runtime {
                 let execution_ms = execution_started.elapsed().as_secs_f64() * 1000.;
                 let retention_started = Instant::now();
                 c.query_workspace = city.take_query_workspace();
-                if let Some(timetable) = &mut city.timetable
-                    && timetable
-                        .kernel
-                        .share_source_columns(&mut c.timetable_blocks)
-                {
-                    c.timetable_blocks.prune();
-                    super::release_preparation_memory();
-                }
                 c.charges.remove(&id);
                 c.enforce_resident_budget();
                 c.last_query_timing = json!({"scenarioId":id,"selectionMs":selection_ms,
@@ -398,12 +388,10 @@ impl Collection {
             }
         }
         let mut streets = HashSet::new();
-        let mut bytes = self.timetable_blocks.unique_bytes()
-            + self.timetable_blocks.index_bytes()
-            + self
-                .query_workspace
-                .as_ref()
-                .map_or(0, crate::timetable::TimetableQueryWorkspace::byte_length);
+        let mut bytes = self
+            .query_workspace
+            .as_ref()
+            .map_or(0, crate::timetable::TimetableQueryWorkspace::byte_length);
         for (id, _) in &self.cities {
             let charge = &self.charges[id];
             if streets.insert(&charge.street_directory) {
@@ -415,12 +403,10 @@ impl Collection {
     }
     fn resident_heap_bytes(&self) -> usize {
         let mut streets = HashSet::new();
-        let mut bytes = self.timetable_blocks.unique_bytes()
-            + self.timetable_blocks.index_bytes()
-            + self
-                .query_workspace
-                .as_ref()
-                .map_or(0, crate::timetable::TimetableQueryWorkspace::byte_length);
+        let mut bytes = self
+            .query_workspace
+            .as_ref()
+            .map_or(0, crate::timetable::TimetableQueryWorkspace::byte_length);
         for (_, city) in &self.cities {
             let ledger = city.memory_ledger();
             let n = |value: &Value, key: &str| value[key].as_u64().unwrap_or(0) as usize;
@@ -466,7 +452,6 @@ impl Collection {
                 self.charges.remove(&id);
                 self.evictions += 1;
             }
-            self.timetable_blocks.prune();
             released = true;
         }
         if released {
@@ -524,7 +509,6 @@ impl Collection {
                 drop(city);
                 self.eviction_ms += eviction_started.elapsed().as_secs_f64() * 1000.;
             }
-            self.timetable_blocks.prune();
             let residents: Vec<_> = self
                 .cities
                 .iter()
@@ -538,7 +522,6 @@ impl Collection {
             let load_started = Instant::now();
             let mut city = City::open_shared(Path::new(&path), &residents)?;
             self.load_ms = load_started.elapsed().as_secs_f64() * 1000.;
-            city.timetable_blocks = None; // The collection owns the shared pool.
             let capacity = self
                 .manifest
                 .maximum_resident_scenarios
@@ -577,8 +560,7 @@ impl Collection {
             .map(|(_, city)| &city.street_directory)
             .collect();
         let mut shared = HashSet::new();
-        let mut network =
-            self.timetable_blocks.unique_bytes() + self.timetable_blocks.index_bytes();
+        let mut network = 0;
         let mut workspaces = self
             .query_workspace
             .as_ref()
@@ -621,11 +603,6 @@ impl Collection {
                 "timetableQueryWorkspaces":usize::from(self.query_workspace.is_some()),
                 "inactiveTimetableBudgetBytes":self.cities.iter().map(|(_,c)| c.timetable_cache.budget).sum::<usize>(),
                 "inactiveTimetableRetainedBytes":self.cities.iter().map(|(_,c)| c.timetable_cache.bytes).sum::<usize>(),
-                "timetableSharedBlockBytes":self.timetable_blocks.unique_bytes(),
-                "timetableBlockIndexBytes":self.timetable_blocks.index_bytes(),
-                "timetableUniqueBlocks":self.timetable_blocks.unique_blocks(),
-                "timetableBlockReferences":self.cities.iter().flat_map(|(_, city)| city.timetable.iter().chain(city.timetable_cache.entries())).map(|tt| tt.kernel.source_block_references()).sum::<usize>(),
-                "timetableColumnViewBytes":self.cities.iter().flat_map(|(_, city)| city.timetable.iter().chain(city.timetable_cache.entries())).map(|tt| tt.kernel.owned_source_bytes()).sum::<usize>(),
                 "timetableWorkspaceBytes":self.query_workspace.as_ref().map_or(0, crate::timetable::TimetableQueryWorkspace::byte_length),
                 "sharedStreetGraphs":streets.len(),"cityOpens":self.opens,"evictions":self.evictions,
                 "scenarios":self.cities.iter().map(|(id, city)| json!({"id":id,"memory":city.info()["memory"]})).collect::<Vec<_>>()}})
