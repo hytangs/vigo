@@ -38,9 +38,26 @@ impl ScalarWorkspace {
     }
 }
 
+/// A single earliest-arrival proof can use a tight deadline. A subsequent
+/// search for later alternatives needs all reachable runs instead.
+pub(super) enum ScalarGoal<'a> {
+    Point,
+    Frontier,
+    Deadline(&'a arrive::DeadlineBounds),
+}
+
 impl TimetableKernel {
     pub fn route_scalar_csa(&mut self, input: TimetableQueryInput) -> Result<TimetableQueryResult> {
-        self.route_scalar_csa_impl::<true>(&input, None)
+        self.route_scalar_csa_impl::<true>(&input, ScalarGoal::Point)
+    }
+
+    /// Certify a journey and retain the forward reachability envelope for a
+    /// following Pareto search on the same endpoints with positive slack.
+    pub fn route_scalar_for_frontier_csa(
+        &mut self,
+        input: &TimetableQueryInput,
+    ) -> Result<TimetableQueryResult> {
+        self.route_scalar_csa_impl::<true>(input, ScalarGoal::Frontier)
     }
 
     /// Earliest arrival without retaining a journey, for Flex pruning probes.
@@ -48,15 +65,11 @@ impl TimetableKernel {
         &mut self,
         input: &TimetableQueryInput,
     ) -> Result<Option<TimetableQueryResult>> {
-        self.route_scalar_csa_impl::<false>(input, None).map(Some)
+        self.route_scalar_csa_impl::<false>(input, ScalarGoal::Point)
+            .map(Some)
     }
 
-    pub(super) fn route_scalar_csa_impl<const RETAIN_JOURNEY: bool>(
-        &mut self,
-        input: &TimetableQueryInput,
-        bounds: Option<&arrive::DeadlineBounds>,
-    ) -> Result<TimetableQueryResult> {
-        let started = Instant::now();
+    fn validate_scalar(&self, input: &TimetableQueryInput) -> Result<()> {
         if input.origin_stops.len() != input.origin_walk_seconds.len()
             || input.origin_stops.len() != input.origin_candidate_indices.len()
             || input.destination_stops.len() != input.destination_walk_seconds.len()
@@ -81,10 +94,109 @@ impl TimetableKernel {
             ));
         }
 
+        Ok(())
+    }
+
+    fn certify_bound(
+        &mut self,
+        input: &TimetableQueryInput,
+        bound: patterns::Bound,
+        slack: f64,
+    ) -> Result<TimetableParetoQueryResult> {
+        self.point_rounds(
+            TimetableParetoQueryInput {
+                origin_stops: input.origin_stops.clone(),
+                origin_walk_seconds: input.origin_walk_seconds.clone(),
+                origin_candidate_indices: input.origin_candidate_indices.clone(),
+                destination_stops: input.destination_stops.clone(),
+                destination_walk_seconds: input.destination_walk_seconds.clone(),
+                destination_candidate_indices: input.destination_candidate_indices.clone(),
+                departure: input.departure,
+                horizon: input.horizon,
+                allow_pre_ride_transfers: input.allow_pre_ride_transfers,
+                allow_post_ride_transfers: input.allow_post_ride_transfers,
+                earliest_arrival: bound.arrival,
+                boarding_upper_bound: bound.boardings,
+                candidate_destination_index: 0,
+                candidate_walking_seconds: f64::MAX,
+                arrival_slack_seconds: slack,
+                transfer_penalty_seconds: 0.0,
+                walk_reluctance: 0.0,
+                collect_alternatives: (slack > 0.).then_some(true),
+                alternative_ranking: None,
+                alternative_limit: None,
+                restriction_mode: None,
+                deadline_objective: None,
+            },
+            None,
+            bound.corridor,
+        )
+    }
+
+    /// Return a capped window sample in one set of exact rounds. A missing
+    /// grouped index or insufficient workspace leaves the ordinary scan in
+    /// charge. A proved no-route result needs no scan beyond the cap.
+    pub fn grouped_window_sample(
+        &mut self,
+        input: &TimetableQueryInput,
+        slack: f64,
+    ) -> Result<Option<TimetableParetoQueryResult>> {
+        let started = Instant::now();
+        let Some(maximum) = input.maximum_boardings else {
+            return Ok(None);
+        };
+        if !slack.is_finite() || slack <= 0. {
+            return Ok(None);
+        }
+        self.validate_scalar(input)?;
+        let Some(bound) = self.point_bound(input, maximum, slack) else {
+            return Ok(None);
+        };
+        self.query.forward_workspace.scalar_identity = None;
+        let arrival = bound.arrival;
+        let boardings = bound.boardings;
+        let scanned = bound.scans;
+        if !arrival.is_finite() {
+            let mut result = empty_pareto_result(
+                started,
+                true,
+                "no_path_within_transfer_limit",
+                ParetoRestrictionMode::Both,
+            );
+            result.status = "blocked".to_owned();
+            result.scanned_departures = scanned;
+            return Ok(Some(result));
+        }
+        let mut r = self.certify_bound(input, bound, slack)?;
+        if !r.supported
+            || !r.improved_candidate
+            || r.best_arrival != Some(arrival)
+            || r.best_boardings != Some(boardings)
+        {
+            return Ok(None);
+        }
+        r.scanned_departures = r.scanned_departures.saturating_add(scanned);
+        r.query_ns = started.elapsed().as_nanos() as f64;
+        Ok(Some(r))
+    }
+
+    pub(super) fn route_scalar_csa_impl<const RETAIN_JOURNEY: bool>(
+        &mut self,
+        input: &TimetableQueryInput,
+        goal: ScalarGoal<'_>,
+    ) -> Result<TimetableQueryResult> {
+        let started = Instant::now();
+        self.validate_scalar(input)?;
         if let Some(maximum) = input.maximum_boardings {
             boarding_layers(Some(maximum))?;
             self.query.forward_workspace.scalar_identity = None;
-            let proof = self.point_bound(input, maximum);
+            // The grouped corridor admits only arrivals at the optimum. For
+            // a wider follow-up, start with the reusable scalar scan. The
+            // cap check and exact tie certification below apply to both.
+            let proof = match goal {
+                ScalarGoal::Frontier => None,
+                _ => self.point_bound(input, maximum, 0.),
+            };
             let bound = match proof {
                 Some(complete) if complete.arrival.is_finite() => complete,
                 proof => {
@@ -96,7 +208,7 @@ impl TimetableKernel {
                             maximum_boardings: None,
                             ..input.clone()
                         },
-                        None,
+                        ScalarGoal::Point,
                     )?;
 
                     let scans = unrestricted
@@ -147,14 +259,9 @@ impl TimetableKernel {
                     }
                 }
             };
-            let patterns::Bound {
-                arrival,
-                boardings: boarding_bound,
-                scans: initial_scanned,
-                corridor,
-            } = bound;
+            let initial_scanned = bound.scans;
             let initial_query_ns = started.elapsed().as_nanos() as f64;
-            if !arrival.is_finite() {
+            if !bound.arrival.is_finite() {
                 let mut result = empty_result(started, true, "no_path_within_transfer_limit");
                 result.status = "blocked".to_owned();
                 result.scanned_departures = initial_scanned;
@@ -163,34 +270,7 @@ impl TimetableKernel {
             // The shared capped scan supplies a proven feasible arrival. Its
             // worst-case walking bound admits every witness at that arrival;
             // exact rounds recover the least-boardings/least-walking chain.
-            let result = self.point_rounds(
-                TimetableParetoQueryInput {
-                    origin_stops: input.origin_stops.clone(),
-                    origin_walk_seconds: input.origin_walk_seconds.clone(),
-                    origin_candidate_indices: input.origin_candidate_indices.clone(),
-                    destination_stops: input.destination_stops.clone(),
-                    destination_walk_seconds: input.destination_walk_seconds.clone(),
-                    destination_candidate_indices: input.destination_candidate_indices.clone(),
-                    departure: input.departure,
-                    horizon: input.horizon,
-                    allow_pre_ride_transfers: input.allow_pre_ride_transfers,
-                    allow_post_ride_transfers: input.allow_post_ride_transfers,
-                    earliest_arrival: arrival,
-                    boarding_upper_bound: boarding_bound,
-                    candidate_destination_index: 0,
-                    candidate_walking_seconds: f64::MAX,
-                    arrival_slack_seconds: 0.0,
-                    transfer_penalty_seconds: 0.0,
-                    walk_reluctance: 0.0,
-                    collect_alternatives: None,
-                    alternative_ranking: None,
-                    alternative_limit: None,
-                    restriction_mode: None,
-                    deadline_objective: None,
-                },
-                None,
-                corridor,
-            )?;
+            let result = self.certify_bound(input, bound, 0.)?;
             if !result.improved_candidate {
                 return Err(Error::from_reason(
                     "Capped timetable arrival has no matching exact journey witness.",
@@ -224,6 +304,10 @@ impl TimetableKernel {
                 explicit_transfer_checks: result.explicit_transfer_checks,
             });
         }
+        let bounds = match goal {
+            ScalarGoal::Deadline(bounds) => Some(bounds),
+            _ => None,
+        };
         let transfer_buffer_seconds = self.minimum_transfer_buffer_seconds;
         let Self {
             stop_count,
