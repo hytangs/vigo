@@ -22,11 +22,7 @@ pub(crate) struct AccessContext {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Materialized {
-    #[serde(
-        deserialize_with = "shared_transfers",
-        serialize_with = "pack_transfers"
-    )]
-    pub transfers: Vec<(String, Vec<Transfer>)>,
+    pub transfers: Transfers,
     #[serde(
         deserialize_with = "shared_shortcuts",
         serialize_with = "pack_shortcuts"
@@ -67,11 +63,175 @@ pub(crate) struct AccessIndex {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(crate) struct Transfer<T = Shared> {
+pub(crate) struct Transfer<T> {
     pub to_stop_id: T,
     pub min_transfer_time: Option<f64>,
     pub provenance: Option<T>,
     pub path_distance_m: Option<f64>,
+}
+
+/// Walking transfers grouped by origin stop. A region has hundreds of
+/// thousands, so an edge holds indices into one name table, not its own text.
+#[derive(Default)]
+pub(crate) struct Transfers {
+    names: Vec<Shared>,
+    /// Each origin stop, with the end of its edges.
+    rows: Vec<(String, usize)>,
+    edges: Vec<TransferEdge>,
+}
+
+/// `u32::MAX` is an absent provenance, and NaN an absent number: neither the
+/// portable JSON nor the packed form can hold a NaN.
+struct TransferEdge {
+    to: u32,
+    provenance: u32,
+    min_transfer_time: f64,
+    path_distance_m: f64,
+}
+
+impl Transfers {
+    /// The number of transfers from every stop.
+    pub(super) fn edge_count(&self) -> usize {
+        self.edges.len()
+    }
+    /// Each origin stop, in row order.
+    pub(super) fn origins(&self) -> impl Iterator<Item = &String> {
+        self.rows.iter().map(|(from, _)| from)
+    }
+    /// The transfers of one row.
+    pub(super) fn row(&self, index: usize) -> impl Iterator<Item = Transfer<&str>> {
+        self.ids(index).map(|e| Transfer {
+            to_stop_id: &*self.names[e.to_stop_id as usize],
+            min_transfer_time: e.min_transfer_time,
+            provenance: e.provenance.map(|p| &*self.names[p as usize]),
+            path_distance_m: e.path_distance_m,
+        })
+    }
+    fn ids(&self, index: usize) -> impl ExactSizeIterator<Item = Transfer<u32>> {
+        let start = index.checked_sub(1).map_or(0, |i| self.rows[i].1);
+        let present = |v: f64| (!v.is_nan()).then_some(v);
+        self.edges[start..self.rows[index].1]
+            .iter()
+            .map(move |e| Transfer {
+                to_stop_id: e.to,
+                min_transfer_time: present(e.min_transfer_time),
+                provenance: (e.provenance != u32::MAX).then_some(e.provenance),
+                path_distance_m: present(e.path_distance_m),
+            })
+    }
+    fn push_row<T>(
+        &mut self,
+        from: String,
+        edges: impl IntoIterator<Item = Transfer<T>>,
+        mut id: impl FnMut(&mut Vec<Shared>, T) -> u32,
+    ) {
+        for e in edges {
+            let edge = TransferEdge {
+                to: id(&mut self.names, e.to_stop_id),
+                provenance: e.provenance.map_or(u32::MAX, |p| id(&mut self.names, p)),
+                min_transfer_time: e.min_transfer_time.unwrap_or(f64::NAN),
+                path_distance_m: e.path_distance_m.unwrap_or(f64::NAN),
+            };
+            self.edges.push(edge);
+        }
+        self.rows.push((from, self.edges.len()));
+    }
+    /// Joins consecutive parts, naming each stop once in order of first use.
+    fn join(parts: Vec<Self>) -> Self {
+        let mut parts = parts.into_iter();
+        let mut all = parts.next().unwrap_or_default();
+        let mut names = NameIds::of(&all.names);
+        all.rows
+            .reserve_exact(parts.as_slice().iter().map(|p| p.rows.len()).sum());
+        all.edges
+            .reserve_exact(parts.as_slice().iter().map(|p| p.edges.len()).sum());
+        for part in parts {
+            let ids: Vec<u32> = part
+                .names
+                .iter()
+                .map(|name| names.get(&mut all.names, name))
+                .collect();
+            let base = all.edges.len();
+            all.edges
+                .extend(part.edges.into_iter().map(|e| TransferEdge {
+                    to: ids[e.to as usize],
+                    provenance: ids.get(e.provenance as usize).copied().unwrap_or(u32::MAX),
+                    ..e
+                }));
+            all.rows
+                .extend(part.rows.into_iter().map(|(from, end)| (from, base + end)));
+        }
+        all
+    }
+    fn shrink(mut self) -> Self {
+        self.names.shrink_to_fit();
+        self.rows.shrink_to_fit();
+        self.edges.shrink_to_fit();
+        self
+    }
+    pub(super) fn heap_bytes(&self) -> usize {
+        use super::memory::Heap;
+        self.names.heap_bytes()
+            + self.rows.heap_bytes()
+            + self.edges.capacity() * size_of::<TransferEdge>()
+    }
+}
+
+/// The index of each name in a table that keeps one copy of it.
+#[derive(Default)]
+struct NameIds(vigo_format::IdMap<Shared, u32>);
+impl NameIds {
+    fn of(names: &[Shared]) -> Self {
+        Self(names.iter().cloned().zip(0..).collect())
+    }
+    fn get(&mut self, names: &mut Vec<Shared>, name: &str) -> u32 {
+        if let Some(&id) = self.0.get(name) {
+            return id;
+        }
+        let id = names.len() as u32;
+        let shared: Shared = name.into();
+        names.push(shared.clone());
+        self.0.insert(shared, id);
+        id
+    }
+}
+
+// Binary cache rows reference the name table. The portable JSON keeps the
+// original inline names.
+impl Serialize for Transfers {
+    fn serialize<S: serde::Serializer>(&self, output: S) -> Result<S::Ok, S::Error> {
+        let rows: Vec<_> = (0..self.rows.len())
+            .map(|i| (&self.rows[i].0, self.ids(i).collect::<Vec<_>>()))
+            .collect();
+        (&self.names, rows).serialize(output)
+    }
+}
+impl<'de> Deserialize<'de> for Transfers {
+    fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        let mut transfers = Self::default();
+        if input.is_human_readable() {
+            let mut names = NameIds::default();
+            portable_rows(input, |from, edges: Vec<Transfer<Name<'de>>>| {
+                transfers.push_row(from, edges, |table, Name(name)| names.get(table, &name));
+            })?;
+        } else {
+            let (names, rows) =
+                <(Vec<Shared>, Vec<(String, Vec<Transfer<u32>>)>)>::deserialize(input)?;
+            let known = |id: u32| (id as usize) < names.len();
+            if !rows
+                .iter()
+                .flat_map(|(_, edges)| edges)
+                .all(|e| known(e.to_stop_id) && e.provenance.is_none_or(known))
+            {
+                return Err(serde::de::Error::custom("Bad transfer name"));
+            }
+            transfers.names = names;
+            for (from, edges) in rows {
+                transfers.push_row(from, edges, |_, id| id);
+            }
+        }
+        Ok(transfers.shrink())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -124,30 +284,6 @@ impl<'a> Dictionary<'a> {
         })
     }
 }
-fn pack_transfers<S: serde::Serializer>(
-    rows: &[(String, Vec<Transfer>)],
-    output: S,
-) -> Result<S::Ok, S::Error> {
-    let mut d = Dictionary::default();
-    let packed: Vec<_> = rows
-        .iter()
-        .map(|(from, edges)| {
-            (
-                from,
-                edges
-                    .iter()
-                    .map(|e| Transfer {
-                        to_stop_id: d.id(&e.to_stop_id),
-                        min_transfer_time: e.min_transfer_time,
-                        provenance: e.provenance.as_ref().map(|p| d.id(p)),
-                        path_distance_m: e.path_distance_m,
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .collect();
-    (d.names, packed).serialize(output)
-}
 fn pack_shortcuts<S: serde::Serializer>(
     rows: &[(String, Vec<TransferShortcut>)],
     output: S,
@@ -182,77 +318,32 @@ fn pack_shortcuts<S: serde::Serializer>(
 
 // Decode each portable row once. Only the current row needs temporary
 // storage, and all rows in a column share the same dictionary.
-fn portable_rows<'de, D, T, U, F>(input: D, expand: F) -> Result<Rows<U>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-    F: Fn(Vec<T>, &mut Names) -> Vec<U>,
-{
+fn portable_rows<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    input: D,
+    push: impl FnMut(String, Vec<T>),
+) -> Result<(), D::Error> {
     struct RowsVisitor<T, F>(F, std::marker::PhantomData<T>);
-    impl<'de, T: Deserialize<'de>, U, F: Fn(Vec<T>, &mut Names) -> Vec<U>> serde::de::Visitor<'de>
+    impl<'de, T: Deserialize<'de>, F: FnMut(String, Vec<T>)> serde::de::Visitor<'de>
         for RowsVisitor<T, F>
     {
-        type Value = Rows<U>;
+        type Value = ();
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
             f.write_str("a list of transfer rows")
         }
         fn visit_seq<A: serde::de::SeqAccess<'de>>(
-            self,
+            mut self,
             mut seq: A,
         ) -> Result<Self::Value, A::Error> {
-            let mut names = Names::default();
-            let mut rows = Vec::new();
             while let Some((from, edges)) = seq.next_element()? {
-                rows.push((from, (self.0)(edges, &mut names)));
+                (self.0)(from, edges);
             }
-            Ok(rows)
+            Ok(())
         }
     }
-    input.deserialize_seq(RowsVisitor(expand, std::marker::PhantomData))
+    input.deserialize_seq(RowsVisitor(push, std::marker::PhantomData))
 }
 
-fn intern_transfers(edges: Vec<Transfer<Name<'_>>>, names: &mut Names) -> Vec<Transfer> {
-    expand_transfers(edges, |id| Ok::<_, std::convert::Infallible>(names.get(id))).unwrap()
-}
-
-fn shared_transfers<'de, D: Deserializer<'de>>(
-    input: D,
-) -> Result<Vec<(String, Vec<Transfer>)>, D::Error> {
-    if input.is_human_readable() {
-        portable_rows(input, intern_transfers)
-    } else {
-        let (names, rows) = <(Vec<Shared>, Vec<(String, Vec<Transfer<u32>>)>)>::deserialize(input)?;
-        rows.into_iter()
-            .map(|(from, edges)| {
-                let edges = expand_transfers(edges, |id| {
-                    names
-                        .get(id as usize)
-                        .cloned()
-                        .ok_or_else(|| serde::de::Error::custom("Bad transfer name"))
-                })?;
-                Ok((from, edges))
-            })
-            .collect()
-    }
-}
 type Rows<T> = Vec<(String, Vec<T>)>;
-fn expand_transfers<T, E>(
-    edges: Vec<Transfer<T>>,
-    mut name: impl FnMut(T) -> Result<Shared, E>,
-) -> Result<Vec<Transfer>, E> {
-    edges
-        .into_iter()
-        .map(|e| {
-            Ok(Transfer {
-                to_stop_id: name(e.to_stop_id)?,
-                min_transfer_time: e.min_transfer_time,
-                provenance: e.provenance.map(&mut name).transpose()?,
-                path_distance_m: e.path_distance_m,
-            })
-        })
-        .collect()
-}
-
 fn intern_shortcuts(
     edges: Vec<TransferShortcut<Name<'_>>>,
     names: &mut Names,
@@ -264,7 +355,12 @@ fn shared_shortcuts<'de, D: Deserializer<'de>>(
     input: D,
 ) -> Result<Rows<TransferShortcut>, D::Error> {
     if input.is_human_readable() {
-        portable_rows(input, intern_shortcuts)
+        let mut names = Names::default();
+        let mut rows = Vec::new();
+        portable_rows(input, |from, edges| {
+            rows.push((from, intern_shortcuts(edges, &mut names)));
+        })?;
+        Ok(rows)
     } else {
         let (names, rows) = <(Vec<Shared>, Rows<TransferShortcut<u32>>)>::deserialize(input)?;
         rows.into_iter()
@@ -370,8 +466,28 @@ impl AccessContext {
             },
             || {
                 crate::join_endpoint_access(
-                    || batches(edges, intern_transfers),
-                    || batches(shortcuts, intern_shortcuts),
+                    || {
+                        let parts = batches(edges, |rows| {
+                            let (mut part, mut names) = (Transfers::default(), NameIds::default());
+                            rows.each(|from, edges: Vec<Transfer<Name<'_>>>| {
+                                part.push_row(from, edges, |table, Name(name)| {
+                                    names.get(table, &name)
+                                });
+                            })?;
+                            Some(part)
+                        })?;
+                        Some(Transfers::join(parts).shrink())
+                    },
+                    || {
+                        let parts = batches(shortcuts, |rows| {
+                            let (mut part, mut names) = (Vec::new(), Names::default());
+                            rows.each(|from, edges| {
+                                part.push((from, intern_shortcuts(edges, &mut names)));
+                            })?;
+                            Some(part)
+                        })?;
+                        Some(parts.into_iter().flatten().collect())
+                    },
                 )
             },
         );
@@ -382,12 +498,34 @@ impl AccessContext {
     }
 }
 
-// Parse complete rows in place. Reconstructing a JSON array for each
-// batch copies both large columns and holds those buffers during decoding.
-fn batches<'a, T: Deserialize<'a>, U: Send>(
+/// Complete, comma-separated rows of one portable column.
+struct Batch<'a>(&'a str);
+impl<'a> Batch<'a> {
+    /// Parses the rows in place. Reconstructing a JSON array would copy both
+    /// large columns and hold those buffers during decoding.
+    fn each<T: Deserialize<'a>>(self, mut row: impl FnMut(String, Vec<T>)) -> Option<()> {
+        let mut input = self.0;
+        loop {
+            let mut stream =
+                serde_json::Deserializer::from_str(input).into_iter::<(String, Vec<T>)>();
+            let (from, edges) = stream.next()?.ok()?;
+            row(from, edges);
+            let rest = &input[stream.byte_offset()..];
+            if rest.is_empty() {
+                return Some(());
+            }
+            // Require exactly one comma and a complete following row.
+            // Any ambiguous boundary falls back to the full decoder.
+            input = rest.strip_prefix(',')?;
+        }
+    }
+}
+
+/// Decodes a column in consecutive batches on the endpoint pool, in order.
+fn batches<'a, U: Send>(
     column: &'a str,
-    expand: impl Fn(Vec<T>, &mut Names) -> Vec<U> + Sync,
-) -> Option<Rows<U>> {
+    decode: impl Fn(Batch<'a>) -> Option<U> + Sync,
+) -> Option<Vec<U>> {
     if column.is_empty() {
         return Some(Vec::new());
     }
@@ -404,29 +542,9 @@ fn batches<'a, T: Deserialize<'a>, U: Send>(
         remaining = &remaining[end + 1..];
     }
     batches.push(remaining);
-    let ordered = crate::map_on_endpoint_pool(&batches, |&batch| {
-        let mut names = Names::default();
-        let mut rows = Vec::new();
-        let mut input = batch;
-        loop {
-            let mut stream =
-                serde_json::Deserializer::from_str(input).into_iter::<(String, Vec<T>)>();
-            let (from, edges) = stream.next()?.ok()?;
-            rows.push((from, expand(edges, &mut names)));
-            let rest = &input[stream.byte_offset()..];
-            if rest.is_empty() {
-                return Some(rows);
-            }
-            // Require exactly one comma and a complete following row.
-            // Any ambiguous boundary falls back to the full decoder.
-            input = rest.strip_prefix(',')?;
-        }
-    });
-    let mut rows = Vec::with_capacity(ordered.iter().flatten().map(Vec::len).sum());
-    for batch in ordered {
-        rows.extend(batch?);
-    }
-    Some(rows)
+    crate::map_on_endpoint_pool(&batches, |&batch| decode(Batch(batch)))
+        .into_iter()
+        .collect()
 }
 
 #[cfg(test)]
@@ -466,6 +584,60 @@ mod tests {
         let legacy = text.replacen(r#""transfers":["#, r#""transfers": ["#, 1);
         assert!(AccessContext::parallel(&legacy).is_none());
         assert_eq!(packed(AccessContext::decode(&legacy).unwrap().1), bytes);
+    }
+
+    #[test]
+    fn transfer_table_keeps_the_packed_layout_and_absent_values() {
+        type Row<T> = Vec<(String, Vec<Transfer<T>>)>;
+        let legacy = bincode::config::legacy();
+        let text = r#"[["A",[{"to_stop_id":"B","min_transfer_time":1.5,"provenance":"GTFS"},
+            {"to_stop_id":"A","provenance":null,"path_distance_m":0}]],["C",[]],
+            ["B",[{"to_stop_id":"C","min_transfer_time":0,"provenance":"B","path_distance_m":7.25}]]]"#;
+        let transfers: Transfers = serde_json::from_str(text).unwrap();
+        assert_eq!(transfers.edge_count(), 3);
+        assert_eq!(transfers.origins().collect::<Vec<_>>(), ["A", "C", "B"]);
+        let row = |t: &Transfers, i| {
+            t.row(i)
+                .map(|e| {
+                    let (to, provenance) =
+                        (e.to_stop_id.to_owned(), e.provenance.map(String::from));
+                    (to, e.min_transfer_time, provenance, e.path_distance_m)
+                })
+                .collect::<Vec<_>>()
+        };
+        let label = |v: &str| Some(v.to_owned());
+        assert_eq!(
+            row(&transfers, 0),
+            [
+                ("B".into(), Some(1.5), label("GTFS"), None),
+                ("A".into(), None, None, Some(0.))
+            ]
+        );
+        assert!(row(&transfers, 1).is_empty());
+        assert_eq!(
+            row(&transfers, 2),
+            [("C".into(), Some(0.), label("B"), Some(7.25))]
+        );
+
+        // Earlier runtimes read and write this cache as inline rows.
+        let bytes = bincode::serde::encode_to_vec(&transfers, legacy).unwrap();
+        let ((names, rows), used): ((Vec<String>, Row<u32>), _) =
+            bincode::serde::decode_from_slice(&bytes, legacy).unwrap();
+        assert_eq!(used, bytes.len());
+        assert_eq!(names, ["B", "GTFS", "A", "C"]);
+        assert_eq!(rows[0].1[1].provenance, None);
+        let pack = |rows: &Row<u32>| bincode::serde::encode_to_vec((&names, rows), legacy).unwrap();
+        assert_eq!(pack(&rows), bytes);
+        let read = |bytes: &[u8]| {
+            bincode::serde::decode_from_slice::<Transfers, _>(bytes, legacy).map(|(t, _)| t)
+        };
+        let restored = read(&bytes).unwrap();
+        for i in 0..3 {
+            assert_eq!(row(&restored, i), row(&transfers, i));
+        }
+        let mut broken = rows;
+        broken[2].1[0].to_stop_id = 4;
+        assert!(read(&pack(&broken)).is_err());
     }
 
     #[test]

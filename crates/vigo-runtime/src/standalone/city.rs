@@ -1222,9 +1222,9 @@ impl City {
         let transfer_rows = access
             .materialized
             .transfers
-            .iter()
+            .origins()
             .enumerate()
-            .map(|(i, (id, _))| (id.clone(), i))
+            .map(|(i, id)| (id.clone(), i))
             .collect();
         let transfer_shortcut_rows = access
             .materialized
@@ -1600,11 +1600,7 @@ impl City {
                 }
             }
         }
-        let edges = saved
-            .transfers
-            .iter()
-            .map(|(_, rows)| rows.len())
-            .sum::<usize>()
+        let edges = saved.transfers.edge_count()
             + saved
                 .transfer_shortcuts
                 .iter()
@@ -1613,12 +1609,12 @@ impl City {
         let mut transfer_from = Vec::with_capacity(edges);
         let mut transfer_to = Vec::with_capacity(edges);
         let mut transfer_seconds = Vec::with_capacity(edges);
-        for (from, edges) in &saved.transfers {
+        for (row, from) in saved.transfers.origins().enumerate() {
             let Some(&a) = index.get(from) else {
                 continue;
             };
-            for edge in edges {
-                if let Some(&b) = index.get(&*edge.to_stop_id) {
+            for edge in saved.transfers.row(row) {
+                if let Some(&b) = index.get(edge.to_stop_id) {
                     // The shared transfer index applies forbidden pairs to
                     // all edges, including station shortcuts and fallbacks.
                     let duration = edge.min_transfer_time.unwrap_or(0.);

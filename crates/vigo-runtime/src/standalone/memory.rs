@@ -105,7 +105,11 @@ macro_rules! fields {
 }
 fields!(Stop, id, name, parent);
 fields!(StopRecord, name, lon, lat, parent_station, location_type);
-fields!(Transfer, to_stop_id, provenance);
+impl Heap for Transfers {
+    fn heap_bytes(&self) -> usize {
+        Transfers::heap_bytes(self)
+    }
+}
 fields!(TransferStep, from_stop_id, to_stop_id);
 fields!(TransferShortcut, to_stop_id, steps);
 fields!(

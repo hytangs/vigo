@@ -302,10 +302,8 @@ impl City {
                                 .transfer_rows
                                 .get(from)
                                 .and_then(|&i| {
-                                    self.access.materialized.transfers[i]
-                                        .1
-                                        .iter()
-                                        .find(|edge| &*edge.to_stop_id == to)
+                                    let mut row = self.access.materialized.transfers.row(i);
+                                    row.find(|edge| edge.to_stop_id == to)
                                 })
                                 .is_none_or(|edge| edge.path_distance_m.is_none())
                         {
@@ -334,22 +332,19 @@ impl City {
                 value["stationAccessStatus"] = json!("unverified");
             }
         } else if let (Some(from), Some(to)) = (&ids[0], &ids[1]) {
-            let row = self
-                .transfer_rows
-                .get(from)
-                .map(|&i| &self.access.materialized.transfers[i].1);
-            let transfer = row.and_then(|rows| {
-                rows.iter().find(|r| {
-                    *r.to_stop_id == **to
-                        && r.min_transfer_time
-                            .is_some_and(|s| s.trunc() <= duration + 0.001)
-                })
+            let transfers = &self.access.materialized.transfers;
+            let row = self.transfer_rows.get(from);
+            let mut rules = row.into_iter().flat_map(|&i| transfers.row(i));
+            let transfer = rules.find(|r| {
+                r.to_stop_id == *to
+                    && r.min_transfer_time
+                        .is_some_and(|s| s.trunc() <= duration + 0.001)
             });
             // Only an OSM-certified transfer is a street walk. A station link
             // without a transfer row keeps its modeled time and claims no path.
             let linked = row
-                .and_then(|rows| rows.iter().find(|r| *r.to_stop_id == **to))
-                .and_then(|r| r.provenance.as_deref())
+                .and_then(|&i| transfers.row(i).find(|r| r.to_stop_id == *to))
+                .and_then(|r| r.provenance)
                 .unwrap_or("parent_station_fallback");
             if transfer.is_none() && linked != "osm_certified_radial" {
                 source_only = true;
@@ -357,7 +352,7 @@ impl City {
             }
             if let Some(transfer) = transfer {
                 rule_distance = transfer.path_distance_m;
-                let source = transfer.provenance.as_deref().unwrap_or("unknown");
+                let source = transfer.provenance.unwrap_or("unknown");
                 value["transferSource"] = json!(source);
                 if source != "osm_certified_radial" {
                     source_only = true;
