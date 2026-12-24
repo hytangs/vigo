@@ -21,26 +21,107 @@ struct Pattern {
     starts: Vec<u32>,
 }
 
-// A single index per worker. Retiming or rebinding the workspace discards
-// both the pending interval and its index. A one-off query never builds it.
+// A worker keeps at most one partial or complete window. A single miss
+// cannot displace it. Rebinding or retiming clears the whole cache.
 #[derive(Default)]
 pub(super) struct Cache {
     pending: Option<(u32, u32)>,
-    index: Option<Index>,
+    state: State,
 }
+
+#[derive(Default)]
+enum State {
+    #[default]
+    Empty,
+    Building(Box<Builder>),
+    Ready(Index),
+    Disabled,
+}
+
+// The first slice is deliberately small for coincident departures. Grow
+// only on repeated use. Work is counted in scan events and calls, not time.
+// A complete run or posting list can carry a slice past its target.
+const FIRST_SLICE: usize = 1024;
+const MAX_SLICE: usize = 16_384;
+const MAX_INDEX_BYTES: usize = 32 * 1024 * 1024;
 
 impl Cache {
     pub(super) fn byte_length(&self) -> usize {
-        self.index.as_ref().map_or(0, Index::byte_length)
+        match &self.state {
+            State::Building(b) => b.byte_length(),
+            State::Ready(index) => index.byte_length(),
+            _ => 0,
+        }
+    }
+
+    fn advance(&mut self, k: &TimetableKernel, bounds: (u32, u32), limit: usize) {
+        let (lower, upper) = bounds;
+        if self.pending.replace(bounds) != Some(bounds) || matches!(self.state, State::Disabled) {
+            return;
+        }
+        if !matches!(&self.state, State::Building(b) if b.index.lower == lower && b.index.upper == upper)
+        {
+            let a = k.scan_times.partition_point(|&t| t < lower);
+            let b = k.scan_times.partition_point(|&t| t <= upper);
+            let cursor = k.scan_time_offsets[a] as usize;
+            let end = k.scan_time_offsets[b] as usize;
+            if end - cursor < k.stop_count.max(8192) {
+                return;
+            }
+            if k.stop_count > limit / (2 * size_of::<Vec<u32>>()) {
+                self.state = State::Disabled;
+                return;
+            }
+            self.state = State::Building(Box::new(Builder {
+                cursor,
+                end,
+                slice: FIRST_SLICE,
+                index: Index {
+                    lower,
+                    upper,
+                    ..Index::default()
+                },
+                ..Builder::default()
+            }));
+        }
+        let State::Building(mut b) = std::mem::take(&mut self.state) else {
+            unreachable!()
+        };
+        let done = b.step(k, b.slice, limit);
+        b.slice = (b.slice * 4).min(MAX_SLICE);
+        self.state = if b.byte_length() > limit {
+            State::Disabled
+        } else if done {
+            self.pending = None;
+            State::Ready(b.index)
+        } else {
+            State::Building(b)
+        };
     }
 }
 
+#[derive(Default)]
 struct Index {
     lower: u32,
     upper: u32,
     lines: Vec<Pattern>,
     boards: Vec<Vec<(u32, u32, u32, u32)>>,
     exits: Vec<Vec<(u32, u32)>>,
+    // Capacities of the inner vectors, maintained as they grow.
+    inner_bytes: usize,
+}
+
+#[derive(Default)]
+struct Builder {
+    index: Index,
+    cursor: usize,
+    end: usize,
+    slice: usize,
+    posted: usize,
+    shape: Vec<Call>,
+    // Hashes only select candidates. Always compare all calls before reuse.
+    heads: HashMap<u64, usize>,
+    previous: Vec<usize>,
 }
 
 pub(super) struct Bound {
@@ -63,10 +144,17 @@ fn first_matching(mut start: usize, mut end: usize, predicate: impl Fn(usize) ->
     start
 }
 
-impl Index {
-    fn build(k: &TimetableKernel, lower: u32, upper: u32) -> Self {
-        let mut lines: Vec<Pattern> = Vec::new();
-        let mut groups = HashMap::<Vec<Call>, Vec<usize>>::new();
+impl Builder {
+    fn byte_length(&self) -> usize {
+        size_of::<Self>()
+            + self.index.byte_length()
+            + column_bytes(&self.shape)
+            + column_bytes(&self.previous)
+            + self.heads.capacity() * (size_of::<(u64, usize)>() + 1)
+    }
+
+    fn step(&mut self, k: &TimetableKernel, mut budget: usize, limit: usize) -> bool {
+        use std::hash::BuildHasher;
         let dep = k.departure_seconds.view();
         let arr = k.arrival_seconds.view();
         let from = k.from_stop.view();
@@ -74,26 +162,30 @@ impl Index {
         let board = k.can_board.view();
         let alight = k.can_alight.view();
         let gap = k.continuity_break.view();
-        let mut order = Vec::new();
-        for run in 0..k.run_count {
-            let mut start = k.run_start[run] as usize;
-            let mut end = k.run_end[run] as usize;
-            if dep[end - 1] < lower || arr[start] > upper {
+
+        let lower = self.index.lower;
+        let upper = self.index.upper;
+        // Visit each run at its first departure in the window. The existing
+        // ordered scan already sorts these starts, including clipped runs.
+        while self.cursor < self.end {
+            if budget == 0 || self.byte_length() > limit {
+                return false;
+            }
+            let run = k.scan_events[self.cursor].run();
+            let start = k.scan_segments[self.cursor] as usize;
+            self.cursor += 1;
+            budget -= 1;
+            if (start > k.run_start[run] as usize && dep[start - 1] >= lower) || arr[start] > upper
+            {
                 continue;
             }
-            if dep[start] < lower {
-                start = first_matching(start, end, |i| dep[i] >= lower);
-            }
+            let mut end = k.run_end[run] as usize;
             if arr[end - 1] > upper {
                 end = first_matching(start, end, |i| arr[i] > upper);
             }
-            if start < end {
-                order.push((dep[start], run, start, end));
-            }
-        }
-        order.sort_unstable_by_key(|x| x.0);
-        let mut shape = Vec::new();
-        for (_, run, start, end) in order {
+            let len = end - start;
+            budget = budget.saturating_sub(len);
+            let shape = &mut self.shape;
             shape.clear();
             for i in start..end {
                 let bridge =
@@ -104,71 +196,98 @@ impl Index {
                     bridge: if bridge { from[i + 1] } else { NEVER },
                 });
             }
-            let ids = match groups.get_mut(&shape) {
-                Some(v) => v,
-                None => groups.entry(shape.clone()).or_default(),
-            };
-            let matching = ids.iter().rev().copied().find(|&id| {
-                let last = *lines[id].starts.last().unwrap() as usize;
-                // A bridge exit uses the *next* departure even when that
-                // segment's arrival falls outside this index's time range.
-                let len = end - start;
-                (shape[len - 1].bridge == NEVER || dep[last + len] <= dep[end])
+            let lines = &mut self.index.lines;
+            let key = self.heads.hasher().hash_one(&*shape);
+            let head = self.heads.entry(key).or_insert(usize::MAX);
+            let mut id = *head;
+            while id != usize::MAX {
+                let line = &lines[id];
+                let last = *line.starts.last().unwrap() as usize;
+                // An exit on a bridge may use a departure past the window.
+                if line.calls == *shape
+                    && (shape[len - 1].bridge == NEVER || dep[last + len] <= dep[end])
                     && (0..len)
                         .all(|i| dep[last + i] <= dep[start + i] && arr[last + i] <= arr[start + i])
-            });
-            let id = matching.unwrap_or_else(|| {
-                let id = lines.len();
-                ids.push(id);
+                {
+                    break;
+                }
+                // More splits are safe. Never spend a whole query walking
+                // a long chain of mutually overtaking runs.
+                budget = budget.saturating_sub(len);
+                if budget == 0 {
+                    id = usize::MAX;
+                    break;
+                }
+                id = self.previous[id];
+            }
+            if id == usize::MAX {
+                id = lines.len();
+                self.previous.push(*head);
+                *head = id;
+                let calls = shape.clone();
+                self.index.inner_bytes += column_bytes(&calls);
                 lines.push(Pattern {
-                    calls: shape.clone(),
+                    calls,
                     starts: Vec::new(),
                 });
-                id
-            });
-            lines[id].starts.push(start as u32);
+            }
+            let starts = &mut lines[id].starts;
+            let before = column_bytes(starts);
+            starts.push(start as u32);
+            self.index.inner_bytes += column_bytes(starts) - before;
         }
-        let mut boards = vec![Vec::new(); k.stop_count];
-        let mut exits = vec![Vec::new(); k.stop_count];
-        for (l, line) in lines.iter().enumerate() {
+
+        // Only publish complete stop postings. No partial bound can be used
+        // to prune a journey while either pass is still in progress.
+        if self.index.boards.is_empty() {
+            self.heads = HashMap::new();
+            self.previous = Vec::new();
+            self.shape = Vec::new();
+            self.index.boards = vec![Vec::new(); k.stop_count];
+            self.index.exits = vec![Vec::new(); k.stop_count];
+        }
+        let index = &mut self.index;
+        while self.posted < index.lines.len() {
+            if budget == 0 || index.byte_length() > limit {
+                return false;
+            }
+            let l = self.posted;
+            let line = &index.lines[l];
+            budget = budget.saturating_sub(line.calls.len());
+            self.posted += 1;
             for (pos, c) in line.calls.iter().enumerate() {
                 let key = (l as u32, pos as u32);
                 if c.board != NEVER {
-                    boards[c.board as usize].push((
+                    let list = &mut index.boards[c.board as usize];
+                    let before = column_bytes(list);
+                    list.push((
                         key.0,
                         key.1,
                         dep[line.starts[0] as usize + pos],
                         dep[*line.starts.last().unwrap() as usize + pos],
                     ));
+                    index.inner_bytes += column_bytes(list) - before;
                 }
-                if c.exit != NEVER {
-                    exits[c.exit as usize].push(key);
-                }
-                if c.bridge != NEVER {
-                    exits[c.bridge as usize].push(key);
+                for stop in [c.exit, c.bridge] {
+                    if stop != NEVER {
+                        let list = &mut index.exits[stop as usize];
+                        let before = column_bytes(list);
+                        list.push(key);
+                        index.inner_bytes += column_bytes(list) - before;
+                    }
                 }
             }
         }
-        Self {
-            lower,
-            upper,
-            lines,
-            boards,
-            exits,
-        }
+        true
     }
+}
 
-    pub(super) fn byte_length(&self) -> usize {
-        column_bytes(&self.lines)
-            + self
-                .lines
-                .iter()
-                .map(|l| column_bytes(&l.calls) + column_bytes(&l.starts))
-                .sum::<usize>()
+impl Index {
+    fn byte_length(&self) -> usize {
+        self.inner_bytes
+            + column_bytes(&self.lines)
             + column_bytes(&self.boards)
-            + self.boards.iter().map(column_bytes).sum::<usize>()
             + column_bytes(&self.exits)
-            + self.exits.iter().map(column_bytes).sum::<usize>()
     }
 
     fn bound(&self, k: &TimetableKernel, q: &TimetableQueryInput, cap: usize) -> Bound {
@@ -615,32 +734,22 @@ impl TimetableKernel {
             return None;
         }
         let cache = &mut self.query.forward_workspace.patterns;
-        // Use a superset for nearby departure times. Departures outside
-        // the query's own bounds are still checked at every boarding.
         const HALF_HOUR: u32 = 1800;
         let start = (q.departure.min(f64::from(EXIT_TIME_MASK)) as u32) / HALF_HOUR * HALF_HOUR;
         let end = (q.horizon.min(f64::from(EXIT_TIME_MASK)) as u32).div_ceil(HALF_HOUR) * HALF_HOUR;
-        if cache
-            .index
-            .as_ref()
-            .is_none_or(|x| start < x.lower || end > x.upper)
-        {
-            if cache.pending.replace((start, end)) != Some((start, end)) {
-                return None;
-            }
-            let a = self.scan_times.partition_point(|&t| t < start);
-            let b = self.scan_times.partition_point(|&t| t <= end);
-            let volume = (self.scan_time_offsets[b] - self.scan_time_offsets[a]) as usize;
-            if volume < self.stop_count.max(8192) {
-                return None;
-            }
-            // Replace only after a second request for the same interval.
-            cache.index = None;
-            let index = Index::build(self, start, end);
-            self.query.forward_workspace.patterns.index = Some(index);
+        if matches!(&cache.state, State::Ready(x) if start >= x.lower && end <= x.upper) {
+            cache.pending = None;
+        } else {
+            let mut state = std::mem::take(cache);
+            state.advance(self, (start, end), MAX_INDEX_BYTES);
+            self.query.forward_workspace.patterns = state;
         }
-        self.query.forward_workspace.patterns.pending = None;
-        let index = self.query.forward_workspace.patterns.index.as_ref()?;
+        let State::Ready(index) = &self.query.forward_workspace.patterns.state else {
+            return None;
+        };
+        if start < index.lower || end > index.upper {
+            return None;
+        }
         Some(index.bound(self, q, cap as usize))
     }
 }
@@ -776,11 +885,185 @@ mod tests {
     }
 
     #[test]
+    fn only_completed_windows_can_prune_and_one_miss_does_not_evict() {
+        let mut k = service(false);
+        let a = query();
+        let b = TimetableQueryInput {
+            horizon: 1801.,
+            ..query()
+        };
+        for q in [&a, &b, &a] {
+            assert!(k.point_bound(q, 4).is_none());
+        }
+        assert_eq!(k.query.forward_workspace.patterns.byte_length(), 0);
+        for _ in 0..2 {
+            assert!(k.point_bound(&a, 4).is_none());
+            assert!(matches!(
+                k.query.forward_workspace.patterns.state,
+                State::Building(_)
+            ));
+        }
+        assert_eq!(k.point_bound(&a, 4).unwrap().arrival, 28.5);
+        for _ in 0..2 {
+            assert!(k.point_bound(&b, 4).is_none());
+            assert!(k.point_bound(&a, 4).is_some());
+        }
+        for _ in 0..3 {
+            assert!(k.point_bound(&b, 4).is_none());
+        }
+        assert_eq!(k.point_bound(&b, 4).unwrap().arrival, 28.5);
+        assert!(k.point_bound(&a, 4).is_some());
+        let State::Ready(index) = &k.query.forward_workspace.patterns.state else {
+            panic!()
+        };
+        let allocated = column_bytes(&index.lines)
+            + index
+                .lines
+                .iter()
+                .map(|p| column_bytes(&p.starts) + column_bytes(&p.calls))
+                .sum::<usize>()
+            + column_bytes(&index.boards)
+            + index.boards.iter().map(column_bytes).sum::<usize>()
+            + column_bytes(&index.exits)
+            + index.exits.iter().map(column_bytes).sum::<usize>();
+        assert_eq!(index.byte_length(), allocated);
+    }
+
+    #[test]
+    fn a_run_crossing_the_lower_bound_is_posted_once_at_its_first_in_window_departure() {
+        let k = service(false);
+        let mut cache = Cache::default();
+        // At t=18 runs 0 and 1 have one remaining segment, run 2 has
+        // ended and run 3 has not started. The 8192 filler runs all fit.
+        for _ in 0..10 {
+            cache.advance(&k, (18, 1800), MAX_INDEX_BYTES);
+            if matches!(cache.state, State::Ready(_)) {
+                break;
+            }
+        }
+        let State::Ready(index) = cache.state else {
+            panic!()
+        };
+        let mut starts: Vec<_> = index
+            .lines
+            .iter()
+            .flat_map(|p| p.starts.iter().copied())
+            .collect();
+        starts.sort_unstable();
+        assert_eq!(&starts[..3], &[1, 3, 6]);
+        assert!(starts[3..].iter().copied().eq(8..8200));
+    }
+
+    #[test]
+    fn rebinding_during_the_posting_pass_clears_partial_work() {
+        let mut k = service(false);
+        let mut builder = Builder {
+            index: Index {
+                lower: 0,
+                upper: 1800,
+                ..Index::default()
+            },
+            end: k.scan_segments.len(),
+            ..Builder::default()
+        };
+        while builder.cursor < builder.end {
+            assert!(!builder.step(&k, 1, MAX_INDEX_BYTES));
+        }
+        assert!(!builder.step(&k, 1, MAX_INDEX_BYTES));
+        assert_eq!(builder.posted, 1);
+        k.query.forward_workspace.patterns.state = State::Building(Box::new(builder));
+        let workspace = k.take_query_workspace();
+        k.install_query_workspace(workspace);
+        assert!(matches!(
+            k.query.forward_workspace.patterns.state,
+            State::Empty
+        ));
+        assert!(k.point_bound(&query(), 4).is_none());
+    }
+
+    #[test]
+    fn unfinished_work_is_discarded_on_retime_or_memory_limit() {
+        let mut k = service(false);
+        for _ in 0..3 {
+            assert!(k.point_bound(&query(), 4).is_none());
+        }
+        assert!(k.query.forward_workspace.patterns.byte_length() > 0);
+        let update = SegmentClock {
+            trip: 3,
+            offset: 1,
+            departure: 22,
+            arrival: 26,
+        };
+        assert!(k.retime_segments(&[update], &mut TimetableBlockPool::default()));
+        assert!(matches!(
+            k.query.forward_workspace.patterns.state,
+            State::Empty
+        ));
+        let mut state = Cache::default();
+        for _ in 0..4 {
+            state.advance(&k, (0, 1800), 1024);
+        }
+        assert!(matches!(state.state, State::Disabled));
+        assert_eq!(state.byte_length(), 0);
+        k.query.forward_workspace.patterns = state;
+        let result = k.route_scalar_csa(query()).unwrap();
+        assert_eq!(result.best_arrival, Some(28.5));
+        assert_eq!(result.chain_trip_or_candidate, [6, 1]);
+    }
+
+    #[test]
+    fn sliced_windows_match_unindexed_search_across_cutoffs_and_caps() {
+        for bridges in [false, true] {
+            let mut indexed = service(bridges);
+            let mut fallback = service(bridges);
+            fallback.query.forward_workspace.patterns.state = State::Disabled;
+            let mut cache = Cache::default();
+            for _ in 0..100 {
+                cache.advance(&indexed, (0, 3600), MAX_INDEX_BYTES);
+                if matches!(cache.state, State::Ready(_)) {
+                    break;
+                }
+            }
+            assert!(matches!(cache.state, State::Ready(_)));
+            indexed.query.forward_workspace.patterns = cache;
+            for departure in [0.0, 0.5, 6., 10., 11.1, 12., 13., 21.] {
+                for horizon in [21., 24.9, 25., 30., 1800., 1820.] {
+                    for cap in 1..=4 {
+                        let q = TimetableQueryInput {
+                            departure,
+                            horizon,
+                            maximum_boardings: Some(cap),
+                            ..query()
+                        };
+                        let x = indexed.route_scalar_csa(q.clone()).unwrap();
+                        let y = fallback.route_scalar_csa(q).unwrap();
+                        assert_eq!(
+                            (
+                                x.status,
+                                x.best_arrival,
+                                x.best_boardings,
+                                x.chain_trip_or_candidate
+                            ),
+                            (
+                                y.status,
+                                y.best_arrival,
+                                y.best_boardings,
+                                y.chain_trip_or_candidate
+                            ),
+                            "bridges={bridges} departure={departure} horizon={horizon} cap={cap}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn compare_bridge_times_at_the_end_of_the_index() {
         // The first two runs reach stop 1 in order, but resume at 2 in
         // reverse order. Neither following arrival fits in the index.
         let mut k = service(true);
-        for _ in 0..2 {
+        for _ in 0..4 {
             let result = k
                 .route_scalar_csa(TimetableQueryInput {
                     origin_stops: vec![0],
@@ -793,7 +1076,10 @@ mod tests {
             assert_eq!(result.best_arrival, Some(21.5));
             assert_eq!(result.chain_alight_sequences.last(), Some(&1.5));
         }
-        assert!(k.query.forward_workspace.patterns.byte_length() > 0);
+        assert!(matches!(
+            k.query.forward_workspace.patterns.state,
+            State::Ready(_)
+        ));
     }
 
     #[test]
@@ -801,6 +1087,14 @@ mod tests {
         let mut k = service(false);
         let a = k.route_scalar_csa(query()).unwrap();
         assert_eq!(k.query.forward_workspace.patterns.byte_length(), 0);
+        let second = k.route_scalar_csa(query()).unwrap();
+        assert_eq!(second.chain_trip_or_candidate, a.chain_trip_or_candidate);
+        assert!(matches!(
+            k.query.forward_workspace.patterns.state,
+            State::Building(_)
+        ));
+        let partial = k.route_scalar_csa(query()).unwrap();
+        assert_eq!(partial.chain_trip_or_candidate, a.chain_trip_or_candidate);
         let b = k.route_scalar_csa(query()).unwrap();
         assert!(k.query.forward_workspace.patterns.byte_length() > 0);
         assert_eq!(b.best_arrival, Some(28.5));
@@ -819,7 +1113,7 @@ mod tests {
         };
         assert!(k.retime_segments(&[update], &mut TimetableBlockPool::default()));
         assert_eq!(k.query.forward_workspace.patterns.byte_length(), 0);
-        for _ in 0..2 {
+        for _ in 0..4 {
             let r = k.route_scalar_csa(query()).unwrap();
             assert_eq!(r.best_arrival, Some(28.5));
             assert_eq!(r.chain_trip_or_candidate, [6, 1]);
