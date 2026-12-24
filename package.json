@@ -128,6 +128,6 @@
     "electron": "45.7.0",
     "prettier": "3.10.2",
     "typescript": "~7.0.2",
-    "vite": "8.4.2"
+    "vite": "8.4.4"
   }
 }
