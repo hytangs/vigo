@@ -83,7 +83,7 @@ pub struct CchBundle {
     cch_arc_count: usize,
     customization_offset: Option<usize>,
     input_arc_count: usize,
-    order: std::sync::OnceLock<std::sync::Arc<[u32]>>,
+    names: crate::path::NameTable,
 }
 
 impl CchBundle {
@@ -208,7 +208,7 @@ impl CchBundle {
             cch_arc_count,
             customization_offset,
             input_arc_count,
-            order: std::sync::OnceLock::new(),
+            names: Default::default(),
         };
         // Validation reads every section. Ask for the file up front: on a cold
         // file cache, faulting it in page by page is many times slower.
@@ -271,14 +271,12 @@ impl CchBundle {
         }
     }
 
-    /// The inverse-rank order path queries unpack with. It is built once and
-    /// shared by every query on this bundle. `open` already checked the ranks
-    /// and heads, so neither section is checked again here.
+    /// The names path queries give their nodes. Every query on this bundle
+    /// shares one table, if any of them needs it. `open` already checked the
+    /// ranks and heads, so neither section is checked again here.
     #[must_use]
-    pub fn order(&self) -> crate::ValidatedOrder {
-        let view = self.view();
-        let order = self.order.get_or_init(|| crate::path::inverse(view.rank));
-        crate::ValidatedOrder::new(order.clone(), &view)
+    pub fn names(&self) -> crate::NodeNames {
+        crate::NodeNames::new(&self.view(), self.names.clone())
     }
 
     /// Number of nodes in the CCH.

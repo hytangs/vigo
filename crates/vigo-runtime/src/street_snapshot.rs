@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::mem::{align_of, size_of};
 use std::ops::Range;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crate::snapshot_validation::{
     all_values, checked_array_byte_range, csr_offsets_are_valid, validate_array_layouts,
@@ -51,6 +51,36 @@ pub(crate) struct Snapshot {
     /// memory ledger after queries; walking every cell each time cost more
     /// than many routes.
     fixed_heap_bytes: usize,
+}
+
+/// The snapshot's streets, for naming the nodes of paths over them.
+pub(crate) struct SnapshotStreets {
+    offsets: *const [u32],
+    targets: *const [u32],
+    _snapshot: Arc<Snapshot>,
+}
+// SAFETY: both slices are immutable parts of the read-only file mapping that
+// `_snapshot` keeps open.
+unsafe impl Send for SnapshotStreets {}
+unsafe impl Sync for SnapshotStreets {}
+
+impl SnapshotStreets {
+    pub(crate) fn new(snapshot: &Arc<Snapshot>) -> napi::Result<Self> {
+        Ok(Self {
+            offsets: snapshot.u32_array("edgeOffsets")?,
+            targets: snapshot.u32_array("edgeTargets")?,
+            _snapshot: Arc::clone(snapshot),
+        })
+    }
+}
+
+impl cch::Streets for SnapshotStreets {
+    #[inline]
+    fn heads(&self, node: u32) -> &[u32] {
+        // SAFETY: see `Send` above; the mapping outlives this borrow.
+        let (offsets, targets) = unsafe { (&*self.offsets, &*self.targets) };
+        &targets[offsets[node as usize] as usize..offsets[node as usize + 1] as usize]
+    }
 }
 
 impl Snapshot {

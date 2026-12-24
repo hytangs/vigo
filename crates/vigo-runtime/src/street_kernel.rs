@@ -139,11 +139,13 @@ impl CoordinateKernel {
         let origin_member_workspace = CchMemberWorkspace::new();
         let destination_member_workspace = CchMemberWorkspace::new();
         let workspace_bytes = forward_query.byte_length() + reverse_query.byte_length();
+        let streets = Arc::new(street_snapshot::SnapshotStreets::new(&self.snapshot)?);
         self.street_cch = Some(StreetCchIndex {
             path_query: None,
             path_view: None,
             structure,
             metric,
+            streets,
             forward_query,
             reverse_query,
             origin_member_workspace,

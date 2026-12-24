@@ -99,7 +99,7 @@ impl CoordinateKernel {
                 "Rust street matrix routing requires a loaded current CCH index.",
             ));
         };
-        let order = index.structure.order();
+        let names = index.names();
         let view = index.structure.view();
         let metric = index.metric.view();
         let limit = cch_distance_units(input.maximum_distance_m);
@@ -112,7 +112,7 @@ impl CoordinateKernel {
         let snapshot = &*self.snapshot;
         let terminal_access = self.terminal_access.as_deref();
         let searched = map_on_endpoint_pool(&tasks, |(destination, rows)| {
-            let mut query = cch::PathQuery::with_order(&view, &order);
+            let mut query = cch::PathQuery::with_names(&view, &names);
             let destination_snaps = &destinations.snaps[*destination];
             let destination_point = point(&input.destination_coordinates, *destination);
             query.prepare_targets(&metric, &seeds(destination_snaps), limit);

@@ -1305,6 +1305,8 @@ struct StreetCchIndex {
     path_view: Option<Box<cch::bundle::CchView<'static>>>,
     structure: Arc<cch::CchBundle>,
     metric: Arc<cch::MetricBundle>,
+    /// The streets `structure` was built from, which name its paths' nodes.
+    streets: Arc<street_snapshot::SnapshotStreets>,
     forward_query: DynamicCchQuery,
     reverse_query: DynamicCchQuery,
     origin_member_workspace: CchMemberWorkspace,
@@ -1315,6 +1317,10 @@ struct StreetCchIndex {
 }
 
 impl StreetCchIndex {
+    fn names(&self) -> cch::NodeNames {
+        self.structure.names().along(self.streets.clone())
+    }
+
     fn fingerprint(&self) -> u64 {
         fn mix_slice(mut fingerprint: u64, values: &[u32]) -> u64 {
             fingerprint ^= values.len() as u64;
@@ -1374,11 +1380,7 @@ impl StreetCchIndex {
         // SAFETY: `view_pointer` points into the Box stored in `path_view`, so
         // it remains stable until after `path_query` is dropped (see above).
         let static_view = unsafe { &*view_pointer };
-        // The bundle keeps the order through an idle release of the scratch.
-        self.path_query = Some(cch::PathQuery::with_order(
-            static_view,
-            &self.structure.order(),
-        ));
+        self.path_query = Some(cch::PathQuery::with_names(static_view, &self.names()));
     }
 }
 
@@ -5019,7 +5021,7 @@ impl CoordinateKernel {
         let Some(index) = self.street_cch.as_mut() else {
             return inputs.iter().map(|_| None).collect();
         };
-        let order = index.structure.order();
+        let names = index.names();
         let view = index.structure.view();
         let metric = index.metric.view();
         let parts = StreetPathParts {
@@ -5030,13 +5032,13 @@ impl CoordinateKernel {
         fn search(
             parts: StreetPathParts<'_>,
             view: &cch::CchView<'_>,
-            order: &cch::ValidatedOrder,
+            names: &cch::NodeNames,
             metric: &cch::MetricView<'_>,
             inputs: &[StreetPathInput],
         ) -> Vec<Option<StreetPathResult>> {
             const PATHS_PER_TASK: usize = 16;
             if inputs.len() <= PATHS_PER_TASK {
-                let mut query = cch::PathQuery::with_order(view, order);
+                let mut query = cch::PathQuery::with_names(view, names);
                 return inputs
                     .iter()
                     .map(|input| street_route_path(parts, Some((&mut query, metric)), input).ok())
@@ -5044,13 +5046,13 @@ impl CoordinateKernel {
             }
             let (left, right) = inputs.split_at(inputs.len() / 2);
             let (mut left, right) = join_endpoint_access(
-                || search(parts, view, order, metric, left),
-                || search(parts, view, order, metric, right),
+                || search(parts, view, names, metric, left),
+                || search(parts, view, names, metric, right),
             );
             left.extend(right);
             left
         }
-        search(parts, &view, &order, &metric, inputs)
+        search(parts, &view, &names, &metric, inputs)
     }
 
     #[cfg_attr(feature = "node", napi)]

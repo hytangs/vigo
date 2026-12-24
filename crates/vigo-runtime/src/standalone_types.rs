@@ -59,6 +59,18 @@ impl Column<u32> {
     }
 }
 impl<T> Column<T> {
+    /// The same column again, if it is read in place from its file.
+    pub fn mapped_again(&self) -> Option<Self> {
+        match self {
+            Self::Owned(_) => None,
+            Self::Mapped { _file, data, len } => Some(Self::Mapped {
+                _file: _file.clone(),
+                data: *data,
+                len: *len,
+            }),
+        }
+    }
+
     /// Owned allocation; a mapped column's bytes belong to its file.
     pub fn heap_bytes(&self) -> usize {
         match self {
