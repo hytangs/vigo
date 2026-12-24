@@ -122,7 +122,7 @@
     "@electron/packager": "^20.3.1",
     "@types/node": "^26.6.12",
     "@types/papaparse": "^5.3.15",
-    "@types/react": "^19.3.3",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "6.3.1",
     "electron": "45.7.0",
