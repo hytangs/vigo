@@ -228,22 +228,13 @@ mod endpoint_thread_tests {
     }
 }
 
-#[cfg(unix)]
-fn prefetch_street_snapshot(snapshot_path: String) {
-    // macOS may satisfy MADV_WILLNEED synchronously. Run the hint on a
-    // detached mapping so native construction returns immediately while the
-    // filesystem cache is populated in parallel with GTFS/profile setup.
-    let _ = std::thread::Builder::new()
-        .name("vigo-street-prefetch".to_owned())
-        .spawn(move || {
-            let Ok(file) = File::open(snapshot_path) else {
-                return;
-            };
-            let Ok(mmap) = (unsafe { Mmap::map(&file) }) else {
-                return;
-            };
-            let _ = mmap.advise(Advice::WillNeed);
-        });
+/// Asks for a whole mapped file before a pass that reads all of it. On a cold
+/// file cache, faulting it in page by page is many times slower.
+fn read_ahead(mmap: &Mmap) {
+    #[cfg(unix)]
+    let _ = mmap.advise(Advice::WillNeed);
+    #[cfg(not(unix))]
+    let _ = mmap;
 }
 
 fn join_endpoint_access<Left, Right, LeftResult, RightResult>(
@@ -3061,8 +3052,6 @@ impl CoordinateKernel {
     pub fn new(snapshot_path: String) -> napi::Result<Self> {
         let _ = LazyLock::force(&ENDPOINT_ACCESS_POOL);
         let snapshot = shared_streets::snapshot(&snapshot_path)?;
-        #[cfg(unix)]
-        prefetch_street_snapshot(snapshot_path);
         Ok(Self::from_shared_snapshot(snapshot))
     }
 
@@ -3521,6 +3510,7 @@ impl CoordinateKernel {
                 "Persisted native access profile has an unsupported schema.",
             ));
         }
+        read_ahead(&mmap);
         let flags = snapshot_u32(&mmap, 12).ok_or_else(|| {
             Error::from_reason("Persisted native access profile header is truncated.")
         })?;

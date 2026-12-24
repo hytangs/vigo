@@ -106,6 +106,7 @@ impl Snapshot {
                 header.magic, header.version
             )));
         }
+        crate::read_ahead(&mmap);
         validate_array_layouts(
             &mmap,
             HEADER_BYTES,

@@ -210,6 +210,10 @@ impl CchBundle {
             input_arc_count,
             order: std::sync::OnceLock::new(),
         };
+        // Validation reads every section. Ask for the file up front: on a cold
+        // file cache, faulting it in page by page is many times slower.
+        #[cfg(unix)]
+        let _ = bundle.mmap.advise(memmap2::Advice::WillNeed);
         bundle.validate_semantics()?;
         // Validation read every section through this mapping. Serve from a
         // fresh one, so the process keeps resident only the pages its searches
