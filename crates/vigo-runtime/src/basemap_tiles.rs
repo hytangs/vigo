@@ -24,6 +24,16 @@ const MAX_FEATURES: usize = 4_500;
 const MAX_VERTICES: usize = 80_000;
 const COAST_PIECES: usize = 4_096;
 const COAST_VERTICES: usize = 80_000;
+/// The widest break in a coast that the sea is closed across: 5 km, in degrees
+/// of latitude, or this share of a tile's height where that is more.
+const COAST_GAP: f64 = 0.045;
+const COAST_GAP_SHARE: f64 = 1.0 / 12.0;
+/// Closures examined for one tile. Few are ever needed.
+const COAST_CLOSURES: usize = 256;
+/// How many times longer than its closures the coast of a closed loop must be.
+const COAST_LOOP: f64 = 8.0;
+/// Road points looked up to check a sea closed across a break.
+const COAST_ROADS: usize = 128;
 const CONTAINMENT_CHECKS: usize = 1_000_000;
 pub(crate) const MAX_LATITUDE: f64 = 85.051_128_78;
 const POOLED_CONNECTIONS: usize = 4;
@@ -39,6 +49,19 @@ struct Bounds {
 }
 
 impl Bounds {
+    fn contains(self, [lon, lat]: Point) -> bool {
+        lon >= self.west && lon <= self.east && lat >= self.south && lat <= self.north
+    }
+
+    fn padded(self, lon: f64, lat: f64) -> Bounds {
+        Bounds {
+            west: self.west - lon,
+            south: self.south - lat,
+            east: self.east + lon,
+            north: self.north + lat,
+        }
+    }
+
     fn intersect(self, other: Bounds) -> Option<Bounds> {
         let bounds = Bounds {
             west: self.west.max(other.west),
@@ -505,6 +528,136 @@ fn nearest_coast_side(lines: &[Vec<Point>], point: Point) -> Option<f64> {
     side
 }
 
+/// Where coasts stop without another one starting, and the reverse, inside
+/// `bounds`.
+fn loose_ends(lines: &[Vec<Point>], bounds: Bounds) -> [Vec<Point>; 2] {
+    let mut joins: HashMap<(i64, i64), (i32, Point)> = HashMap::new();
+    for line in lines {
+        joins.entry(point_key(line[0])).or_insert((0, line[0])).0 += 1;
+        let last = *line.last().unwrap();
+        joins.entry(point_key(last)).or_insert((0, last)).0 -= 1;
+    }
+    let mut loose = joins
+        .into_iter()
+        .filter(|(_, (count, point))| *count != 0 && bounds.contains(*point))
+        .collect::<Vec<_>>();
+    loose.sort_unstable_by_key(|(key, _)| *key);
+    [-1, 1].map(|sign| {
+        loose
+            .iter()
+            .filter(|(_, (count, _))| count.signum() == sign)
+            .map(|(_, (_, point))| *point)
+            .collect()
+    })
+}
+
+/// Straight lines across breaks of up to `gap` in the coast. An extract cut to
+/// an outline loses the coasts beyond it, such as the banks of a canal, and one
+/// break would leave every tile holding it without sea. The closest ends join
+/// first, or run on to the edge of the `extract` when that is closer, and never
+/// across another coast. A stray piece of shore must not become an island in a
+/// sea of its own, so a loop needs far more coast than closure.
+fn coast_bridges(
+    lines: &[Vec<Point>],
+    bounds: Bounds,
+    extract: Bounds,
+    gap: f64,
+) -> Vec<Vec<Point>> {
+    let [ends, starts] = loose_ends(lines, bounds);
+    let distance = |a: Point, b: Point| {
+        ((a[0] - b[0]) * a[1].to_radians().cos()).powi(2) + (a[1] - b[1]).powi(2)
+    };
+    let edge = |[lon, lat]: Point| {
+        // Just past the edge, so that clipping to it ends on it.
+        let past = extract.padded(1e-3, 1e-3);
+        [
+            [past.west, lat],
+            [past.east, lat],
+            [lon, past.south],
+            [lon, past.north],
+        ]
+        .into_iter()
+        .min_by(|&a, &b| distance([lon, lat], a).total_cmp(&distance([lon, lat], b)))
+        .unwrap()
+    };
+    // The end and the start each closure uses up, either of which may be absent.
+    let mut closures = Vec::new();
+    for (e, &end) in ends.iter().enumerate() {
+        closures.push((Some(e), None, end, edge(end)));
+        for (s, &start) in starts.iter().enumerate() {
+            closures.push((Some(e), Some(s), end, start));
+        }
+    }
+    for (s, &start) in starts.iter().enumerate() {
+        closures.push((None, Some(s), edge(start), start));
+    }
+    let mut closures = closures
+        .into_iter()
+        .map(|closure| (distance(closure.2, closure.3), closure))
+        .filter(|(length, _)| *length <= gap * gap)
+        .collect::<Vec<_>>();
+    closures.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let side = |a: Point, b: Point, c: Point| {
+        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    };
+    let crosses = |line: &Vec<Point>, from: Point, to: Point| {
+        line.windows(2).any(|pair| {
+            side(from, to, pair[0]) * side(from, to, pair[1]) < 0.0
+                && side(pair[0], pair[1], from) * side(pair[0], pair[1], to) < 0.0
+        })
+    };
+    // Coasts joined so far: where each group begins and ends, and by how much
+    // its coast outweighs its closures.
+    let mut groups = join_directed(lines.to_vec())
+        .iter()
+        .filter(|line| !same_point(line[0], *line.last().unwrap()))
+        .map(|line| {
+            let length = line
+                .windows(2)
+                .map(|pair| distance(pair[0], pair[1]).sqrt())
+                .sum::<f64>();
+            let [first, last] = [line[0], *line.last().unwrap()].map(point_key);
+            (first, last, length)
+        })
+        .collect::<Vec<_>>();
+    let mut used = [vec![false; ends.len()], vec![false; starts.len()]];
+    let mut bridges: Vec<Vec<Point>> = Vec::new();
+    let mut examined = 0;
+    for (_, (end, start, from, to)) in closures {
+        if end.is_some_and(|end| used[0][end]) || start.is_some_and(|start| used[1][start]) {
+            continue;
+        }
+        examined += 1;
+        if examined > COAST_CLOSURES {
+            break;
+        }
+        let before = groups.iter().position(|group| group.1 == point_key(from));
+        let after = groups.iter().position(|group| group.0 == point_key(to));
+        let joined = before.zip(after);
+        let cost = COAST_LOOP * distance(from, to).sqrt();
+        let loops = joined.is_some_and(|(a, b)| a == b && groups[a].2 < cost);
+        let mut coasts = lines.iter().chain(&bridges);
+        if loops || coasts.any(|line| crosses(line, from, to)) {
+            continue;
+        }
+        if let Some((a, b)) = joined
+            && a != b
+        {
+            groups[a].1 = groups[b].1;
+            groups[a].2 += groups[b].2 - cost;
+            groups.swap_remove(b);
+        }
+        if let Some(end) = end {
+            used[0][end] = true;
+        }
+        if let Some(start) = start {
+            used[1][start] = true;
+        }
+        bridges.push(vec![from, to]);
+    }
+    bridges
+}
+
 struct Ocean {
     polygons: Vec<Vec<Vec<Point>>>,
     outlines: Vec<Vec<Point>>,
@@ -529,11 +682,13 @@ fn clip_coasts(lines: &[Vec<Point>], bounds: Bounds) -> (Vec<Vec<Point>>, bool) 
 
 /// Close complete coastlines inside `bounds` into ocean polygons. Exterior
 /// closures follow the boundary clockwise; an incomplete or limited shore only
-/// yields outlines, never an invented diagonal across land. `corner_side` says
+/// yields outlines, never an invented diagonal across land. `bridges` close
+/// short breaks without being shore themselves. `corner_side` says
 /// which side of the nearest coast the south-west corner is on; it is asked
 /// only when no coast crosses the boundary.
 fn ocean_polygons(
     lines: &[Vec<Point>],
+    bridges: &[Vec<Point>],
     bounds: Bounds,
     corner_side: impl FnOnce() -> Result<Option<f64>, String>,
     source_complete: bool,
@@ -573,7 +728,9 @@ fn ocean_polygons(
     let mut open: Vec<(Vec<Point>, f64, f64)> = Vec::new();
     let mut outers: Vec<Vec<Point>> = Vec::new();
     let mut holes: Vec<Vec<Point>> = Vec::new();
-    for line in join_directed(clipped.clone()) {
+    let mut closing = clipped.clone();
+    closing.extend(clip_coasts(bridges, bounds).0);
+    for line in join_directed(closing) {
         if same_point(line[0], *line.last().unwrap()) {
             if line.len() >= 4 {
                 if signed_area(&line) < 0.0 {
@@ -912,11 +1069,40 @@ fn read_coasts(
     })
 }
 
+/// Lines closing the breaks that `coasts` has inside `bounds`. Other loose ends
+/// may have a better claim to either side of one, so this looks as far as both
+/// could reach, and neighbouring tiles close a break alike.
+fn read_coast_bridges(
+    connection: &Connection,
+    coasts: &Coasts,
+    bounds: Bounds,
+    extract: Bounds,
+    gap: f64,
+    lod: u32,
+    zoom: u32,
+) -> Result<Vec<Vec<Point>>, String> {
+    if !coasts.complete || loose_ends(&coasts.lines, bounds).iter().all(Vec::is_empty) {
+        return Ok(Vec::new());
+    }
+    let reach = 2.0 * gap;
+    let widest = bounds.south.abs().max(bounds.north.abs()).min(85.0);
+    let around = bounds.padded(reach / widest.to_radians().cos(), reach);
+    let coasts = read_coasts(connection, around, lod, zoom)?;
+    Ok(if coasts.complete {
+        coast_bridges(&coasts.lines, around, extract, gap)
+    } else {
+        Vec::new()
+    })
+}
+
 /// Which side of the nearest coast `corner` is on, among the coasts of the
-/// smallest box around it that holds any.
+/// smallest box around it that holds any. A coast says nothing about what lies
+/// past its loose end, so there the closure of that break decides.
 fn read_coast_side(
     connection: &Connection,
     corner: Point,
+    extract: Bounds,
+    gap: f64,
     lod: u32,
     zoom: u32,
 ) -> Result<Option<f64>, String> {
@@ -974,7 +1160,24 @@ fn read_coast_side(
         }
         // In stored order, which settles equally near coasts.
         lines.sort_unstable_by_key(|(order, _)| *order);
-        let lines: Vec<_> = lines.into_iter().map(|(_, line)| line).collect();
+        let mut lines: Vec<_> = lines.into_iter().map(|(_, line)| line).collect();
+        let stops = lines
+            .iter()
+            .flat_map(|line| [line[0], *line.last().unwrap()])
+            .find(|&end| segment_distance(corner, end, end) <= nearest + 1e-12);
+        if let Some([lon, lat]) = stops {
+            let there = Bounds {
+                west: lon,
+                south: lat,
+                east: lon,
+                north: lat,
+            }
+            .padded(1e-6, 1e-6);
+            let coasts = read_coasts(connection, there, lod, zoom)?;
+            lines.extend(read_coast_bridges(
+                connection, &coasts, there, extract, gap, lod, zoom,
+            )?);
+        }
         let side = nearest_coast_side(&lines, corner);
         if side.is_some() {
             return Ok(side);
@@ -1048,6 +1251,38 @@ fn read_features(
     Ok((features, text))
 }
 
+/// Whether a sea would cover land: roads cross water here and there, but more
+/// than one road point in ten under it means the missing coast lay elsewhere.
+fn floods_roads(
+    connection: &Connection,
+    polygons: &[Vec<Vec<Point>>],
+    bounds: Bounds,
+    lod: u32,
+    zoom: u32,
+) -> Result<bool, String> {
+    let (features, text) = read_features(connection, "'road'", bounds, lod, [3, 7], zoom)?;
+    let mut points = Vec::new();
+    for feature in features {
+        if let Ok(StoredGeometry::LineString(line)) = serde_json::from_str(&text[feature.geometry])
+        {
+            points.extend(line.into_iter().filter(|&point| bounds.contains(point)));
+        }
+    }
+    let sample = points
+        .iter()
+        .step_by(points.len().div_ceil(COAST_ROADS).max(1));
+    let looked_up = sample.len();
+    let wet = sample
+        .filter(|&&point| {
+            polygons.iter().any(|rings| {
+                contains_point(&rings[0], point)
+                    && !rings[1..].iter().any(|hole| contains_point(hole, point))
+            })
+        })
+        .count();
+    Ok(wet > 3 && wet * 10 > looked_up)
+}
+
 fn stored_metadata(connection: &Connection) -> Option<StoredMetadata> {
     let text: String = connection
         .query_row(
@@ -1118,9 +1353,21 @@ fn render(connection: &Connection, z: u32, x: u32, y: u32) -> Result<Vec<u8>, St
             if let Some(ocean_bounds) = bounds.intersect(extract) {
                 let coasts = read_coasts(connection, ocean_bounds, lod, z)?;
                 let corner = [ocean_bounds.west + 1e-8, ocean_bounds.south + 1e-8];
-                let corner_side = || read_coast_side(connection, corner, lod, z);
-                let ocean =
-                    ocean_polygons(&coasts.lines, ocean_bounds, corner_side, coasts.complete)?;
+                let gap = COAST_GAP.max((bounds.north - bounds.south) * COAST_GAP_SHARE);
+                let corner_side = || read_coast_side(connection, corner, extract, gap, lod, z);
+                let bridges =
+                    read_coast_bridges(connection, &coasts, ocean_bounds, extract, gap, lod, z)?;
+                let mut ocean = ocean_polygons(
+                    &coasts.lines,
+                    &bridges,
+                    ocean_bounds,
+                    corner_side,
+                    coasts.complete,
+                )?;
+                let guessed = !bridges.is_empty() && !ocean.polygons.is_empty();
+                if guessed && floods_roads(connection, &ocean.polygons, ocean_bounds, lod, z)? {
+                    ocean.polygons.clear();
+                }
                 for polygon in &ocean.polygons {
                     if !layer.push_polygon("ocean", project_polygon(polygon)) {
                         return Ok(layer.finish());
@@ -1367,6 +1614,67 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    #[test]
+    fn a_closed_break_never_floods_roads() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT);
+                 CREATE TABLE map_features(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, road_class TEXT, rank INTEGER NOT NULL,
+                   min_zoom INTEGER NOT NULL, area REAL NOT NULL, vertices INTEGER NOT NULL, geometry TEXT NOT NULL);
+                 CREATE VIRTUAL TABLE map_features_rtree USING rtree(id,west,east,south,north,min_lod,max_lod,min_rank,max_rank,min_zoom,max_zoom);",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO metadata VALUES('localBasemap',?1)",
+                params![r#"{"schemaVersion":"vigo.local-basemap.v1","counts":{"coastline":2},"bounds":{"west":-1,"east":1,"south":-1,"north":1}}"#],
+            )
+            .unwrap();
+        let add = |id: i64, kind: &str, rank: i64, line: &[Point]| {
+            let bound = |axis: usize, pick: fn(f64, f64) -> f64| {
+                line.iter().map(|point| point[axis]).reduce(pick).unwrap()
+            };
+            let geometry = serde_json::json!({ "type": "LineString", "coordinates": line });
+            connection
+                .execute(
+                    "INSERT INTO map_features VALUES(?1,?2,'primary',?3,0,0,?4,?5)",
+                    params![id, kind, rank, line.len() as i64, geometry.to_string()],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO map_features_rtree VALUES(?1,?2,?3,?4,?5,0,2,?6,?6,0,22)",
+                    params![
+                        id,
+                        bound(0, f64::min),
+                        bound(0, f64::max),
+                        bound(1, f64::min),
+                        bound(1, f64::max),
+                        rank
+                    ],
+                )
+                .unwrap();
+        };
+        // Land west, sea east, with a break inside tile 10/512/511.
+        add(1, "coastline", 0, &[[0.1, -0.5], [0.1, 0.1]]);
+        add(2, "coastline", 0, &[[0.1, 0.12], [0.1, 0.9]]);
+        let road = |lon: f64| {
+            (0..20)
+                .map(|at| [lon, f64::from(at) / 70.0])
+                .collect::<Vec<_>>()
+        };
+        add(3, "road", 5, &road(0.05));
+        let kinds = || tile_kinds(&render(&connection, 10, 512, 511).unwrap());
+        assert!(kinds().contains(&"ocean".to_string()));
+        // A bridge over the water is no objection. Streets there are.
+        add(4, "road", 5, &[[0.05, 0.05], [0.2, 0.05]]);
+        assert!(kinds().contains(&"ocean".to_string()));
+        add(5, "road", 5, &road(0.2));
+        assert!(!kinds().contains(&"ocean".to_string()));
+        assert!(kinds().contains(&"coastline".to_string()));
+    }
+
     /// Searching nearest first must settle the corner exactly as reading every
     /// coast around it does.
     #[test]
@@ -1420,6 +1728,12 @@ mod tests {
                 )
                 .unwrap();
         }
+        let extract = Bounds {
+            west: -1.0,
+            south: -1.0,
+            east: 2.0,
+            north: 2.0,
+        };
         let (mut sea, mut land) = (0, 0);
         for step in 0..500 {
             let corner = if step % 5 == 0 {
@@ -1443,7 +1757,8 @@ mod tests {
                 expected = nearest_coast_side(&coasts.lines, corner);
                 radius *= 4.0;
             }
-            let found = read_coast_side(&connection, corner, 2, 14).unwrap();
+            // Without closures: every one of these coasts has loose ends.
+            let found = read_coast_side(&connection, corner, extract, 0.0, 2, 14).unwrap();
             assert_eq!(
                 found.map(f64::to_bits),
                 expected.map(f64::to_bits),
@@ -1456,6 +1771,21 @@ mod tests {
             }
         }
         assert!(sea > 50 && land > 50, "{sea} sea, {land} land");
+
+        // An inlet cut off at its mouth: the end of either bank points out to
+        // sea, but the land around it is land.
+        let inlet = [[1.501, 1.5], [1.5, 1.52], [1.504, 1.52], [1.503, 1.5]];
+        connection
+            .execute_batch(&format!(
+                "INSERT INTO map_features VALUES(401,'coastline',4,'{}');
+                 INSERT INTO map_features_rtree VALUES(401,1.5,1.504,1.5,1.52,0,2,0,0,0,22);",
+                serde_json::json!({ "type": "LineString", "coordinates": inlet })
+            ))
+            .unwrap();
+        let below = [1.5015, 1.496];
+        let side = |gap| read_coast_side(&connection, below, extract, gap, 2, 14).unwrap();
+        assert!(side(0.0).unwrap() < 0.0);
+        assert!(side(COAST_GAP).unwrap() > 0.0);
     }
 
     #[test]
@@ -1534,8 +1864,14 @@ mod tests {
             east: 10.0,
             north: 10.0,
         };
-        let ocean =
-            ocean_polygons(&[vec![[5.0, -1.0], [5.0, 11.0]]], bounds, || Ok(None), true).unwrap();
+        let ocean = ocean_polygons(
+            &[vec![[5.0, -1.0], [5.0, 11.0]]],
+            &[],
+            bounds,
+            || Ok(None),
+            true,
+        )
+        .unwrap();
         assert_eq!(ocean.polygons.len(), 1);
         let ring = &ocean.polygons[0][0];
         assert!(ring.iter().all(|point| point[0] >= 5.0 - 1e-9));
@@ -1551,20 +1887,20 @@ mod tests {
             north: 1.0,
         };
         assert_eq!(
-            ocean_polygons(&[], bounds, || Ok(Some(-1.0)), true)
+            ocean_polygons(&[], &[], bounds, || Ok(Some(-1.0)), true)
                 .unwrap()
                 .polygons
                 .len(),
             1
         );
         assert!(
-            ocean_polygons(&[], bounds, || Ok(Some(1.0)), true)
+            ocean_polygons(&[], &[], bounds, || Ok(Some(1.0)), true)
                 .unwrap()
                 .polygons
                 .is_empty()
         );
         assert!(
-            ocean_polygons(&[], bounds, || Ok(None), true)
+            ocean_polygons(&[], &[], bounds, || Ok(None), true)
                 .unwrap()
                 .polygons
                 .is_empty()
@@ -1582,6 +1918,7 @@ mod tests {
         // Ends inside the box: polygonizing would cut across land.
         let ocean = ocean_polygons(
             &[vec![[5.0, -1.0], [5.0, 4.0]]],
+            &[],
             bounds,
             || Ok(Some(-1.0)),
             true,
@@ -1589,5 +1926,80 @@ mod tests {
         .unwrap();
         assert!(ocean.polygons.is_empty());
         assert_eq!(ocean.outlines.len(), 1);
+    }
+
+    #[test]
+    fn a_break_in_the_coast_closes_without_becoming_shore() {
+        let bounds = Bounds {
+            west: 0.0,
+            south: 0.0,
+            east: 1.0,
+            north: 1.0,
+        };
+        let far = bounds.padded(1.0, 1.0);
+        // A northbound coast, land west and sea east, broken for a canal mouth.
+        let coast = |from: f64, to: f64| {
+            vec![
+                vec![[0.5, -0.1], [0.5, from]],
+                vec![[0.5, to], [0.5, 1.1]],
+                vec![[0.9, 0.1], [0.91, 0.1], [0.9, 0.11], [0.9, 0.1]],
+            ]
+        };
+        let ocean = |lines: &[Vec<Point>], bounds: Bounds, extract: Bounds| {
+            let bridges = coast_bridges(lines, bounds, extract, 0.03);
+            let drawn = ocean_polygons(lines, &bridges, bounds, || Ok(Some(-1.0)), true).unwrap();
+            assert_eq!(
+                drawn.outlines.len(),
+                lines.len(),
+                "only real coast is outlined"
+            );
+            drawn.polygons
+        };
+        let sea = ocean(&coast(0.5, 0.51), bounds, far);
+        assert_eq!(sea.len(), 1);
+        assert!((signed_area(&sea[0][0]).abs() - 0.5).abs() < 1e-6);
+        assert_eq!(sea[0].len(), 2, "the island stays land");
+        // Too wide a break, and one with another coast across it, stay open.
+        assert!(ocean(&coast(0.5, 0.54), bounds, far).is_empty());
+        let mut crossed = coast(0.5, 0.51);
+        crossed[2] = vec![[0.49, 0.504], [0.51, 0.504], [0.5, 0.507], [0.49, 0.504]];
+        assert!(ocean(&crossed, bounds, far).is_empty());
+        // The closest ends join first; what is left over joins what remains.
+        let mut forked = coast(0.5, 0.51);
+        forked[2] = vec![[0.4, 0.6], [0.501, 0.508]];
+        assert_eq!(
+            coast_bridges(&forked, bounds, far, 0.03),
+            [[[0.501, 0.508], [0.5, 0.51]]]
+        );
+        forked.push(vec![[0.52, 0.5], [1.1, 0.5]]);
+        assert_eq!(
+            coast_bridges(&forked, bounds, far, 0.03),
+            [[[0.501, 0.508], [0.5, 0.51]], [[0.5, 0.5], [0.52, 0.5]]]
+        );
+        // A stray piece of shore is not an island, but a broken island is one.
+        let stray = [vec![[0.5, 0.5], [0.51, 0.505], [0.52, 0.5]]];
+        assert!(coast_bridges(&stray, bounds, far, 0.03).is_empty());
+        let island = [vec![
+            [0.5, 0.5],
+            [0.6, 0.5],
+            [0.6, 0.6],
+            [0.5, 0.6],
+            [0.5, 0.51],
+        ]];
+        assert_eq!(coast_bridges(&island, bounds, far, 0.03).len(), 1);
+        // Nor are two stray pieces that would only close on each other.
+        let pair = [
+            vec![[0.5, 0.5], [0.51, 0.495], [0.52, 0.5]],
+            vec![[0.52, 0.515], [0.51, 0.52], [0.5, 0.515]],
+        ];
+        assert_eq!(coast_bridges(&pair, bounds, far, 0.03).len(), 1);
+        // A coast that stops just short of the extract's edge runs on to it.
+        let stops = [vec![[0.5, -0.1], [0.5, 0.98]]];
+        assert!(ocean(&stops, bounds, far).is_empty());
+        let sea = ocean(&stops, bounds, bounds);
+        assert!((signed_area(&sea[0][0]).abs() - 0.5).abs() < 1e-6);
+        let begins = [vec![[0.5, 0.02], [0.5, 1.1]]];
+        let sea = ocean(&begins, bounds, bounds);
+        assert!((signed_area(&sea[0][0]).abs() - 0.5).abs() < 1e-6);
     }
 }
