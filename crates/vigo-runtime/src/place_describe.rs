@@ -383,7 +383,9 @@ impl PlaceIndex {
         });
         let best = &mut self.name_rank[id as usize];
         *best = (*best).min(rank.clamp(0, 254) as u8);
-        streets.vertices.extend(points.iter().map(|&point| (point, id)));
+        streets
+            .vertices
+            .extend(points.iter().map(|&point| (point, id)));
         for pair in points.windows(2) {
             let (a, b) = (degrees(pair[0]), degrees(pair[1]));
             streets.ends.push([pair[0], pair[1]]);
@@ -417,7 +419,8 @@ impl PlaceIndex {
             }
             // The more important street first: "Massachusetts Ave & Tremont St".
             let from = self.corner_names.len();
-            self.corner_names.extend(meeting.iter().map(|&(_, name)| name));
+            self.corner_names
+                .extend(meeting.iter().map(|&(_, name)| name));
             self.corner_names[from..]
                 .sort_unstable_by_key(|&name| (self.name_rank[name as usize], name));
             self.corners.push(degrees(meeting[0].0));

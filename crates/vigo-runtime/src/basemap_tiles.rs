@@ -123,7 +123,11 @@ fn checkout(path: &str) -> Result<(Connection, Arc<()>), String> {
     let connection = vigo_format::open_reader(path)
         .map_err(|error| format!("Street index could not be opened: {error}"))?;
     connection
-        .execute_batch("PRAGMA query_only=ON; PRAGMA cache_size=-4096; PRAGMA temp_store=MEMORY;")
+        .execute_batch(
+            // Map the store: a camera move reads far more than a small page
+            // cache holds, and the system can reclaim mapped pages.
+            "PRAGMA query_only=ON; PRAGMA mmap_size=268435456; PRAGMA cache_size=-1024; PRAGMA temp_store=MEMORY;",
+        )
         .map_err(|error| error.to_string())?;
     Ok((connection, generation))
 }
@@ -525,20 +529,22 @@ fn clip_coasts(lines: &[Vec<Point>], bounds: Bounds) -> (Vec<Vec<Point>>, bool) 
 
 /// Close complete coastlines inside `bounds` into ocean polygons. Exterior
 /// closures follow the boundary clockwise; an incomplete or limited shore only
-/// yields outlines, never an invented diagonal across land.
+/// yields outlines, never an invented diagonal across land. `corner_side` says
+/// which side of the nearest coast the south-west corner is on; it is asked
+/// only when no coast crosses the boundary.
 fn ocean_polygons(
     lines: &[Vec<Point>],
     bounds: Bounds,
-    corner_side: Option<f64>,
+    corner_side: impl FnOnce() -> Result<Option<f64>, String>,
     source_complete: bool,
-) -> Ocean {
+) -> Result<Ocean, String> {
     let (clipped, clipped_complete) = clip_coasts(lines, bounds);
     let incomplete = |outlines: Vec<Vec<Point>>| Ocean {
         polygons: Vec::new(),
         outlines,
     };
     if !clipped_complete || !source_complete {
-        return incomplete(clipped);
+        return Ok(incomplete(clipped));
     }
     let Bounds {
         west: w,
@@ -581,7 +587,7 @@ fn ocean_polygons(
                 boundary_position(line[0]),
                 boundary_position(*line.last().unwrap()),
             ) else {
-                return incomplete(clipped);
+                return Ok(incomplete(clipped));
             };
             open.push((line, start, end));
         }
@@ -601,7 +607,7 @@ fn ocean_polygons(
         let mut cursor = first;
         loop {
             if visited[cursor] {
-                return incomplete(clipped);
+                return Ok(incomplete(clipped));
             }
             visited[cursor] = true;
             let (line, _, end) = &open[cursor];
@@ -627,19 +633,19 @@ fn ocean_polygons(
         ring.push(ring[0]);
         outers.push(ring);
     }
-    if open.is_empty() && corner_side.is_some_and(|side| side < 0.0) {
+    if open.is_empty() && corner_side()?.is_some_and(|side| side < 0.0) {
         outers.insert(
             0,
             vec![corners[0], corners[1], corners[2], corners[3], corners[0]],
         );
     }
-    match polygons_with_holes(outers, holes) {
+    Ok(match polygons_with_holes(outers, holes) {
         Some(polygons) => Ocean {
             polygons,
             outlines: clipped,
         },
         None => incomplete(clipped),
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -853,6 +859,8 @@ const SPATIAL_SQL: &str = "FROM map_features_rtree AS box CROSS JOIN map_feature
   WHERE box.west<=?1 AND box.east>=?2 AND box.south<=?3 AND box.north>=?4 AND box.min_lod<=?5 AND box.max_lod>=?5 \
   AND box.min_rank<=?6 AND box.max_rank>=?7 AND box.min_zoom<=?8 AND box.max_zoom>=?8";
 
+const GEOMETRY_SQL: &str = "SELECT geometry FROM map_features WHERE id=?1";
+
 struct Coasts {
     lines: Vec<Vec<Point>>,
     complete: bool,
@@ -902,6 +910,142 @@ fn read_coasts(
         lines,
         complete: true,
     })
+}
+
+/// Which side of the nearest coast `corner` is on, among the coasts of the
+/// smallest box around it that holds any.
+fn read_coast_side(
+    connection: &Connection,
+    corner: Point,
+    lod: u32,
+    zoom: u32,
+) -> Result<Option<f64>, String> {
+    let fail = |error: rusqlite::Error| error.to_string();
+    let mut nearby = connection
+        .prepare_cached(&format!(
+            "SELECT feature.id,feature.vertices,box.west,box.south,box.east,box.north {SPATIAL_SQL} \
+             AND feature.kind='coastline' LIMIT ?9"
+        ))
+        .map_err(fail)?;
+    let mut geometry = connection.prepare_cached(GEOMETRY_SQL).map_err(fail)?;
+    let mut radius = 0.02;
+    while radius <= 32.0 {
+        let mut rows = nearby
+            .query(params![
+                corner[0] + radius,
+                corner[0] - radius,
+                corner[1] + radius,
+                corner[1] - radius,
+                lod,
+                0,
+                0,
+                zoom,
+                (COAST_PIECES + 1) as i64
+            ])
+            .map_err(fail)?;
+        // No point of a coast is nearer than its stored box.
+        let mut coasts = Vec::<(f64, usize, i64)>::new();
+        let mut vertices = 0;
+        while let Some(row) = rows.next().map_err(fail)? {
+            vertices += row.get::<_, i64>(1).map_err(fail)? as usize;
+            if coasts.len() >= COAST_PIECES || vertices > COAST_VERTICES {
+                return Ok(None);
+            }
+            let side = |at: usize| row.get::<_, f64>(at).map_err(fail);
+            let dx = (side(2)? - corner[0]).max(corner[0] - side(4)?).max(0.0);
+            let dy = (side(3)? - corner[1]).max(corner[1] - side(5)?).max(0.0);
+            coasts.push((dx * dx + dy * dy, coasts.len(), row.get(0).map_err(fail)?));
+        }
+        coasts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut nearest = f64::INFINITY;
+        let mut lines = Vec::new();
+        for (box_distance, order, id) in coasts {
+            // The margin keeps every coast that could share the nearest vertex.
+            if box_distance > nearest + 1e-12 {
+                break;
+            }
+            let text: String = geometry.query_row([id], |row| row.get(0)).map_err(fail)?;
+            if let Ok(StoredGeometry::LineString(line)) = serde_json::from_str(&text) {
+                for pair in line.windows(2) {
+                    nearest = nearest.min(segment_distance(corner, pair[0], pair[1]));
+                }
+                lines.push((order, line));
+            }
+        }
+        // In stored order, which settles equally near coasts.
+        lines.sort_unstable_by_key(|(order, _)| *order);
+        let lines: Vec<_> = lines.into_iter().map(|(_, line)| line).collect();
+        let side = nearest_coast_side(&lines, corner);
+        if side.is_some() {
+            return Ok(side);
+        }
+        radius *= 4.0;
+    }
+    Ok(None)
+}
+
+struct Feature {
+    rank: i64,
+    area: f64,
+    id: i64,
+    kind: Box<str>,
+    road_class: Option<Box<str>>,
+    /// Where its geometry lies in the text read with it.
+    geometry: std::ops::Range<usize>,
+}
+
+/// The features a tile draws, most important first and largest first within a
+/// rank. Each row is visited once: sorting here spares SQLite from carrying
+/// geometries through its sorter, or from looking every feature up again.
+fn read_features(
+    connection: &Connection,
+    kinds: &str,
+    bounds: Bounds,
+    lod: u32,
+    [min_rank, max_rank]: [u32; 2],
+    zoom: u32,
+) -> Result<(Vec<Feature>, String), String> {
+    let fail = |error: rusqlite::Error| error.to_string();
+    let mut statement = connection
+        .prepare_cached(&format!(
+            "SELECT feature.rank,feature.area,feature.id,feature.kind,feature.road_class,feature.geometry \
+             {SPATIAL_SQL} AND feature.kind IN ({kinds})"
+        ))
+        .map_err(fail)?;
+    let mut rows = statement
+        .query(params![
+            bounds.east,
+            bounds.west,
+            bounds.north,
+            bounds.south,
+            lod,
+            max_rank,
+            min_rank,
+            zoom
+        ])
+        .map_err(fail)?;
+    let mut text = String::new();
+    let mut features = Vec::new();
+    while let Some(row) = rows.next().map_err(fail)? {
+        let start = text.len();
+        let geometry = row.get_ref(5).map_err(fail)?;
+        text.push_str(geometry.as_str().map_err(|error| error.to_string())?);
+        features.push(Feature {
+            rank: row.get(0).map_err(fail)?,
+            area: row.get(1).map_err(fail)?,
+            id: row.get(2).map_err(fail)?,
+            kind: row.get(3).map_err(fail)?,
+            road_class: row.get(4).map_err(fail)?,
+            geometry: start..text.len(),
+        });
+    }
+    features.sort_unstable_by(|a, b| {
+        (a.rank.cmp(&b.rank))
+            .then(b.area.total_cmp(&a.area))
+            .then(a.id.cmp(&b.id))
+    });
+    features.truncate(MAX_FEATURES + 1);
+    Ok((features, text))
 }
 
 fn stored_metadata(connection: &Connection) -> Option<StoredMetadata> {
@@ -974,27 +1118,9 @@ fn render(connection: &Connection, z: u32, x: u32, y: u32) -> Result<Vec<u8>, St
             if let Some(ocean_bounds) = bounds.intersect(extract) {
                 let coasts = read_coasts(connection, ocean_bounds, lod, z)?;
                 let corner = [ocean_bounds.west + 1e-8, ocean_bounds.south + 1e-8];
-                let mut reference = None;
-                let mut radius = 0.02;
-                while radius <= 32.0 && reference.is_none() {
-                    let nearby = read_coasts(
-                        connection,
-                        Bounds {
-                            west: corner[0] - radius,
-                            east: corner[0] + radius,
-                            south: corner[1] - radius,
-                            north: corner[1] + radius,
-                        },
-                        lod,
-                        z,
-                    )?;
-                    if !nearby.complete {
-                        break;
-                    }
-                    reference = nearest_coast_side(&nearby.lines, corner);
-                    radius *= 4.0;
-                }
-                let ocean = ocean_polygons(&coasts.lines, ocean_bounds, reference, coasts.complete);
+                let corner_side = || read_coast_side(connection, corner, lod, z);
+                let ocean =
+                    ocean_polygons(&coasts.lines, ocean_bounds, corner_side, coasts.complete)?;
                 for polygon in &ocean.polygons {
                     if !layer.push_polygon("ocean", project_polygon(polygon)) {
                         return Ok(layer.finish());
@@ -1007,41 +1133,18 @@ fn render(connection: &Connection, z: u32, x: u32, y: u32) -> Result<Vec<u8>, St
         }
     }
 
-    for roads in [false, true] {
-        let (kinds, min_rank, max_rank) = if roads {
-            ("'road'", 3, 7)
-        } else {
-            ("'water','river'", 1, 2)
-        };
-        let mut statement = connection
-            .prepare_cached(&format!(
-                "SELECT feature.kind,feature.road_class,feature.geometry {SPATIAL_SQL} AND feature.kind IN ({kinds}) \
-                 ORDER BY feature.rank,feature.area DESC,feature.id LIMIT ?9"
-            ))
-            .map_err(|error| error.to_string())?;
-        let mut rows = statement
-            .query(params![
-                bounds.east,
-                bounds.west,
-                bounds.north,
-                bounds.south,
-                lod,
-                max_rank,
-                min_rank,
-                z,
-                (MAX_FEATURES + 1) as i64
-            ])
-            .map_err(|error| error.to_string())?;
-        while let Some(row) = rows.next().map_err(|error| error.to_string())? {
-            let kind: String = row.get(0).map_err(|error| error.to_string())?;
-            let road_class: Option<String> = row.get(1).map_err(|error| error.to_string())?;
-            let text: String = row.get(2).map_err(|error| error.to_string())?;
-            let accepted = match serde_json::from_str::<StoredGeometry>(&text) {
-                Ok(StoredGeometry::LineString(line)) => {
-                    layer.push_lines(&kind, road_class.as_deref(), project_lines(&[line]))
-                }
+    for (kinds, min_rank, max_rank) in [("'water','river'", 1, 2), ("'road'", 3, 7)] {
+        let (features, text) =
+            read_features(connection, kinds, bounds, lod, [min_rank, max_rank], z)?;
+        for feature in features {
+            let accepted = match serde_json::from_str::<StoredGeometry>(&text[feature.geometry]) {
+                Ok(StoredGeometry::LineString(line)) => layer.push_lines(
+                    &feature.kind,
+                    feature.road_class.as_deref(),
+                    project_lines(&[line]),
+                ),
                 Ok(StoredGeometry::Polygon(rings)) => {
-                    layer.push_polygon(&kind, project_polygon(&rings))
+                    layer.push_polygon(&feature.kind, project_polygon(&rings))
                 }
                 Err(_) => true,
             };
@@ -1264,6 +1367,97 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    /// Searching nearest first must settle the corner exactly as reading every
+    /// coast around it does.
+    #[test]
+    fn the_nearest_coast_is_the_one_an_exhaustive_search_finds() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE map_features(id INTEGER PRIMARY KEY, kind TEXT, vertices INTEGER, geometry TEXT);
+                 CREATE VIRTUAL TABLE map_features_rtree USING rtree(id,west,east,south,north,min_lod,max_lod,min_rank,max_rank,min_zoom,max_zoom);",
+            )
+            .unwrap();
+        let mut state = 7_u64;
+        let mut random = move |span: f64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            ((state >> 33) as f64 / (1_u64 << 31) as f64 * span * 1e6).round() / 1e6
+        };
+        for id in 1..=400 {
+            // Coarse steps make shared vertices, and so equal distances, common.
+            let (mut x, mut y) = (
+                (random(0.6) * 50.0).round() / 50.0,
+                (random(0.6) * 50.0).round() / 50.0,
+            );
+            let mut line = vec![[x, y]];
+            for _ in 0..3 {
+                x = ((x + random(0.04) - 0.02) * 100.0).round() / 100.0;
+                y = ((y + random(0.04) - 0.02) * 100.0).round() / 100.0;
+                line.push([x, y]);
+            }
+            let bound = |axis: usize, pick: fn(f64, f64) -> f64| {
+                line.iter().map(|point| point[axis]).reduce(pick).unwrap()
+            };
+            let geometry = serde_json::json!({ "type": "LineString", "coordinates": line });
+            connection
+                .execute(
+                    "INSERT INTO map_features VALUES(?1,'coastline',4,?2)",
+                    params![id, geometry.to_string()],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO map_features_rtree VALUES(?1,?2,?3,?4,?5,0,2,0,0,0,22)",
+                    params![
+                        id,
+                        bound(0, f64::min),
+                        bound(0, f64::max),
+                        bound(1, f64::min),
+                        bound(1, f64::max)
+                    ],
+                )
+                .unwrap();
+        }
+        let (mut sea, mut land) = (0, 0);
+        for step in 0..500 {
+            let corner = if step % 5 == 0 {
+                [
+                    (random(0.6) * 50.0).round() / 50.0,
+                    (random(0.6) * 50.0).round() / 50.0,
+                ]
+            } else {
+                [random(1.0) - 0.2, random(1.0) - 0.2]
+            };
+            let mut expected = None;
+            let mut radius = 0.02;
+            while radius <= 32.0 && expected.is_none() {
+                let around = Bounds {
+                    west: corner[0] - radius,
+                    east: corner[0] + radius,
+                    south: corner[1] - radius,
+                    north: corner[1] + radius,
+                };
+                let coasts = read_coasts(&connection, around, 2, 14).unwrap();
+                expected = nearest_coast_side(&coasts.lines, corner);
+                radius *= 4.0;
+            }
+            let found = read_coast_side(&connection, corner, 2, 14).unwrap();
+            assert_eq!(
+                found.map(f64::to_bits),
+                expected.map(f64::to_bits),
+                "{corner:?}"
+            );
+            if found.unwrap() < 0.0 {
+                sea += 1
+            } else {
+                land += 1
+            }
+        }
+        assert!(sea > 50 && land > 50, "{sea} sea, {land} land");
+    }
+
     #[test]
     fn tile_frame_projects_corners_to_extent() {
         let frame = TileFrame {
@@ -1340,7 +1534,8 @@ mod tests {
             east: 10.0,
             north: 10.0,
         };
-        let ocean = ocean_polygons(&[vec![[5.0, -1.0], [5.0, 11.0]]], bounds, None, true);
+        let ocean =
+            ocean_polygons(&[vec![[5.0, -1.0], [5.0, 11.0]]], bounds, || Ok(None), true).unwrap();
         assert_eq!(ocean.polygons.len(), 1);
         let ring = &ocean.polygons[0][0];
         assert!(ring.iter().all(|point| point[0] >= 5.0 - 1e-9));
@@ -1356,15 +1551,24 @@ mod tests {
             north: 1.0,
         };
         assert_eq!(
-            ocean_polygons(&[], bounds, Some(-1.0), true).polygons.len(),
+            ocean_polygons(&[], bounds, || Ok(Some(-1.0)), true)
+                .unwrap()
+                .polygons
+                .len(),
             1
         );
         assert!(
-            ocean_polygons(&[], bounds, Some(1.0), true)
+            ocean_polygons(&[], bounds, || Ok(Some(1.0)), true)
+                .unwrap()
                 .polygons
                 .is_empty()
         );
-        assert!(ocean_polygons(&[], bounds, None, true).polygons.is_empty());
+        assert!(
+            ocean_polygons(&[], bounds, || Ok(None), true)
+                .unwrap()
+                .polygons
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1376,7 +1580,13 @@ mod tests {
             north: 10.0,
         };
         // Ends inside the box: polygonizing would cut across land.
-        let ocean = ocean_polygons(&[vec![[5.0, -1.0], [5.0, 4.0]]], bounds, Some(-1.0), true);
+        let ocean = ocean_polygons(
+            &[vec![[5.0, -1.0], [5.0, 4.0]]],
+            bounds,
+            || Ok(Some(-1.0)),
+            true,
+        )
+        .unwrap();
         assert!(ocean.polygons.is_empty());
         assert_eq!(ocean.outlines.len(), 1);
     }
