@@ -9,7 +9,7 @@ import type { NetworkScheduleResult } from '../app/networkScheduleCollection'
 import { findNetworkRoute, findNetworkStop } from '../app/networkSelection'
 import { startPolling } from '../app/polling'
 import type { PreparationTask } from '../app/preparation'
-import { bundleFeedId, needsProjectDetail } from '../app/projectState'
+import { bundleFeedId, emptyCityId, needsProjectDetail } from '../app/projectState'
 import { realtimeRefreshMs } from '../app/realtime'
 import { saveRoutingDataModePreference } from '../app/routingDataMode'
 import { shallowEqual, useStore } from '../app/store'
@@ -379,7 +379,7 @@ function NetworkRuntime() {
 
   // Drop a selection the scoped preview no longer contains.
   useEffect(() => {
-    if (cityPreviewLoading || projectId === '__empty_city__') return
+    if (cityPreviewLoading || projectId === emptyCityId) return
     if (selectedRouteId && !findNetworkRoute(currentPreview.routes, selectedRouteId)) {
       network.set({ selectedRouteId: '' })
       navigation.memory = rememberRoute(projectId, '')
