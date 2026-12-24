@@ -133,6 +133,34 @@ function fakeSpawn(_executable, args, options) {
   spawned.length = 0
 }
 
+// A cold caller can start opening before decoding its first publication.
+// The hint does not submit the query, pin a generation or expose the feed.
+{
+  const pool = new NativeRuntime({ executable: '/fake/vigo', spawnProcess: fakeSpawn, maxProcesses: 1 })
+  const layout = nativeLayout('/cities/live-first')
+  const hint = { kind: 'route', mode: 'transit', routingDataMode: 'realtime',
+    serviceDate: '2026-07-15', time: '07:12', horizonMinutes: 90 }
+  try {
+    pool.open(layout, { ...hint, realtimeSnapshot: { secret: 'private-feed-text' } })
+    pool.open(layout, { ...hint, serviceDate: '2026-07-16' })
+    assert.equal(spawned.length, 1)
+    const child = spawned[0]
+    assert.equal(child.requests.length, 0)
+    if (!process.env.VIGO_PREPARE) {
+      assert.equal(child.env.VIGO_LIVE_START, hint.serviceDate)
+      assert.deepEqual(JSON.parse(child.env.VIGO_LIVE_CLOCK), { time: hint.time, horizonMinutes: 90 })
+    }
+    assert.ok(!JSON.stringify(child.env).includes('private-feed-text'))
+    const publication = routingPublication({ feedTimestamp: 100, tripUpdates: [{ tripId: 'A' }] })
+    const actual = { ...hint, serviceDate: '2026-07-17', time: '11:12' }
+    await pool.query(layout, actual, undefined, { publication })
+    assert.equal(spawned.length, 1)
+    assert.deepEqual(child.requests[0], JSON.parse(publication.line))
+    assert.deepEqual(child.requests[1], { ...actual, realtimeGeneration: 1 })
+  } finally { pool.closeAll() }
+  spawned.length = 0
+}
+
 // Missing bases and workers that reject corrections receive one full retry.
 // A subsequent query is always pinned to the acknowledged generation.
 {

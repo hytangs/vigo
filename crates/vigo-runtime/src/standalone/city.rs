@@ -408,16 +408,13 @@ impl TransferInputs {
     }
 }
 impl SharedTransferIndex {
-    fn build(
-        transfers: Arc<TransferInputs>,
-        source: &ServiceTimetableResult,
-        speed: f64,
-        retained: Vec<u8>,
-    ) -> Result<Self> {
+    fn build(transfers: Arc<TransferInputs>, speed: f64, retained: Vec<u8>) -> Result<Self> {
         let view = crate::TimetablePreparationView {
-            departure_seconds: &source.departure_seconds,
-            from_stop: &source.from_stop,
-            can_board: &source.can_board,
+            // Only the retained stop mask depends on the active services.
+            // The kernel constructor validates the timetable columns.
+            departure_seconds: &[],
+            from_stop: &[],
+            can_board: &[],
             retained_stops: &retained,
             coordinates: &transfers.coords,
             transfer_from: &transfers.transfer_from,
@@ -716,7 +713,11 @@ impl City {
     /// The timetable needs service and transfer metadata but never
     /// touches the pedestrian graph. Validate and load that graph while the
     /// caller builds the entire first timetable, including its search indexes.
-    pub(super) fn activate_with_streets(&mut self, request: &Value) -> Result<()> {
+    pub(super) fn activate_with_streets(
+        &mut self,
+        request: &Value,
+        materialize: bool,
+    ) -> Result<()> {
         if self.pending_pedestrian_profile.is_none()
             || self.timetable.is_some()
             || !std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
@@ -731,8 +732,20 @@ impl City {
         let mut pending = self.pending_pedestrian_profile.take();
         let opening = self.opening_hierarchy.take();
         let (streets, timetable) = std::thread::scope(|scope| {
-            let load = || {
-                Self::load_pedestrian(&mut street, &directory, &mut pending, member_count, opening)
+            let load = || -> Result<()> {
+                Self::load_pedestrian(
+                    &mut street,
+                    &directory,
+                    &mut pending,
+                    member_count,
+                    opening,
+                )?;
+                // The first point route needs the inverse pedestrian ranks
+                // to unpack its walks. Build them alongside the timetable.
+                if materialize {
+                    street.prepare_street_path_query();
+                }
+                Ok(())
             };
             let worker = std::thread::Builder::new()
                 .name("vigo-pedestrian".into())
@@ -991,7 +1004,7 @@ impl City {
                 Some((context, access, stops)) => (context, access, Some(stops)),
                 None => {
                     let (context, access) =
-                        Image::open_with_metadata::<AccessContext>(&access_path)?;
+                        Image::open_projected(&access_path, AccessContext::decode)?;
                     (context, access, None)
                 }
             };
@@ -2193,7 +2206,7 @@ impl City {
                     .name("vigo-live-transfers".into())
                     .spawn(move || {
                         let retained = inputs.retained(&base.arrays);
-                        SharedTransferIndex::build(inputs, &base.arrays, speed, retained).ok()
+                        SharedTransferIndex::build(inputs, speed, retained).ok()
                     })
                     .ok();
             }
@@ -2406,6 +2419,21 @@ impl City {
         // physical trip appears in at least one run before window filtering.
         let transfers = self.transfers_for(&names.stop_ids);
         let retained = transfers.retained(&source);
+        if pending_transfers.is_none()
+            && self.transfer_index.is_none()
+            && source.stop_count >= 1000
+            && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+        {
+            // The scheduled service is already final. Resolve its footpaths
+            // while compiling through trips, before assembling the scan.
+            let inputs = transfers.clone();
+            let stops = retained.clone();
+            let speed = self.speed;
+            pending_transfers = std::thread::Builder::new()
+                .name("vigo-scheduled-transfers".into())
+                .spawn(move || SharedTransferIndex::build(inputs, speed, stops).ok())
+                .ok();
+        }
         let selected =
             live_bounds.map(|span| super::live_window::selected(&source, &realtime_trips, span));
         let links = super::linked_trips::compile_with_previous(
@@ -2438,8 +2466,7 @@ impl City {
                 shared.index.clone()
             }
             _ => {
-                let shared =
-                    SharedTransferIndex::build(transfers.clone(), &source, self.speed, retained)?;
+                let shared = SharedTransferIndex::build(transfers.clone(), self.speed, retained)?;
                 self.transfer_index.insert(shared).index.clone()
             }
         };
