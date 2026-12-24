@@ -246,6 +246,12 @@ type GateRoots = Vec<(u32, Label)>;
 type TerminalCosts = Vec<(f64, f64)>;
 type ProfileSweep = (GateRoots, TerminalCosts, Option<PointWitness>);
 
+#[derive(Clone, Copy)]
+pub(super) enum StartTime<'a> {
+    Seconds(&'a [f64]),
+    FromPrice(f64),
+}
+
 pub(super) struct Query<'a> {
     /// Arrival bounds and exact searches traverse the same movement graph.
     /// Keep its inverse only for this query, across all of its passes.
@@ -265,7 +271,7 @@ pub(super) struct Query<'a> {
     pub distance_limit: f64,
     pub maximum_speed: f64,
     pub permissions: &'a HashMap<u32, u32>,
-    pub lower_start: &'a [f64],
+    pub lower_start: StartTime<'a>,
     pub lower_start_price: &'a [f64],
     pub lower_remaining: &'a [f64],
     /// Ride and walk metres still needed from each rank to an ending, or
@@ -282,8 +288,21 @@ pub(super) struct Query<'a> {
 }
 
 impl Query<'_> {
+    /// Surface searches already have elapsed-time bounds. A point search
+    /// can reuse its price sweep instead of customizing a second hierarchy.
+    /// Each permitted edge costs at most max_rate per second. Walking costs
+    /// one and waiting costs at most one, both covered by max_rate >= 1.
+    /// A lower bound on price divided by that rate therefore never exceeds
+    /// the elapsed time of any feasible prefix, in either search direction.
+    pub(super) fn earliest_entry(&self, from: usize) -> f64 {
+        match self.lower_start {
+            StartTime::Seconds(time) => time[from],
+            StartTime::FromPrice(max_rate) => self.lower_start_price[from] / max_rate,
+        }
+    }
+
     fn viable(&self, from: usize, to: usize, path: &Path) -> bool {
-        let entry = self.lower_start[from];
+        let entry = self.earliest_entry(from);
         let exit = entry + path.seconds;
         path.meters <= self.distance_limit
             && exit <= self.horizon
@@ -401,7 +420,7 @@ impl Query<'_> {
         masks: &mut SurfaceMasks,
     ) {
         for a in left {
-            let entry = self.lower_start[from];
+            let entry = self.earliest_entry(from);
             let middle = entry + a.seconds;
             if middle > self.horizon {
                 continue;
