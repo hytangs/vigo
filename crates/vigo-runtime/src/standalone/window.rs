@@ -284,7 +284,7 @@ fn witness(v: &Value) -> String {
 }
 /// The last minute that still catches the first vehicle, from leg clocks at
 /// display precision.
-fn latest_catch(v: &Value) -> Option<f64> {
+pub(super) fn latest_catch(v: &Value) -> Option<f64> {
     let legs = legs(v);
     let first = legs.iter().position(|leg| leg["kind"] == "ride")?;
     let before: f64 = legs[..first]

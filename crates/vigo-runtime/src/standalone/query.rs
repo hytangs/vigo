@@ -1773,6 +1773,32 @@ impl City {
             "arrivalSlackMinutes":15,"maximumJourneys":5});
         Ok(result)
     }
+    /// The last minute at which leaving later adds no choice to a depart-at
+    /// sample. A later traveler has a subset of the same journeys. While every
+    /// kept choice can still be caught, the primary keeps its arrival, so the
+    /// slack admits nothing more. A journey can only appear once one that
+    /// dominated it has left; it ranks behind that one, which already ranked
+    /// behind the kept choices. One caught choice is not enough: when another
+    /// leaves, the next journey in rank takes its place. A walk has no vehicle
+    /// to catch, and its earliest copy is already collected.
+    fn reusable_departure(result: &Value) -> Option<f64> {
+        // Leave a clock that only just meets a vehicle to its own search.
+        const MARGIN_MINUTES: f64 = 1e-6;
+        if result["status"] != "ready" || result["mode"] != "transit" {
+            return None;
+        }
+        let arrival = result["arrivalMinutes"].as_f64()? * 60.;
+        let horizon = result["diagnostics"]["search"]["endSeconds"].as_f64()?;
+        if arrival + super::point::WINDOW_ARRIVAL_SLACK_SECONDS > horizon {
+            return None;
+        }
+        let choices = result["choices"].as_array()?;
+        std::iter::once(result)
+            .chain(choices)
+            .filter_map(super::window::latest_catch)
+            .min_by(f64::total_cmp)
+            .map(|catch| catch - MARGIN_MINUTES)
+    }
     /// Each sampled clock's collected choices, the first sample's answer,
     /// and how many samples were searched and reused.
     fn route_window_samples(
@@ -1803,8 +1829,9 @@ impl City {
             let mut result = self.route_options(&request, true)?;
             searches += 1;
             // The latest departure remains optimal for every tighter deadline
-            // that this same witness still meets. No timetable or alternative
-            // search is needed until its arrival falls outside the next sample.
+            // that this same witness still meets, and the earliest arrival for
+            // every later start that still catches each choice's first vehicle.
+            // No timetable or alternative search is needed until then.
             let mut next = sample + 1;
             if opt.arrive
                 && result["status"] == "ready"
@@ -1814,8 +1841,12 @@ impl City {
                 && let Some(arrival) = result["arrivalMinutes"].as_f64()
             {
                 next = next.max(((opt.time / 60. - arrival) / step).floor().max(0.) as u32 + 1);
-                next = next.min((window / step).floor() as u32 + 1);
+            } else if !opt.arrive
+                && let Some(catch) = Self::reusable_departure(&result)
+            {
+                next = next.max(((catch - opt.time / 60.) / step).floor().max(0.) as u32 + 1);
             }
+            next = next.min((window / step).floor() as u32 + 1);
             reused += next - sample - 1;
             sample = next;
             if let Some(items) = result
