@@ -290,10 +290,7 @@ impl<'a> PathQuery<'a> {
     /// This structure's validated inverse-rank order, for a later query.
     #[must_use]
     pub fn order(&self) -> ValidatedOrder {
-        ValidatedOrder {
-            order: self.state.order.clone(),
-            up_head: (self.cch.up_head.as_ptr() as usize, self.cch.up_head.len()),
-        }
+        ValidatedOrder::new(self.state.order.clone(), self.cch)
     }
 
     /// Retained buffer capacity, excluding the borrowed graph and allocator overhead.
@@ -414,10 +411,30 @@ pub struct ValidatedOrder {
 }
 
 impl ValidatedOrder {
+    /// The caller has checked every head of `cch` against its node count.
+    pub(crate) fn new(order: std::sync::Arc<[u32]>, cch: &CchView<'_>) -> Self {
+        Self {
+            order,
+            up_head: (cch.up_head.as_ptr() as usize, cch.up_head.len()),
+        }
+    }
+
     fn validates(&self, cch: &CchView<'_>) -> bool {
         self.order.len() == cch.node_count() as usize
             && self.up_head == (cch.up_head.as_ptr() as usize, cch.up_head.len())
     }
+}
+
+/// `order[rank[v]] = v`, written straight into its shared allocation: filling
+/// a `Vec` first would hold a regional graph's order twice.
+#[allow(clippy::cast_possible_truncation)] // v < node_count ≤ u32::MAX by CCH invariant
+pub(crate) fn inverse(rank: &[u32]) -> std::sync::Arc<[u32]> {
+    let mut order: std::sync::Arc<[u32]> = std::iter::repeat_n(0, rank.len()).collect();
+    let slots = std::sync::Arc::get_mut(&mut order).expect("a new order has one owner");
+    for (v, &r) in rank.iter().enumerate() {
+        slots[r as usize] = v as u32;
+    }
+    order
 }
 
 /// Own an in-memory structure and its reusable path buffers without borrowing
@@ -542,7 +559,6 @@ impl PathQueryState {
     /// Allocate the sparse page tables and the inverse-rank order once.
     /// Panics if the CCH contains an invalid up-arc head or rank.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)] // v < node_count ≤ u32::MAX by CCH invariant
     fn new(cch: &CchView<'_>) -> Self {
         let n = cch.node_count() as usize;
         // Reject malformed structures before the first query.
@@ -552,12 +568,7 @@ impl PathQueryState {
                 .fold(true, |valid, &h| valid & ((h as usize) < n)),
             "malformed CchView: up_head contains a node id >= node_count"
         );
-        // order = inverse(rank): order[rank[v]] = v. Computed once.
-        let mut order = vec![0u32; n];
-        for v in 0..n {
-            order[cch.rank[v] as usize] = v as u32; // v < node_count ≤ u32::MAX
-        }
-        Self::with_order(order.into())
+        Self::with_order(inverse(cch.rank))
     }
 
     fn with_order(order: std::sync::Arc<[u32]>) -> Self {

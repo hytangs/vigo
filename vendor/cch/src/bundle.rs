@@ -83,6 +83,7 @@ pub struct CchBundle {
     cch_arc_count: usize,
     customization_offset: Option<usize>,
     input_arc_count: usize,
+    order: std::sync::OnceLock<std::sync::Arc<[u32]>>,
 }
 
 impl CchBundle {
@@ -207,6 +208,7 @@ impl CchBundle {
             cch_arc_count,
             customization_offset,
             input_arc_count,
+            order: std::sync::OnceLock::new(),
         };
         bundle.validate_semantics()?;
         // Validation read every section through this mapping. Serve from a
@@ -263,6 +265,16 @@ impl CchBundle {
                 ),
             }
         }
+    }
+
+    /// The inverse-rank order path queries unpack with. It is built once and
+    /// shared by every query on this bundle. `open` already checked the ranks
+    /// and heads, so neither section is checked again here.
+    #[must_use]
+    pub fn order(&self) -> crate::ValidatedOrder {
+        let view = self.view();
+        let order = self.order.get_or_init(|| crate::path::inverse(view.rank));
+        crate::ValidatedOrder::new(order.clone(), &view)
     }
 
     /// Number of nodes in the CCH.

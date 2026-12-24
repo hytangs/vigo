@@ -1306,9 +1306,6 @@ struct StreetCchIndex {
     // routing request.
     path_query: Option<cch::PathQuery<'static>>,
     path_view: Option<Box<cch::bundle::CchView<'static>>>,
-    /// The structure's validated inverse-rank order. Unlike the query's search
-    /// scratch it survives an idle release, so recreating the query is free.
-    path_order: Option<cch::ValidatedOrder>,
     structure: Arc<cch::CchBundle>,
     metric: Arc<cch::MetricBundle>,
     forward_query: DynamicCchQuery,
@@ -1380,12 +1377,11 @@ impl StreetCchIndex {
         // SAFETY: `view_pointer` points into the Box stored in `path_view`, so
         // it remains stable until after `path_query` is dropped (see above).
         let static_view = unsafe { &*view_pointer };
-        let query = match &self.path_order {
-            Some(order) => cch::PathQuery::with_order(static_view, order),
-            None => cch::PathQuery::new(static_view),
-        };
-        self.path_order = Some(query.order());
-        self.path_query = Some(query);
+        // The bundle keeps the order through an idle release of the scratch.
+        self.path_query = Some(cch::PathQuery::with_order(
+            static_view,
+            &self.structure.order(),
+        ));
     }
 }
 
@@ -5027,12 +5023,7 @@ impl CoordinateKernel {
         let Some(index) = self.street_cch.as_mut() else {
             return inputs.iter().map(|_| None).collect();
         };
-        index.prepare_path_query();
-        let order = index
-            .path_query
-            .as_ref()
-            .expect("street CCH path query was prepared")
-            .order();
+        let order = index.structure.order();
         let view = index.structure.view();
         let metric = index.metric.view();
         let parts = StreetPathParts {

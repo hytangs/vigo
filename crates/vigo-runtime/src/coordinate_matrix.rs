@@ -94,17 +94,12 @@ impl CoordinateKernel {
                     .map(|rows| (destination, rows.to_vec())),
             );
         }
-        let Some(index) = self.street_cch.as_mut() else {
+        let Some(index) = self.street_cch.as_ref() else {
             return Err(Error::from_reason(
                 "Rust street matrix routing requires a loaded current CCH index.",
             ));
         };
-        index.prepare_path_query();
-        let order = index
-            .path_query
-            .as_ref()
-            .expect("street CCH path query was prepared")
-            .order();
+        let order = index.structure.order();
         let view = index.structure.view();
         let metric = index.metric.view();
         let limit = cch_distance_units(input.maximum_distance_m);

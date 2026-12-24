@@ -174,7 +174,10 @@ impl PersistedDriveCch {
             as *const cch::CchView<'static>;
         // SAFETY: view_pointer addresses the Box retained by this object.
         let static_view = unsafe { &*view_pointer };
-        self.path_query = Some(cch::PathQuery::new(static_view));
+        self.path_query = Some(cch::PathQuery::with_order(
+            static_view,
+            &self.structure.order(),
+        ));
     }
 
     fn path(&mut self, objective: Objective<'_>, source: u32, target: u32) -> Option<Vec<u32>> {
