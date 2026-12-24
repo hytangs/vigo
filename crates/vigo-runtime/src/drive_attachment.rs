@@ -51,6 +51,18 @@ impl DriveGraph<'_> {
         from + self.edge_offsets[from + 1..to + 1]
             .partition_point(|&offset| offset as usize <= edge)
     }
+
+    /// The source of `edge`, given that of an earlier edge. Neighbouring
+    /// roads usually start at the same node or one of the next few.
+    #[inline]
+    fn edge_source_after(&self, earlier: usize, edge: usize) -> usize {
+        for source in earlier..(earlier + 4).min(self.edge_offsets.len() - 1) {
+            if self.edge_offsets[source + 1] as usize > edge {
+                return source;
+            }
+        }
+        self.edge_source(edge)
+    }
 }
 
 /// One way to enter (origin) or leave (destination) the road network.
@@ -241,9 +253,29 @@ impl BikeAttachment {
     }
 }
 
-/// A uniform grid over road segments and the graph's weak components.
-#[derive(serde::Serialize, serde::Deserialize)]
+/// A uniform grid over road segments, and which nodes the main network joins.
 pub(crate) struct RoadIndex {
+    min_lon: f64,
+    min_lat: f64,
+    columns: usize,
+    rows: usize,
+    cell_degrees: f64,
+    /// Where each cell's edges start in `cell_edges`.
+    cell_offsets: Vec<u32>,
+    /// Each cell's edges in ascending order, as the gaps between them. Nearby
+    /// roads have nearby numbers, so most gaps take one byte.
+    cell_edges: Vec<u8>,
+    // The small source directory is derived from immutable offsets on
+    // build or restore. Keep it out of the portable index.
+    pub(crate) source_blocks: Vec<u32>,
+    nodes: usize,
+    /// One bit per node of the largest weakly connected component.
+    main_network: Vec<u64>,
+}
+
+/// The index as compiled bicycle graphs store it.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredRoadIndex {
     min_lon: f64,
     min_lat: f64,
     columns: usize,
@@ -251,12 +283,108 @@ pub(crate) struct RoadIndex {
     cell_degrees: f64,
     cell_offsets: Vec<u32>,
     cell_edges: Vec<u32>,
-    // The small source directory is derived from immutable offsets on
-    // build or restore. Keep it out of the portable index.
-    #[serde(skip)]
-    pub(crate) source_blocks: Vec<u32>,
     component: Vec<u32>,
     largest_component: u32,
+}
+
+impl serde::Serialize for RoadIndex {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut cell_edges = Vec::new();
+        let mut cell_offsets = Vec::with_capacity(self.cell_offsets.len());
+        cell_offsets.push(0);
+        for cell in 0..self.cell_offsets.len() - 1 {
+            cell_edges.extend(self.edges(cell));
+            cell_offsets.push(cell_edges.len() as u32);
+        }
+        // Readers compare a node's component only with the largest one.
+        let nodes = self.nodes;
+        let largest = (0..nodes).find(|&node| self.on_main_network(node));
+        let other = (0..nodes).find(|&node| !self.on_main_network(node));
+        let [largest, other] = [largest, other].map(|node| node.unwrap_or(0) as u32);
+        StoredRoadIndex {
+            min_lon: self.min_lon,
+            min_lat: self.min_lat,
+            columns: self.columns,
+            rows: self.rows,
+            cell_degrees: self.cell_degrees,
+            cell_offsets,
+            cell_edges,
+            component: (0..nodes)
+                .map(|node| {
+                    if self.on_main_network(node) {
+                        largest
+                    } else {
+                        other
+                    }
+                })
+                .collect(),
+            largest_component: largest,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for RoadIndex {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let stored = StoredRoadIndex::deserialize(deserializer)?;
+        let invalid = || serde::de::Error::custom("Invalid road index");
+        let mut cell_offsets = Vec::with_capacity(stored.cell_offsets.len());
+        let mut cell_edges = Vec::with_capacity(stored.cell_edges.len() * 5 / 4);
+        let mut from = 0;
+        for &to in &stored.cell_offsets {
+            let mut last = 0;
+            for &edge in stored
+                .cell_edges
+                .get(from..to as usize)
+                .ok_or_else(invalid)?
+            {
+                push_gap(edge.checked_sub(last).ok_or_else(invalid)?, |byte| {
+                    cell_edges.push(byte);
+                });
+                last = edge;
+            }
+            from = to as usize;
+            cell_offsets.push(u32::try_from(cell_edges.len()).map_err(|_| invalid())?);
+        }
+        if from != stored.cell_edges.len() {
+            return Err(invalid());
+        }
+        cell_edges.shrink_to_fit();
+        Ok(Self {
+            min_lon: stored.min_lon,
+            min_lat: stored.min_lat,
+            columns: stored.columns,
+            rows: stored.rows,
+            cell_degrees: stored.cell_degrees,
+            cell_offsets,
+            cell_edges,
+            source_blocks: Vec::new(),
+            nodes: stored.component.len(),
+            main_network: node_bits(&stored.component, stored.largest_component),
+        })
+    }
+}
+
+/// Seven bits at a time, lowest first; the high bit means more follow.
+#[inline]
+fn push_gap(mut gap: u32, mut push: impl FnMut(u8)) {
+    while gap >= 128 {
+        push(gap as u8 | 128);
+        gap >>= 7;
+    }
+    push(gap as u8);
+}
+
+fn node_bits(component: &[u32], largest: u32) -> Vec<u64> {
+    component
+        .chunks(64)
+        .map(|nodes| {
+            nodes
+                .iter()
+                .enumerate()
+                .fold(0, |bits, (bit, &id)| bits | u64::from(id == largest) << bit)
+        })
+        .collect()
 }
 
 impl RoadIndex {
@@ -288,10 +416,35 @@ impl RoadIndex {
             && self.cell_offsets.first() == Some(&0)
             && self.cell_offsets.last().copied().map(|n| n as usize) == Some(self.cell_edges.len())
             && self.cell_offsets.windows(2).all(|pair| pair[0] <= pair[1])
-            && self.cell_edges.iter().all(|&edge| (edge as usize) < edges)
-            && self.component.len() == nodes
-            && self.component.iter().all(|&node| (node as usize) < nodes)
-            && (nodes == 0 || (self.largest_component as usize) < nodes)
+            && (0..self.cell_offsets.len() - 1)
+                .all(|cell| self.edges(cell).all(|edge| (edge as usize) < edges))
+            && self.nodes == nodes
+            && self.main_network.len() == nodes.div_ceil(64)
+    }
+
+    /// One cell's edges, in ascending order.
+    #[inline]
+    fn edges(&self, cell: usize) -> impl Iterator<Item = u32> + '_ {
+        let [from, to] = [cell, cell + 1].map(|cell| self.cell_offsets[cell] as usize);
+        let mut bytes = self.cell_edges[from..to].iter();
+        let mut edge = 0_u32;
+        std::iter::from_fn(move || {
+            let mut byte = *bytes.next()?;
+            let mut gap = u32::from(byte & 127);
+            let mut shift = 7;
+            while byte >= 128 {
+                byte = *bytes.next()?;
+                gap |= u32::from(byte & 127) << shift;
+                shift += 7;
+            }
+            edge = edge.wrapping_add(gap);
+            Some(edge)
+        })
+    }
+
+    #[inline]
+    fn on_main_network(&self, node: usize) -> bool {
+        self.main_network[node / 64] >> (node % 64) & 1 != 0
     }
 
     pub fn build(graph: &DriveGraph<'_>) -> Self {
@@ -322,8 +475,8 @@ impl RoadIndex {
             cell_offsets: Vec::new(),
             cell_edges: Vec::new(),
             source_blocks: Self::sources(graph.edge_offsets),
-            component: Vec::new(),
-            largest_component: 0,
+            nodes: node_count,
+            main_network: Vec::new(),
         };
         // A long diagonal otherwise occupies its entire bounding rectangle,
         // potentially multiplying a handful of edges into millions of entries.
@@ -333,7 +486,7 @@ impl RoadIndex {
             .edge_targets
             .len()
             .saturating_mul(8)
-            .min(u32::MAX as usize);
+            .min(u32::MAX as usize / 5);
         // Grid coordinates are monotone. Quantize each vertex once per
         // resolution and use the exact same integer bounds for count and fill.
         // The count pass also enforces the reference budget before visiting
@@ -349,8 +502,12 @@ impl RoadIndex {
                 })
                 .collect();
             let mut offsets = vec![0u32; index.columns * index.rows + 1];
-            if !index.visit_cells(graph, &cells, reference_limit, |cell, _| {
-                offsets[cell + 1] += 1;
+            // Edges are visited in ascending order, so each cell needs only
+            // its previous one to write the next gap.
+            let mut last = vec![0u32; offsets.len() - 1];
+            if !index.visit_cells(graph, &cells, reference_limit, |cell, edge| {
+                push_gap(edge - last[cell], |_| offsets[cell + 1] += 1);
+                last[cell] = edge;
             }) {
                 index.cell_degrees *= 2.;
                 index.columns = ((max_lon - min_lon) / index.cell_degrees).floor() as usize + 1;
@@ -360,12 +517,16 @@ impl RoadIndex {
             for cell in 1..offsets.len() {
                 offsets[cell] += offsets[cell - 1];
             }
-            let mut edges = vec![0_u32; *offsets.last().unwrap() as usize];
+            let mut edges = vec![0_u8; *offsets.last().unwrap() as usize];
+            last.fill(0);
             // Use the starts as cursors, then shift the ends back by one
             // slot. Input order within each cell is unchanged.
             index.visit_cells(graph, &cells, reference_limit, |cell, edge| {
-                edges[offsets[cell] as usize] = edge;
-                offsets[cell] += 1;
+                push_gap(edge - last[cell], |byte| {
+                    edges[offsets[cell] as usize] = byte;
+                    offsets[cell] += 1;
+                });
+                last[cell] = edge;
             });
             offsets.rotate_right(1);
             offsets[0] = 0;
@@ -373,17 +534,16 @@ impl RoadIndex {
             index.cell_edges = edges;
             break;
         }
-        (index.component, index.largest_component) = weak_components(graph);
+        let (component, largest) = weak_components(graph);
+        index.main_network = node_bits(&component, largest);
         index
     }
 
     #[cfg_attr(feature = "node", allow(dead_code))]
     pub fn byte_length(&self) -> usize {
-        (self.cell_offsets.capacity()
+        (self.cell_offsets.capacity() + self.source_blocks.capacity()) * std::mem::size_of::<u32>()
             + self.cell_edges.capacity()
-            + self.component.capacity()
-            + self.source_blocks.capacity())
-            * std::mem::size_of::<u32>()
+            + self.main_network.capacity() * std::mem::size_of::<u64>()
     }
 
     fn visit_cells(
@@ -491,13 +651,16 @@ impl RoadIndex {
         for row in row_start..=row_end {
             for column in column_start..=column_end {
                 let cell = row * self.columns + column;
-                let start = self.cell_offsets[cell] as usize;
-                let end = self.cell_offsets[cell + 1] as usize;
-                for &edge in &self.cell_edges[start..end] {
+                let mut earlier = None;
+                for edge in self.edges(cell) {
                     if !eligible(edge) {
                         continue;
                     }
-                    let source = graph.edge_source(edge as usize);
+                    let source = match earlier {
+                        Some(earlier) => graph.edge_source_after(earlier, edge as usize),
+                        None => graph.edge_source(edge as usize),
+                    };
+                    earlier = Some(source);
                     let target = graph.edge_targets[edge as usize] as usize;
                     // Every edge occupies a rectangular range of index cells.
                     // Visit only the first cell shared with this query, avoiding
@@ -730,7 +893,7 @@ impl RoadIndex {
         // fragment at the extract boundary) cannot be the only way in or out.
         let connected = |edge: u32| {
             let source = graph.edge_source(edge as usize);
-            self.component[source] == self.largest_component
+            self.on_main_network(source)
         };
         if !nearest_road_only && !chosen.iter().any(|segment| connected(segment.1)) {
             let mut wider = self
@@ -868,6 +1031,13 @@ mod tests {
             };
             for edge in 0..n {
                 assert_eq!(accelerated.edge_source(edge), graph.edge_source(edge));
+                for earlier in 0..=edge {
+                    let source = graph.edge_source(earlier);
+                    assert_eq!(
+                        accelerated.edge_source_after(source, edge),
+                        graph.edge_source(edge)
+                    );
+                }
             }
             index.source_blocks.clear();
         }
@@ -1033,22 +1203,23 @@ mod tests {
         );
         let graph = view(&parts);
         let index = RoadIndex::build(&graph);
+        let references: usize = (0..index.columns * index.rows)
+            .map(|cell| index.edges(cell).count())
+            .sum();
         assert!(
-            index.cell_edges.len() <= 8 * graph.edge_targets.len(),
-            "{} references for {} edges",
-            index.cell_edges.len(),
+            references <= 8 * graph.edge_targets.len(),
+            "{references} references for {} edges",
             graph.edge_targets.len()
         );
         println!(
-            "Long-edge index: {} references, {} retained bytes",
-            index.cell_edges.len(),
+            "Long-edge index: {references} references, {} retained bytes",
             index.byte_length()
         );
         let mut all = RoadIndex::build(&graph);
         all.columns = 1;
         all.rows = 1;
         all.cell_offsets = vec![0, graph.edge_targets.len() as u32];
-        all.cell_edges = (0..graph.edge_targets.len() as u32).collect();
+        all.cell_edges = vec![0, 1, 1, 1, 1];
         for x in -1..=9 {
             for y in -1..=9 {
                 for radius in [0., 40., 4000., 40000.] {
@@ -1078,7 +1249,7 @@ mod tests {
         all.columns = 1;
         all.rows = 1;
         all.cell_offsets = vec![0, graph.edge_targets.len() as u32];
-        all.cell_edges = (0..graph.edge_targets.len() as u32).collect();
+        all.cell_edges = vec![0, 1, 1, 1, 1];
         for x in -1..=5 {
             for y in -1..=5 {
                 for radius in [0., 40., 400., 2000.] {
@@ -1089,6 +1260,112 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Released caches hold plain edge lists and component numbers. They must
+    /// open as the same index, and what is written must read back in them.
+    #[test]
+    fn compact_cells_hold_every_edge_and_keep_the_stored_layout() {
+        let mut state = 9_u64;
+        let mut random = |bound: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) % bound
+        };
+        let nodes = 5_000;
+        let lons: Vec<_> = (0..nodes).map(|_| random(90_000) as f64 / 1e6).collect();
+        let lats: Vec<_> = (0..nodes).map(|_| random(70_000) as f64 / 1e6).collect();
+        let (mut offsets, mut targets) = (vec![0], Vec::new());
+        for node in 0..nodes as u64 {
+            // One node in ten is on its own or in a small detached group.
+            if node % 10 != 0 {
+                // Long runs from one node push other cells' gaps past 127.
+                for _ in 0..1 + random(if node % 97 == 0 { 900 } else { 4 }) {
+                    let target = random(nodes as u64) as u32;
+                    if target % 10 != 0 {
+                        targets.push(target);
+                    }
+                }
+            }
+            offsets.push(targets.len() as u32);
+        }
+        let costs = vec![100; targets.len()];
+        let parts = (lons, lats, offsets, targets, costs.clone(), costs);
+        let graph = view(&parts);
+        let index = RoadIndex::build(&graph);
+        assert!(index.valid_layout(nodes, graph.edge_targets.len()));
+        let mut cells = vec![Vec::new(); index.columns * index.rows];
+        for edge in 0..graph.edge_targets.len() {
+            let (from, to) = (graph.edge_source(edge), graph.edge_targets[edge] as usize);
+            let (a, b) = (
+                index.cell(graph.lons[from], graph.lats[from]),
+                index.cell(graph.lons[to], graph.lats[to]),
+            );
+            for row in a.1.min(b.1)..=a.1.max(b.1) {
+                for column in a.0.min(b.0)..=a.0.max(b.0) {
+                    cells[row * index.columns + column].push(edge as u32);
+                }
+            }
+        }
+        for (cell, edges) in cells.iter().enumerate() {
+            assert!(index.edges(cell).eq(edges.iter().copied()), "cell {cell}");
+        }
+        assert!(index.cell_edges.iter().any(|&byte| byte >= 128));
+        let (component, largest) = weak_components(&graph);
+        assert!((0..nodes).all(|n| index.on_main_network(n) == (component[n] == largest)));
+        assert!((0..nodes).any(|n| !index.on_main_network(n)));
+
+        let config = bincode::config::legacy();
+        let released = StoredRoadIndex {
+            min_lon: index.min_lon,
+            min_lat: index.min_lat,
+            columns: index.columns,
+            rows: index.rows,
+            cell_degrees: index.cell_degrees,
+            cell_offsets: std::iter::once(0)
+                .chain(cells.iter().scan(0, |end, edges| {
+                    *end += edges.len() as u32;
+                    Some(*end)
+                }))
+                .collect(),
+            cell_edges: cells.concat(),
+            component,
+            largest_component: largest,
+        };
+        let bytes = bincode::serde::encode_to_vec(&released, config).unwrap();
+        let (opened, _): (RoadIndex, _) =
+            bincode::serde::decode_from_slice(&bytes, config).unwrap();
+        assert_eq!(opened.cell_offsets, index.cell_offsets);
+        assert_eq!(opened.cell_edges, index.cell_edges);
+        assert_eq!(opened.main_network, index.main_network);
+        assert!(opened.valid_layout(nodes, graph.edge_targets.len()));
+
+        let bytes = bincode::serde::encode_to_vec(&index, config).unwrap();
+        let (reread, _): (StoredRoadIndex, _) =
+            bincode::serde::decode_from_slice(&bytes, config).unwrap();
+        assert_eq!(reread.cell_offsets, released.cell_offsets);
+        assert_eq!(reread.cell_edges, released.cell_edges);
+        assert!((0..nodes).all(|n| {
+            (reread.component[n] == reread.largest_component) == index.on_main_network(n)
+        }));
+
+        // A damaged cache is refused, not decoded into wrong roads.
+        for damage in [
+            |s: &mut StoredRoadIndex| s.cell_edges.reverse(),
+            |s: &mut StoredRoadIndex| *s.cell_offsets.last_mut().unwrap() += 1,
+            |s: &mut StoredRoadIndex| s.cell_edges.push(1),
+        ] {
+            let mut stored = StoredRoadIndex {
+                cell_offsets: released.cell_offsets.clone(),
+                cell_edges: released.cell_edges.clone(),
+                component: released.component.clone(),
+                ..released
+            };
+            damage(&mut stored);
+            let bytes = bincode::serde::encode_to_vec(&stored, config).unwrap();
+            assert!(bincode::serde::decode_from_slice::<RoadIndex, _>(&bytes, config).is_err());
         }
     }
 
