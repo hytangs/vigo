@@ -119,7 +119,8 @@
   ],
   "check:atlas": [
     "test/check-transport-atlas.mjs",
-    "test/check-project-atlas-api.mjs"
+    "test/check-project-atlas-api.mjs",
+    "test/check-project-preview-cache.mjs"
   ],
   "check:cli-package": [
     "test/check-cli-package-publication.mjs",
