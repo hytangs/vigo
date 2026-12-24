@@ -1407,9 +1407,9 @@ struct AccessProfile {
     destination_station_member_offsets: Vec<u32>,
     destination_station_members: Vec<u32>,
     linked_access_offsets: Vec<u32>,
-    linked_access: Vec<LinkedAccess>,
+    linked_access: LinkedRows,
     reverse_linked_access_offsets: Vec<u32>,
-    reverse_linked_access: Vec<LinkedAccess>,
+    reverse_linked_access: LinkedRows,
     walking_speed_kph: f64,
     access_padding_factor: f64,
     access_overhead_seconds: f64,
@@ -1459,9 +1459,9 @@ impl AccessProfile {
             + self.destination_station_member_offsets.capacity() * size_of::<u32>()
             + self.destination_station_members.capacity() * size_of::<u32>()
             + self.linked_access_offsets.capacity() * size_of::<u32>()
-            + self.linked_access.capacity() * size_of::<LinkedAccess>()
+            + self.linked_access.byte_length()
             + self.reverse_linked_access_offsets.capacity() * size_of::<u32>()
-            + self.reverse_linked_access.capacity() * size_of::<LinkedAccess>()
+            + self.reverse_linked_access.byte_length()
             + self.grid_keys.capacity() * size_of::<u64>()
             + self.grid_offsets.capacity() * size_of::<u32>()
             + self.grid_anchors.capacity() * size_of::<u32>()
@@ -1554,7 +1554,11 @@ impl AccessProfile {
         &members[start..end]
     }
 
-    fn linked_from_stop(&self, stop: u32, origin_role: bool) -> &[LinkedAccess] {
+    fn linked_from_stop(
+        &self,
+        stop: u32,
+        origin_role: bool,
+    ) -> impl Iterator<Item = LinkedAccess> + '_ {
         let (offsets, links) = if origin_role {
             (&self.linked_access_offsets, &self.linked_access)
         } else {
@@ -1564,10 +1568,120 @@ impl AccessProfile {
             )
         };
         let stop = stop as usize;
-        if stop + 1 >= offsets.len() {
-            return &[];
+        let range = if stop + 1 >= offsets.len() {
+            0..0
+        } else {
+            offsets[stop] as usize..offsets[stop + 1] as usize
+        };
+        range.map(|row| links.get(row))
+    }
+
+    /// Read both link lists from `file`, whose encoded profile ends at
+    /// `profile_end`, and drop the decoded copies. A list whose length is not
+    /// where the encoding puts it stays decoded.
+    fn map_linked_rows(&mut self, file: &Arc<Mmap>, profile_end: usize) {
+        fn encoded<T>(values: &[T], width: usize) -> usize {
+            size_of::<u64>() + values.len() * width
         }
-        &links[offsets[stop] as usize..offsets[stop + 1] as usize]
+        let after = 3 * size_of::<f64>()
+            + encoded(&self.grid_keys, size_of::<u64>())
+            + encoded(&self.grid_offsets, size_of::<u32>())
+            + encoded(&self.grid_anchors, size_of::<u32>())
+            + encoded(&self.target_nodes, size_of::<u32>())
+            + encoded(&self.target_offsets, size_of::<u32>())
+            + encoded(&self.targets, size_of::<u32>() + size_of::<f64>());
+        let mut end = profile_end.saturating_sub(after);
+        for rows in [&mut self.reverse_linked_access, &mut self.linked_access] {
+            let len = rows.len();
+            let start = end.saturating_sub(len * LINKED_ROW_BYTES);
+            let counted = start.checked_sub(size_of::<u64>());
+            if counted.and_then(|at| snapshot_u64(file, at)) != Some(len as u64) {
+                return;
+            }
+            *rows = LinkedRows::Mapped {
+                file: Arc::clone(file),
+                start,
+                len,
+            };
+            // The other list lies before this one's offsets.
+            end = start
+                - size_of::<u64>()
+                - encoded(&self.reverse_linked_access_offsets, size_of::<u32>());
+        }
+    }
+}
+
+/// A link as the persisted profile encodes it: its four keys, the distance
+/// and one byte for the flag, without padding.
+const LINKED_ROW_BYTES: usize = 4 * size_of::<u32>() + size_of::<f64>() + 1;
+
+/// The links of an access profile. A regional City has hundreds of thousands,
+/// of which a query reads those of the stops around it, so a loaded profile
+/// reads them from its file.
+enum LinkedRows {
+    Owned(Vec<LinkedAccess>),
+    Mapped {
+        file: Arc<Mmap>,
+        start: usize,
+        len: usize,
+    },
+}
+
+impl LinkedRows {
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned(rows) => rows.len(),
+            Self::Mapped { len, .. } => *len,
+        }
+    }
+
+    fn get(&self, row: usize) -> LinkedAccess {
+        match self {
+            Self::Owned(rows) => rows[row],
+            Self::Mapped { file, start, len } => {
+                assert!(row < *len);
+                let at = start + row * LINKED_ROW_BYTES;
+                let row: &[u8; LINKED_ROW_BYTES] =
+                    file[at..at + LINKED_ROW_BYTES].try_into().unwrap();
+                let key = |i: usize| u32::from_le_bytes(row[i * 4..i * 4 + 4].try_into().unwrap());
+                LinkedAccess {
+                    from_stop_key: key(0),
+                    to_stop_key: key(1),
+                    target_station_key: key(2),
+                    duration_seconds: key(3),
+                    path_distance_m: f64::from_le_bytes(row[16..24].try_into().unwrap()),
+                    street_path_verified: row[24] != 0,
+                }
+            }
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = LinkedAccess> + '_ {
+        (0..self.len()).map(|row| self.get(row))
+    }
+
+    fn byte_length(&self) -> usize {
+        match self {
+            Self::Owned(rows) => rows.capacity() * size_of::<LinkedAccess>(),
+            Self::Mapped { .. } => 0,
+        }
+    }
+}
+
+impl Serialize for LinkedRows {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.iter())
+    }
+}
+
+impl<'de> Deserialize<'de> for LinkedRows {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        Vec::deserialize(deserializer).map(Self::Owned)
     }
 }
 
@@ -1818,7 +1932,7 @@ impl AccessProfile {
             || self
                 .linked_access
                 .iter()
-                .chain(&self.reverse_linked_access)
+                .chain(self.reverse_linked_access.iter())
                 .any(|link| {
                     link.from_stop_key as usize >= stop_count
                         || link.to_stop_key as usize >= stop_count
@@ -2259,7 +2373,7 @@ fn reduce_access_frontier(
             if source_key == NO_PROFILE_KEY {
                 continue;
             }
-            for &link in profile.linked_from_stop(source_key, origin_role) {
+            for link in profile.linked_from_stop(source_key, origin_role) {
                 if link.target_station_key == source_station_key {
                     continue;
                 }
@@ -3443,9 +3557,9 @@ impl CoordinateKernel {
             destination_station_member_offsets,
             destination_station_members,
             linked_access_offsets,
-            linked_access,
+            linked_access: LinkedRows::Owned(linked_access),
             reverse_linked_access_offsets,
-            reverse_linked_access,
+            reverse_linked_access: LinkedRows::Owned(reverse_linked_access),
             walking_speed_kph,
             access_padding_factor,
             access_overhead_seconds,
@@ -3571,6 +3685,19 @@ impl CoordinateKernel {
         profile
             .validate(&self.snapshot, &expected_profile_key)
             .map_err(Error::from_reason)?;
+        // Decoding and validation read the whole file through one mapping. Serve
+        // from a fresh one, so the process keeps resident only the pages its
+        // searches touch.
+        let serving = Arc::new(unsafe { Mmap::map(&file) }.map_err(|error| {
+            Error::from_reason(format!(
+                "Unable to memory-map native access profile: {error}"
+            ))
+        })?);
+        if serving.len() != mmap.len() {
+            return Err(Error::from_reason(
+                "Persisted native access profile changed while opening.",
+            ));
+        }
         match self.street_cch.as_mut() {
             Some(index) => {
                 if flags != 1 || index.fingerprint() != cch_fingerprint {
@@ -3630,20 +3757,7 @@ impl CoordinateKernel {
                     validate(&origin).and_then(|()| validate(&destination))
                 }
                 .map_err(Error::from_reason)?;
-                // Decoding and validation read the whole file through that
-                // mapping. Serve the buckets from a fresh one, so the process
-                // keeps resident only the bucket pages its searches touch.
-                let serving = unsafe { Mmap::map(&file) }.map_err(|error| {
-                    Error::from_reason(format!(
-                        "Unable to memory-map native access profile: {error}"
-                    ))
-                })?;
-                if serving.len() != length {
-                    return Err(Error::from_reason(
-                        "Persisted native access profile changed while opening.",
-                    ));
-                }
-                let (origin, destination) = buckets(Arc::new(serving))?;
+                let (origin, destination) = buckets(Arc::clone(&serving))?;
                 index.origin_buckets = Some(origin);
                 index.destination_buckets = Some(destination);
                 index.bucket_build_ns = 0.0;
@@ -3660,6 +3774,7 @@ impl CoordinateKernel {
             }
         }
         let mut profile = profile;
+        profile.map_linked_rows(&serving, layout.profile_end);
         profile.index_public_components(&self.snapshot)?;
         self.profile = Some(profile);
         self.path_memo.clear();
@@ -5977,7 +6092,7 @@ fn street_attachment_in_components(
     let layout = street_attach::StreetLayout::of(snapshot, reciprocal_edge_flags)?;
     Ok(street_attach::attach(
         &layout,
-        |add| snapshot.for_each_long_edge(longitude, latitude, add),
+        |add| snapshot.for_each_long_edge_node(longitude, latitude, add),
         workspace,
         longitude,
         latitude,
@@ -8062,6 +8177,124 @@ mod paged_scratch_tests;
 
 #[cfg(all(feature = "standalone", not(feature = "node")))]
 mod endpoint_batch;
+
+#[cfg(test)]
+mod linked_rows_tests {
+    use super::*;
+
+    fn link(from: u32, to: u32, seconds: u32) -> LinkedAccess {
+        LinkedAccess {
+            from_stop_key: from,
+            to_stop_key: to,
+            target_station_key: to + 1,
+            duration_seconds: seconds,
+            path_distance_m: f64::from(seconds) * 1.25,
+            street_path_verified: seconds % 2 == 1,
+        }
+    }
+
+    /// A profile whose lists all have different lengths, so a wrong offset
+    /// cannot land on the right count.
+    fn profile() -> AccessProfile {
+        AccessProfile {
+            key: "profile".to_owned(),
+            anchor_lons: vec![1.0],
+            anchor_lats: vec![2.0],
+            anchor_member_offsets: vec![0, 1],
+            anchor_member_indices: vec![0],
+            anchor_snaps: vec![vec![Snap {
+                node: 3,
+                distance_m: 4.0,
+            }]],
+            member_anchor_offsets: vec![0, 1],
+            member_anchor_indices: vec![0],
+            member_lons: vec![1.0],
+            member_lats: vec![2.0],
+            member_origin_eligible: vec![1],
+            member_destination_eligible: vec![1],
+            member_stop_keys: vec![0],
+            member_station_keys: vec![0],
+            stop_lons: vec![1.0; 3],
+            stop_lats: vec![2.0; 3],
+            origin_station_member_offsets: vec![0, 1, 1, 1],
+            origin_station_members: vec![0],
+            destination_station_member_offsets: vec![0, 1, 1, 1],
+            destination_station_members: vec![0],
+            linked_access_offsets: vec![0, 2, 2, 5],
+            linked_access: LinkedRows::Owned(vec![
+                link(0, 1, 61),
+                link(0, 2, 90),
+                link(2, 0, 7),
+                link(2, 1, 8),
+                link(2, 1, 9),
+            ]),
+            reverse_linked_access_offsets: vec![0, 1, 3, 3],
+            reverse_linked_access: LinkedRows::Owned(vec![
+                link(0, 2, 300),
+                link(1, 0, 301),
+                link(1, 2, 302),
+            ]),
+            walking_speed_kph: 5.0,
+            access_padding_factor: 1.0,
+            access_overhead_seconds: 0.0,
+            grid_keys: vec![1, 2],
+            grid_offsets: vec![0, 1, 2],
+            grid_anchors: vec![0, 0],
+            target_nodes: vec![3, 4, 5, 6],
+            target_offsets: vec![0, 1, 1, 1, 1],
+            targets: vec![Target {
+                member: 0,
+                snap_distance_m: 4.0,
+            }],
+            public_components: HashSet::new(),
+        }
+    }
+
+    fn links(profile: &AccessProfile) -> Vec<(u32, u32, u32, u32, u64, bool)> {
+        [true, false]
+            .into_iter()
+            .flat_map(|origin| (0..5).map(move |stop| (stop, origin)))
+            .flat_map(|(stop, origin)| profile.linked_from_stop(stop, origin))
+            .map(|link| {
+                (
+                    link.from_stop_key,
+                    link.to_stop_key,
+                    link.target_station_key,
+                    link.duration_seconds,
+                    link.path_distance_m.to_bits(),
+                    link.street_path_verified,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn links_read_from_the_file_equal_the_decoded_ones() {
+        let encode = |profile: &AccessProfile| {
+            bincode::serde::encode_to_vec(profile, bincode::config::legacy()).unwrap()
+        };
+        let mut mapped = profile();
+        let encoded = encode(&mapped);
+        let path = std::env::temp_dir().join(format!("vigo-linked-rows-{}", std::process::id()));
+        // The profile sits between a header and the street buckets.
+        fs::write(&path, [&[7; 80][..], &encoded, &[9; 16]].concat()).unwrap();
+        let file = Arc::new(unsafe { Mmap::map(&File::open(&path).unwrap()) }.unwrap());
+        fs::remove_file(&path).unwrap();
+
+        // A wrong end finds no matching count and leaves the profile decoded.
+        mapped.map_linked_rows(&file, 80 + encoded.len() - 1);
+        assert!(matches!(mapped.reverse_linked_access, LinkedRows::Owned(_)));
+        mapped.map_linked_rows(&file, 80 + encoded.len());
+        assert!(matches!(mapped.linked_access, LinkedRows::Mapped { .. }));
+        assert!(matches!(
+            mapped.reverse_linked_access,
+            LinkedRows::Mapped { .. }
+        ));
+        assert_eq!(links(&mapped).len(), 8);
+        assert_eq!(links(&mapped), links(&profile()));
+        assert_eq!(encode(&mapped), encoded);
+    }
+}
 
 #[cfg(test)]
 mod tile_range_tests {

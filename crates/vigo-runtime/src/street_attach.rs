@@ -230,7 +230,7 @@ fn push_projected_edges(
 /// when one is used. `components` restricts both nodes and edges.
 pub(crate) fn attach(
     layout: &StreetLayout,
-    for_each_long_edge: impl FnOnce(&mut dyn FnMut([u32; 2])),
+    for_each_long_edge_node: impl FnOnce(&mut dyn FnMut(u32)),
     workspace: &mut SnapWorkspace,
     longitude: f64,
     latitude: f64,
@@ -290,7 +290,7 @@ pub(crate) fn attach(
         }
     }
     // Long edges reach the snap radius from endpoints outside it.
-    for_each_long_edge(&mut |nodes| long_nodes.extend(nodes));
+    for_each_long_edge_node(&mut |node| long_nodes.push(node));
     long_nodes.sort_unstable();
     long_nodes.dedup();
     for &node in long_nodes.iter() {
@@ -704,7 +704,7 @@ mod tests {
                     let expected = reference(&layout, &near, lon, lat, components);
                     let actual = attach(
                         &layout,
-                        |add| near.iter().for_each(|&nodes| add(nodes)),
+                        |add| near.iter().flatten().for_each(|&node| add(node)),
                         &mut workspace,
                         lon,
                         lat,

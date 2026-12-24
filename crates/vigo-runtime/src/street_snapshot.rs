@@ -2,7 +2,7 @@
 use crate::standalone_types as napi;
 use memmap2::Mmap;
 use napi::bindgen_prelude::Error;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
 use std::mem::{align_of, size_of};
@@ -43,14 +43,70 @@ pub(crate) struct Snapshot {
     pub(crate) mmap: Mmap,
     pub(crate) header: Header,
     reciprocal_edge_flags_range: Range<usize>,
-    long_edges_by_cell: HashMap<(i32, i32), Vec<[u32; 2]>>,
-    unindexed_long_edges: Vec<([u32; 2], [f64; 4])>,
+    long_edges: LongEdges,
     /// Edge lengths in reverse adjacency order, built on first use.
     reverse_edge_distances: OnceLock<Vec<f64>>,
     /// Heap of the indexes fixed at opening. Scenario collections take a
     /// memory ledger after queries; walking every cell each time cost more
     /// than many routes.
     fixed_heap_bytes: usize,
+}
+
+/// The end nodes of streets too long for a coordinate's vertex search to find.
+#[derive(Default, Serialize, Deserialize)]
+struct LongEdges {
+    /// `[row, column]` of each cell that such a street crosses, ascending.
+    cells: Vec<[i32; 2]>,
+    /// Where each cell's nodes start, and the end of the last cell's.
+    offsets: Vec<u32>,
+    /// Ascending within a cell.
+    nodes: Vec<u32>,
+    /// Streets crossing too many cells, with their bounds.
+    unindexed: Vec<([u32; 2], [f64; 4])>,
+}
+
+impl LongEdges {
+    fn new(mut crossings: Vec<([i32; 2], u32)>, unindexed: Vec<([u32; 2], [f64; 4])>) -> Self {
+        crossings.sort_unstable();
+        crossings.dedup();
+        let mut index = Self {
+            nodes: crossings.iter().map(|(_, node)| *node).collect(),
+            unindexed,
+            ..Self::default()
+        };
+        for (start, (cell, _)) in crossings.iter().enumerate() {
+            if index.cells.last() != Some(cell) {
+                index.cells.push(*cell);
+                index.offsets.push(start as u32);
+            }
+        }
+        index.offsets.push(crossings.len() as u32);
+        index.cells.shrink_to_fit();
+        index.offsets.shrink_to_fit();
+        index
+    }
+
+    /// Whether a saved index can serve a graph of `node_count` nodes.
+    #[cfg(feature = "standalone")]
+    fn fits(&self, node_count: usize) -> bool {
+        self.offsets.len() == self.cells.len() + 1
+            && self.offsets.first() == Some(&0)
+            && self.offsets.last().copied() == u32::try_from(self.nodes.len()).ok()
+            && self.offsets.is_sorted()
+            && self.cells.is_sorted_by(|a, b| a < b)
+            && self
+                .nodes
+                .iter()
+                .chain(self.unindexed.iter().flat_map(|(ends, _)| ends))
+                .all(|&node| (node as usize) < node_count)
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.cells.capacity() * size_of::<[i32; 2]>()
+            + self.offsets.capacity() * size_of::<u32>()
+            + self.nodes.capacity() * size_of::<u32>()
+            + self.unindexed.capacity() * size_of::<([u32; 2], [f64; 4])>()
+    }
 }
 
 /// The snapshot's streets, for naming the nodes of paths over them.
@@ -93,13 +149,7 @@ impl Snapshot {
                 .map_or(0, |v| v.capacity() * size_of::<f64>())
     }
     fn measure_fixed_heap_bytes(&self) -> usize {
-        self.long_edges_by_cell.capacity() * (size_of::<((i32, i32), Vec<[u32; 2]>)>() + 1)
-            + self
-                .long_edges_by_cell
-                .values()
-                .map(|v| v.capacity() * 8)
-                .sum::<usize>()
-            + self.unindexed_long_edges.capacity() * size_of::<([u32; 2], [f64; 4])>()
+        self.long_edges.heap_bytes()
             + self.header.arrays.capacity() * (size_of::<(String, ArrayDescriptor)>() + 1)
             + self
                 .header
@@ -185,8 +235,7 @@ impl Snapshot {
             mmap,
             header,
             reciprocal_edge_flags_range,
-            long_edges_by_cell: HashMap::new(),
-            unindexed_long_edges: Vec::new(),
+            long_edges: LongEdges::default(),
             reverse_edge_distances: OnceLock::new(),
             fixed_heap_bytes: 0,
         };
@@ -224,27 +273,14 @@ impl Snapshot {
         else {
             return self.index_long_edges();
         };
-        type Edges = (
-            HashMap<(i32, i32), Vec<[u32; 2]>>,
-            Vec<([u32; 2], [f64; 4])>,
-        );
-        if let Some((cells, extra)) =
-            cache.load::<Edges>(crate::standalone::live_cache::Slot::Edges)
-            && cells
-                .values()
-                .flatten()
-                .chain(extra.iter().map(|(pair, _)| pair))
-                .all(|pair| pair[0] < pair[1] && (pair[1] as usize) < self.header.node_count)
+        if let Some(edges) = cache.load::<LongEdges>(crate::standalone::live_cache::Slot::Edges)
+            && edges.fits(self.header.node_count)
         {
-            self.long_edges_by_cell = cells;
-            self.unindexed_long_edges = extra;
+            self.long_edges = edges;
             return Ok(());
         }
         self.index_long_edges()?;
-        cache.save(
-            crate::standalone::live_cache::Slot::Edges,
-            (&self.long_edges_by_cell, &self.unindexed_long_edges),
-        );
+        cache.save(crate::standalone::live_cache::Slot::Edges, &self.long_edges);
         Ok(())
     }
 
@@ -255,7 +291,7 @@ impl Snapshot {
         let targets = self.u32_array("edgeTargets")?;
         let reciprocal = self.reciprocal_edge_flags();
         let scan = |range: &Range<usize>| {
-            let mut cells = HashMap::<(i32, i32), Vec<[u32; 2]>>::new();
+            let mut crossings = Vec::new();
             let mut unindexed = Vec::new();
             for left in range.clone() {
                 for edge in offsets[left] as usize..offsets[left + 1] as usize {
@@ -286,30 +322,27 @@ impl Snapshot {
                     }
                     for row in south..=north {
                         for col in west..=east {
-                            cells.entry((row, col)).or_default().push(nodes);
+                            crossings.extend(nodes.map(|node| ([row, col], node)));
                         }
                     }
                 }
             }
-            (cells, unindexed)
+            crossings.sort_unstable();
+            crossings.dedup();
+            (crossings, unindexed)
         };
         let size = lats.len().div_ceil(4).max(500_000);
         let parts: Vec<_> = (0..lats.len())
             .step_by(size)
             .map(|i| i..(i + size).min(lats.len()))
             .collect();
-        // Each cell keeps its original source-node order even when edges
-        // are found concurrently. Do not iterate cells to choose a winner.
         let mut groups = crate::map_on_endpoint_pool(&parts, scan).into_iter();
-        let (mut cells, mut unindexed) = groups.next().unwrap_or_default();
-        for (group, extra) in groups {
+        let (mut crossings, mut unindexed) = groups.next().unwrap_or_default();
+        for (more, extra) in groups {
+            crossings.extend(more);
             unindexed.extend(extra);
-            for (cell, edges) in group {
-                cells.entry(cell).or_default().extend(edges);
-            }
         }
-        self.long_edges_by_cell = cells;
-        self.unindexed_long_edges = unindexed;
+        self.long_edges = LongEdges::new(crossings, unindexed);
         Ok(())
     }
 
@@ -323,40 +356,40 @@ impl Snapshot {
         ]
     }
 
-    pub(crate) fn for_each_long_edge(
+    /// The end nodes of every long street whose bounds come within the snap
+    /// radius of a coordinate's cells. A node may be given more than once.
+    pub(crate) fn for_each_long_edge_node(
         &self,
         longitude: f64,
         latitude: f64,
-        mut add: impl FnMut([u32; 2]),
+        mut add: impl FnMut(u32),
     ) {
         let dy = crate::SNAP_RADIUS_M / 110_574.0;
         let dx = crate::SNAP_RADIUS_M / (111_320.0 * latitude.to_radians().cos().abs()).max(1000.0);
         let bounds = [longitude - dx, latitude - dy, longitude + dx, latitude + dy];
         let [west, south, east, north] = self.edge_cells(bounds);
-        let count = (i64::from(east) - i64::from(west) + 1)
-            .saturating_mul(i64::from(north) - i64::from(south) + 1);
-        if count > 4096 {
-            for (&(row, col), edges) in &self.long_edges_by_cell {
-                if (south..=north).contains(&row) && (west..=east).contains(&col) {
-                    for &nodes in edges {
-                        add(nodes);
-                    }
-                }
-            }
-        } else {
-            for row in south..=north {
-                for col in west..=east {
-                    if let Some(edges) = self.long_edges_by_cell.get(&(row, col)) {
-                        for &nodes in edges {
-                            add(nodes);
-                        }
-                    }
-                }
+        let LongEdges {
+            cells,
+            offsets,
+            nodes,
+            unindexed,
+        } = &self.long_edges;
+        let mut cell = cells.partition_point(|cell| *cell < [south, west]);
+        while let Some(&[row, col]) = cells.get(cell).filter(|cell| cell[0] <= north) {
+            if col > east {
+                cell += cells[cell..].partition_point(|cell| cell[0] <= row);
+            } else if col < west {
+                cell += cells[cell..].partition_point(|cell| *cell < [row, west]);
+            } else {
+                nodes[offsets[cell] as usize..offsets[cell + 1] as usize]
+                    .iter()
+                    .for_each(|&node| add(node));
+                cell += 1;
             }
         }
-        for &(nodes, [w, s, e, n]) in &self.unindexed_long_edges {
+        for &(ends, [w, s, e, n]) in unindexed {
             if w <= bounds[2] && e >= bounds[0] && s <= bounds[3] && n >= bounds[1] {
-                add(nodes);
+                ends.into_iter().for_each(&mut add);
             }
         }
     }
@@ -504,5 +537,35 @@ impl Snapshot {
                 .map(|&edge| distances[edge as usize])
                 .collect()
         }))
+    }
+}
+
+#[cfg(test)]
+mod long_edge_tests {
+    use super::LongEdges;
+
+    #[test]
+    fn cells_keep_each_node_once_in_order() {
+        let index = LongEdges::new(
+            vec![
+                ([2, 1], 9),
+                ([-1, 4], 7),
+                ([2, 1], 3),
+                ([2, 1], 9),
+                ([2, -5], 3),
+            ],
+            vec![([1, 8], [0.0; 4])],
+        );
+        assert_eq!(index.cells, [[-1, 4], [2, -5], [2, 1]]);
+        assert_eq!(index.offsets, [0, 1, 2, 4]);
+        assert_eq!(index.nodes, [7, 3, 3, 9]);
+        #[cfg(feature = "standalone")]
+        {
+            assert!(index.fits(10));
+            assert!(!index.fits(9));
+            assert!(!index.fits(8));
+            assert!(!LongEdges::default().fits(10));
+            assert!(LongEdges::new(Vec::new(), Vec::new()).fits(0));
+        }
     }
 }
