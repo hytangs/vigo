@@ -199,10 +199,6 @@
   border-left-color: #ffffff;
 }
 
-.map-live-card.is-segment {
-  border-left-color: var(--watch);
-}
-
 .map-live-card.is-stop {
   border-left-color: var(--signal-text);
 }

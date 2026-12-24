@@ -1,23 +1,6 @@
 import type { GtfsRouteStatusFilter, LngLat, MapPreview, RouteMetric, StopMetric } from '../domain'
 import { scopedRouteServiceKey, type RouteRenderMode } from '../routeServices'
-import { coordinateDistanceKm, orderedPolylineAnchors } from './geometry'
-
-/** Clip each ordered stop interval without snapping it to a shape vertex. */
-export function routeStopPairCoordinates(coordinates: LngLat[], stops: LngLat[]) {
-  const anchors = orderedPolylineAnchors(coordinates, stops)
-  if (!anchors) return []
-  return anchors.slice(0, -1).map((from, index) => {
-    const to = anchors[index + 1]
-    if (to.progress < from.progress
-      || coordinateDistanceKm(from.point, stops[index]) > 0.65
-      || coordinateDistanceKm(to.point, stops[index + 1]) > 0.65) return undefined
-    return [
-      from.point,
-      ...coordinates.slice(Math.floor(from.progress) + 1, Math.ceil(to.progress)),
-      to.point,
-    ]
-  })
-}
+import { coordinateDistanceKm } from './geometry'
 
 export function inferredRouteJumpThresholdKm(distancesKm: number[]) {
   const distances = distancesKm

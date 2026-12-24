@@ -9,13 +9,13 @@ const [presentation, routeServices, gtfsAnalysis, routePresentation, cityPreview
   const route = { coordinates: [[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]] }
   assert.equal(serviceVehicles.routeDirectionBearing([0.5, 0], route), 90)
   assert.equal(serviceVehicles.routeDirectionBearing([0.5, 1], route), 270)
-  const trip = { stopTimes: [{ sequence: 1, shapeIndex: 2, progress: 0.5 }, { sequence: 2, shapeIndex: 3, progress: 0.75 }] }
+  const trip = { stops: [{ sequence: 1, shapeIndex: 2, progress: 0.5 }, { sequence: 2, shapeIndex: 3, progress: 0.75 }] }
   assert.equal(serviceVehicles.routeDirectionBearing([0.5, 0], route, trip, 2), 270, 'Stop sequence selects the correct leg rather than the nearest opposing leg')
   assert.equal(serviceVehicles.routeDirectionBearing([0.5, 1], route, trip, 1, true), 270, 'Stopped vehicles point along their onward leg')
   const sparse = { coordinates: [[0, 0], [1, 0], [2, 0]] }
-  const sharedVertex = { stopTimes: [{ sequence: 1, shapeIndex: 1 }, { sequence: 2, shapeIndex: 1 }] }
+  const sharedVertex = { stops: [{ sequence: 1, shapeIndex: 1 }, { sequence: 2, shapeIndex: 1 }] }
   assert.equal(serviceVehicles.routeDirectionBearing([1, 0], sparse, sharedVertex, 2), 90, 'Stops sharing a shape vertex still have a heading')
-  const terminal = { stopTimes: [{ sequence: 1, shapeIndex: 2 }, { sequence: 2, shapeIndex: 2 }] }
+  const terminal = { stops: [{ sequence: 1, shapeIndex: 2 }, { sequence: 2, shapeIndex: 2 }] }
   assert.equal(serviceVehicles.routeDirectionBearing([2, 0], sparse, terminal, 2), 90, 'The final vertex retains its arriving segment')
   assert.equal(serviceVehicles.routeDirectionBearing([0, 0], undefined), undefined, 'No invented heading without a matched route')
   assert.equal(serviceVehicles.routeDirectionBearing([0, 0], { coordinates: [[0, 0], [0, 0]] }), undefined)
@@ -86,13 +86,6 @@ assert.deepEqual(
   [-77, 38.015],
 )
 assert.equal(presentation.routingLabelAnchor([[-77, 38], [-77, 38.0001]]), null)
-
-assert.deepEqual(presentation.routeStopPairCoordinates([[0, 0], [0.04, 0]], [[0.01, 0], [0.02, 0], [0.03, 0]])
-  .map(interval => interval.map(point => point.map(value => Math.round(value * 1e9) / 1e9))),
-  [[[0.01, 0], [0.02, 0]], [[0.02, 0], [0.03, 0]]],
-  'Adjacent stops inside one sparse shape segment must clip to their projected locations.')
-assert.equal(presentation.routeStopPairCoordinates([[0, 0], [0.04, 0]], [[0.01, 1], [0.03, 1]])[0], undefined,
-  'Stop-pair overlays must not attach distant stops to an unrelated shape.')
 
 const denseRoutes = Array.from({ length: 160 }, (_value, routeIndex) => (
   Array.from({ length: 3 }, (_patternValue, patternIndex) => ({
@@ -165,11 +158,12 @@ const vehiclePreview = {
       firstDepartureMinutes: 480,
       lastArrivalMinutes: 500,
       serviceDays: ['weekday'],
-      stopTimes: [
-        { stopId: 'feed::stop-a', sequence: 1, arrivalMinutes: 480, departureMinutes: 480, progress: 0 },
-        { stopId: 'feed::stop-b', sequence: 2, arrivalMinutes: 490, departureMinutes: 491, progress: 0.5 },
-        { stopId: 'feed::stop-c', sequence: 3, arrivalMinutes: 500, departureMinutes: 500, progress: 1 },
+      stops: [
+        { stopId: 'feed::stop-a', sequence: 1, progress: 0 },
+        { stopId: 'feed::stop-b', sequence: 2, progress: 0.5 },
+        { stopId: 'feed::stop-c', sequence: 3, progress: 1 },
       ],
+      times: [480, 480, 490, 491, 500, 500],
     }],
   }],
   stops: [],
@@ -236,10 +230,8 @@ const overnightPreview = {
       tripId: `overnight-${offset}`,
       firstDepartureMinutes: 60 + offset,
       lastArrivalMinutes: 80 + offset,
-      stopTimes: [60, 70, 80].map((minute, index) => ({
-        stopId: `stop-${index}`, sequence: index + 1,
-        arrivalMinutes: minute + offset, departureMinutes: minute + offset, progress: index / 2,
-      })),
+      stops: [0, 1, 2].map((index) => ({ stopId: `stop-${index}`, sequence: index + 1, progress: index / 2 })),
+      times: [60, 70, 80].flatMap((minute) => [minute + offset, minute + offset]),
     })),
   }],
 }

@@ -6,7 +6,32 @@ import { DatabaseSync } from 'node:sqlite'
 import { importTestModules } from './helpers/import-test-modules.mjs'
 import { readGtfsRouteAnalysis } from '../src/server/gtfs-analysis-store.mjs'
 
-const [{ scheduledVehiclesAtTime, scheduledVehicleDiagnostics, scheduledServiceEndMinutes }, { buildServiceVehicleFrame, serviceVehicleCount, serviceVehicleIsVisible }, { gtfsPatternTimetable }] = await importTestModules('scheduledVehicles.ts', 'serviceVehicles.ts', 'app/gtfsPresentation.ts')
+const [{ scheduledVehiclesAtTime, scheduledVehicleDiagnostics, scheduledServiceEndMinutes }, { buildServiceVehicleFrame, serviceVehicleCount, serviceVehicleIsVisible }, { gtfsPatternTimetable }, { compactRouteAnalysis }, { scopePreviewToFeed }] = await importTestModules('scheduledVehicles.ts', 'serviceVehicles.ts', 'app/gtfsPresentation.ts', 'app/scheduledTrips.ts', 'networkTruth.ts')
+const readRouteAnalysis = (...args) => compactRouteAnalysis(readGtfsRouteAnalysis(...args))
+
+{
+  // A day keeps one stop list and one path for the trips and patterns that share them.
+  const call = (stopId, sequence, times) => ({ stopId, sequence, progress: (sequence - 1) / 2, ...times })
+  const sentTrip = (tripId, minutes, last = 'C') => ({ tripId, patternId: 'P', stopTimes: [
+    call('A', 1, { departureMinutes: minutes }), call('B', 2, { arrivalMinutes: minutes + 5, departureMinutes: minutes + 6 }), call(last, 3, { arrivalMinutes: minutes + 9 }),
+  ] })
+  const pattern = (id, scheduledTrips) => ({ id, routeId: 'R', stopIds: ['A', 'B', 'C'], coordinates: [[0, 0], [1, 1]], scheduledTrips })
+  const compact = compactRouteAnalysis({
+    routes: [pattern('P', [sentTrip('T1', 60), sentTrip('T2', 90), sentTrip('T3', 120, 'D')]), pattern('Q')],
+    stops: [], stopPairs: [{ id: 'P-1', patternId: 'P', fromStopId: 'A', toStopId: 'B', sequence: 1, medianRuntimeMinutes: 5, coordinates: [[0, 0], [1, 1]] }],
+  })
+  const [first, second, other] = compact.routes[0].scheduledTrips
+  assert.equal(first.stops, second.stops)
+  assert.deepEqual([first.stops, other.stops].map((list) => list.map((item) => item.stopId).join('')), ['ABC', 'ABD'], 'Trips that end elsewhere keep their own stops')
+  assert.deepEqual(first.times, [60, 60, 65, 66, 69, 69], 'A stop with one published time uses it for both')
+  assert.equal(compact.routes[0].coordinates, compact.routes[1].coordinates)
+  assert.equal('scheduledTrips' in compact.routes[1], false, 'A pattern without a timetable still asks for one')
+  assert.deepEqual(Object.keys(compact.stopPairs[0]), ['id', 'patternId', 'fromStopId', 'toStopId', 'sequence', 'medianRuntimeMinutes'])
+  const [scoped, scopedSecond] = scopePreviewToFeed({ id: 'feed', name: 'Feed' }, compact).routes[0].scheduledTrips
+  assert.deepEqual(scoped.stops.map((item) => item.stopId), ['feed::A', 'feed::B', 'feed::C'])
+  assert.equal(scoped.stops, scopedSecond.stops)
+  assert.equal(scoped.times, first.times)
+}
 const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'vigo-schedule-projection-'))
 const storePath = path.join(directory, 'schedule.sqlite')
 const serviceDate = '2026-09-12'
@@ -82,7 +107,7 @@ try {
   `)
   db.close()
 
-  const frequent = readGtfsRouteAnalysis(storePath, 'FREQUENT', { serviceDate })
+  const frequent = readRouteAnalysis(storePath, 'FREQUENT', { serviceDate })
   const active = time => scheduledVehiclesAtTime(frequent, time, serviceDate)
   assert.equal(frequent.routes[0].scheduledTrips.length, 2, 'One stop-time sequence suffices for all six headway instances')
   assert.equal(active(361).length, 0, 'A template time is not an extra departure')
@@ -105,14 +130,14 @@ try {
   assert.equal(scheduledServiceEndMinutes(frequent, serviceDate), 1527)
   assert.equal(gtfsPatternTimetable(frequent.routes[0]).tripCount, 7)
   assert.equal(gtfsPatternTimetable(frequent.routes[0]).spanLabel, '08:00–25:27')
-  const offDay = readGtfsRouteAnalysis(storePath, 'FREQUENT', { serviceDate: '2026-09-13' })
+  const offDay = readRouteAnalysis(storePath, 'FREQUENT', { serviceDate: '2026-09-13' })
   assert.equal(scheduledVehiclesAtTime(offDay, 500, '2026-09-13').length, 0)
 
-  const sparse = readGtfsRouteAnalysis(storePath, 'SPARSE', { serviceDate })
+  const sparse = readRouteAnalysis(storePath, 'SPARSE', { serviceDate })
   assert.equal(scheduledVehiclesAtTime(sparse, 490, serviceDate).length, 1, 'A prepared fixed trip without headway edges keeps its original departure')
   const sparseTrip = sparse.routes[0].scheduledTrips[0]
-  sparseTrip.stopTimes.forEach((stopTime, index) => near(stopTime.progress, [0.25, 0.5, 0.75][index], 'Stops project inside a sparse shape segment'))
-  assert.deepEqual(sparseTrip.stopTimes.map((stopTime) => stopTime.sequence), [10, 20, 21], 'Indexed source sequences are retained; terminal sequence uses the store successor convention.')
+  sparseTrip.stops.forEach((stop, index) => near(stop.progress, [0.25, 0.5, 0.75][index], 'Stops project inside a sparse shape segment'))
+  assert.deepEqual(sparseTrip.stops.map((stop) => stop.sequence), [10, 20, 21], 'Indexed source sequences are retained; terminal sequence uses the store successor convention.')
   const vehicle = scheduledVehiclesAtTime(sparse, 485, serviceDate)[0]
   near(vehicle.coordinate[0], -71.005, 'Movement follows time between projected stop positions')
   near(vehicle.progress, 0.25, 'Trip progress excludes shape tails beyond passenger stops')
@@ -135,7 +160,7 @@ try {
   const dwellFrame = buildServiceVehicleFrame({ mode: 'schedule', preview: sparse, scheduledVehicles: [dwell], realtimeSnapshot: null })
   assert.match(dwellFrame.vehicles[0].card.subtitle, /At Stop B · Departs 08:12/)
 
-  const detour = readGtfsRouteAnalysis(storePath, 'DETOUR', { serviceDate })
+  const detour = readRouteAnalysis(storePath, 'DETOUR', { serviceDate })
   assert.equal(detour.routes.length, 2, 'Different published shapes remain separate patterns even with identical stops and direction')
   const detourVehicles = new Map(scheduledVehiclesAtTime(detour, 485, serviceDate).map((entry) => [entry.tripId, entry]))
   near(detourVehicles.get('DIRECT-TRIP').coordinate[1], 42, 'Direct trip uses its own shape')
@@ -183,28 +208,28 @@ try {
   assert.equal(multiFeedFrame.vehicles[2].routeFeatureId, `feed-b::${detourPattern.id}`, 'Source metadata binds a raw GTFS-RT trip to its own timetable')
   const feedBPattern = multiFeed.routes.find((route) => route.id === `feed-b::${detourPattern.id}`)
   assert.equal(serviceVehicleCount(multiFeedFrame, feedBPattern, { ...multiFeed, routes: [feedBPattern] }), 2)
-  const loop = readGtfsRouteAnalysis(storePath, 'LOOP', { serviceDate })
-  assert.equal(loop.routes[0].scheduledTrips[0].stopTimes.at(-1).progress, 1, 'A returning loop terminal projects after the intermediate stop')
+  const loop = readRouteAnalysis(storePath, 'LOOP', { serviceDate })
+  assert.equal(loop.routes[0].scheduledTrips[0].stops.at(-1).progress, 1, 'A returning loop terminal projects after the intermediate stop')
   assert(Math.abs(scheduledVehiclesAtTime(loop, 491, serviceDate)[0].bearing - 270) < 1, 'A dwelling vehicle at a corner faces its departing segment')
-  const offshapeLoop = readGtfsRouteAnalysis(storePath, 'OFFSHAPE-LOOP', { serviceDate })
-  const offshapeProgress = offshapeLoop.routes[0].scheduledTrips[0].stopTimes.map((stopTime) => stopTime.progress)
+  const offshapeLoop = readRouteAnalysis(storePath, 'OFFSHAPE-LOOP', { serviceDate })
+  const offshapeProgress = offshapeLoop.routes[0].scheduledTrips[0].stops.map((stop) => stop.progress)
   assert(offshapeProgress[0] < 0.01 && offshapeProgress[2] < offshapeProgress[3], 'Whole-sequence alignment keeps a slightly offset origin on its first loop occurrence')
   assert(offshapeProgress.every((progress, index) => index === 0 || progress > offshapeProgress[index - 1]), 'Every ordered call on the repeated loop retains its own forward position')
   near(scheduledVehiclesAtTime(offshapeLoop, 502, serviceDate)[0].coordinate[0], 0.02, 'The first loop reaches C before revisiting A')
   near(scheduledVehiclesAtTime(offshapeLoop, 502, serviceDate)[0].coordinate[1], 0.01, 'The first loop reaches C before revisiting A')
-  const repeat = readGtfsRouteAnalysis(storePath, 'REPEAT', { serviceDate })
+  const repeat = readRouteAnalysis(storePath, 'REPEAT', { serviceDate })
   assert.deepEqual(repeat.routes[0].stopIds, ['A', 'A', 'C'], 'Consecutive calls at a repeated stop remain separate occurrences')
-  assert.deepEqual(repeat.routes[0].scheduledTrips[0].stopTimes.map((stopTime) => stopTime.progress), [0, 0, 1])
-  const broken = readGtfsRouteAnalysis(storePath, 'BROKEN', { serviceDate })
+  assert.deepEqual(repeat.routes[0].scheduledTrips[0].stops.map((stop) => stop.progress), [0, 0, 1])
+  const broken = readRouteAnalysis(storePath, 'BROKEN', { serviceDate })
   assert.equal(scheduledVehiclesAtTime(broken, 485, serviceDate).length, 0, 'Disconnected indexed edges cannot manufacture a continuous trip')
   assert.equal(scheduledVehicleDiagnostics(broken, [], 485, serviceDate).title, 'Vehicle path unavailable')
 
   const malformedCases = [
     { patternId: 'another-pattern' },
     { directionId: '1' },
-    { stopTimes: sparseTrip.stopTimes.map((stopTime, index) => ({ ...stopTime, progress: index === 1 ? -0.2 : stopTime.progress })) },
-    { stopTimes: sparseTrip.stopTimes.map((stopTime, index) => ({ ...stopTime, departureMinutes: index === 1 ? 489 : stopTime.departureMinutes })) },
-    { stopTimes: sparseTrip.stopTimes.map((stopTime, index) => ({ ...stopTime, arrivalMinutes: index === 1 ? Number.NaN : stopTime.arrivalMinutes })) },
+    { stops: sparseTrip.stops.map((stop, index) => ({ ...stop, progress: index === 1 ? -0.2 : stop.progress })) },
+    { times: sparseTrip.times.map((minutes, index) => (index === 3 ? 489 : minutes)) },
+    { times: sparseTrip.times.map((minutes, index) => (index === 2 ? Number.NaN : minutes)) },
   ]
   for (const changes of malformedCases) {
     const malformed = { ...sparse, routes: [{ ...sparse.routes[0], scheduledTrips: [{ ...sparseTrip, ...changes }] }] }

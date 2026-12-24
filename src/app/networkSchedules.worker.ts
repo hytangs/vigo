@@ -1,15 +1,16 @@
 import { apiJson } from './api'
 import { loadNetworkSchedules } from './networkSchedule'
-import { createScheduleCollection, type NetworkScheduleResult } from './networkScheduleCollection'
+import { createScheduleCollection } from './networkScheduleCollection'
+import { compactRouteAnalysis, type SentRouteAnalysis } from './scheduledTrips'
 
 self.onmessage = async (event: MessageEvent<{ endpoint: string; serviceDate: string; requests: Array<{ feedId: string; routeId: string }> }>) => {
   const { endpoint, serviceDate, requests } = event.data
   const collection = createScheduleCollection()
   let failures = 0, lastProgress = 0, firstError = ''
   try {
-    await loadNetworkSchedules(requests, request => apiJson<NetworkScheduleResult>(endpoint, {
+    await loadNetworkSchedules(requests, request => apiJson<{ feedId: string; analysis: SentRouteAnalysis }>(endpoint, {
       method: 'POST', body: JSON.stringify({ ...request, serviceDate }),
-    }).catch((error: unknown) => {
+    }).then(({ feedId, analysis }) => ({ feedId, analysis: compactRouteAnalysis(analysis, serviceDate) })).catch((error: unknown) => {
       // One reason explains a failed day; the task shows it beside the count.
       firstError ||= error instanceof Error ? error.message : String(error)
       throw error

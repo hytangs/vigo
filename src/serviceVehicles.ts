@@ -1,6 +1,7 @@
 import { vehicleOccupancyIndicator, bunchingPartner, vehicleAlerts, vehicleAlert, vehicleReportFresh } from './agency/vehicleIndicators'
 import type { OperationalEvent } from './agency/types'
 import type { LngLat, MapPreview, RealtimeSnapshot, RouteMetric, ScheduledTrip, StopMetric } from './domain'
+import { arrivalMinutes } from './app/scheduledTrips'
 import { scopedRouteServiceKey } from './routeServices'
 import { formatScheduleClock, formatServiceTime, type ScheduledVehicle } from './scheduledVehicles'
 
@@ -66,10 +67,12 @@ type PreviewVehicleIndex = {
   directions: Map<string, RouteMetric | null>
   routeCandidates: Map<string, Map<string, RouteMetric>>
   stops: Map<string, StopMetric>
-  trips: Map<string, Map<string, { trip: ScheduledTrip; route: RouteMetric }>>
 }
 
+type TripAssignment = { trip: ScheduledTrip; route: RouteMetric }
+
 const previewIndexCache = new WeakMap<MapPreview, PreviewVehicleIndex>()
+const previewTripsCache = new WeakMap<MapPreview, Map<string, TripAssignment | null>>()
 
 function unscopedId(value: string) {
   return value.split(/::|\u001f/).at(-1) ?? value
@@ -109,7 +112,6 @@ function previewVehicleIndex(preview: MapPreview) {
   const directions = new Map<string, RouteMetric | null>()
   const routeCandidates: PreviewVehicleIndex['routeCandidates'] = new Map()
   const stops = new Map<string, StopMetric>()
-  const trips: PreviewVehicleIndex['trips'] = new Map()
 
   for (const route of preview.routes) {
     for (const key of [route.id, route.patternId]) {
@@ -129,20 +131,38 @@ function previewVehicleIndex(preview: MapPreview) {
       indexCandidate(routeCandidates, unscopedId(alias), serviceKey, route)
       if (scope) indexCandidate(routeCandidates, `${scope}::${unscopedId(alias)}`, serviceKey, route)
     }
-    for (const trip of route.scheduledTrips ?? []) {
-      const tripKey = unscopedId(trip.tripId)
-      const assignment = { trip, route }
-      const identity = `${route.id}:${trip.tripId}`
-      for (const alias of [trip.tripId, tripKey, `${serviceKey}:${tripKey}`, scope ? `${scope}::${tripKey}` : '']) {
-        indexCandidate(trips, alias, identity, assignment)
-      }
-    }
   }
   for (const stop of preview.stops) indexValue(stops, [stop.id], stop)
 
-  const index = { routes, routeCandidates, stops, trips, patternCounts, directions, selectableRoutes }
+  const index = { routes, routeCandidates, stops, patternCounts, directions, selectableRoutes }
   previewIndexCache.set(preview, index)
   return index
+}
+
+/**
+ * Trips by every name a live report may use; null marks a name that several
+ * trips share. Only live vehicles need it, so timetable playback never builds it.
+ */
+function previewTrips(preview: MapPreview) {
+  const cached = previewTripsCache.get(preview)
+  if (cached) return cached
+  const trips = new Map<string, TripAssignment | null>()
+  for (const route of preview.routes) {
+    const serviceKey = serviceKeyForRoute(route)
+    const scope = route.id.includes('::') ? route.id.slice(0, route.id.indexOf('::')) : ''
+    for (const trip of route.scheduledTrips ?? []) {
+      const tripKey = unscopedId(trip.tripId)
+      const assignment = { trip, route }
+      for (const alias of [trip.tripId, tripKey, `${serviceKey}:${tripKey}`, scope ? `${scope}::${tripKey}` : '']) {
+        if (!alias) continue
+        const known = trips.get(alias)
+        const same = known === undefined || (known?.route.id === route.id && known.trip.tripId === trip.tripId)
+        trips.set(alias, same ? assignment : null)
+      }
+    }
+  }
+  previewTripsCache.set(preview, trips)
+  return trips
 }
 
 function stopFor(index: PreviewVehicleIndex, stopId: string | undefined) {
@@ -154,10 +174,10 @@ function stopName(index: PreviewVehicleIndex, stopId: string | undefined) {
   return stopFor(index, stopId)?.name || unscopedId(stopId)
 }
 
-function tripFor(index: PreviewVehicleIndex, route: RouteMetric | undefined, tripId: string, routeId: string) {
+function tripFor(index: PreviewVehicleIndex, trips: Map<string, TripAssignment | null>, route: RouteMetric | undefined, tripId: string, routeId: string) {
   if (!tripId) return undefined
   const tripKey = unscopedId(tripId)
-  const exact = uniqueCandidate(index.trips.get(tripId))
+  const exact = trips.get(tripId) ?? undefined
   if (route) {
     const serviceKey = serviceKeyForRoute(route)
     if (tripId.includes('::')) {
@@ -165,9 +185,9 @@ function tripFor(index: PreviewVehicleIndex, route: RouteMetric | undefined, tri
       const routeScope = route.id.includes('::') ? route.id.slice(0, route.id.indexOf('::')) : ''
       if (routeScope && tripId.slice(0, tripId.indexOf('::')) !== routeScope) return undefined
     }
-    return uniqueCandidate(index.trips.get(`${serviceKey}:${tripKey}`))
+    return trips.get(`${serviceKey}:${tripKey}`) ?? undefined
   }
-  const candidate = exact ?? uniqueCandidate(index.trips.get(tripKey))
+  const candidate = exact ?? trips.get(tripKey)
   if (!candidate) return undefined
   // A unique trip can disambiguate duplicate route IDs across feeds, but it
   // cannot override an explicitly contradictory route identity.
@@ -196,12 +216,13 @@ function delayLabel(delaySeconds: number | undefined) {
 export function routeDirectionBearing(coordinate: LngLat, route: RouteMetric | undefined, trip?: ScheduledTrip, sequence?: number, stopped = false) {
   const points = route?.coordinates
   if (!points || points.length < 2) return undefined
-  const stopIndex = sequence === undefined ? -1 : trip?.stopTimes.findIndex(stop => stop.sequence === sequence) ?? -1
-  const fromStop = trip?.stopTimes[Math.max(0, stopIndex - (stopped ? 0 : 1))]
-  const toStop = trip?.stopTimes[stopIndex + (stopped ? 1 : 0)]
+  const stops = trip?.stops
+  const stopIndex = sequence === undefined ? -1 : stops?.findIndex(stop => stop.sequence === sequence) ?? -1
+  const fromStop = stops?.[Math.max(0, stopIndex - (stopped ? 0 : 1))]
+  const toStop = stops?.[stopIndex + (stopped ? 1 : 0)]
   const start = stopIndex >= 0 && fromStop?.shapeIndex !== undefined ? fromStop.shapeIndex : 0
   const end = stopIndex >= 0 && toStop?.shapeIndex !== undefined ? toStop.shapeIndex : points.length - 1
-  const reverse = (trip?.stopTimes.at(-1)?.progress ?? 1) < (trip?.stopTimes[0]?.progress ?? 0)
+  const reverse = (stops?.at(-1)?.progress ?? 1) < (stops?.[0]?.progress ?? 0)
   const scale = Math.cos(coordinate[1] * Math.PI / 180)
   let best = Infinity
   let bearing: number | undefined
@@ -228,6 +249,7 @@ export function routeDirectionBearing(coordinate: LngLat, route: RouteMetric | u
 function realtimeVehicles(snapshot: RealtimeSnapshot | null, preview: MapPreview, events: OperationalEvent[] = [], nowSeconds = Date.now() / 1000): ServiceVehicle[] {
   if (!snapshot) return []
   const index = previewVehicleIndex(preview)
+  const trips = previewTrips(preview)
   const tripUpdates = new Map<string, RealtimeSnapshot['tripUpdates']>()
   const instanceKey = (record: { sourceScope?: string; tripId?: string; startDate?: string; startTime?: string }) =>
     JSON.stringify([record.sourceScope, record.tripId, record.startDate?.replaceAll('-', ''), record.startTime])
@@ -247,7 +269,7 @@ function realtimeVehicles(snapshot: RealtimeSnapshot | null, preview: MapPreview
     const serviceRoute = uniqueCandidate(index.routeCandidates.get(routeId))
     const reports = (tripUpdates.get(instanceKey(vehicle)) ?? []).filter(update => !update.vehicleId || update.vehicleId === vehicle.id)
     const tripUpdate = reports.length === 1 ? reports[0] : undefined
-    const assignment = tripFor(index, serviceRoute, tripId, routeId)
+    const assignment = tripFor(index, trips, serviceRoute, tripId, routeId)
     const scheduledTrip = assignment?.trip
     const patternRoute = scheduledTrip?.patternId
       ? index.routes.get(scheduledTrip.patternId)
@@ -266,15 +288,16 @@ function realtimeVehicles(snapshot: RealtimeSnapshot | null, preview: MapPreview
       Boolean(update.stopId && nextStopId && unscopedId(update.stopId) === unscopedId(nextStopId))
       || (tripUpdate.nextStopSequence !== undefined && update.stopSequence === tripUpdate.nextStopSequence)
     )) ?? tripUpdate?.stopTimeUpdates?.[0]
-    const scheduledStopTime = scheduledTrip?.stopTimes.find((stopTime) => (
-      unscopedId(stopTime.stopId) === unscopedId(nextStopId ?? '')
-    ))
-    const scheduledArrivalMinutes = scheduledStopTime?.arrivalMinutes ?? scheduledStopTime?.departureMinutes
+    const scheduledStopIndex = scheduledTrip?.stops.findIndex((stop) => (
+      unscopedId(stop.stopId) === unscopedId(nextStopId ?? '')
+    )) ?? -1
+    const scheduledArrivalMinutes = scheduledTrip && scheduledStopIndex >= 0
+      ? arrivalMinutes(scheduledTrip, scheduledStopIndex) ?? undefined : undefined
     const realtimeArrivalTimestamp = nextStopUpdate?.arrival?.time ?? nextStopUpdate?.departure?.time
     const delaySeconds = tripUpdate?.delaySeconds
       ?? nextStopUpdate?.arrival?.delay
       ?? nextStopUpdate?.departure?.delay
-    const destinationStopId = scoped(scheduledTrip?.stopTimes.at(-1)?.stopId
+    const destinationStopId = scoped(scheduledTrip?.stops.at(-1)?.stopId
       ?? tripUpdate?.stopTimeUpdates?.at(-1)?.stopId)
     const expectedArrival = realtimeArrivalTimestamp
       ? realtimeClock(realtimeArrivalTimestamp)
@@ -306,7 +329,7 @@ function realtimeVehicles(snapshot: RealtimeSnapshot | null, preview: MapPreview
       source: 'live' as const,
       coordinate: [vehicle.lon, vehicle.lat] as LngLat,
       bearing: routeDirectionBearing([vehicle.lon, vehicle.lat], directionRoute, scheduledTrip,
-        vehicle.currentStopSequence ?? scheduledStopTime?.sequence ?? tripUpdate?.nextStopSequence, vehicle.currentStatus === 'STOPPED_AT')
+        vehicle.currentStopSequence ?? scheduledTrip?.stops[scheduledStopIndex]?.sequence ?? tripUpdate?.nextStopSequence, vehicle.currentStatus === 'STOPPED_AT')
         ?? (typeof vehicle.bearing === 'number' && Number.isFinite(vehicle.bearing) && vehicle.bearing >= 0 && vehicle.bearing <= 360
           ? vehicle.bearing % 360 : undefined),
       serviceKey: route ? serviceKeyForRoute(route) : routeId,

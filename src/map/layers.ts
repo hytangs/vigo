@@ -7,7 +7,6 @@ import type { LayerState, NetworkLens } from '../domain'
 
 const routeLayerIds = ['vigo-route-casing', 'vigo-routes', 'vigo-selected-route']
 
-const segmentLayerIds = ['vigo-segments-casing', 'vigo-segments', 'vigo-selected-segments']
 
 export const stopLayerIds = ['vigo-overview-stops', 'vigo-network-stops', 'vigo-stops', 'vigo-selected-stop']
 
@@ -81,9 +80,6 @@ export function ensureLayers(map: MapLibreMap) {
   ensureVehicleDirectionSprite(map)
   if (!map.getSource('vigo-routes')) {
     map.addSource('vigo-routes', { type: 'geojson', data: emptyCollection })
-  }
-  if (!map.getSource('vigo-segments')) {
-    map.addSource('vigo-segments', { type: 'geojson', data: emptyCollection })
   }
   if (!map.getSource('vigo-stops')) {
     map.addSource('vigo-stops', { type: 'geojson', data: emptyCollection })
@@ -449,20 +445,6 @@ export function ensureLayers(map: MapLibreMap) {
     })
   }
 
-  if (!map.getLayer('vigo-segments-casing')) {
-    map.addLayer({
-      id: 'vigo-segments-casing',
-      type: 'line',
-      source: 'vigo-segments',
-      paint: {
-        'line-color': '#02060a',
-        'line-width': ['interpolate', ['linear'], ['get', 'tripCount'], 0, 2.2, 650, 6.6],
-        'line-opacity': 0.76,
-      },
-      layout: { 'line-cap': 'round', 'line-join': 'round' },
-    })
-  }
-
   if (!map.getLayer('vigo-routing-walk-casing')) {
     map.addLayer({
       id: 'vigo-routing-walk-casing',
@@ -600,47 +582,6 @@ export function ensureLayers(map: MapLibreMap) {
           ['case', ['==', ['get', 'geometrySource'], 'shape'], 0.96, 0.82],
         ] as ExpressionSpecification,
       },
-    })
-  }
-
-  if (!map.getLayer('vigo-segments')) {
-    map.addLayer({
-      id: 'vigo-segments',
-      type: 'line',
-      source: 'vigo-segments',
-      paint: {
-        'line-color': [
-          'interpolate',
-          ['linear'],
-          ['coalesce', ['get', 'speedKph'], 0],
-          0,
-          '#ff735c',
-          15,
-          '#ffd166',
-          28,
-          '#35d0a1',
-          45,
-          '#6da8ff',
-        ],
-        'line-width': ['interpolate', ['linear'], ['get', 'tripCount'], 0, 1.4, 650, 4.8],
-        'line-opacity': 0.9,
-      },
-      layout: { 'line-cap': 'round', 'line-join': 'round' },
-    })
-  }
-
-  if (!map.getLayer('vigo-selected-segments')) {
-    map.addLayer({
-      id: 'vigo-selected-segments',
-      type: 'line',
-      source: 'vigo-segments',
-      filter: ['==', ['get', 'patternId'], '__none__'],
-      paint: {
-        'line-color': '#ffffff',
-        'line-width': ['interpolate', ['linear'], ['get', 'tripCount'], 0, 2.8, 650, 7.2],
-        'line-opacity': 0.74,
-      },
-      layout: { 'line-cap': 'round', 'line-join': 'round' },
     })
   }
 
@@ -877,7 +818,6 @@ export function applyLayerVisibility(
   setVisibility(map, [contextRouteLayerId], options.contextVisible ?? false)
   setVisibility(map, routeLayerIds, layers.routes)
   setVisibility(map, twins(routeLayerIds), tiled && layers.routes)
-  setVisibility(map, segmentLayerIds, layers.segments)
   setVisibility(map, stopLayerIds, layers.stops)
   setVisibility(map, twins(stopLayerIds), tiled && layers.stops)
   setVisibility(map, transferLayerIds, layers.transfers)

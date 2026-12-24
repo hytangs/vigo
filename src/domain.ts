@@ -124,11 +124,9 @@ export type ScheduledPathway = {
   stairCount?: number
 }
 
-export type ScheduledTripStop = {
+export type ScheduledStop = {
   stopId: string
   sequence: number
-  arrivalMinutes?: number
-  departureMinutes?: number
   progress: number
   shapeIndex?: number
   shapeDistanceKm?: number
@@ -154,7 +152,10 @@ export type ScheduledTrip = {
   firstDepartureMinutes: number
   lastArrivalMinutes: number
   frequencyWindows?: { startSeconds: number; headwaySeconds: number; departures: number }[]
-  stopTimes: ScheduledTripStop[]
+  /** Where the trip calls. Trips that call at the same stops share one list. */
+  stops: ScheduledStop[]
+  /** Arrival and departure in service minutes at each stop, in turn. */
+  times: Array<number | null>
 }
 
 export type RouteMetric = {
@@ -176,7 +177,8 @@ export type RouteMetric = {
   frequencyClass?: FrequencyClass
   patternRank?: number
   serviceVariantCount?: number
-  analysisSource?: 'atlas' | 'focused'
+  /** `empty`: the timetable was read and holds no stops for this route. */
+  analysisSource?: 'atlas' | 'focused' | 'empty'
   analysisServiceDate?: string
   geometrySource?: GeometrySource
   distanceKm?: number
@@ -192,22 +194,14 @@ export type RouteMetric = {
   scheduledTrips?: ScheduledTrip[]
 }
 
+/** The part of an analysed stop pair that Studio keeps; the API sends more. */
 export type StopPairMetric = {
   id: string
-  routeId: string
   patternId: string
-  directionId?: string
   fromStopId: string
   toStopId: string
-  fromStopName: string
-  toStopName: string
   sequence: number
-  tripCount: number
-  headwayMinutes: number
   medianRuntimeMinutes: number
-  distanceKm: number
-  speedKph: number
-  coordinates?: LngLat[]
 }
 
 export type MapPreviewCoverage = {
@@ -506,7 +500,7 @@ export type VigoProject = {
   } | null
 }
 
-export type LayerKey = 'routes' | 'segments' | 'stops' | 'transfers' | 'coverage' | 'scenario' | 'access'
+export type LayerKey = 'routes' | 'stops' | 'transfers' | 'coverage' | 'scenario' | 'access'
 
 export type LayerState = Record<LayerKey, boolean> & { vehicles?: boolean }
 
@@ -536,7 +530,6 @@ export const basemapDescriptions: Record<Basemap, string> = {
 
 export const initialLayers: LayerState = {
   routes: true,
-  segments: false,
   stops: true,
   transfers: true,
   coverage: false,

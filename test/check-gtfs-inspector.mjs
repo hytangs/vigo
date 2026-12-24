@@ -3,7 +3,7 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { importTestModules } from './helpers/import-test-modules.mjs'
 
-const [presentation, analysis, { NetworkTimetable }] = await importTestModules('app/gtfsPresentation.ts', 'app/gtfsAnalysis.ts', 'components/NetworkTimetable.tsx')
+const [presentation, analysis, { NetworkTimetable }, { compactRouteAnalysis }, { createScheduleCollection }] = await importTestModules('app/gtfsPresentation.ts', 'app/gtfsAnalysis.ts', 'components/NetworkTimetable.tsx', 'app/scheduledTrips.ts', 'app/networkScheduleCollection.ts')
 const stops = [
   { id: 'a', name: 'Harvard', platformCode: '1' },
   { id: 'b', name: 'Central' },
@@ -59,6 +59,20 @@ const merged = analysis.mergeGtfsRouteAnalysis({ feeds: [{
   ] },
 }] }, 'feed-a', { routes: [route], stops: [], stopPairs: [{ id: 'new-pair', patternId: route.id }] })
 assert.deepEqual(merged.feeds[0].mapPreview.stopPairs.map((pair) => pair.id), ['unrelated-pair', 'new-pair'], 'Replacing focused branches must also remove stop pairs belonging to retired patterns.')
+
+{
+  // A line that publishes no stop times has been answered; asking again would never end.
+  const shell = (id) => ({ id, routeId: id, stopIds: [], tripCount: 2, serviceVariantCount: 1 })
+  const project = { feeds: [{ id: 'feed-a', routeMetrics: [shell('S1'), shell('S2'), shell('R')], stopMetrics: [], mapPreview: { routes: [shell('S1'), shell('S2'), shell('R')], stops: [], stopPairs: [] } }] }
+  const collection = createScheduleCollection()
+  for (const id of ['S1', 'S2']) collection.add({ feedId: 'feed-a', analysis: compactRouteAnalysis({ memberRouteIds: [id], routes: [], stops: [], stopPairs: [] }, '2026-12-24') })
+  const [{ analysis: day }] = collection.finish()
+  const { routes } = analysis.mergeGtfsRouteAnalysis(project, 'feed-a', day).feeds[0].mapPreview
+  const complete = (date) => routes.map((entry) => analysis.routeHasCompleteGtfsAnalysis(entry, { routes }, date))
+  assert.deepEqual(complete('2026-12-24'), [true, true, false], 'Only the lines that were read are finished')
+  assert.deepEqual(complete('2026-12-25'), [false, false, false], 'Another date is still read')
+  assert.equal(presentation.gtfsPatternTimetable(routes[0]).tripCount, 0)
+}
 
 const render = (mode) => renderToStaticMarkup(createElement(NetworkTimetable, {
   serviceDate: '2026-09-14', onServiceDateChange: () => {},
