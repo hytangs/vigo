@@ -30,6 +30,15 @@ impl<T> SurfaceRecords<T> {
         let index = self.len.checked_sub(1)?;
         Some(&mut self[index])
     }
+    /// Records before the first that fails a predicate true only of a prefix.
+    pub(super) fn partition_point(&self, before: impl Fn(&T) -> bool) -> usize {
+        let page = self
+            .pages
+            .partition_point(|page| page.last().is_some_and(&before));
+        self.pages.get(page).map_or(self.len, |records| {
+            page * PAGE + records.partition_point(&before)
+        })
+    }
     pub(super) fn iter(&self) -> impl Iterator<Item = &T> {
         self.pages.iter().flat_map(|page| page.iter())
     }
@@ -62,5 +71,22 @@ mod tests {
             assert_eq!(value, if i == PAGE { 17 } else { i });
         }
         assert!(records.pages.iter().all(|p| p.capacity() == PAGE));
+        records[PAGE] = PAGE;
+        for bound in [
+            0,
+            1,
+            PAGE - 1,
+            PAGE,
+            PAGE + 1,
+            PAGE * 3 + 6,
+            PAGE * 3 + 7,
+            PAGE * 9,
+        ] {
+            assert_eq!(
+                records.partition_point(|&v| v < bound),
+                bound.min(records.len())
+            );
+        }
+        assert_eq!(SurfaceRecords::<u8>::new().partition_point(|_| true), 0);
     }
 }

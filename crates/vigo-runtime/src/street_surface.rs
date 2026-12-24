@@ -1,5 +1,6 @@
 //! Time and distance constrained street intervals, including partial edges.
 use super::*;
+use cch::paged::PagedVec;
 use std::ops::Range;
 
 /// Large surfaces rasterize disjoint segment ranges on up to this many threads.
@@ -11,15 +12,15 @@ mod reuse;
 pub(crate) use reuse::SurfaceReuseCache;
 
 #[derive(Clone, Copy)]
-struct Segment {
-    edge: usize,
-    from_node: u32,
-    start: f64,
-    end: f64,
-    start_minutes: f64,
-    end_minutes: f64,
-    end_walk_m: f64,
-    seed: u32,
+pub(super) struct Segment {
+    pub(super) edge: usize,
+    pub(super) from_node: u32,
+    pub(super) start: f64,
+    pub(super) end: f64,
+    pub(super) start_minutes: f64,
+    pub(super) end_minutes: f64,
+    pub(super) end_walk_m: f64,
+    pub(super) seed: u32,
 }
 
 impl Segment {
@@ -65,7 +66,7 @@ struct Candidate {
     next: u32,
 }
 
-struct Profiles {
+pub(super) struct Profiles {
     heads: PagedVec<u32>,
     records: SurfaceRecords<Candidate>,
     free: Vec<u32>,
@@ -73,7 +74,7 @@ struct Profiles {
 }
 
 impl Profiles {
-    fn new(edges: usize) -> Self {
+    pub(super) fn new(edges: usize) -> Self {
         Self {
             heads: PagedVec::new(edges, u32::MAX),
             records: SurfaceRecords::new(),
@@ -82,7 +83,13 @@ impl Profiles {
         }
     }
 
-    fn push(&mut self, segment: Segment, input: &StreetSurfaceInput) {
+    /// Whether a street has records of its own.
+    #[inline(always)]
+    pub(super) fn has(&self, edge: usize) -> bool {
+        self.heads[edge] != u32::MAX
+    }
+
+    pub(super) fn push(&mut self, segment: Segment, input: &StreetSurfaceInput) {
         let dominates = |a: Segment, b: Segment| {
             a.start <= b.start
                 && a.end >= b.end
@@ -135,8 +142,10 @@ impl Profiles {
         self.heads[segment.edge] = index;
     }
 
+    /// The best interval at every point of the recorded streets, in edge
+    /// order. This releases the records.
     fn envelope<const ENDPOINTS: bool>(
-        self,
+        &mut self,
         graph: &StreetGraph<'_, ENDPOINTS>,
         input: &StreetSurfaceInput,
     ) -> SurfaceRecords<Segment> {
@@ -144,7 +153,7 @@ impl Profiles {
         let mut result = SurfaceRecords::<Segment>::new();
         let mut group = Vec::new();
         let mut cuts = Vec::new();
-        for edge in self.edges {
+        for &edge in &self.edges {
             group.clear();
             let mut index = self.heads[edge as usize];
             let first = &self.records[index as usize];
@@ -210,6 +219,8 @@ impl Profiles {
                 }
             }
         }
+        self.records = SurfaceRecords::new();
+        self.free = Vec::new();
         result
     }
 }
@@ -256,6 +267,86 @@ fn reachable_segment<const ENDPOINTS: bool>(
     })
 }
 
+/// One output grid, with the cell around the node whose streets are drawn.
+struct Grid<'a> {
+    values: &'a mut [f64],
+    bounds: &'a [f64],
+    width: usize,
+    height: usize,
+    cell: usize,
+    /// Inside of that cell; empty when the node is on its edge or off the grid.
+    inside: [f64; 4],
+}
+
+impl<'a> Grid<'a> {
+    fn new(values: &'a mut [f64], bounds: &'a [f64], width: usize, height: usize) -> Self {
+        Self {
+            values,
+            bounds,
+            width,
+            height,
+            cell: 0,
+            inside: Self::NOWHERE,
+        }
+    }
+
+    const NOWHERE: [f64; 4] = [f64::INFINITY; 4];
+
+    fn enter(&mut self, [longitude, latitude]: [f64; 2]) {
+        self.inside = Self::NOWHERE;
+        let [west, south, east, north] = *self.bounds else {
+            return;
+        };
+        let size = [
+            (east - west) / self.width as f64,
+            (north - south) / self.height as f64,
+        ];
+        let column = ((longitude - west) / size[0]).floor();
+        let row = ((north - latitude) / size[1]).floor();
+        // The margin is far wider than any rounding of a position in cells,
+        // unless cells are too small for coordinates to tell apart.
+        if size[0] < 1e-6
+            || size[1] < 1e-6
+            || !(0.0..self.width as f64).contains(&column)
+            || !(0.0..self.height as f64).contains(&row)
+        {
+            return;
+        }
+        let margin = 1e-6;
+        self.cell = row as usize * self.width + column as usize;
+        self.inside = [
+            west + (column + margin) * size[0],
+            north - (row + 1.0 - margin) * size[1],
+            west + (column + 1.0 - margin) * size[0],
+            north - (row + margin) * size[1],
+        ];
+        if !self.contains([longitude, latitude]) {
+            self.inside = Self::NOWHERE;
+        }
+    }
+
+    #[inline(always)]
+    fn contains(&self, [longitude, latitude]: [f64; 2]) -> bool {
+        let [west, south, east, north] = self.inside;
+        longitude >= west && longitude <= east && latitude >= south && latitude <= north
+    }
+
+    fn draw(&mut self, edge: RasterSurfaceEdge, fractions: &mut Vec<f64>) {
+        rasterize_surface_edge_scratch(
+            self.values,
+            self.bounds,
+            self.width,
+            self.height,
+            edge,
+            fractions,
+        );
+    }
+
+    fn visit(&mut self, cell: usize, minutes: f64) {
+        self.values[cell] = self.values[cell].min(minutes);
+    }
+}
+
 fn raster_edge<const ENDPOINTS: bool>(
     graph: &StreetGraph<'_, ENDPOINTS>,
     input: &StreetSurfaceInput,
@@ -274,6 +365,172 @@ fn raster_edge<const ENDPOINTS: bool>(
         constant_duration_minutes: input
             .independent_terminal_walk
             .then(|| input.seed_durations_minutes[segment.seed as usize]),
+    }
+}
+
+/// Walk every street the queued labels can reach. With `whole_streets`, a
+/// street its first settled label walks whole is derived from that label;
+/// without it, every street is recorded.
+#[allow(clippy::too_many_arguments)]
+fn walk_streets<const ENDPOINTS: bool>(
+    graph: &StreetGraph<'_, ENDPOINTS>,
+    components: &[i32],
+    input: &StreetSurfaceInput,
+    limits: SurfaceLimits,
+    whole_streets: bool,
+    can_reach_grid: impl Fn(u32, f64) -> bool,
+    reached: &mut Reached,
+    queue: &mut SurfaceQueue,
+    diagnostics: &mut SearchDiagnostics,
+) {
+    while let Some(entry) = queue.pop() {
+        let current = reached.labels[entry.label_index];
+        if !current.active() || !can_reach_grid(current.node, current.walk_distance_m) {
+            continue;
+        }
+        diagnostics.settled_labels = diagnostics.settled_labels.saturating_add(1);
+        let node = current.node as usize;
+        let public_edges = if !ENDPOINTS || node < graph.node_lats.len() {
+            graph.edge_offsets[node] as usize..graph.edge_offsets[node + 1] as usize
+        } else {
+            0..0
+        };
+        diagnostics.relaxed_edges = diagnostics
+            .relaxed_edges
+            .saturating_add(public_edges.len() as u32);
+        let walked_on = |target: u32, duration_minutes: f64, walk_distance_m: f64| SurfaceLabel {
+            node: target,
+            from_node: current.node,
+            seed_index: current.seed_index,
+            frontier_next: u32::MAX,
+            duration_minutes,
+            walk_distance_m,
+        };
+        let remaining_m = (input.maximum_walk_m - current.walk_distance_m).min(
+            (input.maximum_duration_minutes - current.duration_minutes) / limits.minutes_per_meter,
+        );
+        let lengths = &graph.edge_distances_m[public_edges.clone()];
+        let state = reached.nodes.get_mut(current.node);
+        let whole = if state.first().is_some() {
+            state.whole()
+        } else {
+            let whole = whole_streets
+                && !input.independent_terminal_walk
+                && !lengths.is_empty()
+                && remaining_m > DISTANCE_EPSILON_M
+                && lengths.iter().all(|&length| remaining_m >= length);
+            state.settle(entry.label_index as u32, current.walk_distance_m, whole);
+            if whole {
+                reached.derived += lengths.len();
+                if state.recorded() {
+                    // A seed on one of these streets competes with this label.
+                    for edge in public_edges.clone() {
+                        if reached.recorded.has(edge)
+                            && let Some(segment) = reachable_segment(
+                                graph,
+                                input,
+                                edge,
+                                current.node,
+                                0.0,
+                                current.duration_minutes,
+                                current.walk_distance_m,
+                                current.seed_index,
+                            )
+                        {
+                            reached.recorded.push(segment, input);
+                            reached.derived -= 1;
+                        }
+                    }
+                }
+            }
+            whole
+        };
+        if whole {
+            if remaining_m <= DISTANCE_EPSILON_M {
+                continue;
+            }
+            for (edge, &length) in public_edges.zip(lengths) {
+                let target = graph.edge_targets[edge];
+                // Walking straight back is covered by the label this one came
+                // from. A meter outweighs every tolerance in that comparison.
+                if remaining_m < length || target == current.from_node && length >= 1.0 {
+                    continue;
+                }
+                if push_surface_label(
+                    &mut reached.nodes,
+                    &mut reached.labels,
+                    queue,
+                    &input.seed_durations_minutes,
+                    limits,
+                    walked_on(
+                        target,
+                        current.duration_minutes + length * limits.minutes_per_meter,
+                        current.walk_distance_m + length,
+                    ),
+                ) {
+                    diagnostics.retained_labels = diagnostics.retained_labels.saturating_add(1);
+                }
+            }
+        } else {
+            for edge in public_edges {
+                if let Some(segment) = reachable_segment(
+                    graph,
+                    input,
+                    edge,
+                    current.node,
+                    0.0,
+                    current.duration_minutes,
+                    current.walk_distance_m,
+                    current.seed_index,
+                ) {
+                    reached.record(segment, input);
+                    if segment.end == 1.0
+                        && push_surface_label(
+                            &mut reached.nodes,
+                            &mut reached.labels,
+                            queue,
+                            &input.seed_durations_minutes,
+                            limits,
+                            walked_on(graph.target(edge), segment.end_minutes, segment.end_walk_m),
+                        )
+                    {
+                        diagnostics.retained_labels = diagnostics.retained_labels.saturating_add(1);
+                    }
+                }
+            }
+        }
+        if ENDPOINTS && let Some(terminal) = graph.terminal {
+            for (target, edge) in terminal.surface_neighbors(current.node) {
+                diagnostics.relaxed_edges = diagnostics.relaxed_edges.saturating_add(1);
+                if let Some(segment) = reachable_segment(
+                    graph,
+                    input,
+                    graph.edge_targets.len() + edge,
+                    current.node,
+                    0.0,
+                    current.duration_minutes,
+                    current.walk_distance_m,
+                    current.seed_index,
+                ) {
+                    reached.record(segment, input);
+                    // A destination can enter private streets and interior
+                    // public islands, but cannot reenter the public middle.
+                    if segment.end == 1.0
+                        && !terminal.is_boundary(components, target)
+                        && push_surface_label(
+                            &mut reached.nodes,
+                            &mut reached.labels,
+                            queue,
+                            &input.seed_durations_minutes,
+                            limits,
+                            walked_on(target, segment.end_minutes, segment.end_walk_m),
+                        )
+                    {
+                        diagnostics.retained_labels = diagnostics.retained_labels.saturating_add(1);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -439,22 +696,19 @@ fn compute_graph<const ENDPOINTS: bool>(
     if input.surface_reuse.as_deref() == Some("baseline") {
         reuse.clear();
     }
-    let mut labels = SurfaceRecords::<SurfaceLabel>::new();
-    let mut heads = PagedVec::new(graph.node_count(), u32::MAX);
+    let mut reached = Reached::new(graph.node_count(), graph.edge_count());
     let mut queue = SurfaceQueue::new();
-    let mut profiles = Profiles::new(graph.edge_count());
     let mut diagnostics = SearchDiagnostics::default();
     let minutes_per_meter = 60.0 / (input.walk_speed_kph * 1000.0);
+    let limits = SurfaceLimits {
+        maximum_walk_m: input.maximum_walk_m,
+        maximum_duration_minutes: input.maximum_duration_minutes,
+        minutes_per_meter,
+        independent_terminal_walk: input.independent_terminal_walk,
+    };
     let mut workspace = SnapWorkspace::default();
     let restored = if input.surface_reuse.as_deref() == Some("scenario") {
-        reuse.restore(
-            &input,
-            endpoint_seeds,
-            &graph,
-            &mut heads,
-            &mut labels,
-            &mut profiles,
-        )
+        reuse.restore(&input, endpoint_seeds, &graph, &mut reached)
     } else {
         None
     };
@@ -541,7 +795,7 @@ fn compute_graph<const ENDPOINTS: bool>(
                     initial + offset,
                     seed as u32,
                 ) {
-                    profiles.push(segment, &input);
+                    reached.record(segment, &input);
                     snapped = true;
                 }
             }
@@ -596,26 +850,26 @@ fn compute_graph<const ENDPOINTS: bool>(
                     start_walk,
                     seed as u32,
                 ) {
-                    profiles.push(segment, &input);
+                    reached.record(segment, &input);
                     snapped = true;
                 }
             }
         }
         for snap in sources {
             let retained = push_surface_label(
-                &mut heads,
-                &mut labels,
+                &mut reached.nodes,
+                &mut reached.labels,
                 &mut queue,
                 &input.seed_durations_minutes,
-                snap.node,
-                arrival + snap.distance_m * minutes_per_meter,
-                initial + snap.distance_m,
-                input.maximum_walk_m,
-                input.maximum_duration_minutes,
-                arrival,
-                seed as u32,
-                input.independent_terminal_walk,
-                minutes_per_meter,
+                limits,
+                SurfaceLabel {
+                    node: snap.node,
+                    from_node: u32::MAX,
+                    seed_index: seed as u32,
+                    frontier_next: u32::MAX,
+                    duration_minutes: arrival + snap.distance_m * minutes_per_meter,
+                    walk_distance_m: initial + snap.distance_m,
+                },
             );
             if retained {
                 snapped = true;
@@ -628,149 +882,93 @@ fn compute_graph<const ENDPOINTS: bool>(
     }
     let seed_ns = started.elapsed().as_nanos() as f64;
     let propagation_started = Instant::now();
-    while let Some(entry) = queue.pop() {
-        if !labels[entry.label_index].active {
-            continue;
-        }
-        let current = labels[entry.label_index];
-        if !can_reach_grid(current.node, current.walk_distance_m) {
-            continue;
-        }
-        diagnostics.settled_labels = diagnostics.settled_labels.saturating_add(1);
-        let node = current.node as usize;
-        let public_edges = if !ENDPOINTS || node < graph.node_lats.len() {
-            graph.edge_offsets[node] as usize..graph.edge_offsets[node + 1] as usize
-        } else {
-            0..0
-        };
-        for edge in public_edges {
-            diagnostics.relaxed_edges = diagnostics.relaxed_edges.saturating_add(1);
-            if let Some(segment) = reachable_segment(
-                &graph,
-                &input,
-                edge,
-                current.node,
-                0.0,
-                current.duration_minutes,
-                current.walk_distance_m,
-                current.seed_index,
-            ) {
-                profiles.push(segment, &input);
-                if segment.end == 1.0
-                    && push_surface_label(
-                        &mut heads,
-                        &mut labels,
-                        &mut queue,
-                        &input.seed_durations_minutes,
-                        graph.target(edge),
-                        segment.end_minutes,
-                        segment.end_walk_m,
-                        input.maximum_walk_m,
-                        input.maximum_duration_minutes,
-                        input.seed_durations_minutes[current.seed_index as usize],
-                        current.seed_index,
-                        input.independent_terminal_walk,
-                        minutes_per_meter,
-                    )
-                {
-                    diagnostics.retained_labels = diagnostics.retained_labels.saturating_add(1);
-                }
-            }
-        }
-        if ENDPOINTS && let Some(terminal) = terminal {
-            for (target, edge) in terminal.surface_neighbors(current.node) {
-                diagnostics.relaxed_edges = diagnostics.relaxed_edges.saturating_add(1);
-                if let Some(segment) = reachable_segment(
-                    &graph,
-                    &input,
-                    graph.edge_targets.len() + edge,
-                    current.node,
-                    0.0,
-                    current.duration_minutes,
-                    current.walk_distance_m,
-                    current.seed_index,
-                ) {
-                    profiles.push(segment, &input);
-                    // A destination can enter private streets and interior
-                    // public islands, but cannot reenter the public middle.
-                    if segment.end == 1.0
-                        && !terminal.is_boundary(components, target)
-                        && push_surface_label(
-                            &mut heads,
-                            &mut labels,
-                            &mut queue,
-                            &input.seed_durations_minutes,
-                            target,
-                            segment.end_minutes,
-                            segment.end_walk_m,
-                            input.maximum_walk_m,
-                            input.maximum_duration_minutes,
-                            input.seed_durations_minutes[current.seed_index as usize],
-                            current.seed_index,
-                            input.independent_terminal_walk,
-                            minutes_per_meter,
-                        )
-                    {
-                        diagnostics.retained_labels = diagnostics.retained_labels.saturating_add(1);
-                    }
-                }
-            }
-        }
-    }
+    walk_streets(
+        &graph,
+        components,
+        &input,
+        limits,
+        true,
+        can_reach_grid,
+        &mut reached,
+        &mut queue,
+        &mut diagnostics,
+    );
     let propagation_ns = propagation_started.elapsed().as_nanos() as f64;
-    // Search indices are no longer needed during retention and materialization.
     drop(queue);
-    drop(heads);
     drop(workspace);
     // Sorting IDs improves reference locality without moving candidate geometry.
     let order_started = Instant::now();
-    profiles.edges.sort_unstable();
+    reached.recorded.edges.sort_unstable();
     let order_ns = order_started.elapsed().as_nanos() as f64;
     let mut reference_build_ns = 0.0;
     if input.surface_reuse.as_deref() == Some("baseline") {
         let reference_started = Instant::now();
-        reuse.remember(&input, endpoint_seeds, &graph, &labels, &profiles);
+        reuse.remember(&input, endpoint_seeds, &graph, &reached);
         reference_build_ns += reference_started.elapsed().as_nanos() as f64;
     }
     let envelope_started = Instant::now();
-    let segments = profiles.envelope(&graph, &input);
+    let recorded = reached.recorded.envelope(&graph, &input);
     let envelope_ns = order_ns + envelope_started.elapsed().as_nanos() as f64;
     let raster_started = Instant::now();
-    let reached_edge_count = segments
-        .iter()
-        .map(|s| s.edge)
-        .fold((None, 0_u32), |(last, n), edge| {
-            (Some(edge), n + u32::from(last != Some(edge)))
+    // Reached streets are derived in edge order wherever they are needed
+    // instead of being held at once.
+    let pages = reached.nodes.pages();
+    let segment_count = reached.derived + recorded.len();
+    let segments = |pages: Range<usize>| {
+        let first_edge = |page: usize| {
+            if page == reached.nodes.pages() {
+                usize::MAX
+            } else {
+                let node = ReachedNodes::page_start(page).min(graph.node_lats.len());
+                graph.edge_offsets[node] as usize
+            }
+        };
+        let from = recorded.partition_point(|s| s.edge < first_edge(pages.start));
+        let to = recorded.partition_point(|s| s.edge < first_edge(pages.end));
+        reached.streets(
+            &graph,
+            minutes_per_meter,
+            pages,
+            (from..to).map(|index| recorded[index]),
+        )
+    };
+    let mut reached_edge_count = 0_u32;
+    let mut last_edge = None;
+    let mut seen = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    let mut include = |p: [f64; 2]| {
+        seen[0] = seen[0].min(p[0]);
+        seen[1] = seen[1].min(p[1]);
+        seen[2] = seen[2].max(p[0]);
+        seen[3] = seen[3].max(p[1]);
+    };
+    let reached_edge_length_m = segments(0..pages)
+        .map(|s| {
+            reached_edge_count += u32::from(last_edge != Some(s.edge));
+            last_edge = Some(s.edge);
+            if input.expand_bounds_to_reached_edges {
+                include(s.coordinate(&graph, s.start));
+                include(s.coordinate(&graph, s.end));
+            }
+            (s.end - s.start) * graph.distance(s.edge)
         })
-        .1;
-    let reached_edge_length_m = segments
-        .iter()
-        .map(|s| (s.end - s.start) * graph.distance(s.edge))
         .sum();
     let mut full_bounds = input.bounds.clone();
     if input.expand_bounds_to_reached_edges {
-        let mut bounds = [
-            f64::INFINITY,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            f64::NEG_INFINITY,
-        ];
-        let mut include = |p: [f64; 2]| {
-            bounds[0] = bounds[0].min(p[0]);
-            bounds[1] = bounds[1].min(p[1]);
-            bounds[2] = bounds[2].max(p[0]);
-            bounds[3] = bounds[3].max(p[1]);
-        };
         if let Some(p) = input.seed_coordinates.as_chunks::<2>().0.first() {
             include(*p);
         }
-        for s in segments.iter() {
-            include(s.coordinate(&graph, s.start));
-            include(s.coordinate(&graph, s.end));
+        // Streets left whole already include their start.
+        for (id, node) in reached.nodes.iter(0..pages) {
+            if node.frontier != u32::MAX && !node.whole() {
+                include(graph.coordinate(id));
+            }
         }
-        for l in labels.iter().filter(|l| l.active) {
-            include(graph.coordinate(l.node));
-        }
+        let mut bounds = seen;
         if bounds.iter().all(|v| v.is_finite()) {
             if bounds[0] == bounds[2] {
                 bounds[0] -= 1e-7;
@@ -802,10 +1000,14 @@ fn compute_graph<const ENDPOINTS: bool>(
         )
     };
     let (mut values, mut full_values) = cached_raster.unwrap_or_else(empty_grids);
-    let rasterize = |values: &mut [f64], mut full: Option<&mut [f64]>, range: Range<usize>| {
+    let rasterize = |values: &mut [f64], full: Option<&mut [f64]>, pages: Range<usize>| {
         let mut fractions = Vec::with_capacity(8);
-        for index in range {
-            let segment = segments[index];
+        let mut grids = [
+            Some(Grid::new(values, primary_bounds, width, height)),
+            full.map(|full| Grid::new(full, &full_bounds, width, height)),
+        ];
+        let mut node = u32::MAX;
+        for segment in segments(pages.clone()) {
             if reused_raster
                 && restored
                     .as_ref()
@@ -813,39 +1015,62 @@ fn compute_graph<const ENDPOINTS: bool>(
             {
                 continue;
             }
-            let edge = raster_edge(&graph, &input, segment);
-            rasterize_surface_edge_scratch(
-                values,
-                primary_bounds,
-                width,
-                height,
-                edge,
-                &mut fractions,
-            );
-            if let Some(full) = full.as_deref_mut() {
-                rasterize_surface_edge_scratch(
-                    full,
-                    &full_bounds,
-                    width,
-                    height,
-                    edge,
-                    &mut fractions,
-                );
+            if segment.from_node != node {
+                node = segment.from_node;
+                let at = graph.coordinate(node);
+                grids.iter_mut().flatten().for_each(|grid| grid.enter(at));
+            }
+            // Most streets end in the cell they start in, where walking them
+            // whole is earliest at their start.
+            let end =
+                (segment.start == 0.0 && segment.end == 1.0 && !input.independent_terminal_walk)
+                    .then(|| graph.coordinate(graph.target(segment.edge)));
+            for grid in grids.iter_mut().flatten() {
+                if end.is_some_and(|end| grid.contains(end)) {
+                    grid.visit(grid.cell, segment.start_minutes);
+                } else {
+                    grid.draw(raster_edge(&graph, &input, segment), &mut fractions);
+                }
+            }
+        }
+        for (id, node) in reached.nodes.iter(pages) {
+            // Streets left whole start at this node at its earliest time.
+            // Labels restored from a reference may be earlier still.
+            if node.frontier == u32::MAX || node.whole() && restored.is_none() {
+                continue;
+            }
+            let [lon, lat] = graph.coordinate(id);
+            let cells = grids
+                .each_ref()
+                .map(|grid| raster_cell(grid.as_ref()?.bounds, width, height, lon, lat));
+            let mut index = node.frontier;
+            while index != u32::MAX {
+                let label = &reached.labels[index as usize];
+                let duration = if input.independent_terminal_walk {
+                    input.seed_durations_minutes[label.seed_index as usize]
+                } else {
+                    label.duration_minutes
+                };
+                for (grid, cell) in grids.iter_mut().zip(cells) {
+                    if let (Some(grid), Some(cell)) = (grid, cell) {
+                        grid.visit(cell, duration);
+                    }
+                }
+                index = label.frontier_next;
             }
         }
     };
     // A cell keeps its minimum duration over all segments, so grids for
-    // disjoint segment ranges combine into exactly the sequential raster.
-    let count = segments.len();
+    // disjoint ranges of nodes combine into exactly the sequential raster.
     let parts = rayon::current_num_threads()
         .min(RASTER_PARTS)
-        .min(count / RASTER_PART_SEGMENTS + 1);
+        .min(segment_count / RASTER_PART_SEGMENTS + 1);
     if parts <= 1 {
-        rasterize(&mut values, full_values.as_deref_mut(), 0..count);
+        rasterize(&mut values, full_values.as_deref_mut(), 0..pages);
     } else {
         // Use the destination as the first partition, preserving any cached minima.
         let (_, grids) = rayon::join(
-            || rasterize(&mut values, full_values.as_deref_mut(), 0..count / parts),
+            || rasterize(&mut values, full_values.as_deref_mut(), 0..pages / parts),
             || {
                 (1..parts)
                     .into_par_iter()
@@ -854,7 +1079,7 @@ fn compute_graph<const ENDPOINTS: bool>(
                         rasterize(
                             &mut grid,
                             full.as_deref_mut(),
-                            part * count / parts..(part + 1) * count / parts,
+                            part * pages / parts..(part + 1) * pages / parts,
                         );
                         (grid, full)
                     })
@@ -873,16 +1098,10 @@ fn compute_graph<const ENDPOINTS: bool>(
         }
     }
     let mut node_evidence = HashMap::<u32, (f64, f64)>::new();
-    for label in labels.iter().filter(|l| l.active) {
-        let [lon, lat] = graph.coordinate(label.node);
-        let duration = if input.independent_terminal_walk {
-            input.seed_durations_minutes[label.seed_index as usize]
-        } else {
-            label.duration_minutes
-        };
-        if let Some(cell) = raster_cell(primary_bounds, width, height, lon, lat) {
-            values[cell] = values[cell].min(duration);
-            if input.include_nodes {
+    if input.include_nodes {
+        for label in reached.labels.iter().filter(|l| l.active()) {
+            let [lon, lat] = graph.coordinate(label.node);
+            if raster_cell(primary_bounds, width, height, lon, lat).is_some() {
                 let best = node_evidence
                     .entry(label.node)
                     .or_insert((label.duration_minutes, label.walk_distance_m));
@@ -890,11 +1109,6 @@ fn compute_graph<const ENDPOINTS: bool>(
                     *best = (label.duration_minutes, label.walk_distance_m);
                 }
             }
-        }
-        if let Some(full) = full_values.as_mut()
-            && let Some(cell) = raster_cell(&full_bounds, width, height, lon, lat)
-        {
-            full[cell] = full[cell].min(duration);
         }
     }
     let mut node_evidence: Vec<_> = node_evidence
@@ -923,7 +1137,7 @@ fn compute_graph<const ENDPOINTS: bool>(
     } else {
         input.edge_evidence_limit.clamp(1, 100_000) as usize
     };
-    let edge_evidence_truncated = input.include_edges && segments.len() > edge_limit;
+    let edge_evidence_truncated = input.include_edges && segment_count > edge_limit;
     let mut edge_evidence = Vec::new();
     let mut coordinates = Vec::<f64>::new();
     let mut node_ids = HashMap::<u32, u32>::new();
@@ -936,7 +1150,7 @@ fn compute_graph<const ENDPOINTS: bool>(
     let mut walks = Vec::new();
     let mut arrivals = Vec::new();
     if input.include_edges {
-        for s in segments.iter().take(edge_limit) {
+        for s in segments(0..pages).take(edge_limit) {
             let transit_arrival = if s.seed == 0 {
                 None
             } else {
@@ -1020,4 +1234,232 @@ fn compute_graph<const ENDPOINTS: bool>(
         edge_evidence_walk_distances: packed.then(|| walks.into()),
         edge_evidence_transit_arrivals: packed.then(|| arrivals.into()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Random(u64);
+    impl Random {
+        fn below(&mut self, bound: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (self.0 >> 33) % bound
+        }
+    }
+
+    fn input(random: &mut Random, seeds: Vec<f64>) -> StreetSurfaceInput {
+        StreetSurfaceInput {
+            surface_reuse: None,
+            bounds: vec![0., 0., 1., 1.],
+            width: 8,
+            height: 8,
+            seed_coordinates: vec![0.; seeds.len() * 2],
+            seed_durations_minutes: seeds,
+            seed_member_indices: None,
+            seed_walk_distances_m: None,
+            maximum_walk_m: [150., 400., 1200.][random.below(3) as usize],
+            walk_speed_kph: 4.8,
+            maximum_duration_minutes: [12., 20., 45.][random.below(3) as usize],
+            independent_terminal_walk: random.below(4) == 0,
+            include_nodes: false,
+            node_evidence_limit: 0,
+            include_edges: false,
+            edge_evidence_limit: 0,
+            expand_bounds_to_reached_edges: true,
+            reverse_direction: None,
+        }
+    }
+
+    /// Deriving whole streets from their first label must leave exactly the
+    /// labels, streets and counts that recording each street leaves.
+    #[test]
+    fn derived_streets_equal_recorded_ones() {
+        let mut random = Random(41);
+        let (mut derived, mut recorded, mut retired) = (0, 0, 0);
+        for _ in 0..400 {
+            let nodes = 300 + random.below(500) as usize;
+            let mut streets = vec![Vec::new(); nodes];
+            for node in 0..nodes {
+                // Mostly two-way streets of whole meters, so times often tie;
+                // some one-way, some of no length, some parallel.
+                for _ in 0..1 + random.below(2) {
+                    let other = (node + 1 + random.below(40) as usize) % nodes;
+                    let length: f64 = match random.below(12) {
+                        0 => 0.,
+                        1 => 0.4,
+                        _ => random.below(9) as f64 * 20. + 1.,
+                    };
+                    streets[node].push((other as u32, length));
+                    if random.below(6) != 0 {
+                        streets[other].push((node as u32, length));
+                    }
+                }
+            }
+            let mut offsets = vec![0_u32];
+            let (mut targets, mut lengths) = (Vec::new(), Vec::new());
+            for street in &streets {
+                targets.extend(street.iter().map(|s| s.0));
+                lengths.extend(street.iter().map(|s| s.1));
+                offsets.push(targets.len() as u32);
+            }
+            let lons: Vec<_> = (0..nodes).map(|i| (i % 29) as f64 / 29.).collect();
+            let lats: Vec<_> = (0..nodes).map(|i| (i / 29) as f64 / 29.).collect();
+            let graph = StreetGraph::<false> {
+                node_lats: &lats,
+                node_lons: &lons,
+                edge_offsets: &offsets,
+                edge_targets: &targets,
+                edge_distances_m: &lengths,
+                terminal: None,
+            };
+            let count = 1 + random.below(30) as usize;
+            let seeds: Vec<_> = (0..count).map(|_| random.below(40) as f64 / 4.).collect();
+            let input = input(&mut random, seeds);
+            let minutes_per_meter = 60.0 / (input.walk_speed_kph * 1000.0);
+            let limits = SurfaceLimits {
+                maximum_walk_m: input.maximum_walk_m,
+                maximum_duration_minutes: input.maximum_duration_minutes,
+                minutes_per_meter,
+                independent_terminal_walk: input.independent_terminal_walk,
+            };
+            let starts: Vec<_> = (0..count)
+                .map(|_| {
+                    let edge = random.below(targets.len() as u64) as usize;
+                    let node = offsets.partition_point(|&o| o as usize <= edge) - 1;
+                    (node as u32, edge, random.below(4) as f64 / 4.)
+                })
+                .collect();
+            let search = |whole: bool| {
+                let mut reached = Reached::new(nodes, targets.len());
+                let mut queue = SurfaceQueue::new();
+                let mut counts = SearchDiagnostics::default();
+                for (seed, &(node, edge, fraction)) in starts.iter().enumerate() {
+                    let arrival = input.seed_durations_minutes[seed];
+                    if let Some(segment) = reachable_segment(
+                        &graph,
+                        &input,
+                        edge,
+                        node,
+                        fraction,
+                        arrival,
+                        0.,
+                        seed as u32,
+                    ) {
+                        reached.record(segment, &input);
+                    }
+                    let walked = fraction * lengths[edge];
+                    push_surface_label(
+                        &mut reached.nodes,
+                        &mut reached.labels,
+                        &mut queue,
+                        &input.seed_durations_minutes,
+                        limits,
+                        SurfaceLabel {
+                            node,
+                            from_node: u32::MAX,
+                            seed_index: seed as u32,
+                            frontier_next: u32::MAX,
+                            duration_minutes: arrival + walked * minutes_per_meter,
+                            walk_distance_m: walked,
+                        },
+                    );
+                }
+                walk_streets(
+                    &graph,
+                    &[],
+                    &input,
+                    limits,
+                    whole,
+                    |_, _| true,
+                    &mut reached,
+                    &mut queue,
+                    &mut counts,
+                );
+                reached.recorded.edges.sort_unstable();
+                let kept = reached.recorded.envelope(&graph, &input);
+                let streets: Vec<_> = reached
+                    .streets(
+                        &graph,
+                        minutes_per_meter,
+                        0..reached.nodes.pages(),
+                        kept.iter().copied(),
+                    )
+                    .map(|s| {
+                        let times = [s.start, s.end, s.start_minutes, s.end_minutes, s.end_walk_m];
+                        (s.edge, s.from_node, s.seed, times.map(f64::to_bits))
+                    })
+                    .collect();
+                assert_eq!(streets.len(), kept.len() + reached.derived);
+                assert!(streets.is_sorted_by_key(|s| s.0));
+                let labels: Vec<_> = reached
+                    .labels
+                    .iter()
+                    .map(|l| {
+                        let costs = [l.duration_minutes, l.walk_distance_m].map(f64::to_bits);
+                        (l.node, l.seed_index, l.frontier_next, costs)
+                    })
+                    .collect();
+                let counts = [
+                    counts.settled_labels,
+                    counts.relaxed_edges,
+                    counts.retained_labels,
+                ];
+                (streets, labels, counts, reached.derived, kept.len())
+            };
+            let (a, b) = (search(true), search(false));
+            assert_eq!(b.3, 0);
+            assert_eq!((a.0, &a.1, a.2), (b.0, &b.1, b.2));
+            derived += a.3;
+            recorded += a.4;
+            retired += a.1.iter().filter(|l| l.2 == SurfaceLabel::RETIRED).count();
+        }
+        assert!(derived > 20_000 && recorded > 5_000 && retired > 500);
+    }
+
+    /// Streets that stay in one cell skip the general path; both must agree.
+    #[test]
+    fn a_street_inside_one_cell_draws_only_its_start() {
+        let mut random = Random(5);
+        let bounds = [-1.0, 40.0, -0.4, 40.3];
+        let (mut inside, mut outside) = (0, 0);
+        for _ in 0..20_000 {
+            let mut at = || {
+                [
+                    -1.05 + random.below(700_000) as f64 / 1e6,
+                    39.98 + random.below(340_000) as f64 / 1e6,
+                ]
+            };
+            let from = at();
+            let far = at();
+            let to = [0, 1].map(|axis| from[axis] + (far[axis] - from[axis]) / 40.);
+            let minutes = 1.0 + (from[0] + 2.0) * 7.0;
+            let edge = RasterSurfaceEdge {
+                from_longitude: from[0],
+                from_latitude: from[1],
+                to_longitude: to[0],
+                to_latitude: to[1],
+                from_duration_minutes: minutes,
+                edge_duration_minutes: 0.7,
+                maximum_duration_minutes: 90.0,
+                constant_duration_minutes: None,
+            };
+            let mut expected = vec![f64::INFINITY; 30 * 17];
+            rasterize_surface_edge_scratch(&mut expected, &bounds, 30, 17, edge, &mut Vec::new());
+            let mut values = vec![f64::INFINITY; 30 * 17];
+            let mut grid = Grid::new(&mut values, &bounds, 30, 17);
+            grid.enter(from);
+            if grid.contains(to) {
+                grid.visit(grid.cell, minutes);
+                assert_eq!(values, expected);
+                inside += 1;
+            } else {
+                outside += 1;
+            }
+        }
+        assert!(inside > 5_000 && outside > 2_000, "{inside} {outside}");
+    }
 }
