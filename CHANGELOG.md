@@ -9,6 +9,12 @@
 - Point routes and departure windows bound later searches with a grouped index of the timetable, built while the first requests run.
 - The first request on a City opens its files in parallel and reads street files ahead of validation. This matters most when the files are not in the system's file cache.
 - Long-lived processes use less memory: kernels on one street network share its hierarchy order, and walking transfers and search scratch take less space.
+- Drive attachment keeps its street grid as compact edge lists, and the process returns the memory that preparation frees. Prepared Cities and their caches are unchanged and stay readable by earlier versions.
+- Reach derives the streets it has reached from its node times instead of recording each one, so a request does less work and holds less memory. Results are unchanged.
+- Studio opens a City with less work. Route patterns are now read in Rust, the route list and place names take fewer passes over the City's files, and local map tiles read each feature once.
+- The local map draws the sea again where a street extract cut the coastline. The added closure is never drawn as shore, and a closure that would put roads under water is not used.
+- Studio holds a loaded day's trips compactly, so its window uses less than half the memory it did in a large City. Switching between Network, Route, Analyze and Scenarios no longer rechecks every pair of route patterns.
+- Studio no longer repeats timetable requests for a route that publishes no stop times. Opening such a route requested it without end, and one in a City made each return to Network load the whole day again. A retry now asks only for the routes that are missing.
 
 ## 1.0.6 — 2026-12-21
 

@@ -7,7 +7,8 @@ import { NationalRouteWorkerPool } from '../src/server/runtime/route-worker-pool
 import { importTestModules } from './helpers/import-test-modules.mjs'
 import { readGtfsNetworkOverviewAsync, readGtfsRouteAnalysis } from '../src/server/gtfs-analysis-store.mjs'
 
-const [{ scheduledVehiclesAtTime, scheduledVehicleDiagnostics }] = await importTestModules('scheduledVehicles.ts')
+const [{ scheduledVehicleDiagnostics, ...vehicles }, { compactRouteAnalysis }] = await importTestModules('scheduledVehicles.ts', 'app/scheduledTrips.ts')
+const scheduledVehiclesAtTime = (analysis, ...at) => vehicles.scheduledVehiclesAtTime(compactRouteAnalysis(analysis), ...at)
 
 const temporaryDirectory = await fs.mkdtemp(path.join(os.tmpdir(), 'vigo-gtfs-analysis-'))
 const storePath = path.join(temporaryDirectory, 'analysis.sqlite')

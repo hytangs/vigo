@@ -1284,7 +1284,7 @@ mod tests {
                 // Long runs from one node push other cells' gaps past 127.
                 for _ in 0..1 + random(if node % 97 == 0 { 900 } else { 4 }) {
                     let target = random(nodes as u64) as u32;
-                    if target % 10 != 0 {
+                    if !target.is_multiple_of(10) {
                         targets.push(target);
                     }
                 }
