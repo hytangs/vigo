@@ -78,12 +78,65 @@ pub(crate) fn allocator_memory() -> Value {
     Value::Null
 }
 
+/// Let SQLite allocate from the engine's own allocator. The platform allocator
+/// would keep what SQLite frees after preparing a service day, up to a third
+/// of a worker's memory, out of reach of both. Call before the first use of
+/// SQLite; its memory statistics, which no caller reads, would take a lock on
+/// every allocation.
+pub(crate) fn share_allocator_with_sqlite() {
+    use rusqlite::ffi;
+    use std::ffi::{c_int, c_void};
+    unsafe extern "C" {
+        fn mi_malloc(size: usize) -> *mut c_void;
+        fn mi_realloc(block: *mut c_void, size: usize) -> *mut c_void;
+        fn mi_free(block: *mut c_void);
+        fn mi_usable_size(block: *const c_void) -> usize;
+        fn mi_good_size(size: usize) -> usize;
+    }
+    // SQLite never passes a negative size, nor one above 2^31 - 1.
+    unsafe extern "C" fn malloc(size: c_int) -> *mut c_void {
+        unsafe { mi_malloc(size as usize) }
+    }
+    unsafe extern "C" fn realloc(block: *mut c_void, size: c_int) -> *mut c_void {
+        unsafe { mi_realloc(block, size as usize) }
+    }
+    unsafe extern "C" fn free(block: *mut c_void) {
+        unsafe { mi_free(block) }
+    }
+    unsafe extern "C" fn size(block: *mut c_void) -> c_int {
+        unsafe { mi_usable_size(block) as c_int }
+    }
+    unsafe extern "C" fn roundup(size: c_int) -> c_int {
+        c_int::try_from(unsafe { mi_good_size(size as usize) }).unwrap_or(size)
+    }
+    unsafe extern "C" fn init(_: *mut c_void) -> c_int {
+        ffi::SQLITE_OK
+    }
+    unsafe extern "C" fn shutdown(_: *mut c_void) {}
+    let methods = ffi::sqlite3_mem_methods {
+        xMalloc: Some(malloc),
+        xFree: Some(free),
+        xRealloc: Some(realloc),
+        xSize: Some(size),
+        xRoundup: Some(roundup),
+        xInit: Some(init),
+        xShutdown: Some(shutdown),
+        pAppData: std::ptr::null_mut(),
+    };
+    // SQLite copies the table. It refuses both calls once it is in use, and
+    // then keeps the platform allocator.
+    unsafe {
+        ffi::sqlite3_config(ffi::SQLITE_CONFIG_MALLOC, &raw const methods);
+        ffi::sqlite3_config(ffi::SQLITE_CONFIG_MEMSTATUS, 0 as c_int);
+    }
+}
+
 // Timetable preparation, network opening and Reach or Matrix searches
 // allocate large temporary arrays. Return their freed pages instead of
 // leaving them charged to the worker. This never runs on a warm Route.
 pub(crate) fn release_preparation_memory() {
-    // The engine allocates through mimalloc, which holds freed pages for later
-    // use. The platform calls below reach only what SQLite allocated.
+    // The engine and SQLite allocate through mimalloc, which holds freed pages
+    // for later use. The platform calls below reach what other libraries free.
     {
         use mimalloc as _;
         unsafe extern "C" {

@@ -91,6 +91,7 @@ pub(crate) fn error(error: impl std::fmt::Display) -> Value {
     crate::presentation::error(&error.to_string())
 }
 pub fn main() -> i32 {
+    super::share_allocator_with_sqlite();
     if let Some(command) = env::args().nth(1).filter(|c| {
         [
             "build",
