@@ -439,11 +439,7 @@ pub fn read_store_metadata(store: &Path) -> Result<Js> {
 
 /// Open an existing store read-only, never creating it.
 fn open_read_only(store: &Path) -> Result<Connection> {
-    Connection::open_with_flags(
-        store,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|e| {
+    vigo_format::open_reader(store).map_err(|e| {
         admission_error(
             store,
             "sqlite_open_failed",

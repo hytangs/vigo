@@ -18,8 +18,12 @@ pub(crate) mod fares;
 mod network_overview;
 #[cfg(any(feature = "node", test))]
 mod network_tiles;
+#[cfg(any(feature = "node", test))]
+mod route_patterns;
 #[cfg(feature = "node")]
 pub use network_overview::node::{NetworkOverviewTask, network_overview};
+#[cfg(feature = "node")]
+pub use route_patterns::node::route_patterns;
 #[cfg(any(feature = "node", feature = "standalone", test))]
 mod reach_boundaries;
 #[cfg(feature = "node")]

@@ -9,7 +9,7 @@ use crate::pbf::{self, Block, DenseNodes, Handler, Node, Relation, Way};
 use crate::rules::{self, WheelchairStreets};
 use crate::tags::Tags;
 use crate::{Error, Progress, Result, places};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, params};
 use std::collections::HashSet;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::path::{Path, PathBuf};
@@ -1155,7 +1155,7 @@ fn json_text(value: Option<&serde_json::Value>) -> String {
 
 /// `readNationalOsmStoreMetadata`: parsed metadata after the version check.
 pub fn read_store_metadata(path: &Path) -> Result<Metadata> {
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let db = vigo_format::open_reader(path)?;
     let metadata = accelerator::read_metadata(&db).map_err(|error| {
         admission_error(
             path,
@@ -1264,7 +1264,7 @@ pub(crate) fn admit_source(db: &Connection, path: &Path, metadata: &Metadata) ->
 /// A read-only store connection configured as `openStreetStoreWithAdmission`
 /// does (`VIGO_READONLY_SQLITE_MMAP_BYTES`, `VIGO_READONLY_SQLITE_CACHE_KIB`).
 pub(crate) fn open_read_only(path: &Path) -> Result<Connection> {
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let db = vigo_format::open_reader(path)?;
     let mmap =
         std::env::var("VIGO_READONLY_SQLITE_MMAP_BYTES").map_or(256.0 * 1024.0 * 1024.0, |v| {
             let n = jsrt::string_to_number(&v).floor();

@@ -5,7 +5,7 @@ use crate::accelerator::{self, Metadata};
 use crate::jsrt;
 use crate::store::{self, RUNTIME_LAYOUT, SCHEMA_VERSION, elapsed_ms};
 use crate::{Error, Result};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, params};
 use std::path::Path;
 use vigo_format::js::Js;
 
@@ -300,7 +300,7 @@ pub fn compact_runtime_store(
 ) -> Result<Js> {
     let before_bytes = std::fs::metadata(path)?.len() as f64;
     let metadata = {
-        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let db = vigo_format::open_reader(path)?;
         let metadata = accelerator::read_metadata(&db)?;
         if metadata
             .get("storageLayout")

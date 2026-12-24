@@ -10,7 +10,7 @@ use super::policy::{
     self, POLICY, TransferTiming, WHEELCHAIR_PROFILE, encode_uri_component, js_string,
     station_transfer_duration_seconds, transfer_duration_seconds,
 };
-use rusqlite::{Connection, OpenFlags, types::Value as Sql};
+use rusqlite::{Connection, types::Value as Sql};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -604,7 +604,7 @@ fn read_transfers(db: &Connection, sql: &str) -> Result<Vec<Transfer>> {
 impl AccessStore {
     /// Open a routing store and materialize its station access.
     pub fn open(path: &Path) -> Result<Self> {
-        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let db = vigo_format::open_reader(path)?;
         let metadata = read_metadata(&db)?;
         let wheelchair = metadata["accessibility"]["profile"] == WHEELCHAIR_PROFILE;
         let accessibility: HashMap<String, f64> = if wheelchair {

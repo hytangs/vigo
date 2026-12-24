@@ -281,7 +281,6 @@ impl Alerts {
     /// Applies NO_SERVICE to the compiled view and counts what it closed.
     pub(crate) fn apply(&self, service: Service, diagnostics: &mut Value) {
         let (names, types) = (&self.names, self.route_types.as_ref());
-        let routes = names.route_trips();
         let (mut boardings, mut alightings) = (0_u64, 0_u64);
         let at = |seconds: u32| self.day_start + i64::from(seconds);
         // Stop-only closures share one pass over every segment.
@@ -297,9 +296,14 @@ impl Alerts {
                 let candidates: Box<dyn Iterator<Item = u32>> =
                     match (&selector.trips, &selector.route) {
                         (Some(trips), _) => Box::new(trips.iter().copied()),
-                        (None, Some(route)) => {
-                            Box::new(routes.get(local_id(route)).into_iter().flatten().copied())
-                        }
+                        (None, Some(route)) => Box::new(
+                            names
+                                .route_trips()
+                                .get(local_id(route))
+                                .into_iter()
+                                .flatten()
+                                .copied(),
+                        ),
                         (None, None) => Box::new(0..names.trip_ids.len() as u32),
                     };
                 for trip in candidates.filter(|&t| selector.matches_trip(names, types, t)) {
@@ -488,6 +492,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn only_closures_by_route_build_the_route_index() {
+        for records in [
+            json!([]),
+            json!([{"effect":"DETOUR","informedEntities":[{"routeId":"R1"}]}]),
+            json!([{"effect":"NO_SERVICE","informedEntities":[{"stopId":"P"}]}]),
+            json!([{"effect":"NO_SERVICE","informedEntities":[{"trip":{"tripId":"T1"},"routeId":"R1"}]}]),
+        ] {
+            let (alerts, _) = compile(records);
+            closed(&alerts);
+            assert!(alerts.names.route_trips.get().is_none());
+        }
+        let (alerts, _) =
+            compile(json!([{"effect":"NO_SERVICE","informedEntities":[{"routeId":"R1"}]}]));
+        assert_eq!(closed(&alerts), (vec![0, 1, 0], vec![0, 1, 0]));
+        assert_eq!(alerts.names.route_trips.get().unwrap()["R1"], [0, 2]);
     }
 
     #[test]

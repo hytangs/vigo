@@ -9,7 +9,7 @@
 //! the JavaScript viewport reader used: land on the left of a coastline, closed
 //! clockwise along the tile boundary, and never across an incomplete shore.
 
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, params};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::f64::consts::PI;
@@ -120,11 +120,8 @@ fn checkout(path: &str) -> Result<(Connection, Arc<()>), String> {
         }
         Arc::clone(&pool.generation)
     };
-    let connection = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|error| format!("Street index could not be opened: {error}"))?;
+    let connection = vigo_format::open_reader(path)
+        .map_err(|error| format!("Street index could not be opened: {error}"))?;
     connection
         .execute_batch("PRAGMA query_only=ON; PRAGMA cache_size=-4096; PRAGMA temp_store=MEMORY;")
         .map_err(|error| error.to_string())?;

@@ -1,6 +1,6 @@
 //! Read a service slice directly from SQLite into native column buffers.
 //! No per-connection objects or strings cross the Node-API boundary.
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use std::collections::HashMap;
 use vigo_route::types::*;
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -591,11 +591,7 @@ mod scan {
     /// Every block trip of the store, or None when its tables cannot be read
     /// as text, which callers then query themselves.
     fn read_blocks(path: &str, selected: Option<&str>) -> Option<BlockRows> {
-        let db = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .ok()?;
+        let db = crate::open_reader(path).ok()?;
         let _ = db.execute_batch("PRAGMA mmap_size=268435456;");
         let table: bool = db
             .query_row(
@@ -1059,11 +1055,7 @@ mod scan {
         threads: usize,
         services: Option<&[String]>,
     ) -> Result<Store> {
-        let db = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(source_error)?;
+        let db = crate::open_reader(path).map_err(source_error)?;
         let _ = db.execute_batch("PRAGMA mmap_size=268435456;");
         // The block dictionary and trip selection read independent tables.
         // Overlap both with permission resolution and the connection scan.
@@ -1283,11 +1275,7 @@ mod scan {
         (low, high): (Option<&str>, Option<&str>),
         trips: Option<&str>,
     ) -> Result<Tables> {
-        let db = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(source_error)?;
+        let db = crate::open_reader(path).map_err(source_error)?;
         // Bound the file mapping independently of the SQLite page cache.
         // The OS can reclaim these shared, file-backed pages.
         db.execute_batch("PRAGMA mmap_size=268435456; PRAGMA cache_size=-8192;")
@@ -1683,11 +1671,7 @@ mod scan {
 /// The SQL join the scan reproduces; kept as the reference for tests.
 #[cfg(test)]
 fn read_service_timetable_sql(input: ServiceTimetableInput) -> Result<ServiceTimetableResult> {
-    let db = Connection::open_with_flags(
-        &input.store_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(source_error)?;
+    let db = crate::open_reader(&input.store_path).map_err(source_error)?;
     db.execute_batch("PRAGMA mmap_size=0; PRAGMA cache_size=-8192; PRAGMA temp_store=MEMORY; CREATE TEMP TABLE active_kernel_services(service_id TEXT,offset_seconds INTEGER,service_date TEXT,PRIMARY KEY(service_id,offset_seconds)) WITHOUT ROWID;").map_err(source_error)?;
     {
         let mut insert = db
@@ -1854,6 +1838,7 @@ fn read_service_timetable_sql(input: ServiceTimetableInput) -> Result<ServiceTim
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::OpenFlags;
 
     #[test]
     fn seconds_preserves_unsigned_wrapping_and_truncation() {

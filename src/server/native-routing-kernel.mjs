@@ -955,3 +955,10 @@ export function nativeNetworkOverview(storePath, sourceScope) {
   if (typeof binding.networkOverview !== 'function') throw new Error('Rust routing binding lacks City overviews. Rebuild the native kernel.')
   return binding.networkOverview(storePath, sourceScope)
 }
+
+/** Every trip of a route by pattern, with clocks for the active services' trips. */
+export function nativeRoutePatterns(storePath, routeId, services, tripIds) {
+  const binding = loadNativeBinding()
+  if (typeof binding.routePatterns !== 'function') throw new Error('Rust routing binding lacks route patterns. Rebuild the native kernel.')
+  return binding.routePatterns(storePath, routeId, services, tripIds)
+}

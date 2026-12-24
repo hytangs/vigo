@@ -784,8 +784,7 @@ fn check_street_donor(donor: &Path, output: &Path) -> Result<()> {
 }
 
 fn metadata_record(path: &Path) -> Result<Vec<(String, Js)>> {
-    let db =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let db = vigo_format::open_reader(path)?;
     let mut statement = db.prepare("SELECT key, value FROM metadata")?;
     let rows = statement
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
@@ -888,10 +887,7 @@ fn prepare_streets(
     // the strict wheelchair graph. This does not enable Drive queries.
     let mut flex_driving = options.flex_driving;
     if wheelchair && !flex_driving {
-        let db = rusqlite::Connection::open_with_flags(
-            routing,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
+        let db = vigo_format::open_reader(routing)?;
         let catalog: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='flex_catalog')",
             [],
@@ -1501,8 +1497,7 @@ pub(crate) fn prepare_coordinate_access(
 
 /// `osmStopTransferStreetIdentity` of a street store.
 pub(crate) fn street_identity_of(street: &Path) -> Result<String> {
-    let db =
-        rusqlite::Connection::open_with_flags(street, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let db = vigo_format::open_reader(street)?;
     Ok(access::street_identity(&access::read_metadata(&db)?))
 }
 
@@ -1581,10 +1576,7 @@ pub(crate) fn stop_transfers(
         .with("schemaVersion", policy::OSM_TRANSFER_SCHEMA)
         .with("fingerprint", fingerprint.as_str());
     {
-        let db = rusqlite::Connection::open_with_flags(
-            routing,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
+        let db = vigo_format::open_reader(routing)?;
         let retained_edges: f64 = db.query_row(
             "SELECT COUNT(*) FROM transfer_provenance WHERE provenance='osm_certified_radial'",
             [],

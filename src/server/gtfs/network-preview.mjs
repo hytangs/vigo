@@ -102,7 +102,7 @@ export function readNationalGtfsPreview(storePath, options = {}) {
       const serviceRouteIds = serviceRoutes.map((route) => route.route_id)
       const serviceRoutePlaceholders = serviceRouteIds.map(() => '?').join(',')
       const serviceTripRows = db.prepare(`
-        SELECT route_id, MIN(trip_id) AS trip_id, COUNT(*) AS sampled_trip_count
+        SELECT route_id, MIN(trip_id) AS trip_id, COUNT(*) AS trip_count
         FROM trips INDEXED BY trips_route
         WHERE route_id IN (${serviceRoutePlaceholders})
         GROUP BY route_id
@@ -110,7 +110,7 @@ export function readNationalGtfsPreview(storePath, options = {}) {
       for (const candidate of serviceTripRows) {
         representativeTrips.set(candidate.route_id, {
           tripId: candidate.trip_id,
-          sampledTripCount: Math.max(1, Number(candidate.sampled_trip_count) || 1),
+          tripCount: Number(candidate.trip_count),
         })
       }
     }
@@ -124,12 +124,6 @@ export function readNationalGtfsPreview(storePath, options = {}) {
       WHERE route_id IN (${placeholders})
     `).all(...routeIds).map((route) => [route.route_id, route]))
     const tripCountStrategy = 'exact-indexed'
-    const routeTripCounts = new Map(db.prepare(`
-      SELECT route_id, COUNT(*) AS trip_count
-      FROM trips INDEXED BY trips_route
-      WHERE route_id IN (${placeholders})
-      GROUP BY route_id
-    `).all(...routeIds).map((route) => [route.route_id, Number(route.trip_count)]))
     const representativeConnections = db.prepare(`
       SELECT c.departure, c.arrival, c.direction_id, c.stop_sequence,
         source.stop_id AS from_stop_id, source.name AS from_name, source.lat AS from_lat, source.lon AS from_lon,
@@ -173,7 +167,7 @@ export function readNationalGtfsPreview(storePath, options = {}) {
       }
       const coordinates = pathStops.map((stop) => [stop.lon, stop.lat])
       const hasDistinctCoordinate = coordinates.slice(1).some((coordinate) => coordinate[0] !== coordinates[0]?.[0] || coordinate[1] !== coordinates[0]?.[1])
-      const exactTripCount = routeTripCounts.get(routeId) ?? 0
+      const exactTripCount = representative.tripCount
       if (coordinates.length < 2 || !hasDistinctCoordinate || exactTripCount < 1) continue
       const metadataRow = routeMetadata.get(routeId) ?? {}
       const firstDepartureSeconds = Number(rows[0]?.departure)

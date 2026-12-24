@@ -454,10 +454,7 @@ pub fn merge_stores(
             )));
         }
         let metadata = {
-            let source = Connection::open_with_flags(
-                &descriptor.store_path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )?;
+            let source = vigo_format::open_reader(&descriptor.store_path)?;
             let metadata = admit_store(&source, &descriptor.store_path)?;
             admit_transfer_semantics(&source, &descriptor.store_path, &metadata)?;
             metadata

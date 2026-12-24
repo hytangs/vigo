@@ -311,9 +311,7 @@ impl CandidateCache {
         self.opening = std::thread::Builder::new()
             .name("vigo-live-links".into())
             .spawn(move || {
-                let db =
-                    Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                        .ok()?;
+                let db = vigo_format::open_reader(path).ok()?;
                 load_explicit(&db).ok().map(Arc::new)
             })
             .ok();
@@ -351,9 +349,7 @@ impl CandidateCache {
         std::thread::Builder::new()
             .name("vigo-first-links".into())
             .spawn(move || {
-                let db =
-                    Connection::open_with_flags(&store, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                        .ok()?;
+                let db = vigo_format::open_reader(&store).ok()?;
                 let _ = db.execute_batch("PRAGMA mmap_size=268435456;");
                 let (_, reused) = pending.candidates(&db, store.to_str()?, &services).ok()?;
                 if !reused && let Some(cache) = cache {

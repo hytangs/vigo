@@ -8,7 +8,7 @@
 //! uniform grid, and corners (vertices shared by differently named streets)
 //! are found at load, so a lookup is a few grid probes.
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
@@ -93,14 +93,14 @@ struct Grid {
 }
 
 impl Grid {
-    fn build(boxes: &[[f64; 4]]) -> Grid {
+    fn build(count: usize, bbox: impl Fn(usize) -> [f64; 4]) -> Grid {
         let mut bounds = [
             f64::INFINITY,
             f64::INFINITY,
             f64::NEG_INFINITY,
             f64::NEG_INFINITY,
         ];
-        for bbox in boxes {
+        for bbox in (0..count).map(&bbox) {
             bounds = [
                 bounds[0].min(bbox[0]),
                 bounds[1].min(bbox[1]),
@@ -109,7 +109,7 @@ impl Grid {
             ];
         }
         let [west, south, east, north] = bounds;
-        if boxes.is_empty() || !(east >= west && north >= south) {
+        if !(east >= west && north >= south) {
             return Grid::default();
         }
         let cos = ((south + north) / 2.0).to_radians().cos().max(0.05);
@@ -141,7 +141,8 @@ impl Grid {
             if pass == 1 {
                 grid.items = vec![0; grid.offsets[cols * rows] as usize];
             }
-            for (item, bbox) in boxes.iter().enumerate() {
+            for item in 0..count {
+                let bbox = bbox(item);
                 let (c0, r0) = grid.cell(bbox[0], bbox[1]);
                 let (c1, r1) = grid.cell(bbox[2], bbox[3]);
                 for row in r0..=r1 {
@@ -268,12 +269,9 @@ fn open(path: &str) -> Result<Option<Connection>, String> {
     if path.is_empty() {
         return Ok(None);
     }
-    Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map(Some)
-    .map_err(|error| format!("City data could not be opened for place names: {error}"))
+    vigo_format::open_reader(path)
+        .map(Some)
+        .map_err(|error| format!("City data could not be opened for place names: {error}"))
 }
 
 fn has_table(connection: &Connection, table: &str) -> bool {
@@ -286,176 +284,184 @@ fn has_table(connection: &Connection, table: &str) -> bool {
         .is_ok()
 }
 
-/// Every row of a query, or none when its table is absent.
-fn rows<T>(
+/// Visits every row of a query, or none when its table is absent.
+fn each_row(
     connection: &Connection,
     table: &str,
     sql: &str,
-    mut row: impl FnMut(&rusqlite::Row) -> rusqlite::Result<T>,
-) -> Result<Vec<T>, String> {
+    mut visit: impl FnMut(&rusqlite::Row) -> rusqlite::Result<()>,
+) -> Result<(), String> {
     if !has_table(connection, table) {
-        return Ok(Vec::new());
+        return Ok(());
     }
-    let mut statement = connection.prepare(sql).map_err(|error| error.to_string())?;
-    let mapped = statement
-        .query_map([], |r| row(r))
-        .map_err(|error| error.to_string())?;
-    mapped
-        .collect::<Result<_, _>>()
-        .map_err(|error| error.to_string())
+    let mut scan = || {
+        let mut statement = connection.prepare(sql)?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            visit(row)?;
+        }
+        Ok(())
+    };
+    scan().map_err(|error: rusqlite::Error| error.to_string())
+}
+
+/// Named streets as they are read, before their corners are known.
+#[derive(Default)]
+struct Streets {
+    ids: HashMap<String, u32>,
+    /// Both ends of every segment, in microdegrees.
+    ends: Vec<[[i32; 2]; 2]>,
+    /// Each vertex with the name of a street through it.
+    vertices: Vec<([i32; 2], u32)>,
 }
 
 impl PlaceIndex {
     pub fn load(street_path: &str, routing_path: &str) -> Result<PlaceIndex, String> {
         let mut index = PlaceIndex::default();
         if let Some(connection) = open(street_path)? {
-            let streets = rows(
+            let mut streets = Streets::default();
+            each_row(
                 &connection,
                 STREETS,
                 "SELECT name, road_class, geometry FROM place_streets",
                 |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, Vec<u8>>(2)?,
-                    ))
+                    let (name, geometry) = (row.get_ref(0)?.as_str()?, row.get_ref(2)?.as_blob()?);
+                    index.add_street(&mut streets, name, row.get(1)?, geometry);
+                    Ok(())
                 },
             )?;
-            index.add_streets(streets);
-            let areas = rows(
+            index.find_corners(streets);
+            each_row(
                 &connection,
                 AREAS,
                 "SELECT name, geometry FROM place_areas",
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
+                |row| {
+                    index.add_area(row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_blob()?);
+                    Ok(())
+                },
             )?;
-            index.add_areas(areas);
+            index.area_grid = Grid::build(index.areas.len(), |area| index.areas[area].bbox);
         }
         if let Some(connection) = open(routing_path)? {
             // A platform reads as its station: "Park Street", not one platform of it.
-            let stops = rows(
+            each_row(
                 &connection,
                 "stops",
                 "SELECT COALESCE(NULLIF(p.name, ''), s.name), s.lon, s.lat FROM stops s \
                  LEFT JOIN stops p ON p.stop_id = s.parent_station \
                  WHERE s.lon IS NOT NULL AND s.lat IS NOT NULL AND COALESCE(s.location_type, 0) IN (0, 1)",
                 |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, f64>(1)?,
-                        row.get::<_, f64>(2)?,
-                    ))
+                    let name = row.get_ref(0)?.as_str()?.trim();
+                    let (lon, lat): (f64, f64) = (row.get(1)?, row.get(2)?);
+                    if lon.is_finite() && lat.is_finite() && !name.is_empty() {
+                        index.stops.push(([lon, lat], name.to_string()));
+                    }
+                    Ok(())
                 },
             )?;
-            for (name, lon, lat) in stops {
-                if lon.is_finite() && lat.is_finite() && !name.trim().is_empty() {
-                    index.stops.push(([lon, lat], name.trim().to_string()));
-                }
-            }
-            let boxes: Vec<_> = index
-                .stops
-                .iter()
-                .map(|([lon, lat], _)| [*lon, *lat, *lon, *lat])
-                .collect();
-            index.stop_grid = Grid::build(&boxes);
+            index.stop_grid = Grid::build(index.stops.len(), |stop| {
+                let [lon, lat] = index.stops[stop].0;
+                [lon, lat, lon, lat]
+            });
         }
         Ok(index)
     }
 
-    fn add_streets(&mut self, streets: Vec<(String, i64, Vec<u8>)>) {
-        let mut name_ids = HashMap::<String, u32>::new();
-        // Vertex → names that meet there.
-        let mut vertices = HashMap::<[i32; 2], Vec<u32>>::new();
-        let mut boxes = Vec::new();
-        for (name, rank, geometry) in streets {
-            let name = name.trim();
-            let Some(points) =
-                decode_polyline(&geometry).filter(|points| points.len() >= 2 && !name.is_empty())
-            else {
-                continue;
-            };
-            let id = *name_ids.entry(name.to_string()).or_insert_with(|| {
-                self.names.push(name.to_string());
-                self.name_rank.push(u8::MAX);
-                (self.names.len() - 1) as u32
-            });
-            self.name_rank[id as usize] = self.name_rank[id as usize].min(rank.clamp(0, 254) as u8);
-            for point in &points {
-                let names = vertices.entry(*point).or_default();
-                if !names.contains(&id) {
-                    names.push(id);
-                }
-            }
-            for pair in points.windows(2) {
-                let (a, b) = (degrees(pair[0]), degrees(pair[1]));
-                boxes.push([
-                    a[0].min(b[0]),
-                    a[1].min(b[1]),
-                    a[0].max(b[0]),
-                    a[1].max(b[1]),
-                ]);
-                self.segments
-                    .push([a[0] as f32, a[1] as f32, b[0] as f32, b[1] as f32]);
-                self.segment_name.push(id);
-            }
+    fn add_street(&mut self, streets: &mut Streets, name: &str, rank: i64, geometry: &[u8]) {
+        let name = name.trim();
+        let Some(points) =
+            decode_polyline(geometry).filter(|points| points.len() >= 2 && !name.is_empty())
+        else {
+            return;
+        };
+        let id = streets.ids.get(name).copied().unwrap_or_else(|| {
+            let id = self.names.len() as u32;
+            streets.ids.insert(name.to_string(), id);
+            self.names.push(name.to_string());
+            self.name_rank.push(u8::MAX);
+            id
+        });
+        let best = &mut self.name_rank[id as usize];
+        *best = (*best).min(rank.clamp(0, 254) as u8);
+        streets.vertices.extend(points.iter().map(|&point| (point, id)));
+        for pair in points.windows(2) {
+            let (a, b) = (degrees(pair[0]), degrees(pair[1]));
+            streets.ends.push([pair[0], pair[1]]);
+            self.segments
+                .push([a[0] as f32, a[1] as f32, b[0] as f32, b[1] as f32]);
+            self.segment_name.push(id);
         }
-        self.segment_grid = Grid::build(&boxes);
-        let mut corners: Vec<_> = vertices
-            .into_iter()
-            .filter(|(_, names)| names.len() >= 2)
-            .collect();
-        corners.sort_unstable_by_key(|(point, _)| *point);
-        self.corner_offsets.push(0);
-        for (point, mut names) in corners {
-            // The more important street first: "Massachusetts Ave & Tremont St".
-            names.sort_by_key(|&name| (self.name_rank[name as usize], name));
-            self.corners.push(degrees(point));
-            self.corner_names.extend(names);
-            self.corner_offsets.push(self.corner_names.len() as u32);
-        }
-        let boxes: Vec<_> = self
-            .corners
-            .iter()
-            .map(|[lon, lat]| [*lon, *lat, *lon, *lat])
-            .collect();
-        self.corner_grid = Grid::build(&boxes);
     }
 
-    fn add_areas(&mut self, areas: Vec<(String, Vec<u8>)>) {
-        for (name, geometry) in areas {
-            let Some(points) = decode_polyline(&geometry).filter(|points| points.len() >= 4) else {
+    /// Corners are vertices shared by differently named streets.
+    fn find_corners(&mut self, streets: Streets) {
+        let Streets {
+            ends, mut vertices, ..
+        } = streets;
+        self.segment_grid = Grid::build(ends.len(), |segment| {
+            let [a, b] = ends[segment].map(degrees);
+            [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[0].max(b[0]),
+                a[1].max(b[1]),
+            ]
+        });
+        drop(ends);
+        vertices.sort_unstable();
+        vertices.dedup();
+        self.corner_offsets.push(0);
+        for meeting in vertices.chunk_by(|a, b| a.0 == b.0) {
+            if meeting.len() < 2 {
                 continue;
-            };
-            let ring: Vec<[f64; 2]> = points.into_iter().map(degrees).collect();
-            let mut bbox = [
-                f64::INFINITY,
-                f64::INFINITY,
-                f64::NEG_INFINITY,
-                f64::NEG_INFINITY,
-            ];
-            for [lon, lat] in &ring {
-                bbox = [
-                    bbox[0].min(*lon),
-                    bbox[1].min(*lat),
-                    bbox[2].max(*lon),
-                    bbox[3].max(*lat),
-                ];
             }
-            let size = ring
-                .windows(2)
-                .map(|p| p[0][0] * p[1][1] - p[1][0] * p[0][1])
-                .sum::<f64>()
-                .abs();
-            if !name.trim().is_empty() {
-                self.areas.push(Area {
-                    name: name.trim().to_string(),
-                    ring,
-                    bbox,
-                    size,
-                });
-            }
+            // The more important street first: "Massachusetts Ave & Tremont St".
+            let from = self.corner_names.len();
+            self.corner_names.extend(meeting.iter().map(|&(_, name)| name));
+            self.corner_names[from..]
+                .sort_unstable_by_key(|&name| (self.name_rank[name as usize], name));
+            self.corners.push(degrees(meeting[0].0));
+            self.corner_offsets.push(self.corner_names.len() as u32);
         }
-        let boxes: Vec<_> = self.areas.iter().map(|area| area.bbox).collect();
-        self.area_grid = Grid::build(&boxes);
+        self.corner_grid = Grid::build(self.corners.len(), |corner| {
+            let [lon, lat] = self.corners[corner];
+            [lon, lat, lon, lat]
+        });
+    }
+
+    fn add_area(&mut self, name: &str, geometry: &[u8]) {
+        let name = name.trim();
+        let Some(points) =
+            decode_polyline(geometry).filter(|points| points.len() >= 4 && !name.is_empty())
+        else {
+            return;
+        };
+        let ring: Vec<[f64; 2]> = points.into_iter().map(degrees).collect();
+        let mut bbox = [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for [lon, lat] in &ring {
+            bbox = [
+                bbox[0].min(*lon),
+                bbox[1].min(*lat),
+                bbox[2].max(*lon),
+                bbox[3].max(*lat),
+            ];
+        }
+        let size = ring
+            .windows(2)
+            .map(|p| p[0][0] * p[1][1] - p[1][0] * p[0][1])
+            .sum::<f64>()
+            .abs();
+        self.areas.push(Area {
+            name: name.to_string(),
+            ring,
+            bbox,
+            size,
+        });
     }
 
     pub fn describe(&self, lon: f64, lat: f64) -> Option<PlaceDescription> {

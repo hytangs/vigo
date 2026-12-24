@@ -10,7 +10,7 @@ use super::policy::{
 };
 use super::{BUILD_SQLITE_PAGE_SIZE, Progress, build_sqlite_cache_kib, path_text, report, resolve};
 use crate::{Error, Result};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -76,8 +76,8 @@ pub fn inspect_static_topology_sidecar(store: &Path, sidecar: Option<&Path>) -> 
     if !sidecar.exists() {
         return Ok(not_ready("sidecar_absent"));
     }
-    let source = Connection::open_with_flags(store, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let target = Connection::open_with_flags(&sidecar, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let source = vigo_format::open_reader(store)?;
+    let target = vigo_format::open_reader(&sidecar)?;
     let source_metadata = metadata_record(&source)?;
     let fingerprint = static_topology_source_fingerprint(&source_metadata);
     let source_storage = storage_identity(store);
@@ -364,7 +364,7 @@ pub fn build_static_topology_sidecar(
     super::remove_file(&temp);
     let started = Instant::now();
     let outcome = (|| -> Result<Js> {
-        let source = Connection::open_with_flags(&store, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let source = vigo_format::open_reader(&store)?;
         let target = Connection::open(&temp)?;
         let mmap = environment_bytes("VIGO_READONLY_SQLITE_MMAP_BYTES", 0.0)
             .clamp(0.0, 2.0 * 1024.0 * 1024.0 * 1024.0);

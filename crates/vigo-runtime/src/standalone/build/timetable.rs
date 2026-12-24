@@ -7,7 +7,7 @@ use super::Result;
 use super::access::{AccessStore, to_uint32, u8_array, u32_array};
 use super::policy::{POLICY, stable_key_suffix, transfer_duration_seconds};
 use chrono::{Datelike, NaiveDate};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use vigo_format::js::Js;
@@ -76,7 +76,7 @@ fn timetable_budget_bytes() -> f64 {
 pub(crate) fn prepare_date(store: &AccessStore, date: &str) -> Result<bool> {
     let failed = || format!("Timetable preparation failed for {date}");
     let parsed = NaiveDate::parse_from_str(date, "%Y-%m-%d").map_err(|_| failed())?;
-    let db = Connection::open_with_flags(&store.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let db = vigo_format::open_reader(&store.path)?;
     if super::super::prepared::frequency_templates(&db)? {
         return Ok(false);
     }

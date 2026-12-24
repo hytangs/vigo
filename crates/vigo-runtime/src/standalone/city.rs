@@ -4,7 +4,7 @@ use super::{Result, access::AccessContext, fail, flag, number};
 use crate::realtime::{self, TimetableNames};
 use crate::*;
 use chrono::{Datelike, NaiveDate};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -525,8 +525,7 @@ impl OpeningSchedule {
     }
 
     fn build(mut input: ServiceTimetableInput, expected: u64, key: String) -> Option<Self> {
-        let db = Connection::open_with_flags(&input.store_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .ok()?;
+        let db = vigo_format::open_reader(&input.store_path).ok()?;
         input.stop_ids = db
             .prepare("SELECT stop_id FROM stops ORDER BY stop_id")
             .ok()?
@@ -872,10 +871,7 @@ impl City {
         if db_path.with_extension("sqlite-wal").exists() {
             return fail("City must be immutable and checkpointed (unexpected SQLite WAL)");
         }
-        let db = Connection::open_with_flags(
-            &db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
+        let db = vigo_format::open_reader(&db_path)?;
         db.execute_batch("PRAGMA query_only=ON; PRAGMA cache_size=-2048;")?;
         let mut metadata = json!({});
         for row in db
@@ -1116,10 +1112,7 @@ impl City {
             .filter(|s| s.location != 1 && (eligible.contains(s.id.as_str()) || s.location != 0))
             .map(|s| s.id.clone())
             .collect();
-        let street_db = Connection::open_with_flags(
-            path.join("osm/street-index.sqlite"),
-            OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
+        let street_db = vigo_format::open_reader(path.join("osm/street-index.sqlite"))?;
         let street_profile: Option<String> = street_db
             .query_row(
                 "SELECT value FROM metadata WHERE key='accessibility'",

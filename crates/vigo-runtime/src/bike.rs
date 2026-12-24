@@ -4,7 +4,7 @@ use crate::bike_time::{BikeClock, TurnWindows};
 use crate::drive_attachment::{
     ALTERNATIVE_TOLERANCE_M, BikeAttachment as Attachment, DriveGraph, RoadCandidate, RoadIndex,
 };
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 #[path = "bike_arrival_states.rs"]
@@ -297,10 +297,7 @@ impl BikeKernel {
     fn read_source(path: &str) -> Result<Self, Box<dyn std::error::Error>> {
         // Only this call reads the connection, so SQLite need not lock every
         // column read of a few million rows.
-        let db = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
+        let db = vigo_format::open_reader(path)?;
         let version: String = db.query_row("SELECT value FROM metadata WHERE key='bikeProfileVersion'", [], |r| r.get(0))
             .map_err(|_| "Bike is not prepared in this City; build with --street-modes=walk,bike or walk,drive,bike")?;
         if version != "1" {

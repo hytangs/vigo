@@ -37,7 +37,7 @@ pub(crate) struct TripIndex {
     exact: Vec<u32>,
     local: Vec<u32>,
     // Distinct dated service instances; most views hold only a few.
-    instance_dates: Vec<NaiveDate>,
+    instance_dates: HashMap<String, NaiveDate>,
 }
 fn local_id(id: &str) -> &str {
     id.rsplit('\u{1f}').next().unwrap()
@@ -53,11 +53,9 @@ fn same_id(supplied: &str, actual: &str) -> bool {
 impl TripIndex {
     fn new(trip_ids: &[String], trip_service_dates: &[String]) -> Self {
         let mut exact: Vec<u32> = (0..trip_ids.len() as u32).collect();
-        exact.sort_unstable_by(|&a, &b| {
-            trip_ids[a as usize]
-                .cmp(&trip_ids[b as usize])
-                .then(a.cmp(&b))
-        });
+        // Stable ordering preserves the original trip index on tied days and
+        // lets a schedule already ordered by ID take the linear path.
+        exact.sort_by(|&a, &b| trip_ids[a as usize].cmp(&trip_ids[b as usize]));
         // An unscoped City has the same numeric order for both lookups.
         // Scoped IDs use a stable sort to keep their exact tie order.
         let mut local = Vec::new();
@@ -67,12 +65,18 @@ impl TripIndex {
                 local_id(&trip_ids[a as usize]).cmp(local_id(&trip_ids[b as usize]))
             });
         }
-        let instance_dates = trip_service_dates
-            .iter()
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .filter_map(|text| NaiveDate::parse_from_str(text, "%Y-%m-%d").ok())
-            .collect();
+        // Service days normally occupy contiguous runs. Parse each day here
+        // so a full feed needn't parse it for each candidate trip.
+        let mut instance_dates = HashMap::new();
+        for run in trip_service_dates.chunk_by(|a, b| a == b) {
+            let day = &run[0];
+            if !day.is_empty()
+                && !instance_dates.contains_key(day)
+                && let Ok(date) = NaiveDate::parse_from_str(day, "%Y-%m-%d")
+            {
+                instance_dates.insert(day.clone(), date);
+            }
+        }
         Self {
             exact,
             local,
@@ -139,7 +143,12 @@ impl TimetableNames {
     pub(crate) fn trip_index_bytes(&self) -> usize {
         self.trip_index.get().map_or(0, |index| {
             (index.exact.capacity() + index.local.capacity()) * size_of::<u32>()
-                + index.instance_dates.capacity() * size_of::<NaiveDate>()
+                + index.instance_dates.capacity() * size_of::<(String, NaiveDate)>()
+                + index
+                    .instance_dates
+                    .keys()
+                    .map(String::capacity)
+                    .sum::<usize>()
         })
     }
     /// Trips by local route identifier, for alerts that select a route.
@@ -147,10 +156,12 @@ impl TimetableNames {
         self.route_trips.get_or_init(|| {
             let mut routes: HashMap<String, Vec<u32>> = HashMap::new();
             for (trip, route) in self.route_ids.iter().enumerate() {
-                routes
-                    .entry(local_id(route).to_owned())
-                    .or_default()
-                    .push(trip as u32);
+                let id = local_id(route);
+                if let Some(trips) = routes.get_mut(id) {
+                    trips.push(trip as u32);
+                } else {
+                    routes.insert(id.to_owned(), vec![trip as u32]);
+                }
             }
             routes
         })
@@ -416,8 +427,8 @@ pub(crate) fn resolve_updates(
             let instance_date = names
                 .trip_service_dates
                 .get(i)
-                .filter(|s| !s.is_empty())
-                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+                .and_then(|day| trips.instance_dates.get(day))
+                .copied()
                 .unwrap_or(date);
             (if supplied_start(update).is_some() || start_date.is_some() {
                 date_matches(update, &instance_date, start_date)
@@ -444,7 +455,7 @@ pub(crate) fn resolve_updates(
             if !date_matches(update, &date, start_date)
                 && !trips
                     .instance_dates
-                    .iter()
+                    .values()
                     .any(|day| date_matches(update, day, start_date))
             {
                 return Err(Outcome::DateMismatch);
