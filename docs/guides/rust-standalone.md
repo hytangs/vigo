@@ -399,7 +399,7 @@ Transit via requests require a boarding on every segment. They reject `maxTransf
 
 `windowMinutes` (0–240, default 0) repeats the search every `windowStepMinutes` (1–60, default 1) from the requested time: depart-at moves to later departures, arrive-by to earlier deadlines. Up to five distinct, nondominated journeys are kept, ordered by arrival (depart-at) or departure (arrive-by), then boardings and walking. The first is in `journey`; the rest are in `alternatives`. `alternativeSearch` records `minutes`, `stepMinutes`, `searches`, `reusedSamples` and `direction`.
 
-A sampled time is not searched again while an earlier search still answers it: every depart-at choice can still be caught, or the arrive-by journey still meets the deadline. `searches` counts the times searched and `reusedSamples` the times answered that way.
+A sampled time is not searched again while an earlier search still answers it: every journey found for a depart-at time can still be caught, or the arrive-by journey still meets the deadline. `searches` counts the times searched and `reusedSamples` the times answered that way.
 
 A window samples whole minutes; it is not a continuous profile of every departure. Via points take precedence and remove window sampling from their segments.
 

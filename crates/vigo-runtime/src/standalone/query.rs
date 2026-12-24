@@ -1383,6 +1383,7 @@ impl City {
                 return Ok(json!({"status":"flex_witness","mode":"transit"}));
             }
         }
+        let mut catch = f64::INFINITY;
         if let (Some(j), Some(t)) = (journey.as_mut(), self.timetable.as_ref()) {
             let input = Self::matrix_input(
                 std::slice::from_ref(&a),
@@ -1390,7 +1391,7 @@ impl City {
                 &opt,
                 true,
             );
-            super::corridor::simplify(t, &input, j)?;
+            catch = super::corridor::simplify(t, &input, j)?;
         }
         let primary_search_ms = primary_started.elapsed().as_secs_f64() * 1000.;
         let mut alternative_search_ms = 0.;
@@ -1424,7 +1425,18 @@ impl City {
                 j,
                 requested.as_ref(),
             )?;
-            super::corridor::settle(self.timetable.as_ref().unwrap(), &input, &mut candidates)?;
+            // A limited request does not return its whole frontier, and a
+            // primary without a ride arrives later with every start.
+            if !collect || requested.is_some() || opt.arrive || catch.is_infinite() {
+                catch = 0.;
+            }
+            super::corridor::settle_while_caught(
+                self.timetable.as_ref().unwrap(),
+                &input,
+                &mut candidates,
+                &mut catch,
+            )?;
+            self.window_catch = catch;
             alternative_search_ms = alternatives_started.elapsed().as_secs_f64() * 1000.;
             alternative_search = requested.as_ref().map(|_| match &unsupported {
                 None => json!({"status":"complete"}),
@@ -1773,31 +1785,20 @@ impl City {
             "arrivalSlackMinutes":15,"maximumJourneys":5});
         Ok(result)
     }
-    /// The last minute at which leaving later adds no choice to a depart-at
-    /// sample. A later traveler has a subset of the same journeys. While every
-    /// kept choice can still be caught, the primary keeps its arrival, so the
-    /// slack admits nothing more. A journey can only appear once one that
-    /// dominated it has left; it ranks behind that one, which already ranked
-    /// behind the kept choices. One caught choice is not enough: when another
-    /// leaves, the next journey in rank takes its place. A walk has no vehicle
-    /// to catch, and its earliest copy is already collected.
-    fn reusable_departure(result: &Value) -> Option<f64> {
-        // Leave a clock that only just meets a vehicle to its own search.
-        const MARGIN_MINUTES: f64 = 1e-6;
-        if result["status"] != "ready" || result["mode"] != "transit" {
-            return None;
-        }
-        let arrival = result["arrivalMinutes"].as_f64()? * 60.;
-        let horizon = result["diagnostics"]["search"]["endSeconds"].as_f64()?;
-        if arrival + super::point::WINDOW_ARRIVAL_SLACK_SECONDS > horizon {
-            return None;
-        }
-        let choices = result["choices"].as_array()?;
-        std::iter::once(result)
-            .chain(choices)
-            .filter_map(super::window::latest_catch)
-            .min_by(f64::total_cmp)
-            .map(|catch| catch - MARGIN_MINUTES)
+    /// Whether a later start that still catches every vehicle of a depart-at
+    /// sample adds nothing to it. The later traveler has a subset of the same
+    /// journeys, and the earliest arrival is still among them. The sample must
+    /// have seen every arrival within the slack. A walk that wins arrives
+    /// later with every minute, and may then lose.
+    fn reusable_departure(result: &Value) -> bool {
+        result["status"] == "ready"
+            && result["mode"] == "transit"
+            && result["arrivalMinutes"]
+                .as_f64()
+                .zip(result["diagnostics"]["search"]["endSeconds"].as_f64())
+                .is_some_and(|(arrival, end)| {
+                    arrival * 60. + super::point::WINDOW_ARRIVAL_SLACK_SECONDS <= end
+                })
     }
     /// Each sampled clock's collected choices, the first sample's answer,
     /// and how many samples were searched and reused.
@@ -1826,12 +1827,13 @@ impl City {
                 continue;
             }
             request["timeMinutes"] = json!(seconds / 60.);
+            self.window_catch = 0.;
             let mut result = self.route_options(&request, true)?;
             searches += 1;
             // The latest departure remains optimal for every tighter deadline
-            // that this same witness still meets, and the earliest arrival for
-            // every later start that still catches each choice's first vehicle.
-            // No timetable or alternative search is needed until then.
+            // that this same witness still meets. Every journey found remains
+            // the answer for each later start that still catches them all. No
+            // timetable or alternative search is needed until then.
             let mut next = sample + 1;
             if opt.arrive
                 && result["status"] == "ready"
@@ -1841,10 +1843,8 @@ impl City {
                 && let Some(arrival) = result["arrivalMinutes"].as_f64()
             {
                 next = next.max(((opt.time / 60. - arrival) / step).floor().max(0.) as u32 + 1);
-            } else if !opt.arrive
-                && let Some(catch) = Self::reusable_departure(&result)
-            {
-                next = next.max(((catch - opt.time / 60.) / step).floor().max(0.) as u32 + 1);
+            } else if !opt.arrive && Self::reusable_departure(&result) {
+                next += (self.window_catch / (step * 60.)).floor() as u32;
             }
             next = next.min((window / step).floor() as u32 + 1);
             reused += next - sample - 1;
@@ -3242,50 +3242,18 @@ mod reserve_tests {
 mod window_reuse_tests {
     use super::*;
 
-    /// A journey whose vehicle leaves at `ride` after a five minute walk.
-    fn journey(ride: f64) -> Value {
-        json!({"status":"ready","mode":"transit","arrivalMinutes":ride + 20.,"legs":[
-            {"kind":"walk","durationMinutes":5.},
-            {"kind":"ride","departureMinutes":ride,"arrivalMinutes":ride + 20.}]})
-    }
-    fn sample(primary: f64, choices: &[Value]) -> Value {
-        let mut result = journey(primary);
-        result["choices"] = json!(choices);
-        result["diagnostics"] = json!({"search":{"endSeconds":(primary + 20.) * 60. + 900.}});
-        result
-    }
-    fn whole_minute(result: &Value) -> Option<f64> {
-        City::reusable_departure(result).map(f64::floor)
-    }
-
     #[test]
-    fn a_sample_is_reused_until_its_first_choice_leaves() {
-        let (early, late) = (journey(490.), journey(500.));
-        let walk =
-            json!({"status":"ready","mode":"walk","legs":[{"kind":"walk","durationMinutes":90.}]});
-        let alone = std::slice::from_ref(&late);
-        // A start that only just meets the vehicle keeps its own search.
-        assert_eq!(whole_minute(&sample(500., alone)), Some(494.));
-        assert_eq!(
-            whole_minute(&sample(500., &[late.clone(), walk.clone()])),
-            Some(494.)
-        );
-        // The alternative leaves first: the next journey may take its place.
-        assert_eq!(
-            whole_minute(&sample(500., &[late.clone(), early])),
-            Some(484.)
-        );
-
-        // Arrivals within the slack must fit the horizon.
-        let mut short = sample(500., alone);
-        short["diagnostics"]["search"]["endSeconds"] = json!(520. * 60. + 899.);
-        assert_eq!(whole_minute(&short), None);
-        let mut walking = walk;
-        walking["choices"] = json!([]);
-        assert_eq!(whole_minute(&walking), None);
-        assert_eq!(
-            whole_minute(&json!({"status":"blocked","mode":"transit"})),
-            None
-        );
+    fn only_a_transit_sample_that_saw_its_whole_slack_is_reused() {
+        let sample = |mode: &str, end: f64| {
+            json!({"status":"ready","mode":mode,"arrivalMinutes":520.,
+                "diagnostics":{"search":{"endSeconds":end}}})
+        };
+        let end = 520. * 60. + 900.;
+        assert!(City::reusable_departure(&sample("transit", end)));
+        assert!(!City::reusable_departure(&sample("transit", end - 1.)));
+        assert!(!City::reusable_departure(&sample("walk", end)));
+        assert!(!City::reusable_departure(
+            &json!({"status":"blocked","mode":"transit"})
+        ));
     }
 }

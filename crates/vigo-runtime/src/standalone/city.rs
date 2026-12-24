@@ -618,6 +618,9 @@ pub struct City {
     pub(super) flex_witness: Option<super::flex_search::Witness>,
     /// While an arrive-by window samples, its choices' deferred shared services.
     pub(super) window_shared_legs: Option<Vec<super::shared_legs::DeferredSharedLegs>>,
+    /// How many seconds later the last collected depart-at search could start
+    /// and still find and settle the same journeys.
+    pub(super) window_catch: f64,
     pub(crate) calendar: std::sync::OnceLock<super::calendar::CalendarIndex>,
     pub(crate) transfer_inputs: OnceLock<Arc<TransferInputs>>,
     transfer_index: Option<SharedTransferIndex>,
@@ -1291,6 +1294,7 @@ impl City {
             flex_overlay: None,
             flex_witness: None,
             window_shared_legs: None,
+            window_catch: 0.,
             calendar,
             transfer_inputs,
             transfer_index: None,
