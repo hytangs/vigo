@@ -82,6 +82,17 @@ pub(crate) fn allocator_memory() -> Value {
 // allocate large temporary arrays. Return their freed pages instead of
 // leaving them charged to the worker. This never runs on a warm Route.
 pub(crate) fn release_preparation_memory() {
+    // The engine allocates through mimalloc, which holds freed pages for later
+    // use. The platform calls below reach only what SQLite allocated.
+    {
+        use mimalloc as _;
+        unsafe extern "C" {
+            fn mi_collect(force: bool);
+        }
+        unsafe {
+            mi_collect(true);
+        }
+    }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         unsafe extern "C" {
