@@ -46,8 +46,8 @@ export class AgencyContext {
       this.tripSpan = this.db.prepare('SELECT MIN(departure) AS first, MAX(departure) AS last FROM connections WHERE trip_id=?')
       this.tripsByRoute = Map.groupBy(this.trips, trip => JSON.stringify([trip.route_id, trip.direction_id]))
       this.activeCache = new WeightedLruCache({ maxEntries: 16 })
-      this.tripCache = new WeightedLruCache({ maxEntries: 4096, maxSegments: 250_000, maxBytes: 32 * 1024 * 1024 })
-      this.referenceCache = new WeightedLruCache({ maxEntries: 16_384, maxSegments: 100_000, maxBytes: 16 * 1024 * 1024 })
+      this.tripCache = new WeightedLruCache({ maxEntries: 65_536, maxBytes: 32 * 1024 * 1024 })
+      this.referenceCache = new WeightedLruCache({ maxEntries: 16_384, maxBytes: 16 * 1024 * 1024 })
     } catch (error) { this.db.close(); throw error }
   }
 
@@ -120,36 +120,76 @@ export class AgencyContext {
   tripDepartures(tripId) {
     let rows = this.tripCache.get(tripId)
     if (!rows) {
-      rows = this.departures.all(tripId)
-      this.tripCache.set(tripId, rows, { segments: rows.length, bytes: JSON.stringify(rows).length * 2 })
+      // SQLite returns its own copy of every stop identifier. Refer to the
+      // stop's instead: a call then takes a header, five fields and its place.
+      const named = id => this.stopIndex.get(id)?.stop_id ?? id
+      rows = this.departures.all(tripId).map(({ departure, arrival, from_stop_id, to_stop_id, stop_sequence }) =>
+        ({ departure, arrival, from_stop_id: named(from_stop_id), to_stop_id: named(to_stop_id), stop_sequence }))
+      this.tripCache.set(tripId, rows, { bytes: rows.length * 72 })
     }
     return rows
   }
 
-  // Trips of the same route and direction on this service day, and when they run.
-  routeTrips(trip, serviceDate) {
+  // Trips of the same route and direction on this service day, by identifier,
+  // and what leaves each stop between `from` and `to`. A list holds calls and
+  // the trips that make them in turn: the calls themselves belong to the trip
+  // cache, so a stop costs two references per departure.
+  routeDepartures(trip, serviceDate, from, to) {
     const route = JSON.stringify([trip.route_id, trip.direction_id]), key = `${serviceDate} ${route}`
-    let trips = this.referenceCache.get(key)
-    if (!trips) {
+    let day = this.referenceCache.get(key)
+    if (!day) {
       const active = this.activeServices(serviceDate)
-      trips = (this.tripsByRoute.get(route) ?? []).filter(({ service_id }) => active.has(service_id))
+      const trips = (this.tripsByRoute.get(route) ?? []).filter(({ service_id }) => active.has(service_id))
         .map(({ trip_id, service_id }) => ({ trip_id, service_id, ...this.tripSpan.get(trip_id) }))
-      this.referenceCache.set(key, trips, { segments: trips.length, bytes: key.length * 2 + JSON.stringify(trips).length * 2 })
+        .sort((a, b) => a.trip_id < b.trip_id ? -1 : a.trip_id > b.trip_id ? 1 : 0)
+      day = { trips, bytes: key.length * 2 + JSON.stringify(trips).length * 2 }
+      Object.assign(day, { from: Infinity, to: -Infinity, stops: new Map(), calls: 0 })
+    } else if (from >= day.from && to <= day.to) return day
+    const runs = ({ first, last }, start, end) => first !== null && first <= end && last >= start
+    // Later questions add only the trips they need. Start over once most of
+    // those listed have ended, so a day never lists more than twice its need.
+    const listed = day.trips.filter(trip => runs(trip, day.from, day.to))
+    if (listed.length > 2 * listed.filter(trip => runs(trip, from, to)).length) {
+      Object.assign(day, { from: Infinity, to: -Infinity, stops: new Map(), calls: 0 })
     }
-    return trips
-  }
-
-  // The trips running around that time are mostly the reporting ones, whose
-  // calls are already loaded, so this needs no index by stop and departure.
-  expectedDepartures(trip, stopId, serviceDate, from, to) {
-    const rows = []
-    for (const { trip_id, service_id, first, last } of this.routeTrips(trip, serviceDate)) {
-      if (first > to || last < from || first === null) continue
-      for (const { from_stop_id, departure, stop_sequence } of this.tripDepartures(trip_id)) {
-        if (from_stop_id === stopId && departure >= from && departure <= to) rows.push({ trip_id, service_id, departure, stop_sequence })
+    const start = Math.min(from, day.from), end = Math.max(to, day.to)
+    for (const added of day.trips) {
+      if (!runs(added, start, end) || runs(added, day.from, day.to)) continue
+      for (const call of this.tripDepartures(added.trip_id)) {
+        let stop = day.stops.get(call.from_stop_id)
+        if (!stop) day.stops.set(call.from_stop_id, stop = { rows: [], sorted: true })
+        stop.rows.push(call, added)
+        stop.sorted = false
+        day.calls++
       }
     }
-    return rows.sort((a, b) => a.departure - b.departure || (a.trip_id < b.trip_id ? -1 : a.trip_id > b.trip_id ? 1 : 0))
+    day.from = start
+    day.to = end
+    this.referenceCache.set(key, day, { bytes: day.bytes + day.calls * 16 + day.stops.size * 128 })
+    return day
+  }
+
+  expectedDepartures(trip, stopId, serviceDate, from, to) {
+    const stop = this.routeDepartures(trip, serviceDate, from, to).stops.get(stopId)
+    if (!stop) return []
+    if (!stop.sorted) {
+      const pairs = Array.from({ length: stop.rows.length / 2 }, (_, i) => stop.rows.slice(i * 2, i * 2 + 2))
+      stop.rows = pairs.sort(([a, x], [b, y]) => a.departure - b.departure || (x.trip_id < y.trip_id ? -1 : x.trip_id > y.trip_id ? 1 : a.stop_sequence - b.stop_sequence)).flat()
+      stop.sorted = true
+    }
+    const { rows } = stop
+    let low = 0, high = rows.length / 2
+    while (low < high) {
+      const middle = (low + high) >> 1
+      if (rows[middle * 2].departure < from) low = middle + 1
+      else high = middle
+    }
+    const found = []
+    for (let i = low * 2; i < rows.length && rows[i].departure <= to; i += 2) {
+      const { departure, stop_sequence } = rows[i], { trip_id, service_id } = rows[i + 1]
+      found.push({ trip_id, service_id, departure, stop_sequence })
+    }
+    return found
   }
 
 }

@@ -15,17 +15,31 @@ export function scheduleFeedReady(readyFeeds: string, feedId: string) {
   return readyFeeds === '*' || readyFeeds.split('\n').includes(feedId)
 }
 
-// Bound concurrent reads; callers decide whether to collect or publish batches.
+// Keep `concurrency` reads going, starting the next as soon as one ends, so a
+// slow route does not hold up the rest. Results arrive in the order requested,
+// whichever is read first.
 export async function loadNetworkSchedules<T, R>(
   requests: T[], load: (request: T) => Promise<R>,
   receive: (results: R[], completed: number, failures: number) => void,
   signal: AbortSignal, concurrency = 4,
 ) {
-  let failures = 0
-  for (let offset = 0; offset < requests.length && !signal.aborted; offset += concurrency) {
-    const batch = await Promise.allSettled(requests.slice(offset, offset + concurrency).map(load))
-    if (signal.aborted) return
-    failures += batch.filter(result => result.status === 'rejected').length
-    receive(batch.flatMap(result => result.status === 'fulfilled' ? [result.value] : []), Math.min(offset + concurrency, requests.length), failures)
+  const early = new Map<number, R[]>()
+  let next = 0, due = 0, completed = 0, failures = 0
+  const read = async () => {
+    while (next < requests.length && !signal.aborted) {
+      const index = next++
+      const results = await load(requests[index]).then(result => [result], () => [])
+      if (signal.aborted) return
+      completed++
+      if (!results.length) failures++
+      early.set(index, results)
+      const ready: R[] = []
+      for (let found = early.get(due); found; found = early.get(++due)) {
+        early.delete(due)
+        ready.push(...found)
+      }
+      receive(ready, completed, failures)
+    }
   }
+  await Promise.all(Array.from({ length: Math.min(concurrency, requests.length) }, read))
 }

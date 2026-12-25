@@ -7,7 +7,7 @@ export const defaultPolicy = Object.freeze({ freshnessSeconds: 180, windowMinute
 const finite = (value) => typeof value === 'number' && Number.isFinite(value)
 const eventId = (...parts) => parts.map((part) => encodeURIComponent(String(part ?? ''))).join('/')
 const severityOrder = { critical: 0, warning: 1, info: 2 }
-const departureIndexes = new WeakMap()
+const departuresByStop = new WeakMap()
 
 function groupRows(rows, key) {
   const groups = new Map()
@@ -21,12 +21,21 @@ function groupRows(rows, key) {
 
 function reportedDeparture(rows, { stopSequence, stopId }) {
   if (stopSequence === undefined && !stopId) return null
-  let index = departureIndexes.get(rows)
-  if (!index) {
-    index = { sequences: groupRows(rows, row => row.stop_sequence), stops: groupRows(rows, row => rawId(row.from_stop_id)) }
-    departureIndexes.set(rows, index)
+  let candidates
+  if (stopSequence !== undefined) {
+    // A trip's calls are in order and each has its own sequence number.
+    let low = 0, high = rows.length
+    while (low < high) {
+      const middle = (low + high) >> 1
+      if (rows[middle].stop_sequence < stopSequence) low = middle + 1
+      else high = middle
+    }
+    if (rows[low]?.stop_sequence === stopSequence) candidates = [rows[low]]
+  } else {
+    let stops = departuresByStop.get(rows)
+    if (!stops) departuresByStop.set(rows, stops = groupRows(rows, row => rawId(row.from_stop_id)))
+    candidates = stops.get(rawId(stopId))
   }
-  const candidates = stopSequence !== undefined ? index.sequences.get(stopSequence) : index.stops.get(rawId(stopId))
   let match = null
   for (const row of candidates ?? []) {
     if (stopId && (String(stopId).includes('\u001f') ? row.from_stop_id !== stopId : rawId(row.from_stop_id) !== rawId(stopId))) continue
@@ -148,6 +157,17 @@ export function deriveOperationalState(context, snapshot, nowSeconds = Date.now(
   let reorderedIntervals = 0
   let simultaneousIntervals = 0
   let measuredIntervals = 0
+  // One window per route, direction and service day serves all of its stops.
+  const windows = new Map()
+  for (const group of groups.values()) {
+    const { trip, serviceDate, epoch, predictions } = group
+    group.from = predictions.reduce((time, row) => Math.min(time, row.scheduledTime), nowSeconds) - epoch
+    group.to = predictions.reduce((time, row) => Math.max(time, row.scheduledTime), nowSeconds + policy.windowMinutes * 60) - epoch
+    const key = eventId(trip.route_id, trip.direction_id, serviceDate), window = windows.get(key)
+    if (!window) windows.set(key, { trip, serviceDate, from: group.from, to: group.to })
+    else Object.assign(window, { from: Math.min(window.from, group.from), to: Math.max(window.to, group.to) })
+  }
+  for (const { trip, serviceDate, from, to } of windows.values()) context.routeDepartures(trip, serviceDate, from, to)
   for (const [key, group] of groups) {
     const { trip, stopId, serviceDate, epoch } = group
     // Compare consecutive scheduled trips even when their predictions cross.
@@ -155,9 +175,7 @@ export function deriveOperationalState(context, snapshot, nowSeconds = Date.now(
     const ordered = group.predictions.sort((a, b) => a.scheduledTime - b.scheduledTime || a.tripId.localeCompare(b.tripId))
     const predicted = [...ordered].sort((a, b) => a.predictedTime - b.predictedTime || a.tripId.localeCompare(b.tripId))
     const predictedOrder = new Map(predicted.map((row, index) => [row, index]))
-    const firstScheduled = ordered.reduce((time, row) => Math.min(time, row.scheduledTime), nowSeconds)
-    const lastScheduled = ordered.reduce((time, row) => Math.max(time, row.scheduledTime), nowSeconds + policy.windowMinutes * 60)
-    const allExpected = context.expectedDepartures(trip, stopId, serviceDate, firstScheduled - epoch, lastScheduled - epoch)
+    const allExpected = context.expectedDepartures(trip, stopId, serviceDate, group.from, group.to)
     const reporting = new Set(ordered.map((row) => `${row.tripId}/${row.sequence}`))
     const completeWindow = allExpected.length >= 2 && allExpected.every((row) => reporting.has(`${row.trip_id}/${row.stop_sequence}`))
     for (let index = 1; index < ordered.length; index++) {
