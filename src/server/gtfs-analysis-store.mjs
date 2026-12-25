@@ -1,6 +1,6 @@
 import { nativeNetworkOverview, nativeRoutePatterns } from './native-routing-kernel.mjs'
 import { DatabaseSync } from 'node:sqlite'
-import { haversineKm, lineDistanceKm } from './geometry-utils.mjs'
+import { haversineKm } from './geometry-utils.mjs'
 import { numeric } from './number-utils.mjs'
 import { routeDisplayLongName, routePreviewColor } from './route-presentation.mjs'
 import { serviceDayForDate } from './service-day.mjs'
@@ -54,14 +54,16 @@ function patternToken(value) {
   return (hash >>> 0).toString(36)
 }
 
-// One native pass reads every trip of the route. Rebuild each pattern's calls
-// as rows once; its trips differ only in service and clocks.
-function readRoutePatterns(storePath, routeId, services, tripIds) {
-  const { scanned, stops, patterns } = JSON.parse(nativeRoutePatterns(storePath, routeId, services ? [...services] : [], tripIds))
+// One native pass reads every trip of the routes and places their stops along
+// the published shapes. Rebuild each pattern's calls as rows once; its trips
+// differ only in service and clocks.
+function readRoutePatterns(storePath, routeIds, services, tripIds) {
   const fields = ['stop_id', 'name', 'lat', 'lon', 'parent_station', 'location_type', 'platform_code']
-  const row = ([from, to]) => Object.fromEntries([['from', from], ['to', to]].flatMap(([prefix, stop]) =>
-    fields.map((field, index) => [`${prefix}_${field}`, stops[stop][index]])))
-  return { scanned, patterns: patterns.map(pattern => ({ ...pattern, rows: pattern.calls.map(row) })) }
+  return JSON.parse(nativeRoutePatterns(storePath, routeIds, services ? [...services] : [], tripIds)).map(({ scanned, stops, shapes, patterns }) => {
+    const row = ([from, to]) => Object.fromEntries([['from', from], ['to', to]].flatMap(([prefix, stop]) =>
+      fields.map((field, index) => [`${prefix}_${field}`, stops[stop][index]])))
+    return { scanned, shapes, patterns: patterns.map(pattern => ({ ...pattern, rows: pattern.calls.map(row) })) }
+  })
 }
 
 function patternService(pattern) {
@@ -165,99 +167,9 @@ function activeServiceIdsForDate(db, serviceDate) {
   return { services, serviceDay, serviceDate: normalized }
 }
 
-function cumulativeShapeDistances(coordinates) {
-  const distances = [0]
-  for (let index = 1; index < coordinates.length; index += 1) {
-    distances.push(distances.at(-1) + haversineKm(coordinates[index - 1], coordinates[index]))
-  }
-  return distances
-}
+const headwayWindows = (windows) => windows.map(([startSeconds, headwaySeconds, departures]) => ({ startSeconds, headwaySeconds, departures }))
 
-function stopProgressAlongShape(coordinates, stops) {
-  if (coordinates.length < 2 || stops.length < 2) {
-    return stops.map((_stop, index) => stops.length > 1 ? index / (stops.length - 1) : 0)
-  }
-  const distances = cumulativeShapeDistances(coordinates)
-  const totalDistance = distances.at(-1)
-  if (!(totalDistance > 0)) return stops.map((_stop, index) => index / (stops.length - 1))
-  const segmentCount = coordinates.length - 1
-  const project = (stop, segment, minimumDistance = distances[segment]) => {
-    const from = coordinates[segment]
-    const to = coordinates[segment + 1]
-    const scale = Math.cos(stop.lat * Math.PI / 180)
-    const dx = (to[0] - from[0]) * scale
-    const dy = to[1] - from[1]
-    const lengthSquared = dx * dx + dy * dy
-    const length = distances[segment + 1] - distances[segment]
-    const minimumRatio = length > 0 ? Math.max(0, (minimumDistance - distances[segment]) / length) : 0
-    const ratio = Math.max(minimumRatio, Math.min(1, lengthSquared > 0
-      ? ((stop.lon - from[0]) * scale * dx + (stop.lat - from[1]) * dy) / lengthSquared
-      : 0))
-    const coordinate = [from[0] + (to[0] - from[0]) * ratio, from[1] + (to[1] - from[1]) * ratio]
-    const offset = haversineKm(coordinate, [stop.lon, stop.lat])
-    return { distance: distances[segment] + length * ratio, cost: offset * offset }
-  }
-
-  // Align the whole ordered stop sequence. A greedy nearest point can put an
-  // early stop onto a later loop occurrence because of a tiny coordinate
-  // offset, leaving every following stop stuck beyond its real position.
-  // Prefix minima keep this pass O(stops * segments). A same-segment clamp
-  // retains slight backwards stop offsets without moving the vehicle backwards.
-  let previousCosts
-  let previousDistances
-  const predecessors = []
-  for (const stop of stops) {
-    const costs = new Float64Array(segmentCount).fill(Number.POSITIVE_INFINITY)
-    const along = new Float64Array(segmentCount)
-    const parents = new Int32Array(segmentCount).fill(-1)
-    let prefixIndex = -1
-    for (let segment = 0; segment < segmentCount; segment += 1) {
-      const candidate = project(stop, segment)
-      along[segment] = candidate.distance
-      if (!previousCosts) {
-        costs[segment] = candidate.cost
-        continue
-      }
-      if (segment > 0 && (prefixIndex < 0 || previousCosts[segment - 1] < previousCosts[prefixIndex])) {
-        prefixIndex = segment - 1
-      }
-      if (prefixIndex >= 0) {
-        costs[segment] = previousCosts[prefixIndex] + candidate.cost
-        parents[segment] = prefixIndex
-      }
-      const continued = candidate.distance >= previousDistances[segment]
-        ? candidate
-        : project(stop, segment, previousDistances[segment])
-      const continuedCost = previousCosts[segment] + continued.cost
-      if (continuedCost < costs[segment]) {
-        costs[segment] = continuedCost
-        along[segment] = continued.distance
-        parents[segment] = segment
-      }
-    }
-    predecessors.push(parents)
-    previousCosts = costs
-    previousDistances = along
-  }
-  let segment = 0
-  for (let index = 1; index < segmentCount; index += 1) {
-    if (previousCosts[index] < previousCosts[segment]) segment = index
-  }
-  const selectedSegments = new Int32Array(stops.length)
-  for (let index = stops.length - 1; index >= 0; index -= 1) {
-    selectedSegments[index] = segment
-    segment = predecessors[index][segment]
-  }
-  let previousDistance = 0
-  return stops.map((stop, index) => {
-    previousDistance = Math.max(previousDistance, project(stop, selectedSegments[index]).distance)
-    // Shapes can extend beyond passenger terminals; neither terminal is
-    // forced to a shape endpoint, including with sparse published vertices.
-    return previousDistance / totalDistance
-  })
-}
-
-function scheduledTripRecord([index, tripId, clocks, windows], pattern, stopIds, progresses, context) {
+function scheduledTripRecord([index, tripId, clocks, windows], pattern, stopIds, context) {
   const [service, first, last] = pattern.trips[index]
   // Keep the active trip visible to diagnostics even if its indexed edges
   // are disconnected; never interpolate a manufactured timetable across it.
@@ -270,7 +182,7 @@ function scheduledTripRecord([index, tripId, clocks, windows], pattern, stopIds,
       sequence: clocks[call + 2] ?? clocks[call - 1] + 1,
       arrivalMinutes: arrival / 60,
       departureMinutes: (clocks[call] ?? arrival) / 60,
-      progress: progresses[stop],
+      progress: pattern.progress[stop],
     }
   }) : []
   return {
@@ -282,9 +194,53 @@ function scheduledTripRecord([index, tripId, clocks, windows], pattern, stopIds,
     directionId: pattern.directionId ?? undefined,
     firstDepartureMinutes: first / 60,
     lastArrivalMinutes: last / 60,
-    ...(windows ? { frequencyWindows: windows.map(([startSeconds, headwaySeconds, departures]) => ({ startSeconds, headwaySeconds, departures })) } : {}),
+    ...(windows ? { frequencyWindows: headwayWindows(windows) } : {}),
     stopTimes,
   }
+}
+
+/** The points of a line sent as whole steps; see `line_steps` in route_patterns.rs. */
+function lineCoordinates([scale, ...steps]) {
+  const coordinates = []
+  let lon = 0, lat = 0
+  for (let index = 0; index < steps.length; index += 2) {
+    if (!scale) { coordinates.push([steps[index], steps[index + 1]]); continue }
+    lon += steps[index]
+    lat += steps[index + 1]
+    coordinates.push([lon / scale, lat / scale])
+  }
+  return coordinates
+}
+
+/**
+ * The day of a pattern in the compact form: what trips share is said once. A
+ * trip is its identifier, service, first departure and last arrival in seconds,
+ * the stop sequences and the clocks it runs on, and its headway windows. Clocks
+ * are arrival and departure at each stop, in seconds after the first departure.
+ */
+function compactSchedule(trips, pattern, stopIds) {
+  const shared = () => {
+    const known = new Map(), lists = []
+    return { lists, index(values) {
+      const key = values.join()
+      let index = known.get(key)
+      if (index === undefined) { known.set(key, index = lists.length); lists.push(values) }
+      return index
+    } }
+  }
+  const sequences = shared(), clocks = shared()
+  const records = trips.map(([index, tripId, calls, windows]) => {
+    const [service, first, last] = pattern.trips[index]
+    const order = [], times = []
+    if (calls.length) for (let stop = 0; stop < stopIds.length; stop += 1) {
+      const call = stop * 3
+      const arrival = stop ? calls[call - 2] : calls[0]
+      order.push(calls[call + 2] ?? calls[call - 1] + 1)
+      times.push(arrival - first, (calls[call] ?? arrival) - first)
+    }
+    return [tripId, service, first, last, sequences.index(order), clocks.index(times), ...(windows ? [headwayWindows(windows)] : [])]
+  })
+  return { services: pattern.services, progress: pattern.progress, sequences: sequences.lists, clocks: clocks.lists, trips: records }
 }
 
 // Locale-sensitive names/colors and UI ordering remain presentation concerns.
@@ -328,6 +284,8 @@ function resolveRouteService(db, routeId, sourceScope) {
   }
 }
 
+const pairMinutes = (seconds) => Number((Math.max(0, seconds ?? 0) / 60).toFixed(2))
+
 function patternStopPairs(patternId, routeId, directionId, representativeRows, stops, pairSeconds, headwayMinutes, tripCount) {
   const stopById = new Map(stops.map((stop) => [stop.id, stop]))
   return representativeRows.map((row, index) => {
@@ -349,7 +307,7 @@ function patternStopPairs(patternId, routeId, directionId, representativeRows, s
       sequence: index + 1,
       tripCount,
       headwayMinutes,
-      medianRuntimeMinutes: Number(runtimeMinutes.toFixed(2)),
+      medianRuntimeMinutes: pairMinutes(pairSeconds[index]),
       distanceKm: Number(distanceKm.toFixed(3)),
       speedKph: runtimeMinutes > 0 ? Number((distanceKm / (runtimeMinutes / 60)).toFixed(1)) : 0,
       coordinates: fromCoordinate && toCoordinate ? [fromCoordinate, toCoordinate] : undefined,
@@ -358,123 +316,129 @@ function patternStopPairs(patternId, routeId, directionId, representativeRows, s
 }
 
 export function readGtfsRouteAnalysis(storePath, routeId, options = {}) {
+  return readGtfsRouteAnalyses(storePath, [routeId], options)[0]
+}
+
+/**
+ * The analysis of each route, null for one the store lacks. Studio reads a
+ * City's whole day at once in the `compact` form: lines as whole steps, a
+ * `schedule` (see `compactSchedule`) for `scheduledTrips` with an object for
+ * every stop time, and a pattern's median minutes between stops for
+ * `stopPairs`. `src/app/scheduledTrips.ts` opens it.
+ */
+export function readGtfsRouteAnalyses(storePath, routeIds, options = {}) {
   const db = new DatabaseSync(storePath, { readOnly: true, timeout: readerBusyTimeoutMs })
   try {
     const sourceScope = String(options.sourceScope || '').trim()
-    const service = resolveRouteService(db, String(routeId || '').trim(), sourceScope)
-    if (!service) return null
-    const resolvedSourceScope = String(service.source_scope || sourceScope).trim()
+    const services = routeIds.map((routeId) => resolveRouteService(db, String(routeId || '').trim(), sourceScope))
     const activeCalendar = activeServiceIdsForDate(db, options.serviceDate)
-
-    const shapePoints = db.prepare('SELECT lon, lat FROM shape_points WHERE shape_id=? ORDER BY sequence')
-    const scopePrefix = resolvedSourceScope ? `${resolvedSourceScope}\u001f` : ''
-    const localId = (id = '') => scopePrefix && id.startsWith(scopePrefix) ? id.slice(scopePrefix.length) : id
-    const { scanned: stopTimesScanned, patterns } = readRoutePatterns(storePath, service.representative_route_id,
+    const found = readRoutePatterns(storePath, services.flatMap((service) => service ? [service.representative_route_id] : []),
       activeCalendar?.services, Boolean(options.includeTripIds))
-    const groups = patterns.map((pattern) => {
-      const stops = tripPath(pattern.rows)
-      const stopIds = stops.map((stop) => stop.id)
-      const directionId = pattern.directionId ?? undefined
-      return {
-        pattern,
-        // Equal stops and direction do not imply equal geometry: detours and
-        // express variants can publish different shapes between those stops.
-        signature: `${directionId ?? ''}\u001e${pattern.shapeId ?? ''}\u001e${stopIds.join('\u001f')}`,
-        // The same pattern is analyzed in both a feed store and a merged
-        // project store. Namespacing changes its IDs, not its branch identity.
-        tokenSignature: `${directionId ?? ''}\u001e${localId(pattern.shapeId ?? '')}\u001e${stopIds.map(localId).join('\u001f')}`,
-        directionId,
-        tripCount: pattern.trips.length,
-        representativeStops: stops,
-        stopIds,
-        ...patternService(pattern),
-      }
-    })
+    return services.map((service) => service && routeAnalysis(service, found.shift(), activeCalendar, sourceScope, options))
+  } finally {
+    db.close()
+  }
+}
 
-    const orderedGroups = groups.sort((left, right) => (
-      right.tripCount - left.tripCount
-      || String(left.directionId ?? '').localeCompare(String(right.directionId ?? ''))
-      || left.signature.localeCompare(right.signature)
-    ))
-    const totalTrips = orderedGroups.reduce((sum, group) => sum + group.tripCount, 0)
-    const stopMap = new Map()
-    const stopPairs = []
-    const routes = orderedGroups.map((group, index) => {
-      const patternId = index === 0
-        ? service.representative_route_id
-        : `${service.representative_route_id}--pattern-${index + 1}-${patternToken(group.tokenSignature)}`
-      const stopCoordinates = group.representativeStops.map((stop) => [stop.lon, stop.lat])
-      let coordinates = stopCoordinates
-      let geometrySource = 'stop_sequence'
-      let shapeId
-      if (group.pattern.shapeId) {
-        const shapeCoordinates = shapePoints.all(group.pattern.shapeId)
-          .map((point) => [numeric(point.lon, NaN), numeric(point.lat, NaN)])
-          .filter(validCoordinate)
-        if (shapeCoordinates.length >= 2) {
-          coordinates = shapeCoordinates
-          geometrySource = 'shape'
-          shapeId = group.pattern.shapeId
-        }
-      }
-      coordinates = coordinates.filter(validCoordinate)
-      const progresses = stopProgressAlongShape(coordinates, group.representativeStops)
-      const scheduledTrips = activeCalendar
-        ? group.pattern.active
-          .map((trip) => scheduledTripRecord(trip, group.pattern, group.stopIds, progresses,
-            { serviceDay: activeCalendar.serviceDay, routeId: service.representative_route_id, patternId }))
-          .sort((left, right) => left.firstDepartureMinutes - right.firstDepartureMinutes || left.tripId.localeCompare(right.tripId))
-        : undefined
-      const distanceKm = lineDistanceKm(coordinates)
-      // A service_id defines one mutually compatible GTFS calendar. Pooling
-      // departures across weekday, Saturday, Sunday, or seasonal calendars
-      // creates artificial gaps that never occur on any service day. Pool
-      // only the observed within-calendar gaps before taking the median.
-      const headwayMinutes = medianServiceHeadwayMinutes(group.departuresByServiceId)
-      const firstDepartureSeconds = Number.isFinite(group.firstDepartureSeconds) ? group.firstDepartureSeconds : 0
-      const lastArrivalSeconds = Number.isFinite(group.lastArrivalSeconds) ? group.lastArrivalSeconds : firstDepartureSeconds
-      const spanHours = Math.max(0, lastArrivalSeconds - firstDepartureSeconds) / 3600
-      const averageRuntimeSeconds = group.tripCount ? group.serviceSeconds / group.tripCount : 0
-      const route = {
-        id: patternId,
-        routeId: service.representative_route_id,
-        patternId,
-        directionId: group.directionId,
-        shapeId,
-        routeType: numeric(service.route_type, 3),
-        shortName: service.short_name || service.long_name || service.representative_route_id,
-        longName: routeDisplayLongName(
-          service.short_name,
-          service.long_name,
-          group.representativeStops,
-          service.representative_route_id,
-        ),
-        color: routePreviewColor(service.color, service.representative_route_id),
-        tripCount: group.tripCount,
-        stopCount: group.representativeStops.length,
-        headwayMinutes,
-        spanHours: Number(spanHours.toFixed(2)),
-        serviceHours: Number((group.serviceSeconds / 3600).toFixed(2)),
-        serviceShare: totalTrips > 0 ? group.tripCount / totalTrips : 0,
-        frequencyClass: frequencyClass(headwayMinutes),
-        patternRank: index + 1,
-        serviceVariantCount: orderedGroups.length,
-        analysisServiceDate: activeCalendar?.serviceDate,
-        geometrySource,
-        distanceKm: Number(distanceKm.toFixed(2)),
-        scheduledSpeedKph: averageRuntimeSeconds > 0 ? Number((distanceKm / (averageRuntimeSeconds / 3600)).toFixed(1)) : 0,
-        firstDepartureMinutes: Number((firstDepartureSeconds / 60).toFixed(3)),
-        lastArrivalMinutes: Number((lastArrivalSeconds / 60).toFixed(3)),
-        stopPairCount: Math.max(0, group.representativeStops.length - 1),
-        segmentCount: Math.max(0, group.representativeStops.length - 1),
-        ...(options.includeTripIds ? { tripIds: group.pattern.tripIds } : {}),
-        status: 'baseline',
-        coordinates,
-        points: [],
-        stopIds: group.stopIds,
-        scheduledTrips,
-      }
-      for (const stop of group.representativeStops) mergeStop(stopMap, stop, patternId, group.tripCount)
+function routeAnalysis(service, { scanned: stopTimesScanned, patterns, shapes }, activeCalendar, sourceScope, options) {
+  const resolvedSourceScope = String(service.source_scope || sourceScope).trim()
+  const scopePrefix = resolvedSourceScope ? `${resolvedSourceScope}\u001f` : ''
+  const localId = (id = '') => scopePrefix && id.startsWith(scopePrefix) ? id.slice(scopePrefix.length) : id
+  const groups = patterns.map((pattern) => {
+    const stops = tripPath(pattern.rows)
+    const stopIds = stops.map((stop) => stop.id)
+    const directionId = pattern.directionId ?? undefined
+    return {
+      pattern,
+      // Equal stops and direction do not imply equal geometry: detours and
+      // express variants can publish different shapes between those stops.
+      signature: `${directionId ?? ''}\u001e${pattern.shapeId ?? ''}\u001e${stopIds.join('\u001f')}`,
+      // The same pattern is analyzed in both a feed store and a merged
+      // project store. Namespacing changes its IDs, not its branch identity.
+      tokenSignature: `${directionId ?? ''}\u001e${localId(pattern.shapeId ?? '')}\u001e${stopIds.map(localId).join('\u001f')}`,
+      directionId,
+      tripCount: pattern.trips.length,
+      representativeStops: stops,
+      stopIds,
+      ...patternService(pattern),
+    }
+  })
+
+  const orderedGroups = groups.sort((left, right) => (
+    right.tripCount - left.tripCount
+    || String(left.directionId ?? '').localeCompare(String(right.directionId ?? ''))
+    || left.signature.localeCompare(right.signature)
+  ))
+  const totalTrips = orderedGroups.reduce((sum, group) => sum + group.tripCount, 0)
+  const stopMap = new Map()
+  const stopPairs = []
+  const routes = orderedGroups.map((group, index) => {
+    const patternId = index === 0
+      ? service.representative_route_id
+      : `${service.representative_route_id}--pattern-${index + 1}-${patternToken(group.tokenSignature)}`
+    const line = shapes[group.pattern.shapeId]
+    const active = activeCalendar && group.pattern.active.sort(([left, leftId], [right, rightId]) =>
+      group.pattern.trips[left][1] - group.pattern.trips[right][1] || leftId.localeCompare(rightId))
+    const distanceKm = group.pattern.lineKm
+    // A service_id defines one mutually compatible GTFS calendar. Pooling
+    // departures across weekday, Saturday, Sunday, or seasonal calendars
+    // creates artificial gaps that never occur on any service day. Pool
+    // only the observed within-calendar gaps before taking the median.
+    const headwayMinutes = medianServiceHeadwayMinutes(group.departuresByServiceId)
+    const firstDepartureSeconds = Number.isFinite(group.firstDepartureSeconds) ? group.firstDepartureSeconds : 0
+    const lastArrivalSeconds = Number.isFinite(group.lastArrivalSeconds) ? group.lastArrivalSeconds : firstDepartureSeconds
+    const spanHours = Math.max(0, lastArrivalSeconds - firstDepartureSeconds) / 3600
+    const averageRuntimeSeconds = group.tripCount ? group.serviceSeconds / group.tripCount : 0
+    const route = {
+      id: patternId,
+      routeId: service.representative_route_id,
+      patternId,
+      directionId: group.directionId,
+      shapeId: line && group.pattern.shapeId,
+      routeType: numeric(service.route_type, 3),
+      shortName: service.short_name || service.long_name || service.representative_route_id,
+      longName: routeDisplayLongName(
+        service.short_name,
+        service.long_name,
+        group.representativeStops,
+        service.representative_route_id,
+      ),
+      color: routePreviewColor(service.color, service.representative_route_id),
+      tripCount: group.tripCount,
+      stopCount: group.representativeStops.length,
+      headwayMinutes,
+      spanHours: Number(spanHours.toFixed(2)),
+      serviceHours: Number((group.serviceSeconds / 3600).toFixed(2)),
+      serviceShare: totalTrips > 0 ? group.tripCount / totalTrips : 0,
+      frequencyClass: frequencyClass(headwayMinutes),
+      patternRank: index + 1,
+      serviceVariantCount: orderedGroups.length,
+      analysisServiceDate: activeCalendar?.serviceDate,
+      geometrySource: line ? 'shape' : 'stop_sequence',
+      distanceKm: Number(distanceKm.toFixed(2)),
+      scheduledSpeedKph: averageRuntimeSeconds > 0 ? Number((distanceKm / (averageRuntimeSeconds / 3600)).toFixed(1)) : 0,
+      firstDepartureMinutes: Number((firstDepartureSeconds / 60).toFixed(3)),
+      lastArrivalMinutes: Number((lastArrivalSeconds / 60).toFixed(3)),
+      stopPairCount: Math.max(0, group.representativeStops.length - 1),
+      segmentCount: Math.max(0, group.representativeStops.length - 1),
+      ...(options.includeTripIds ? { tripIds: group.pattern.tripIds } : {}),
+      status: 'baseline',
+      ...(options.compact && line ? { line: group.pattern.shapeId } : {
+        coordinates: line ? lineCoordinates(line) : group.representativeStops.map((stop) => [stop.lon, stop.lat]).filter(validCoordinate),
+      }),
+      points: [],
+      stopIds: group.stopIds,
+      ...(active && options.compact
+        ? { schedule: compactSchedule(active, group.pattern, group.stopIds) }
+        : { scheduledTrips: active?.map((trip) => scheduledTripRecord(trip, group.pattern, group.stopIds,
+          { serviceDay: activeCalendar.serviceDay, routeId: service.representative_route_id, patternId })) }),
+    }
+    for (const stop of group.representativeStops) mergeStop(stopMap, stop, patternId, group.tripCount)
+    // Consecutive stops are the pairs unless a stop has no place or a trip is disconnected.
+    if (options.compact && group.pattern.rows.length === group.stopIds.length - 1
+      && group.pattern.rows.every((row, stop) => row.from_stop_id === group.stopIds[stop] && row.to_stop_id === group.stopIds[stop + 1])) {
+      route.pairMinutes = group.pattern.rows.map((_, pair) => pairMinutes(group.pattern.pairSeconds[pair]))
+    } else {
       stopPairs.push(...patternStopPairs(
         patternId,
         service.representative_route_id,
@@ -485,37 +449,39 @@ export function readGtfsRouteAnalysis(storePath, routeId, options = {}) {
         headwayMinutes,
         group.tripCount,
       ))
-      return route
-    })
-    const stops = finalizedStops(stopMap)
-
-    return {
-      schemaVersion: 'vigo.gtfs.route-analysis.v1',
-      source: 'sqlite',
-      representativeRouteId: service.representative_route_id,
-      memberRouteIds: [service.representative_route_id],
-      serviceKey: `${numeric(service.route_type, 3)}:${service.service_key}`,
-      routes,
-      stops,
-      stopPairs,
-      coverage: {
-        rawRouteRows: 1,
-        publicRouteIdentities: 1,
-        tripsIndexed: totalTrips,
-        stopTimesScanned,
-        stopsIndexed: stops.length,
-        stopPairsIndexed: stopPairs.length,
-        capped: false,
-        timetableDeferred: false,
-        previewStrategy: 'sqlite-complete-route-analysis-v1',
-        tripCountStrategy: 'exact-indexed',
-        sourceScope: resolvedSourceScope || undefined,
-        routeGeometryIndexed: routes.filter((route) => route.coordinates.length >= 2).length,
-        routeGeometryComplete: routes.every((route) => route.coordinates.length >= 2),
-        shapeGeometryIndexed: routes.filter((route) => route.geometrySource === 'shape').length,
-      },
     }
-  } finally {
-    db.close()
+    return route
+  })
+  const stops = finalizedStops(stopMap)
+  const drawn = (route) => Boolean(route.line) || route.coordinates.length >= 2
+
+  return {
+    schemaVersion: 'vigo.gtfs.route-analysis.v1',
+    source: 'sqlite',
+    representativeRouteId: service.representative_route_id,
+    memberRouteIds: [service.representative_route_id],
+    serviceKey: `${numeric(service.route_type, 3)}:${service.service_key}`,
+    routes,
+    ...(options.compact ? { lines: shapes } : {}),
+    stops,
+    stopPairs: options.compact ? stopPairs.map(({ id, patternId, fromStopId, toStopId, sequence, medianRuntimeMinutes }) => (
+      { id, patternId, fromStopId, toStopId, sequence, medianRuntimeMinutes }
+    )) : stopPairs,
+    coverage: {
+      rawRouteRows: 1,
+      publicRouteIdentities: 1,
+      tripsIndexed: totalTrips,
+      stopTimesScanned,
+      stopsIndexed: stops.length,
+      stopPairsIndexed: orderedGroups.reduce((sum, { pattern }) => sum + pattern.rows.length, 0),
+      capped: false,
+      timetableDeferred: false,
+      previewStrategy: 'sqlite-complete-route-analysis-v1',
+      tripCountStrategy: 'exact-indexed',
+      sourceScope: resolvedSourceScope || undefined,
+      routeGeometryIndexed: routes.filter(drawn).length,
+      routeGeometryComplete: routes.every(drawn),
+      shapeGeometryIndexed: routes.filter((route) => route.geometrySource === 'shape').length,
+    },
   }
 }

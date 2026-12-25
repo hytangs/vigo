@@ -184,6 +184,17 @@ fn retain_native_thread_code() {
     napi::bindgen_prelude::retain_current_module_for_unload_safety();
 }
 
+/// SQLite counts its memory under one lock that every connection takes for each
+/// allocation. Nothing reads the count. This runs once, before SQLite does.
+#[cfg(all(feature = "node", not(test)))]
+#[napi_derive::module_init]
+fn leave_sqlite_memory_uncounted() {
+    use rusqlite::ffi;
+    unsafe {
+        ffi::sqlite3_config(ffi::SQLITE_CONFIG_MEMSTATUS, 0 as std::ffi::c_int);
+    }
+}
+
 // Point queries have two directed access roles; large matrices can project
 // four independent coordinate groups. Surface references also use this pool
 // for at most two bounded compression jobs. A private bounded pool avoids both
@@ -1386,7 +1397,7 @@ impl StreetCchIndex {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 struct AccessProfile {
     key: String,
     anchor_lons: Vec<f64>,
@@ -1578,39 +1589,120 @@ impl AccessProfile {
         range.map(|row| links.get(row))
     }
 
-    /// Read both link lists from `file`, whose encoded profile ends at
-    /// `profile_end`, and drop the decoded copies. A list whose length is not
-    /// where the encoding puts it stays decoded.
-    fn map_linked_rows(&mut self, file: &Arc<Mmap>, profile_end: usize) {
-        fn encoded<T>(values: &[T], width: usize) -> usize {
-            size_of::<u64>() + values.len() * width
-        }
-        let after = 3 * size_of::<f64>()
-            + encoded(&self.grid_keys, size_of::<u64>())
-            + encoded(&self.grid_offsets, size_of::<u32>())
-            + encoded(&self.grid_anchors, size_of::<u32>())
-            + encoded(&self.target_nodes, size_of::<u32>())
-            + encoded(&self.target_offsets, size_of::<u32>())
-            + encoded(&self.targets, size_of::<u32>() + size_of::<f64>());
-        let mut end = profile_end.saturating_sub(after);
-        for rows in [&mut self.reverse_linked_access, &mut self.linked_access] {
-            let len = rows.len();
-            let start = end.saturating_sub(len * LINKED_ROW_BYTES);
-            let counted = start.checked_sub(size_of::<u64>());
-            if counted.and_then(|at| snapshot_u64(file, at)) != Some(len as u64) {
-                return;
+    /// The profile encoded in `file[at..end]`, as `Serialize` writes its
+    /// fields in order: fixed-width little-endian numbers, each list after its
+    /// length. None if the bytes are not exactly one profile.
+    fn decode(file: &Arc<Mmap>, at: usize, end: usize) -> Option<Self> {
+        let mut encoded = EncodedProfile { file, at, end };
+        let profile = Self {
+            key: String::from_utf8(encoded.list(|[byte]: [u8; 1]| byte)?).ok()?,
+            anchor_lons: encoded.list(f64::from_le_bytes)?,
+            anchor_lats: encoded.list(f64::from_le_bytes)?,
+            anchor_member_offsets: encoded.list(u32::from_le_bytes)?,
+            anchor_member_indices: encoded.list(u32::from_le_bytes)?,
+            anchor_snaps: {
+                let count = encoded.count(size_of::<u64>())?;
+                let place = |(node, distance_m)| Snap { node, distance_m };
+                (0..count)
+                    .map(|_| encoded.list(|bytes| place(key_and_distance(bytes))))
+                    .collect::<Option<_>>()?
+            },
+            member_anchor_offsets: encoded.list(u32::from_le_bytes)?,
+            member_anchor_indices: encoded.list(u32::from_le_bytes)?,
+            member_lons: encoded.list(f64::from_le_bytes)?,
+            member_lats: encoded.list(f64::from_le_bytes)?,
+            member_origin_eligible: encoded.list(|[byte]| byte)?,
+            member_destination_eligible: encoded.list(|[byte]| byte)?,
+            member_stop_keys: encoded.list(u32::from_le_bytes)?,
+            member_station_keys: encoded.list(u32::from_le_bytes)?,
+            stop_lons: encoded.list(f64::from_le_bytes)?,
+            stop_lats: encoded.list(f64::from_le_bytes)?,
+            origin_station_member_offsets: encoded.list(u32::from_le_bytes)?,
+            origin_station_members: encoded.list(u32::from_le_bytes)?,
+            destination_station_member_offsets: encoded.list(u32::from_le_bytes)?,
+            destination_station_members: encoded.list(u32::from_le_bytes)?,
+            linked_access_offsets: encoded.list(u32::from_le_bytes)?,
+            linked_access: encoded.links()?,
+            reverse_linked_access_offsets: encoded.list(u32::from_le_bytes)?,
+            reverse_linked_access: encoded.links()?,
+            walking_speed_kph: encoded.take().map(f64::from_le_bytes)?,
+            access_padding_factor: encoded.take().map(f64::from_le_bytes)?,
+            access_overhead_seconds: encoded.take().map(f64::from_le_bytes)?,
+            grid_keys: encoded.list(u64::from_le_bytes)?,
+            grid_offsets: encoded.list(u32::from_le_bytes)?,
+            grid_anchors: encoded.list(u32::from_le_bytes)?,
+            target_nodes: encoded.list(u32::from_le_bytes)?,
+            target_offsets: encoded.list(u32::from_le_bytes)?,
+            targets: encoded.list(|bytes| {
+                let (member, snap_distance_m) = key_and_distance(bytes);
+                Target {
+                    member,
+                    snap_distance_m,
+                }
+            })?,
+            public_components: HashSet::new(),
+        };
+        (encoded.at == end).then_some(profile)
+    }
+
+    /// Read the links of a decoded profile from another mapping of its file.
+    fn serve_links_from(&mut self, serving: &Arc<Mmap>) {
+        for rows in [&mut self.linked_access, &mut self.reverse_linked_access] {
+            if let LinkedRows::Mapped { file, .. } = rows {
+                *file = Arc::clone(serving);
             }
-            *rows = LinkedRows::Mapped {
-                file: Arc::clone(file),
-                start,
-                len,
-            };
-            // The other list lies before this one's offsets.
-            end = start
-                - size_of::<u64>()
-                - encoded(&self.reverse_linked_access_offsets, size_of::<u32>());
         }
     }
+}
+
+/// What is left of an encoded access profile.
+struct EncodedProfile<'a> {
+    file: &'a Arc<Mmap>,
+    at: usize,
+    end: usize,
+}
+impl EncodedProfile<'_> {
+    fn bytes(&mut self, len: usize) -> Option<&[u8]> {
+        let start = self.at;
+        self.at = start.checked_add(len).filter(|&next| next <= self.end)?;
+        self.file.get(start..self.at)
+    }
+    fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
+        self.bytes(N)?.try_into().ok()
+    }
+    /// The length of the next list, whose items take `width` bytes or more.
+    fn count(&mut self, width: usize) -> Option<usize> {
+        let count = usize::try_from(u64::from_le_bytes(self.take()?)).ok()?;
+        (count <= (self.end - self.at) / width).then_some(count)
+    }
+    fn list<const N: usize, T>(&mut self, item: impl Fn([u8; N]) -> T) -> Option<Vec<T>> {
+        let count = self.count(N)?;
+        let (items, _) = self.bytes(count * N)?.as_chunks::<N>();
+        Some(items.iter().map(|&bytes| item(bytes)).collect())
+    }
+    /// Links stay in the file.
+    fn links(&mut self) -> Option<LinkedRows> {
+        let len = self.count(LINKED_ROW_BYTES)?;
+        let start = self.at;
+        let (rows, _) = self
+            .bytes(len * LINKED_ROW_BYTES)?
+            .as_chunks::<LINKED_ROW_BYTES>();
+        if rows.iter().any(|row| row[LINKED_ROW_BYTES - 1] > 1) {
+            return None;
+        }
+        Some(LinkedRows::Mapped {
+            file: Arc::clone(self.file),
+            start,
+            len,
+        })
+    }
+}
+fn key_and_distance(bytes: [u8; 12]) -> (u32, f64) {
+    let [a, b, c, d, distance @ ..] = bytes;
+    (
+        u32::from_le_bytes([a, b, c, d]),
+        f64::from_le_bytes(distance),
+    )
 }
 
 /// A link as the persisted profile encodes it: its four keys, the distance
@@ -1679,15 +1771,7 @@ impl Serialize for LinkedRows {
     }
 }
 
-impl<'de> Deserialize<'de> for LinkedRows {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        Vec::deserialize(deserializer).map(Self::Owned)
-    }
-}
-
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Default, Serialize)]
 struct LinkedAccess {
     from_stop_key: u32,
     to_stop_key: u32,
@@ -3669,21 +3753,9 @@ impl CoordinateKernel {
         .ok_or_else(|| {
             Error::from_reason("Persisted native access profile layout is inconsistent.")
         })?;
-        // Fixed-width little-endian encoding preserves the published profile bytes.
-        let encoded = &mmap[layout.profile_start..layout.profile_end];
-        let (profile, consumed): (AccessProfile, usize) = bincode::serde::decode_from_slice(
-            encoded,
-            bincode::config::legacy()
-                .with_limit::<{ MAXIMUM_ACCESS_PROFILE_SNAPSHOT_BYTES as usize }>(),
-        )
-        .map_err(|error| {
-            Error::from_reason(format!("Unable to decode native access profile: {error}"))
-        })?;
-        if consumed != encoded.len() {
-            return Err(Error::from_reason(
-                "Persisted native access profile has trailing bytes.",
-            ));
-        }
+        let mmap = Arc::new(mmap);
+        let mut profile = AccessProfile::decode(&mmap, layout.profile_start, layout.profile_end)
+            .ok_or_else(|| Error::from_reason("Unable to decode native access profile."))?;
         profile
             .validate(&self.snapshot, &expected_profile_key)
             .map_err(Error::from_reason)?;
@@ -3734,7 +3806,7 @@ impl CoordinateKernel {
                     Ok((origin, destination))
                 };
                 let length = mmap.len();
-                let (origin, destination) = buckets(Arc::new(mmap))?;
+                let (origin, destination) = buckets(mmap)?;
                 let target_count = profile.target_nodes.len();
                 let validate = |b: &CchTargetBuckets| {
                     b.validate(node_count, target_count, expected_maximum_distance)
@@ -3775,8 +3847,7 @@ impl CoordinateKernel {
                 ));
             }
         }
-        let mut profile = profile;
-        profile.map_linked_rows(&serving, layout.profile_end);
+        profile.serve_links_from(&serving);
         profile.index_public_components(&self.snapshot)?;
         self.profile = Some(profile);
         self.path_memo.clear();
@@ -8275,23 +8346,25 @@ mod linked_rows_tests {
         let encode = |profile: &AccessProfile| {
             bincode::serde::encode_to_vec(profile, bincode::config::legacy()).unwrap()
         };
-        let mut mapped = profile();
-        let encoded = encode(&mapped);
+        let encoded = encode(&profile());
         let path = std::env::temp_dir().join(format!("vigo-linked-rows-{}", std::process::id()));
         // The profile sits between a header and the street buckets.
         fs::write(&path, [&[7; 80][..], &encoded, &[9; 16]].concat()).unwrap();
         let file = Arc::new(unsafe { Mmap::map(&File::open(&path).unwrap()) }.unwrap());
         fs::remove_file(&path).unwrap();
 
-        // A wrong end finds no matching count and leaves the profile decoded.
-        mapped.map_linked_rows(&file, 80 + encoded.len() - 1);
-        assert!(matches!(mapped.reverse_linked_access, LinkedRows::Owned(_)));
-        mapped.map_linked_rows(&file, 80 + encoded.len());
+        // Only the whole profile decodes.
+        let end = 80 + encoded.len();
+        for (at, end) in [(80, end - 1), (80, end + 1), (81, end), (80, 80)] {
+            assert!(AccessProfile::decode(&file, at, end).is_none());
+        }
+        let mut mapped = AccessProfile::decode(&file, 80, end).unwrap();
         assert!(matches!(mapped.linked_access, LinkedRows::Mapped { .. }));
         assert!(matches!(
             mapped.reverse_linked_access,
             LinkedRows::Mapped { .. }
         ));
+        mapped.serve_links_from(&file);
         assert_eq!(links(&mapped).len(), 8);
         assert_eq!(links(&mapped), links(&profile()));
         assert_eq!(encode(&mapped), encoded);

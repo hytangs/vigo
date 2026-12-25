@@ -1692,6 +1692,7 @@ version = "1.0.6"
 dependencies = [
  "rusqlite",
  "serde",
+ "vigo-format",
  "vigo-route",
 ]
 

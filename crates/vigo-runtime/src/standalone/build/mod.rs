@@ -119,6 +119,14 @@ fn option_kind(command: &str, name: &str) -> Option<Kind> {
             "help",
         ],
         "_compact-gtfs-store" | "_stop-access-roles" => &["store", "help"],
+        "_repack-gtfs-store" => &[
+            "store",
+            "street-store",
+            "original",
+            "manifest",
+            "prepare-date",
+            "help",
+        ],
         "_prepare-transfers" => &["routing-store", "street-store", "progress", "help"],
         "_remove-stop-transfers" => &["routing-store", "progress", "help"],
         "_refresh-topology" => &["store", "progress", "help"],
@@ -136,7 +144,7 @@ fn option_kind(command: &str, name: &str) -> Option<Kind> {
     Some(match name {
         "gtfs" | "gtfs-scope" | "prepare-date" | "merge-store" => Kind::Repeat,
         "wheelchair" | "replace" | "help" | "flex-driving" | "city" | "studio" | "force"
-        | "native" | "require-drive" | "drive-profile" => Kind::Boolean,
+        | "native" | "require-drive" | "drive-profile" | "original" => Kind::Boolean,
         _ => Kind::Value,
     })
 }

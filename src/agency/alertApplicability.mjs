@@ -3,10 +3,10 @@ import { rawId, scopeOf } from './agencyContext.mjs'
 const indexes = new WeakMap()
 function entityIndex(context) {
   const cached = indexes.get(context)
-  if (cached && cached.sizes.every((size, i) => size === [context.routes, context.stops, context.trips][i].length)) return cached
-  const index = { sizes: [context.routes.length, context.stops.length, context.trips.length] }
-  for (const [kind, rows, field] of [['route', context.routes, 'route_id'], ['stop', context.stops, 'stop_id'], ['trip', context.trips, 'trip_id']]) {
-    if (kind === 'trip' && context.tripIndex) { index.trip = context.tripIndex; continue }
+  const tables = [['route', context.routes, 'route_id'], ['stop', context.stops, 'stop_id'], ...(context.tripIndex ? [] : [['trip', context.trips, 'trip_id']])]
+  if (cached && cached.sizes.every((size, i) => size === tables[i][1].length)) return cached
+  const index = { sizes: tables.map(([, rows]) => rows.length), trip: context.tripIndex }
+  for (const [kind, rows, field] of tables) {
     index[kind] = new Map()
     for (const row of rows) {
       const id = rawId(row[field])

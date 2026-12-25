@@ -12,6 +12,7 @@ import {
   applyLayerVisibility,
   applyNetworkLensPaint,
   ensureLayers,
+  lineColorOnMap,
   reachResultLayerIds,
   setReachBandImage,
   setVisibility,
@@ -23,6 +24,7 @@ import {
   applyNetworkTileMode,
   contextHoverLayerId,
   contextRouteLayerId,
+  contextRouteOpacity,
   installNetworkTiles,
   networkTileLayerId,
   networkTileStopLayerIds,
@@ -38,8 +40,9 @@ import {
 } from './map/reachFeatures'
 
 import type { GeoJsonProperties, Geometry } from 'geojson'
-import { Minus, Plus, X } from 'lucide-react'
+import { Focus, Minus, Plus, X } from 'lucide-react'
 import {
+  type ExpressionSpecification,
   type FilterSpecification,
   type GeoJSONFeatureDiff,
   type GeoJSONFeatureId,
@@ -228,7 +231,7 @@ function highlightContextRoute(map: MapLibreMap, featureId: string) {
       'source-layer': 'routes',
       filter: ['==', ['get', 'featureId'], '__none__'],
       layout: { 'line-cap': 'round', 'line-join': 'round' },
-      paint: { 'line-color': ['get', 'color'], 'line-width': ['interpolate', ['linear'], ['zoom'], 8, 2.4, 12, 4, 16, 6], 'line-opacity': 0.95 },
+      paint: { 'line-color': map.getPaintProperty(contextRouteLayerId, 'line-color') as ExpressionSpecification, 'line-width': ['interpolate', ['linear'], ['zoom'], 8, 2.4, 12, 4, 16, 6], 'line-opacity': 0.95 },
     })
   }
   map.setFilter(contextHoverLayerId, ['==', ['get', 'featureId'], featureId || '__none__'])
@@ -869,7 +872,7 @@ export function VigoMap({
         const presentation = layerPresentationRef.current
         ensureLayers(map)
         applyLayerVisibility(map, presentation.layers, presentation)
-        applyNetworkLensPaint(map, networkLens)
+        applyNetworkLensPaint(map, networkLens, appearanceRef.current === 'dark')
         const tracker = mapTelemetryRef.current
         if (tracker && markMapLoaded(tracker, performance.now())) reportPhase('map-load')
       } catch (error) {
@@ -1220,7 +1223,7 @@ export function VigoMap({
     if (!map) return
     const update = () => {
       ensureLayers(map)
-      applyNetworkLensPaint(map, networkLens)
+      applyNetworkLensPaint(map, networkLens, appearance === 'dark')
     }
     if (mapReadyRef.current || map.loaded()) update()
     else map.once('load', update)
@@ -1229,7 +1232,7 @@ export function VigoMap({
       if (mapRemovedRef.current) return
       map.off('load', update)
     }
-  }, [networkLens])
+  }, [appearance, networkLens])
 
   useEffect(() => {
     const map = mapRef.current
@@ -1530,15 +1533,14 @@ export function VigoMap({
     if (!map) return
     const apply = () => {
       if (mapRemovedRef.current || !map.getLayer(contextRouteLayerId)) return
-      map.setPaintProperty(contextRouteLayerId, 'line-opacity', contextPickable
-        ? ['interpolate', ['linear'], ['zoom'], 8, 0.5, 13, 0.42, 16, 0.36]
-        : ['interpolate', ['linear'], ['zoom'], 8, 0.26, 13, 0.18, 16, 0.14])
+      map.setPaintProperty(contextRouteLayerId, 'line-opacity', contextRouteOpacity(contextPickable))
+      map.setPaintProperty(contextRouteLayerId, 'line-color', lineColorOnMap(appearance === 'dark'))
       if (!contextPickable) highlightContextRoute(map, '')
     }
     if (mapReadyRef.current) apply()
     else map.once('load', apply)
     return () => { if (!mapRemovedRef.current) map.off('load', apply) }
-  }, [contextPickable, networkTiles?.scope, networkTiles?.revision])
+  }, [appearance, contextPickable, networkTiles?.scope, networkTiles?.revision])
 
   // A panel that opens over the map (journey details) must not hide the
   // journey it describes: reframe only when part of it is now covered.
@@ -1575,16 +1577,35 @@ export function VigoMap({
   const zoomMap = (step: 1 | -1) => {
     const map = mapRef.current
     if (!map || mapRemovedRef.current) return
-    map.easeTo({ zoom: map.getZoom() + step, duration: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 250 })
+    // Zoom about the middle of the map in view, not of the map under the panel.
+    const { clientWidth, clientHeight } = map.getContainer(), [x, y] = visibleCenterOffset(map)
+    map.easeTo({ zoom: map.getZoom() + step, around: map.unproject([clientWidth / 2 + x, clientHeight / 2 + y]), duration: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 250 })
+  }
+
+  // What this view is about: the journey, the area reached, or the network.
+  const reachBounds = scenarioFocus && focusedAnalysis ? focusedAnalysis.surface.displayBounds ?? focusedAnalysis.surface.raster.bounds : null
+  const fitSubject = reachBounds ? 'result' : routingEnabled && routingGeoJson.features.length ? 'journey' : 'network'
+  const fitMap = () => {
+    const map = mapRef.current
+    if (!map || mapRemovedRef.current) return
+    const bounds: LngLatBoundsLike | null = reachBounds ? [[reachBounds[0], reachBounds[1]], [reachBounds[2], reachBounds[3]]]
+      : fitSubject === 'journey' ? mapContentBounds(routingGeoJson, routingPinsGeoJson)
+        : mapContentBounds(routesGeoJson, stopsGeoJson) ?? cityBounds ?? null
+    if (bounds) map.fitBounds(bounds, {
+      padding: routeFitPadding(map),
+      duration: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 360,
+      maxZoom: 14,
+    })
   }
 
   return (
     <div className={classNames('map-stage', `basemap-${basemap}`)} data-map-state={mapVisualState}>
       <div ref={containerRef} className="maplibre-canvas" />
       {/* Buttons for pinch and wheel zoom, for one pointer or a keyboard (WCAG 2.5.1, 2.5.7). */}
-      <div className="map-zoom-controls" role="group" aria-label="Map zoom">
+      <div className="map-zoom-controls" role="group" aria-label="Map view">
         <button type="button" aria-label="Zoom in" onClick={() => zoomMap(1)}><Plus size={15} aria-hidden="true" /></button>
         <button type="button" aria-label="Zoom out" onClick={() => zoomMap(-1)}><Minus size={15} aria-hidden="true" /></button>
+        <button type="button" aria-label={`Show whole ${fitSubject}`} title={`Show whole ${fitSubject}`} onClick={fitMap}><Focus size={15} aria-hidden="true" /></button>
       </div>
       {basemap === 'offline' ? (
         <div
@@ -1665,14 +1686,8 @@ export function VigoMap({
         </div>
       ) : !publicRouting && routingFocus && routingPlan?.status !== 'ready' ? (
         <div className="map-empty" role="status" aria-live="polite">
-          {routingPlan?.status === 'blocked' ? (
-            <>
-              <strong>{routingPlan.title}</strong>
-              <small>{routingPlan.detail}</small>
-            </>
-          ) : (
-            <strong>{routingStatusTitle || routingStatusDetail || 'Search or pick two places to begin'}</strong>
-          )}
+          {/* The Route panel explains why; the map only names the result. */}
+          <strong>{routingPlan?.status === 'blocked' ? routingPlan.title : routingStatusTitle || routingStatusDetail || 'Search or pick two places to begin'}</strong>
         </div>
       ) : !routingFocus && !scenarioFocus && !routingEnabled && !routingPlan && !hasDrawableNetwork ? (
         <div className="map-empty">

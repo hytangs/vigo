@@ -1002,14 +1002,10 @@ impl City {
             let _ = calendar.set(index);
         }
         let access_path = layout.sidecar(".access-context.bin");
-        let (context, mut access, cached_stops) =
+        let ((context, access, stops), ready) =
             match live_cache.as_ref().and_then(|c| c.access(&access_path)) {
-                Some((context, access, stops)) => (context, access, Some(stops)),
-                None => {
-                    let (context, access) =
-                        Image::open_projected(&access_path, AccessContext::decode)?;
-                    (context, access, None)
-                }
+                Some(cached) => (cached, true),
+                None => super::access_columns::open(&access_path)?,
             };
         if access.schema_version != "vigo.routing.access-context.v2"
             || !access.materialized.stop_access_index.ready
@@ -1057,37 +1053,11 @@ impl City {
         let speed = number(&policy, "walkingSpeedKph", 4.8, 1., 8.)?;
         let padding = number(&policy, "accessPaddingFactor", 1., 0.75, 3.)?;
         let overhead = number(&policy, "accessOverheadSeconds", 0., 0., 900.)?;
-        let save_access = cached_stops.is_none();
-        let stops = if let Some(stops) = cached_stops {
-            stops
-        } else {
-            let records = std::mem::take(&mut access.materialized.stop_records);
-            let mut stops = Vec::with_capacity(records.len());
-            for (id, s) in records {
-                let location = s.location_type.as_u64().unwrap_or(0) as u32;
-                let coordinate = |value: &Value| -> Result<f64> {
-                    match value.as_f64() {
-                        Some(value) => Ok(value),
-                        None if value.is_null() && [3, 4].contains(&location) => Ok(f64::NAN),
-                        _ => fail("Invalid stop coordinate"),
-                    }
-                };
-                stops.push(Stop {
-                    id,
-                    name: s.name.as_str().unwrap_or("").to_owned(),
-                    lon: coordinate(&s.lon)?,
-                    lat: coordinate(&s.lat)?,
-                    parent: s.parent_station.as_str().unwrap_or("").to_owned(),
-                    location,
-                });
-            }
-            stops
-        };
         if Some(stops.len() as u64) != metadata["stopCount"].as_u64() {
             return fail("Prepared stop count mismatch");
         }
         let access = Arc::new(access);
-        if save_access
+        if !ready
             && let Some(cache) = &live_cache
             && let Ok(header) = serde_json::to_vec(&context.header)
         {
@@ -1686,7 +1656,7 @@ impl City {
             station_members,
         }
     }
-    fn connection_permissions(db: &Connection) -> Result<bool> {
+    pub(super) fn connection_permissions(db: &Connection) -> Result<bool> {
         Ok(db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='connection_permissions')",
             [],

@@ -25,7 +25,7 @@ import {
 import { clock } from '../state/clock'
 import { useStudio, useStudioRecord } from '../state/hooks'
 import { selectScenario } from '../state/scenarioEditor'
-import { activeCaseFeeds, cityGrouping, scenarioLibrary } from '../state/scenarios'
+import { activeCaseFeeds, adoptCurrentTimetables, cityGrouping, scenarioLibrary } from '../state/scenarios'
 import { preview, routingScope, selectedProject, visiblePreparationTasks } from '../state/scope'
 import { preparationState, type PreparationTask } from '../app/preparation'
 import { classNames, formatNumber, type StopMetric } from '../domain'
@@ -107,6 +107,8 @@ type AnalyzePanelProps = {
   loading: boolean
   progress: ApiProgress | null
   error: string
+  /** Offered when the scenario names a timetable the City no longer has. */
+  onUpdateTimetables?: () => void
   analysis: ReachResult | null
   routingStoreAvailable: boolean
   streetGraphAvailable: boolean
@@ -340,6 +342,7 @@ export function AnalyzePanelView({
   loading,
   progress,
   error,
+  onUpdateTimetables,
   analysis,
   routingStoreAvailable,
   streetGraphAvailable,
@@ -495,7 +498,7 @@ export function AnalyzePanelView({
           ) : null}
         </div>
 
-        {error ? <p className="reach-inline-note is-error" role="alert">{error}</p> : null}
+        {error ? <p className="reach-inline-note is-error" role="alert">{error}{onUpdateTimetables ? <> <button type="button" className="kit-text-button" onClick={onUpdateTimetables}>Use current timetables</button></> : null}</p> : null}
       </form>
 
       {analysis ? (
@@ -619,6 +622,7 @@ export const AnalyzePanel = memo(function AnalyzePanel() {
       loading={settings.scenarioLoading}
       progress={settings.scenarioProgress}
       error={settings.scenarioError || library.draftStorageError || (groupsError || caseFeeds.error)}
+      onUpdateTimetables={caseFeeds.outdated && !settings.scenarioError && !library.draftStorageError && !groupsError ? adoptCurrentTimetables : undefined}
       analysis={settings.reachResult}
       routingStoreAvailable={data.routingStoreAvailable}
       streetGraphAvailable={data.streetGraphAvailable}

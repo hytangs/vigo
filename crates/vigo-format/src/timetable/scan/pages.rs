@@ -1,7 +1,8 @@
 //! Ordered range scan for the immutable, canonical WITHOUT ROWID connections
-//! table. SQLite still selects the calendars, owns the read transaction and
-//! handles every other layout. No page pointers escape a read. Unsupported
-//! records, overflow pages and read failures retry the whole range via SQL.
+//! table, and whole scans of the tables of a compact store. SQLite still
+//! selects the calendars, owns the read transaction and handles every other
+//! layout. No page pointers escape a read. Unsupported records, overflow
+//! pages and read failures retry the whole range via SQL.
 use super::*;
 use std::{collections::HashSet, fs::File, io::Read};
 
@@ -138,19 +139,7 @@ impl Tree {
         )) {
             return None;
         }
-        if generation(path).is_none() || std::path::Path::new(&format!("{path}-journal")).exists() {
-            return None;
-        }
-        let mut header = [0; 100];
-        File::open(path).ok()?.read_exact(&mut header).ok()?;
-        let size = u16::from_be_bytes([header[16], header[17]]) as usize;
-        if !size.is_power_of_two()
-            || size < 512
-            || header[18..21] != [1, 1, 0]
-            || word(&header[56..])? != 1
-        {
-            return None;
-        }
+        let size = page_size(path)?;
         let headway = if columns(db).ok()?.contains("UNION") {
             Self::headway(db, trips)?
         } else {
@@ -200,11 +189,8 @@ impl Tree {
     ) -> Option<Tables> {
         let mut scan = Scan {
             headway: wanted.headway(&self.headway),
-            file: File::open(path).ok()?,
+            pages: Pages::open(path, self.size)?,
             builder: Builder::new(permissions),
-            seen: HashSet::new(),
-            buffers: Vec::new(),
-            size: self.size,
         };
         scan.visit(self.root, wanted, 0)?;
         scan.headway_before(None)?;
@@ -214,13 +200,186 @@ impl Tree {
 }
 
 struct Scan<'a> {
-    file: File,
+    pages: Pages,
     builder: Builder<'a>,
     /// Those not yet built.
     headway: &'a [Headway],
+}
+
+/// The size of the file's pages, if they hold everything it says: UTF-8 text
+/// and no journal, log or reserved bytes.
+fn page_size(path: &str) -> Option<usize> {
+    if generation(path).is_none() || std::path::Path::new(&format!("{path}-journal")).exists() {
+        return None;
+    }
+    let mut header = [0; 100];
+    File::open(path).ok()?.read_exact(&mut header).ok()?;
+    let size = u16::from_be_bytes([header[16], header[17]]) as usize;
+    (size.is_power_of_two()
+        && size >= 512
+        && header[18..21] == [1, 1, 0]
+        && word(&header[56..])? == 1)
+        .then_some(size)
+}
+
+/// The pages of one tree, each read once.
+struct Pages {
+    file: File,
+    size: usize,
     seen: HashSet<u32>,
     buffers: Vec<Vec<u8>>,
+}
+impl Pages {
+    fn open(path: &str, size: usize) -> Option<Self> {
+        Some(Self {
+            file: File::open(path).ok()?,
+            size,
+            seen: HashSet::new(),
+            buffers: Vec::new(),
+        })
+    }
+    /// A page to give back to `buffers`. There is one per level. Child visits
+    /// never overwrite the parent while its separator and record slices are
+    /// still borrowed.
+    fn load(&mut self, page: u32, depth: u8) -> Option<Vec<u8>> {
+        if page <= 1 || depth > 12 || !self.seen.insert(page) {
+            return None;
+        }
+        let mut bytes = self.buffers.pop().unwrap_or_else(|| vec![0; self.size]);
+        let offset = u64::from(page - 1) * self.size as u64;
+        #[cfg(unix)]
+        std::os::unix::fs::FileExt::read_exact_at(&self.file, &mut bytes, offset).ok()?;
+        #[cfg(not(unix))]
+        {
+            use std::io::{Seek, SeekFrom};
+            self.file.seek(SeekFrom::Start(offset)).ok()?;
+            self.file.read_exact(&mut bytes).ok()?;
+        }
+        Some(bytes)
+    }
+    /// Give `each` the rows below `page` in key order.
+    fn rows<const N: usize>(
+        &mut self,
+        page: u32,
+        depth: u8,
+        each: &mut impl FnMut([Value; N]) -> Result<()>,
+    ) -> Option<()> {
+        let bytes = self.load(page, depth)?;
+        // Interior pages of a table with row numbers only separate its leaves.
+        let (inner, numbered) = match bytes[0] {
+            2 => (true, false),
+            5 => (true, true),
+            10 => (false, false),
+            13 => (false, true),
+            _ => return None,
+        };
+        let count = pair(&bytes[3..])?;
+        let start = if inner { 12 } else { 8 };
+        let end = start + 2 * count;
+        let max_local = if numbered {
+            self.size - 35
+        } else {
+            (self.size - 12) * 64 / 255 - 23
+        };
+        for slot in bytes.get(start..end)?.chunks_exact(2) {
+            let offset = pair(slot)?;
+            if offset < end {
+                return None;
+            }
+            let mut cell = bytes.get(offset..)?;
+            if inner {
+                self.rows(word(cell)?, depth + 1, each)?;
+                if numbered {
+                    continue;
+                }
+                cell = &cell[4..];
+            }
+            let len = length(&mut cell)?;
+            if len > max_local {
+                return None;
+            }
+            let number = numbered.then(|| length(&mut cell));
+            let payload = cell.get(..len)?;
+            let mut header = payload;
+            let hlen = length(&mut header)?;
+            let mut data = payload.get(hlen..)?;
+            let mut row = [Value::Null; N];
+            for value in &mut row {
+                *value = match length(&mut header)? {
+                    0 => Value::Null,
+                    kind if kind >= 13 => Value::Text(text(kind, &mut data)?),
+                    kind => Value::Number(self::number(kind, &mut data)?),
+                };
+            }
+            // The row's number is its first column, which is stored as null.
+            if let Some(number) = number {
+                if !matches!(row[0], Value::Null) {
+                    return None;
+                }
+                row[0] = Value::Number(number? as f64);
+            }
+            if !data.is_empty() || payload.len() - header.len() != hlen {
+                return None;
+            }
+            each(row).ok()?;
+        }
+        if inner {
+            self.rows(word(&bytes[8..])?, depth + 1, each)?;
+        }
+        self.buffers.push(bytes);
+        Some(())
+    }
+}
+
+/// A stored value, with text as its bytes.
+#[derive(Clone, Copy)]
+pub(super) enum Value<'a> {
+    Null,
+    Number(f64),
+    Text(&'a [u8]),
+}
+
+/// The tables of a compact store and the vehicle blocks of any, to be read in
+/// full. Their root pages stay good while the caller's transaction is open.
+pub(super) struct Whole<'a> {
+    path: &'a str,
     size: usize,
+    roots: Map<String, u32>,
+}
+impl<'a> Whole<'a> {
+    pub(super) fn open(db: &Connection, path: &'a str) -> Option<Self> {
+        let size = page_size(path)?;
+        let mut statement = db
+            .prepare("SELECT name,rootpage,sql FROM sqlite_master WHERE type='table'")
+            .ok()?;
+        let mut rows = statement.query([]).ok()?;
+        let mut roots = Map::default();
+        while let Some(row) = rows.next().ok()? {
+            // A table made otherwise may keep its columns in another order.
+            let sql = row.get_ref(2).ok()?.as_str().ok()?;
+            if crate::departures::declares(sql) || same_words(sql, OPERATIONS) {
+                roots.insert(row.get(0).ok()?, row.get(1).ok()?);
+            }
+        }
+        Some(Self { path, size, roots })
+    }
+    /// None if the table is not as expected, or `each` fails.
+    pub(super) fn rows<const N: usize>(
+        &self,
+        table: &str,
+        each: &mut impl FnMut([Value; N]) -> Result<()>,
+    ) -> Option<()> {
+        let root = *self.roots.get(table)?;
+        Pages::open(self.path, self.size)?.rows(root, 0, each)
+    }
+}
+const OPERATIONS: &str = "CREATE TABLE trip_operations(
+      trip_id TEXT PRIMARY KEY, block_id TEXT,
+      bikes_allowed INTEGER NOT NULL CHECK(bikes_allowed IN (0,1,2))
+    ) WITHOUT ROWID";
+fn same_words(a: &str, b: &str) -> bool {
+    let words = |text: &str| text.split_ascii_whitespace().collect::<String>();
+    words(a) == words(b)
 }
 fn word(bytes: &[u8]) -> Option<u32> {
     Some(u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?))
@@ -302,21 +461,7 @@ impl Scan<'_> {
         if wanted.done() {
             return Some(());
         }
-        if page <= 1 || depth > 12 || !self.seen.insert(page) {
-            return None;
-        }
-        // Reuse a page per level. Child visits never overwrite the parent
-        // while its separator and record slices are still borrowed.
-        let mut bytes = self.buffers.pop().unwrap_or_else(|| vec![0; self.size]);
-        let offset = u64::from(page - 1) * self.size as u64;
-        #[cfg(unix)]
-        std::os::unix::fs::FileExt::read_exact_at(&self.file, &mut bytes, offset).ok()?;
-        #[cfg(not(unix))]
-        {
-            use std::io::{Seek, SeekFrom};
-            self.file.seek(SeekFrom::Start(offset)).ok()?;
-            self.file.read_exact(&mut bytes).ok()?;
-        }
+        let bytes = self.pages.load(page, depth)?;
         let inner = match bytes[0] {
             2 => true,
             10 => false,
@@ -325,7 +470,7 @@ impl Scan<'_> {
         let count = pair(&bytes[3..])?;
         let start = if inner { 12 } else { 8 };
         let end = start + 2 * count;
-        let max_local = (self.size - 12) * 64 / 255 - 23;
+        let max_local = (self.pages.size - 12) * 64 / 255 - 23;
         for slot in bytes.get(start..end)?.chunks_exact(2) {
             let offset = pair(slot)?;
             if offset < end {
@@ -383,7 +528,7 @@ impl Scan<'_> {
         if inner {
             self.visit(word(&bytes[8..])?, wanted, depth + 1)?;
         }
-        self.buffers.push(bytes);
+        self.pages.buffers.push(bytes);
         Some(())
     }
 }

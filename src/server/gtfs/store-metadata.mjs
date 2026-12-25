@@ -6,6 +6,7 @@ import { performance as nodePerformance } from 'node:perf_hooks'
 import { DatabaseSync } from 'node:sqlite'
 import { stableJson } from '../routing-plan-identity.mjs'
 import { readUnchangedFile, readerBusyTimeoutMs, sqliteStoreStatSignature } from '../sqlite-readers.mjs'
+import { compactDepartures } from './departures.mjs'
 
 // v4 retains source trip headsigns and names. City containers and preparation
 // policies are versioned separately from the application release.
@@ -189,6 +190,8 @@ export function admitNationalRoutingStore(db, storePath) {
     if (!object) {
       throw routingStoreAdmissionError(storePath, 'required_table_missing', `Required table "${tableName}" is missing.`)
     }
+    // Compact departures are read through a view of their name.
+    if (tableName === 'connections' && compactDepartures(db)) continue
     if (object.type !== 'table' || object.tbl_name !== tableName) {
       throw routingStoreAdmissionError(
         storePath,

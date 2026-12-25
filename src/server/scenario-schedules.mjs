@@ -137,10 +137,9 @@ export function hydrateScheduledScenarioService(storePath, service, tripIds, req
   service = { ...service, stops: normalizeRoutingPointIdentities(storePath, { waypoints: service.stops }, localFeedId).waypoints }
   const db = new DatabaseSync(storePath, { readOnly: true, timeout: readerBusyTimeoutMs })
   try {
-    const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((row) => row.name))
+    const permissions = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE name='connection_permissions'").get())
     const services = activeServiceIds(db, request.serviceDate)
     const previous = activeServiceIds(db, previousServiceDate(request.serviceDate))
-    const permissions = tables.has('connection_permissions')
     const lookup = db.prepare(`SELECT connection.*,
       ${permissions ? 'COALESCE(permission.can_board, 1)' : '1'} AS can_board,
       ${permissions ? 'COALESCE(permission.can_alight, 1)' : '1'} AS can_alight

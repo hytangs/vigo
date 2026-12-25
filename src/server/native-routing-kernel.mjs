@@ -956,9 +956,9 @@ export function nativeNetworkOverview(storePath, sourceScope) {
   return binding.networkOverview(storePath, sourceScope)
 }
 
-/** Every trip of a route by pattern, with clocks for the active services' trips. */
-export function nativeRoutePatterns(storePath, routeId, services, tripIds) {
+/** Every trip of each route by pattern, with clocks for the active services' trips. */
+export function nativeRoutePatterns(storePath, routeIds, services, tripIds) {
   const binding = loadNativeBinding()
   if (typeof binding.routePatterns !== 'function') throw new Error('Rust routing binding lacks route patterns. Rebuild the native kernel.')
-  return binding.routePatterns(storePath, routeId, services, tripIds)
+  return binding.routePatterns(storePath, routeIds, services, tripIds)
 }

@@ -6,6 +6,7 @@ use crate::{Error, Result};
 use rusqlite::{Connection, OptionalExtension};
 use std::io::Read;
 use std::path::Path;
+use vigo_format::departures;
 use vigo_format::js::{Js, quote};
 
 pub const STATIC_TOPOLOGY_SOURCE_IDENTITY_VERSION: &str = "vigo.routing.static-topology-source.v3";
@@ -370,6 +371,16 @@ pub fn admit_store(db: &Connection, store: &Path) -> Result<Js> {
                     "required_table_missing",
                     &format!("Required table \"{table}\" is missing."),
                 ));
+            }
+            // Compact departures are read through a view of their name.
+            Some((kind, _)) if *table == "connections" && kind == "view" => {
+                if !departures::is_compact(db)? {
+                    return Err(admission_error(
+                        store,
+                        "required_table_wrong_type",
+                        "Required table \"connections\" is an unknown view.",
+                    ));
+                }
             }
             Some((kind, owner)) if kind != "table" || owner != table => {
                 return Err(admission_error(

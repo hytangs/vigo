@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import JSZip from 'jszip'
 import { DatabaseSync } from 'node:sqlite'
+import { originalDepartures } from './helpers/original-departures.mjs'
 import {
   buildNationalGtfsStore,
   buildNationalStaticTopologySidecar,
@@ -60,7 +61,7 @@ async function buildFixture() {
 async function mutatedCopy(name, sql) {
   const copyPath = path.join(folder, `${name}.sqlite`)
   await fs.copyFile(storePath, copyPath)
-  const db = new DatabaseSync(copyPath)
+  const db = originalDepartures(new DatabaseSync(copyPath))
   db.exec(sql)
   db.close()
   return copyPath

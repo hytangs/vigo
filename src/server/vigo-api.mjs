@@ -1026,6 +1026,26 @@ async function gtfsAnalysisStoreContext(projectId, feedId) {
   }
 }
 
+/**
+ * The compact analyses of a feed's routes as response text, null for a route
+ * the feed lacks. Studio's Network page asks for a City's whole day this way.
+ */
+async function analyzeGtfsRoutes(projectId, body, signal) {
+  const feedId = String(body.feedId || '').trim()
+  const routeIds = body.routeIds.map((id) => String(id ?? '').trim())
+  if (!feedId || !routeIds.length || routeIds.length > 1000 || routeIds.some((id) => !id)) {
+    const error = new Error('feedId and 1 to 1000 routeIds are required for GTFS route analysis.')
+    error.statusCode = 400
+    throw error
+  }
+  const context = await gtfsAnalysisStoreContext(projectId, feedId)
+  const { json } = await nationalRouteWorkerPool.dispatch(context.storePath, 'gtfs-route-analysis', {
+    routeIds, sourceScope: context.sourceScope, compact: true,
+    serviceDate: String(body.serviceDate || '').trim() || undefined,
+  }, signal)
+  return `{"feedId":${JSON.stringify(context.feed.id)},"analyses":${json}}`
+}
+
 async function analyzeGtfsRoute(projectId, body = {}, signal) {
   const feedId = String(body.feedId || '').trim()
   const routeId = String(body.routeId || '').trim()
@@ -1043,7 +1063,7 @@ async function analyzeGtfsRoute(projectId, body = {}, signal) {
     // Full-day pattern traversal must not block map tiles, readiness or routing.
     // Reuse the bounded preparation pool; no second analysis runtime is needed.
     analysis = await nationalRouteWorkerPool.dispatch(context.storePath, 'gtfs-route-analysis', {
-      routeId, sourceScope: context.sourceScope,
+      routeIds: [routeId], sourceScope: context.sourceScope,
       serviceDate: serviceDate || undefined,
     }, signal)
     if (!analysis) {
@@ -1213,15 +1233,16 @@ function cacheProjectSignature(projectId, project) {
   const entry = { revision, svg: null }
   networkSignatureCache.set(projectId, entry)
   while (networkSignatureCache.size > 32) networkSignatureCache.delete(networkSignatureCache.keys().next().value)
-  entry.pending = nationalRouteWorkerPool.dispatch(feedRoutingStoreFile(projectId, feed), 'network-signature', {
-    previews: project.feeds.map(feed => feed.mapPreview),
-  }).then(async ({ svg }) => {
+  const file = path.join(projectMetaDir(projectId), 'network-signature.json')
+  entry.pending = readJson(file).catch(() => null).then(async (known) => {
+    if (known?.revision === revision) { entry.svg = known.svg; return }
+    const { svg } = await nationalRouteWorkerPool.dispatch(feedRoutingStoreFile(projectId, feed), 'network-signature', {
+      previews: project.feeds.map(feed => feed.mapPreview),
+    })
     if (networkSignatureCache.get(projectId) !== entry) return
     entry.svg = svg
     const saved = await readJson(path.join(projectMetaDir(projectId), 'project.json'))
-    if (projectSignatureRevision(saved) === revision) {
-      await writeJsonAtomic(path.join(projectMetaDir(projectId), 'network-signature.json'), { revision, svg })
-    }
+    if (projectSignatureRevision(saved) === revision) await writeJsonAtomic(file, { revision, svg })
   }).catch(() => {}).finally(() => { delete entry.pending })
 }
 
@@ -4613,7 +4634,8 @@ async function route(request, response) {
     if (request.method === 'POST' && action === 'gtfs-route-analysis') {
       const body = await readBody(request)
       await withRequestAbort(request, response, async signal => {
-        sendJson(response, 200, await analyzeGtfsRoute(projectId, body, signal))
+        if (Array.isArray(body?.routeIds)) sendJsonText(response, 200, await analyzeGtfsRoutes(projectId, body, signal))
+        else sendJson(response, 200, await analyzeGtfsRoute(projectId, body, signal))
       })
       return true
     }

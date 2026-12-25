@@ -22,7 +22,7 @@ import {
   selectScenarioChange,
 } from '../../state/scenarioEditor'
 import { scenarioRequestFor } from '../../state/scenarioRequest'
-import { activeCaseFeeds, activeScenario, activeScenarioChange, scenarioLibrary } from '../../state/scenarios'
+import { activeCaseFeeds, activeScenario, activeScenarioChange, adoptCurrentTimetables, scenarioLibrary } from '../../state/scenarios'
 import { selectedProject } from '../../state/scope'
 import { ScenarioNetworkSettings } from '../ScenarioNetworkSettings'
 import { ScenarioHandoff } from './ScenarioHandoff'
@@ -181,7 +181,7 @@ function ScenarioReadiness({ scenario }: { scenario: ScenarioDraft }) {
   const request = useMemo(() => scenarioRequestFor(scenario), [scenario, routes])
   const error = feeds.error || ('error' in request ? request.error : '')
   if (!error) return null
-  return <p className="kit-notice is-warning"><TriangleAlert size={14} aria-hidden="true" /><span>{error}</span></p>
+  return <p className="kit-notice is-warning"><TriangleAlert size={14} aria-hidden="true" /><span>{error}{feeds.outdated ? <> <button type="button" className="kit-text-button" onClick={adoptCurrentTimetables}>Use current timetables</button></> : null}</span></p>
 }
 
 function ScenarioDetail({ scenario }: { scenario: ScenarioDraft }) {

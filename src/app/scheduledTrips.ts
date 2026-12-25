@@ -1,70 +1,87 @@
 import type { LngLat, RouteMetric, ScheduledStop, ScheduledTrip } from '../domain'
 import type { GtfsRouteAnalysis } from './gtfsAnalysis'
 
-/** A trip as the route analysis API sends it, with one object per stop time. */
-type SentTrip = Omit<ScheduledTrip, 'stops' | 'times'> & {
-  stopTimes: Array<ScheduledStop & { arrivalMinutes?: number; departureMinutes?: number }>
+type FrequencyWindows = NonNullable<ScheduledTrip['frequencyWindows']>
+/** Identifier, service, first departure and last arrival, sequences, clocks, headways. */
+type SentTrip = [string, number, number, number, number, number, FrequencyWindows?]
+type SentSchedule = {
+  services: string[]
+  /** Share of the line's length at each stop of the pattern. */
+  progress: number[]
+  sequences: number[][]
+  /** Arrival and departure at each stop, in seconds after the first departure. */
+  clocks: number[][]
+  trips: SentTrip[]
 }
+
+/** A route analysis in the compact form of the API; see `gtfs-analysis-store.mjs`. */
 export type SentRouteAnalysis = Omit<GtfsRouteAnalysis, 'routes'> & {
-  routes: Array<Omit<RouteMetric, 'scheduledTrips'> & { scheduledTrips?: SentTrip[] }>
+  /** Each line's points as a scale and whole steps, or a zero and plain degrees. */
+  lines: Record<string, number[]>
+  routes: Array<Omit<RouteMetric, 'scheduledTrips'> & { line?: string; pairMinutes?: number[]; schedule?: SentSchedule }>
 }
 
-function sameStops(stops: ScheduledStop[], sent: ScheduledStop[]) {
-  return stops.length === sent.length && stops.every((stop, index) => {
-    const other = sent[index]
-    return stop.stopId === other.stopId && stop.sequence === other.sequence && stop.progress === other.progress
-      && stop.shapeIndex === other.shapeIndex && stop.shapeDistanceKm === other.shapeDistanceKm
-  })
+function lineCoordinates([scale, ...steps]: number[]): LngLat[] {
+  const coordinates: LngLat[] = []
+  let lon = 0, lat = 0
+  for (let index = 0; index < steps.length; index += 2) {
+    if (!scale) { coordinates.push([steps[index], steps[index + 1]]); continue }
+    lon += steps[index]
+    lat += steps[index + 1]
+    coordinates.push([lon / scale, lat / scale])
+  }
+  return coordinates
 }
 
-function compactTrips(sent: SentTrip[]): ScheduledTrip[] {
-  // Trips of a pattern almost always call at the same stops, so their lists are few.
-  const lists: ScheduledStop[][] = []
-  return sent.map(({ stopTimes, ...trip }) => {
-    let stops = lists.find((list) => sameStops(list, stopTimes))
-    if (!stops) {
-      stops = stopTimes.map(({ arrivalMinutes: _arrival, departureMinutes: _departure, ...stop }) => stop)
-      lists.push(stops)
-    }
-    return {
-      ...trip,
-      stops,
-      times: stopTimes.flatMap(({ arrivalMinutes, departureMinutes }) => (
-        [arrivalMinutes ?? departureMinutes ?? null, departureMinutes ?? arrivalMinutes ?? null]
-      )),
-    }
-  })
-}
-
-function samePath(left: LngLat[] | undefined, right: LngLat[] | undefined) {
-  return left === right || Boolean(left && right && left.length === right.length
-    && left.every(([lon, lat], index) => lon === right[index][0] && lat === right[index][1]))
+function scheduledTrips({ services, progress, sequences, clocks, trips }: SentSchedule, route: Omit<RouteMetric, 'scheduledTrips'>): ScheduledTrip[] {
+  const { id, routeId = id, patternId = id, directionId, stopIds } = route
+  // A trip whose published calls are disconnected has no stop times to show.
+  const stops: ScheduledStop[][] = sequences.map((list) => list.map((sequence, index) => (
+    { stopId: stopIds[index], sequence, progress: progress[index] }
+  )))
+  return trips.map(([tripId, service, first, last, sequence, clock, frequencyWindows]) => ({
+    tripId,
+    serviceId: services[service],
+    routeId,
+    patternId,
+    directionId,
+    firstDepartureMinutes: first / 60,
+    lastArrivalMinutes: last / 60,
+    ...(frequencyWindows ? { frequencyWindows } : {}),
+    stops: stops[sequence],
+    times: clocks[clock],
+  }))
 }
 
 /**
- * Keep an analysis in the form the page needs. A City's day has hundreds of
- * thousands of stop times, so each trip holds its times as plain numbers beside
- * a stop list its trips share. Patterns drawn along one shape share its points.
+ * Open an analysis as the page reads it. A City's day has hundreds of thousands
+ * of stop times, so trips keep sharing their stop lists and clocks, and
+ * patterns drawn along one line share its points.
  */
-export function compactRouteAnalysis(analysis: SentRouteAnalysis, serviceDate = ''): GtfsRouteAnalysis {
-  const paths: Array<LngLat[] | undefined> = []
+export function openRouteAnalysis({ lines, ...analysis }: SentRouteAnalysis, serviceDate = ''): GtfsRouteAnalysis {
+  const paths = Object.fromEntries(Object.entries(lines).map(([id, steps]) => [id, lineCoordinates(steps)]))
+  const stopPairs = [...analysis.stopPairs]
+  const routes = analysis.routes.map(({ line, pairMinutes, schedule, ...route }) => {
+    pairMinutes?.forEach((medianRuntimeMinutes, index) => stopPairs.push({
+      id: `${route.id}--segment-${index + 1}`, patternId: route.id,
+      fromStopId: route.stopIds[index], toStopId: route.stopIds[index + 1], sequence: index + 1, medianRuntimeMinutes,
+    }))
+    return {
+      ...route,
+      ...(line === undefined ? {} : { coordinates: paths[line] }),
+      ...(schedule ? { scheduledTrips: scheduledTrips(schedule, route) } : {}),
+    }
+  })
   return {
     ...analysis,
-    routes: analysis.routes.map(({ scheduledTrips, ...route }) => {
-      const known = paths.find((path) => samePath(path, route.coordinates))
-      if (!known) paths.push(route.coordinates)
-      return {
-        ...route,
-        coordinates: known ?? route.coordinates,
-        ...(scheduledTrips ? { scheduledTrips: compactTrips(scheduledTrips) } : {}),
-      }
-    }),
-    stopPairs: analysis.stopPairs.map(({ id, patternId, fromStopId, toStopId, sequence, medianRuntimeMinutes }) => (
-      { id, patternId, fromStopId, toStopId, sequence, medianRuntimeMinutes }
-    )),
-    ...(analysis.routes.length ? {} : { emptyRoutes: { serviceDate, routeIds: analysis.memberRouteIds } }),
+    routes,
+    stopPairs,
+    ...(routes.length ? {} : { emptyRoutes: { serviceDate, routeIds: analysis.memberRouteIds } }),
   }
 }
 
-export const arrivalMinutes = (trip: ScheduledTrip, index: number) => trip.times[index * 2] ?? null
-export const departureMinutes = (trip: ScheduledTrip, index: number) => trip.times[index * 2 + 1] ?? null
+const minutesAt = ({ firstDepartureMinutes, times }: ScheduledTrip, position: number) => (
+  position < times.length ? (Math.round(firstDepartureMinutes * 60) + times[position]) / 60 : null
+)
+export const arrivalMinutes = (trip: ScheduledTrip, index: number) => minutesAt(trip, index * 2)
+export const departureMinutes = (trip: ScheduledTrip, index: number) => minutesAt(trip, index * 2 + 1)

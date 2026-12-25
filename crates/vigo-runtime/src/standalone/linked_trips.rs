@@ -502,13 +502,13 @@ fn load_explicit(db: &Connection) -> Result<Explicit> {
     // The (trip_id, stop_sequence) key answers MAX with an endpoint lookup.
     // Joining every connection before grouping repeatedly scanned entire
     // trips just to find their terminal sequence.
-    let mut statement = db.prepare(
-        "SELECT l.from_trip_id,l.to_trip_id,
-          (SELECT MAX(stop_sequence) FROM connections WHERE trip_id=l.from_trip_id) AS terminal,
-          (SELECT MIN(stop_sequence) FROM connections WHERE trip_id=l.to_trip_id)
+    let [_, last] = vigo_format::departures::terminal_sequences(db, "l.from_trip_id")?;
+    let [first, _] = vigo_format::departures::terminal_sequences(db, "l.to_trip_id")?;
+    let mut statement = db.prepare(&format!(
+        "SELECT l.from_trip_id,l.to_trip_id,{last} AS terminal,{first}
           FROM trip_links l WHERE l.transfer_type=4 AND terminal IS NOT NULL
-          GROUP BY l.from_trip_id,l.to_trip_id ORDER BY l.from_trip_id,l.to_trip_id",
-    )?;
+          GROUP BY l.from_trip_id,l.to_trip_id ORDER BY l.from_trip_id,l.to_trip_id"
+    ))?;
     for row in statement.query_map([], |r| {
         Ok(Candidate {
             from: r.get(0)?,

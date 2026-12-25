@@ -7,7 +7,7 @@ import { readyScheduleFeeds, scheduleFeedReady } from '../app/networkSchedule'
 import { findNetworkRoute, findNetworkStop, networkRouteId } from '../app/networkSelection'
 import { bundleFeedId } from '../app/projectState'
 import type { RealtimeInspectRequest } from '../app/realtime'
-import { compactRouteAnalysis, type SentRouteAnalysis } from '../app/scheduledTrips'
+import { openRouteAnalysis, type SentRouteAnalysis } from '../app/scheduledTrips'
 import { createStore, memoizeLast } from '../app/store'
 import type { TripTarget } from '../components/StopArrivalBoard'
 import type { MapScope } from '../components/studio/presentation'
@@ -177,16 +177,17 @@ export async function loadGtfsRouteAnalysis(routeMetric: RouteMetric, selectedId
   routeAnalysisRequestId = requestId
   network.set({ routeAnalysisRouteId: selectedId, routeAnalysisError: '' })
   try {
-    const result = await apiJson<{ feedId: string; analysis: SentRouteAnalysis }>(
+    const result = await apiJson<{ feedId: string; analyses: [SentRouteAnalysis | null] }>(
       `/api/projects/${encodeURIComponent(projectId)}/gtfs-route-analysis`,
       {
         method: 'POST',
         signal: controller.signal,
-        body: JSON.stringify({ feedId, routeId, serviceDate }),
+        body: JSON.stringify({ feedId, routeIds: [routeId], serviceDate }),
       },
     )
     if (controller.signal.aborted || routeAnalysisRequestId !== requestId) return
-    const analysis = compactRouteAnalysis(result.analysis, serviceDate)
+    if (!result.analyses[0]) throw new Error('No scheduled service patterns were found for this route.')
+    const analysis = openRouteAnalysis(result.analyses[0], serviceDate)
     updateProjects((current) => current.map((project) => (
       project.id === projectId
         ? mergeGtfsRouteAnalysis(project, result.feedId, analysis)

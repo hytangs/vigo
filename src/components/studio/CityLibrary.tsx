@@ -1,4 +1,4 @@
-import { quietMapLabel } from './presentation'
+import { citySignatureUrl, quietMapLabel } from './presentation'
 
 import { AlertTriangle, ArrowUpRight, Check, Database, FolderOpen, FolderPlus, Map, Pencil, Plus, RefreshCw, Search, Settings, Trash2 } from 'lucide-react'
 import { useState } from 'react'
@@ -32,9 +32,8 @@ function updatedLabel(updatedAt: string, now = new Date()) {
 }
 
 /** The City's own network, drawn by the local server from its map preview. */
-export function NetworkSignature({ projectId, revision, empty = false }: { projectId: string; revision: string; empty?: boolean }) {
+export function NetworkSignature({ url, empty = false }: { url: string; empty?: boolean }) {
   const [failedUrl, setFailedUrl] = useState('')
-  const url = `/api/projects/${encodeURIComponent(projectId)}/signature?v=2:${encodeURIComponent(revision)}`
   if (empty) return <span className="city-signature-fallback is-empty"><Map size={24} strokeWidth={1.3} aria-hidden="true" /><small>No timetable yet</small></span>
   if (failedUrl === url) return <span className="city-signature-fallback"><Map size={24} strokeWidth={1.3} aria-hidden="true" /><small>Preview unavailable</small></span>
   return (
@@ -142,7 +141,7 @@ export function ProjectsPage({
             return (
               <article key={project.id} className={classNames('city-library-card', isSelected && 'is-current', project.id === featuredId && 'is-featured')} aria-label={project.name} aria-busy={isSelected && previewLoading ? true : undefined}>
                 <div className="city-card-signature">
-                  <NetworkSignature projectId={project.id} revision={`${project.updatedAt}:${project.summary.routes}`} empty={!project.summary.routes} />
+                  <NetworkSignature url={citySignatureUrl(project.id, project.updatedAt, project.summary.routes)} empty={!project.summary.routes} />
                   {isSelected && previewLoading ? <span className="city-card-loading" role="status" aria-live="polite"><span className="signal-loader" aria-hidden="true" />Opening City…</span> : null}
                   <span className="city-state" data-state={readiness.state}>{readiness.state === 'ready' ? <Check size={13} /> : null}{readiness.label}</span>
                 </div>

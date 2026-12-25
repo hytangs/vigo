@@ -708,7 +708,7 @@ impl AccessStore {
             }
         }
         let has_connection_permissions: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='connection_permissions')",
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='connection_permissions')",
             [],
             |r| r.get(0),
         )?;
@@ -1022,7 +1022,8 @@ impl AccessStore {
         Ok(())
     }
 
-    /// Write `project.sqlite.access-context.bin` (`persistPreparedAccessContext`).
+    /// Write `project.sqlite.access-context.bin` (`persistPreparedAccessContext`)
+    /// and its columns.
     pub fn persist(&self) -> Result<u64> {
         let mut evidence: Vec<Js> = vec![];
         let mut evidence_index: HashMap<String, usize> = HashMap::new();
@@ -1221,6 +1222,7 @@ impl AccessStore {
         let mut target = self.path.as_os_str().to_owned();
         target.push(".access-context.bin");
         super::write_private(Path::new(&target), &bytes)?;
+        crate::standalone::access_columns::write(Path::new(&target))?;
         Ok(bytes.len() as u64)
     }
 }

@@ -5,7 +5,7 @@ use super::{
     City, Result, fail,
     pattern::{Pattern, matches},
 };
-use crate::standalone::{linked_trips::has_table, number};
+use crate::standalone::number;
 use chrono::NaiveDate;
 use serde_json::{Value, json};
 use vigo_format::js_math::{cos, hypot};
@@ -216,7 +216,7 @@ pub(super) fn trips(city: &City, date: NaiveDate, s: &Value, pattern: &Pattern) 
     }
     let today = city.services_on(date)?;
     let previous = city.services_on(date.pred_opt().ok_or("Invalid service date")?)?;
-    let mut stmt=city.db.prepare_cached(if has_table(&city.db,"connection_permissions")? {
+    let mut stmt=city.db.prepare_cached(if City::connection_permissions(&city.db)? {
         "SELECT c.service_id,c.departure,c.arrival,COALESCE(p.can_board,1),COALESCE(p.can_alight,1)
          FROM connections c LEFT JOIN connection_permissions p USING(trip_id, stop_sequence)
          WHERE c.trip_id=? ORDER BY c.stop_sequence"

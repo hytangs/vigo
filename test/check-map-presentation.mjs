@@ -163,7 +163,7 @@ const vehiclePreview = {
         { stopId: 'feed::stop-b', sequence: 2, progress: 0.5 },
         { stopId: 'feed::stop-c', sequence: 3, progress: 1 },
       ],
-      times: [480, 480, 490, 491, 500, 500],
+      times: [0, 0, 600, 660, 1200, 1200],
     }],
   }],
   stops: [],
@@ -231,7 +231,7 @@ const overnightPreview = {
       firstDepartureMinutes: 60 + offset,
       lastArrivalMinutes: 80 + offset,
       stops: [0, 1, 2].map((index) => ({ stopId: `stop-${index}`, sequence: index + 1, progress: index / 2 })),
-      times: [60, 70, 80].flatMap((minute) => [minute + offset, minute + offset]),
+      times: [0, 600, 1200].flatMap((second) => [second, second]),
     })),
   }],
 }

@@ -118,6 +118,7 @@ export function routeFeatures(
             shortName: route.shortName,
             longName: route.longName,
             color: route.color,
+            routeType: route.routeType ?? null,
             tripCount: route.tripCount,
             status: route.status,
             headwayMinutes: route.headwayMinutes,

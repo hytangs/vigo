@@ -2,6 +2,8 @@
 pub mod timetable;
 pub use timetable::*;
 
+pub mod departures;
+
 mod error;
 pub mod snapshot;
 pub use error::{FormatError, FormatErrorCode, FormatResult};

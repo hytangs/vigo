@@ -15,6 +15,13 @@ export type CityDataGrouping = {
   assignCase: (scenarioId: string, groupId: string) => void
 }
 
+/** Drop removed timetables from a group; an emptied group takes every timetable the City has now. */
+export function currentFeedIds(group: CityDataGroup, project: VigoProject) {
+  const present = project.feeds.map(feed => feed.id)
+  const kept = group.feedIds.filter(id => present.includes(id))
+  return kept.length ? kept : present
+}
+
 export function caseFeedSelection(value: CityDataGroups, caseId: string, project: VigoProject) {
   const group = value.groups.find(entry => entry.id === value.cases[caseId])
   const feedIds = [...new Set(group?.feedIds ?? [])]
@@ -24,5 +31,6 @@ export function caseFeedSelection(value: CityDataGroups, caseId: string, project
     : feedIds.some(id => project.feeds.find(feed => feed.id === id)?.routingStore?.routingEligibility === 'unsupported') ? `${group.name} contains unsupported timetable data.`
     : feedIds.some(id => project.feeds.find(feed => feed.id === id)?.routingStore?.status !== 'ready') ? `Wait for the timetables in ${group.name} to finish preparing.`
     : ''
-  return { group, feedIds, error }
+  const outdated = Boolean(group?.feedIds.some(id => !project.feeds.some(feed => feed.id === id))) && project.feeds.length > 0
+  return { group, feedIds, error, outdated }
 }

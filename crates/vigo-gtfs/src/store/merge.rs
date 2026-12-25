@@ -11,6 +11,7 @@ use super::*;
 use crate::jsval;
 use std::collections::HashMap;
 use std::time::Instant;
+use vigo_format::departures;
 use vigo_format::js::{Js, locale_compare};
 
 const NEARBY_TRANSFER_CELL_DEGREES: f64 = 0.01;
@@ -18,10 +19,11 @@ const NEARBY_TRANSFER_CELL_DEGREES: f64 = 0.01;
 /// `serviceTimeBounds(db)`: first departure and last arrival, including
 /// frequency tails after their windows.
 pub(crate) fn service_time_bounds(db: &Connection) -> Result<(f64, f64)> {
-    Ok(db.query_row(
+    let calls = departures::all_calls(db)?;
+    let sql = format!(
         "SELECT COALESCE(MIN(first), 0) AS first, COALESCE(MAX(last), 0) AS last
     FROM (
-      SELECT MIN(departure) AS first, MAX(arrival) AS last FROM connections
+      SELECT MIN(earliest + departure) AS first, MAX(latest + arrival) AS last FROM {calls}
       UNION ALL
       SELECT f.start_time AS first, f.end_time + h.duration AS last
       FROM frequencies f
@@ -30,10 +32,11 @@ pub(crate) fn service_time_bounds(db: &Connection) -> Result<(f64, f64)> {
         FROM headway_connections GROUP BY trip_id
       ) h ON h.trip_id = f.trip_id
       WHERE f.exact_times = 0
-    )",
-        [],
-        |row| Ok((row.get::<_, f64>(0)?, row.get::<_, f64>(1)?)),
-    )?)
+    )"
+    );
+    Ok(db.query_row(&sql, [], |row| {
+        Ok((row.get::<_, f64>(0)?, row.get::<_, f64>(1)?))
+    })?)
 }
 
 /// `linkNearbyTransferStops(db)`: the radial candidate count. No transfer
@@ -308,7 +311,7 @@ pub(crate) fn merged_metadata(
                 .map(|s| number_field(s, "stopTimeCount"))
                 .sum::<f64>(),
         )
-        .set("connectionCount", count("connections")?)
+        .set("connectionCount", departures::count(db)? as f64)
         .set("minimumServiceTimeSeconds", first)
         .set("maximumServiceTimeSeconds", last)
         .set(
@@ -495,6 +498,7 @@ pub fn merge_stores(
     let outcome = (|| -> Result<Js> {
         configure_build_database(&db)?;
         create_schema(&db)?;
+        let mut departures = departures::Writer::new(&db)?;
         for (index, descriptor) in descriptors.iter().enumerate() {
             let alias = format!("source_{index}");
             let prefix = format!("{}\u{1f}", descriptor.scope);
@@ -524,15 +528,11 @@ pub fn merge_stores(
           INSERT INTO calendar_dates SELECT {p} || service_id, date, exception_type FROM {alias}.calendar_dates;
           INSERT INTO transfers SELECT {p} || from_stop_id, {p} || to_stop_id, transfer_type, min_transfer_time FROM {alias}.transfers;
           INSERT INTO transfer_provenance SELECT {p} || from_stop_id, {p} || to_stop_id, provenance, evidence_fingerprint, path_distance_m FROM {alias}.transfer_provenance;
-          INSERT INTO frequencies SELECT {p} || trip_id, start_time, end_time, headway_secs, exact_times FROM {alias}.frequencies;
-          INSERT INTO connections SELECT departure, arrival, {p} || trip_id, {p} || route_id, {p} || service_id, direction_id, {p} || from_stop_id, {p} || to_stop_id, stop_sequence FROM {alias}.connections;"
+          INSERT INTO frequencies SELECT {p} || trip_id, start_time, end_time, headway_secs, exact_times FROM {alias}.frequencies;"
                 ))?;
                 let has = |sql: String| -> Result<bool> {
                     Ok(db.query_row(&sql, [], |_| Ok(())).optional()?.is_some())
                 };
-                let permissions = has(format!(
-                    "SELECT 1 AS ready FROM {alias}.sqlite_master WHERE type='table' AND name='connection_permissions'"
-                ))?;
                 if has(format!(
                     "SELECT 1 FROM {alias}.sqlite_master WHERE name='trip_origins'"
                 ))? {
@@ -570,9 +570,7 @@ pub fn merge_stores(
                 ))? {
                     db.execute_batch(&format!("INSERT INTO trip_operations SELECT {p} || trip_id, CASE WHEN block_id IS NULL THEN NULL ELSE {p} || block_id END, bikes_allowed FROM {alias}.trip_operations"))?;
                 }
-                if permissions {
-                    db.execute_batch(&format!("INSERT INTO connection_permissions SELECT {p} || trip_id, stop_sequence, can_board, can_alight FROM {alias}.connection_permissions;"))?;
-                }
+                departures.copy(&alias, &prefix)?;
                 Ok(())
             })();
             match copied {
@@ -584,6 +582,7 @@ pub fn merge_stores(
             }
             db.execute_batch(&format!("DETACH DATABASE {alias}"))?;
         }
+        drop(departures);
         report(progress, "Linking nearby interchanges", 0.76, "");
         let candidates = link_nearby_transfer_stops(&db)?;
         report(progress, "Building routing indexes", 0.88, "");

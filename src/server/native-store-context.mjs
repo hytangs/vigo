@@ -16,7 +16,7 @@ export function nativeStoreContext(storePath, streetPath) {
     const metadata = Object.fromEntries(db.prepare('SELECT key, value FROM metadata').all().map(({ key: name, value }) => {
       try { return [name, JSON.parse(value)] } catch { return [name, value] }
     }))
-    const permissions = db.prepare("SELECT 1 AS ready FROM sqlite_master WHERE type = 'table' AND name = 'connection_permissions'").get()
+    const permissions = db.prepare("SELECT 1 AS ready FROM sqlite_master WHERE name = 'connection_permissions'").get()
     const { routingDataSemantics } = routingSemanticsFromMetadata(metadata, permissions?.ready === 1)
     context = {
       // Feeds in several zones share the City clock recorded as timezone.

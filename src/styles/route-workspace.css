@@ -326,17 +326,19 @@
 .pathfinder-leg-segment.is-wait { background: repeating-linear-gradient(90deg, var(--fill-3) 0 3px, transparent 3px 5px); }
 
 .pathfinder-group-services { color: var(--text-1); font-size: var(--type-sm); font-weight: 500; }
-.pathfinder-route-footer { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 6px; min-width: 0; color: var(--text-3); font-size: var(--type-sm); }
+/* Each fact carries its separator in a left gutter that is clipped, so a line never starts with one. */
+.pathfinder-route-footer { display: flex; flex-wrap: wrap; align-items: baseline; min-width: 0; margin-left: -14px; clip-path: inset(0 0 0 14px); color: var(--text-3); font-size: var(--type-sm); }
 .pathfinder-route-rationale { color: var(--text-2); font-weight: 500; }
 .pathfinder-route-list > :first-child .pathfinder-route-rationale,
 .pathfinder-route-card.is-recommended .pathfinder-route-rationale { color: var(--signal-text); }
-.pathfinder-route-metrics { display: inline-flex; gap: 6px; }
+.pathfinder-route-footer > :is(.pathfinder-route-rationale, .pathfinder-route-sequence),
+.pathfinder-route-metrics > span { position: relative; padding-left: 14px; }
+.pathfinder-route-metrics { display: inline-flex; }
 .pathfinder-route-metrics > span { display: inline-flex; align-items: baseline; gap: 3px; white-space: nowrap; }
 .pathfinder-route-metrics > span::before,
-.pathfinder-route-sequence::before { color: var(--text-4); content: "·"; }
+.pathfinder-route-sequence::before { position: absolute; left: 5px; color: var(--text-4); content: "·"; }
 .pathfinder-route-metrics b { color: var(--text-2); font-weight: 500; }
 .pathfinder-route-sequence { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pathfinder-route-sequence::before { margin-right: 6px; }
 
 .pathfinder-group-departures { display: grid; margin: 2px 6px 0; padding: 4px 0 0 10px; border-left: 2px solid var(--line-2); }
 

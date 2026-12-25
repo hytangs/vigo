@@ -3,7 +3,7 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { importTestModules } from './helpers/import-test-modules.mjs'
 
-const [presentation, analysis, { NetworkTimetable }, { compactRouteAnalysis }, { createScheduleCollection }] = await importTestModules('app/gtfsPresentation.ts', 'app/gtfsAnalysis.ts', 'components/NetworkTimetable.tsx', 'app/scheduledTrips.ts', 'app/networkScheduleCollection.ts')
+const [presentation, analysis, { NetworkTimetable }, { openRouteAnalysis }, { createScheduleCollection }] = await importTestModules('app/gtfsPresentation.ts', 'app/gtfsAnalysis.ts', 'components/NetworkTimetable.tsx', 'app/scheduledTrips.ts', 'app/networkScheduleCollection.ts')
 const stops = [
   { id: 'a', name: 'Harvard', platformCode: '1' },
   { id: 'b', name: 'Central' },
@@ -65,7 +65,7 @@ assert.deepEqual(merged.feeds[0].mapPreview.stopPairs.map((pair) => pair.id), ['
   const shell = (id) => ({ id, routeId: id, stopIds: [], tripCount: 2, serviceVariantCount: 1 })
   const project = { feeds: [{ id: 'feed-a', routeMetrics: [shell('S1'), shell('S2'), shell('R')], stopMetrics: [], mapPreview: { routes: [shell('S1'), shell('S2'), shell('R')], stops: [], stopPairs: [] } }] }
   const collection = createScheduleCollection()
-  for (const id of ['S1', 'S2']) collection.add({ feedId: 'feed-a', analysis: compactRouteAnalysis({ memberRouteIds: [id], routes: [], stops: [], stopPairs: [] }, '2026-12-24') })
+  for (const id of ['S1', 'S2']) collection.add({ feedId: 'feed-a', analysis: openRouteAnalysis({ memberRouteIds: [id], lines: {}, routes: [], stops: [], stopPairs: [] }, '2026-12-24') })
   const [{ analysis: day }] = collection.finish()
   const { routes } = analysis.mergeGtfsRouteAnalysis(project, 'feed-a', day).feeds[0].mapPreview
   const complete = (date) => routes.map((entry) => analysis.routeHasCompleteGtfsAnalysis(entry, { routes }, date))

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mapFitPadding, previewStopBounds } from '../src/app/mapViewport.ts'
+import { mapFitPadding, mapOcclusion, previewStopBounds } from '../src/app/mapViewport.ts'
 
 // Route and Analyze retain preview stops even when their map layers are hidden.
 // A camera fit must use those coordinates without building a GeoJSON source.
@@ -45,3 +45,16 @@ assert.ok(compact.bottom > compact.top, 'Compact maps still reserve more room fo
 assert.deepEqual(mapFitPadding(NaN, Infinity), { top: 0, right: 0, bottom: 0, left: 0 })
 
 console.log('Map viewport checks passed: hidden-layer city context, valid coordinates, preserved outlier policy, and bounded compact padding.')
+
+// A side panel and a bar along the top both keep the camera out from under them.
+const box = (left, top, right, bottom) => ({ left, top, right, bottom, width: right - left, height: bottom - top })
+const covered = (width, height, ...panels) => mapOcclusion({
+  getBoundingClientRect: () => box(0, 0, width, height),
+  ownerDocument: { querySelectorAll: () => panels.map(([edge, ...sides]) => ({
+    getAttribute: () => edge, getBoundingClientRect: () => box(...sides),
+  })) },
+})
+assert.deepEqual(covered(1400, 900, ['', 12, 12, 370, 890], ['top', 380, 16, 1384, 74]), { top: 74, right: 0, bottom: 0, left: 370 })
+assert.deepEqual(covered(1400, 900, ['', 1000, 12, 1388, 890]), { top: 0, right: 400, bottom: 0, left: 0 })
+assert.deepEqual(covered(390, 600, ['', 0, 0, 390, 300], ['top', 8, 8, 382, 50]), { top: 50, right: 0, bottom: 0, left: 0 },
+  'A panel over most of a narrow map stacks above it; the bar still counts')

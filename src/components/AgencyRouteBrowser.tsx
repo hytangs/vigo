@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { ChevronRight, Search, X } from 'lucide-react'
 import type { AgencyState } from '../agency/types'
 import { browseRoutes, routeBrowserFreshness, routeDelayLabel, routeHasAttention, type RouteBrowserFilter, type RouteBrowserSort } from '../agency/routeBrowser'
+import { classNames } from '../domain'
 import { routeDelaySeverity } from './AgencyOverview'
 import { AgencyRouteRow } from './AgencyRouteBadge'
 
@@ -47,19 +48,23 @@ export function AgencyRouteBrowser({ state, onSelect, initialFilter = 'all', onF
       <p id={`${id}-results`} className="agency-caption" role="status">{visible.length < routes.length ? `${visible.length} of ${routes.length}` : `${routes.length}`} {hasFilters ? 'matching ' : ''}{routes.length === 1 ? 'route' : 'routes'}</p>
       <select aria-label="Sort routes" className="agency-route-sort" value={sort} onChange={event => { setSort(event.target.value as RouteBrowserSort); setLimit(50) }}><option value="name">By name</option><option value="attention">Needs attention first</option><option value="delay">Largest predicted delay</option></select>
     </div>
-    {!freshness.predictions ? <p className="agency-route-status" role="status">{freshness.label}. Unreported service is unknown.</p> : null}
+    {!freshness.predictions ? <p className={classNames('agency-route-status', (state.connected || refreshFailed) && 'needs-attention')} role="status">{freshness.label}. Unreported service is unknown.</p> : null}
 
     {visible.length ? <div className="agency-route-list kit-group" aria-describedby={`${id}-results`}>{visible.map(route => {
       const delay = routeDelayLabel(route, freshness)
       const reporting = freshness.predictions && route.reportingTrips > 0
       const alertCount = freshness.alerts ? route.alerts : 0
       const spacing = reporting && route.headway === 'changed'
-      return <AgencyRouteRow key={route.id} route={route} severity={delay ? routeDelaySeverity(route) : undefined} detailClassName="agency-route-list-detail" onSelect={() => onSelect(route.id)}>
-        <span>{reporting ? `${route.reportingTrips} ${route.reportingTrips === 1 ? 'trip report' : 'trip reports'}` : freshness.predictions ? 'No current trip reports' : 'Timetable'}{alertCount ? ` · ${alertCount} ${alertCount === 1 ? 'alert' : 'alerts'}` : ''}</span>
+      // The list says once that it shows the timetable; a row adds what is known beyond it.
+      const reports = reporting ? `${route.reportingTrips} ${route.reportingTrips === 1 ? 'trip report' : 'trip reports'}` : freshness.predictions ? 'No current trip reports' : ''
+      const alerts = alertCount ? `${alertCount} ${alertCount === 1 ? 'alert' : 'alerts'}` : ''
+      const summary = [reports, alerts].filter(Boolean).join(' · ')
+      return <AgencyRouteRow key={route.id} route={route} severity={delay ? routeDelaySeverity(route) : undefined} detailClassName="agency-route-list-detail" onSelect={() => onSelect(route.id)}>{summary || delay || spacing || freshness.attentionRouteIds.has(route.id) ? <>
+        {summary ? <span>{summary}</span> : null}
         {delay ? <span className="agency-route-indicator" data-severity={routeDelaySeverity(route)} title="Largest predicted delay among reporting trips’ next departures in the assessment window.">{delay} predicted</span> : null}
         {spacing ? <span className="agency-route-indicator" data-severity="watch" title="At least one fully reporting departure pair has different predicted spacing from the timetable.">Spacing changed</span> : null}
         {freshness.attentionRouteIds.has(route.id) ? <span className="agency-route-indicator" data-severity="info">Service change reported</span> : null}
-      </AgencyRouteRow>
+      </> : null}</AgencyRouteRow>
     })}</div> : null}
     {routes.length > limit ? <button type="button" className="kit-button agency-show-more" onClick={() => setLimit(value => value + 50)}>More routes <span>({routes.length - limit} remaining)</span><ChevronRight size={13} aria-hidden="true" /></button> : null}
     {!routes.length ? <div className="agency-route-empty"><Search size={22} aria-hidden="true" /><strong>{search.trim() ? `No routes match “${search.trim()}”.` : filter === 'reporting' ? 'No current trip reports' : filter === 'attention' ? 'No routes in this review list' : 'No routes in this City'}</strong><p>{filter === 'attention' || filter === 'reporting' ? 'Missing reports do not establish normal service. Browse all routes or check the live sources.' : state.routes.length ? 'Try a route number, destination or a broader search.' : 'Import a timetable to explore its routes.'}</p>{hasFilters ? <button type="button" className="kit-text-button" onClick={reset}>Reset filters <ChevronRight size={13} aria-hidden="true" /></button> : null}</div> : null}

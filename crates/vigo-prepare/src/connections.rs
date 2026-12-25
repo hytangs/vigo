@@ -1,7 +1,8 @@
-//! Stream admitted stop times into the permanent 0.5 connections layout.
+//! Stream admitted stop times into a routing store's departures.
 //! The caller must close its SQLite handles before transferring ownership here.
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
+use vigo_format::departures::{self, Call, Writer};
 use vigo_route::types::*;
 
 type CompileResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -124,10 +125,22 @@ struct Instance {
     offset: f64,
 }
 struct Trip {
+    id: String,
     route: String,
     service: String,
     direction: Option<String>,
     instances: Option<Vec<Instance>>,
+    /// The trip's own calls, which each instance makes at its offset.
+    calls: Vec<Ride>,
+}
+/// A ride between two calls. A feed's clocks and sequences are whole.
+struct Ride {
+    sequence: i64,
+    departure: i64,
+    arrival: i64,
+    from: String,
+    to: String,
+    permission: Option<(i64, i64)>,
 }
 
 // GTFS end_time is exclusive: no departure is invented when service ceases
@@ -166,6 +179,68 @@ fn frequency_instances(db: &Connection, trip: &str, start: f64) -> CompileResult
     Ok(instances)
 }
 
+/// Write a trip once all its calls are read.
+fn finish(
+    trip: Trip,
+    headway: bool,
+    writer: &mut Writer,
+    insert_headway: &mut rusqlite::Statement,
+    result: &mut GtfsConnectionResult,
+) -> CompileResult<()> {
+    let instances = trip.instances.unwrap_or_default();
+    if trip.calls.is_empty() {
+        return Ok(());
+    }
+    let written = (trip.calls.len() * instances.len()) as f64;
+    result.connection_count += written;
+    if instances.iter().any(|i| i.trip_id != trip.id) {
+        result.exact_frequency_expanded_connection_count += written;
+    }
+    if !headway {
+        let calls: Vec<Call> = trip
+            .calls
+            .iter()
+            .map(|c| Call {
+                sequence: c.sequence,
+                departure: c.departure,
+                arrival: c.arrival,
+                from: &c.from,
+                to: &c.to,
+                permission: c.permission,
+            })
+            .collect();
+        let shared = departures::Trip {
+            route: &trip.route,
+            service: &trip.service,
+            direction: trip.direction.as_deref(),
+        };
+        let shifted = instances
+            .iter()
+            .map(|i| (i.trip_id.as_str(), i.offset as i64));
+        writer.trips(shared, &calls, shifted)?;
+        return Ok(());
+    }
+    for instance in &instances {
+        for call in &trip.calls {
+            insert_headway.execute(params![
+                call.departure + instance.offset as i64,
+                call.arrival + instance.offset as i64,
+                instance.trip_id,
+                trip.route,
+                trip.service,
+                trip.direction,
+                call.from,
+                call.to,
+                call.sequence
+            ])?;
+            if let Some(permission) = call.permission {
+                writer.permission(&instance.trip_id, call.sequence, permission)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn compile(
     db: &Connection,
     stage: &Connection,
@@ -198,8 +273,7 @@ fn compile(
         .collect::<std::result::Result<_, _>>()?;
     let mut insert_headway =
         db.prepare("INSERT INTO headway_connections VALUES(?,?,?,?,?,?,?,?,?)")?;
-    let mut insert = db.prepare("INSERT INTO connections VALUES(?,?,?,?,?,?,?,?,?)")?;
-    let mut permissions = db.prepare("INSERT INTO connection_permissions VALUES(?,?,?,?)")?;
+    let mut writer = Writer::new(db)?;
     let mut source = stage.prepare("SELECT trip_id,stop_sequence,stop_id,arrival,departure,can_board,can_alight FROM stop_times ORDER BY trip_id,stop_sequence")?;
     let mut rows = source.query([])?;
     let mut previous: Option<StopTime> = None;
@@ -243,13 +317,19 @@ fn compile(
             .as_ref()
             .is_none_or(|prev| prev.trip_id != row.trip_id)
         {
+            if let Some(trip) = trip.take() {
+                let headway = headway_trips.contains_key(&trip.id);
+                finish(trip, headway, &mut writer, &mut insert_headway, &mut result)?;
+            }
             let referenced = trip_lookup
                 .query_row([&row.trip_id], |r| {
                     Ok(Trip {
+                        id: row.trip_id.clone(),
                         route: r.get(0)?,
                         service: r.get(1)?,
                         direction: r.get(2)?,
                         instances: None,
+                        calls: Vec::new(),
                     })
                 })
                 .optional()?;
@@ -329,36 +409,16 @@ fn compile(
                 trip.instances = Some(instances);
             }
             if let (Some(departure), Some(arrival)) = (departure, arrival) {
-                for instance in trip.instances.as_ref().expect("instances initialized") {
-                    let target = if headway_trips.contains_key(&row.trip_id) {
-                        &mut insert_headway
-                    } else {
-                        &mut insert
-                    };
-                    target.execute(params![
-                        departure + instance.offset,
-                        arrival + instance.offset,
-                        instance.trip_id,
-                        trip.route,
-                        trip.service,
-                        trip.direction,
-                        prev.stop_id,
-                        row.stop_id,
-                        prev.sequence
-                    ])?;
-                    if !prev.can_board || !row.can_alight {
-                        permissions.execute(params![
-                            instance.trip_id,
-                            prev.sequence,
-                            i32::from(prev.can_board),
-                            i32::from(row.can_alight)
-                        ])?;
-                    }
-                    result.connection_count += 1.0;
-                    if instance.trip_id != row.trip_id {
-                        result.exact_frequency_expanded_connection_count += 1.0;
-                    }
-                }
+                let restricted = !prev.can_board || !row.can_alight;
+                trip.calls.push(Ride {
+                    sequence: prev.sequence as i64,
+                    departure: departure as i64,
+                    arrival: arrival as i64,
+                    from: prev.stop_id.clone(),
+                    to: row.stop_id.clone(),
+                    permission: restricted
+                        .then(|| (i64::from(prev.can_board), i64::from(row.can_alight))),
+                });
                 if row.sequence > prev.sequence + 1.0 {
                     result.bridged_untimed_gap_count += 1.0;
                 }
@@ -367,6 +427,10 @@ fn compile(
         if row.arrival.is_some() || row.departure.is_some() {
             previous = Some(row);
         }
+    }
+    if let Some(trip) = trip {
+        let headway = headway_trips.contains_key(&trip.id);
+        finish(trip, headway, &mut writer, &mut insert_headway, &mut result)?;
     }
     Ok(result)
 }

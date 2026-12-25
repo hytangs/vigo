@@ -1,4 +1,4 @@
-import type { FilterSpecification, LayerSpecification, Map as MapLibreMap, VectorTileSource } from 'maplibre-gl'
+import type { ExpressionSpecification, FilterSpecification, LayerSpecification, Map as MapLibreMap, VectorTileSource } from 'maplibre-gl'
 import type { LngLat } from '../domain'
 
 const sourceId = 'vigo-network'
@@ -31,18 +31,29 @@ export const contextHoverLayerId = 'vigo-context-routes-hover'
 export const networkTileStopLayerIds = tiledLayers.stops.map(networkTileLayerId)
 export const networkTileRouteLayerIds = tiledLayers.routes.map(networkTileLayerId)
 
+/** Rail, tram and ferry carry the network's shape; buses fill it in. */
+export const busRoute: ExpressionSpecification = ['==', ['to-number', ['get', 'routeType'], -1], 3]
+
 const contextRouteLayer: LayerSpecification = {
   id: contextRouteLayerId,
   type: 'line',
   source: sourceId,
   'source-layer': 'routes',
   filter: ['==', ['get', 'featureId'], '__none__'],
-  layout: { 'line-cap': 'round', 'line-join': 'round', visibility: 'none' },
+  layout: { 'line-cap': 'round', 'line-join': 'round', 'line-sort-key': ['case', busRoute, 0, 1], visibility: 'none' },
   paint: {
     'line-color': ['get', 'color'],
-    'line-width': ['interpolate', ['linear'], ['zoom'], 8, 0.8, 12, 1.8, 16, 3.4],
-    'line-opacity': ['interpolate', ['linear'], ['zoom'], 8, 0.26, 13, 0.18, 16, 0.14],
+    'line-width': ['interpolate', ['linear'], ['zoom'],
+      8, ['case', busRoute, 0.45, 1], 12, ['case', busRoute, 1.1, 2.2], 16, ['case', busRoute, 2.4, 3.8]],
+    'line-opacity': contextRouteOpacity(false),
   },
+}
+
+/** Quiet under a query; clearer where a line can be picked. */
+export function contextRouteOpacity(pickable: boolean): ExpressionSpecification {
+  return pickable
+    ? ['interpolate', ['linear'], ['zoom'], 8, 0.7, 13, 0.5, 16, 0.4]
+    : ['interpolate', ['linear'], ['zoom'], 8, 0.55, 13, 0.32, 16, 0.2]
 }
 
 /** Rail, tram and ferry orient a query; bus-only Cities fall back to frequent routes. */

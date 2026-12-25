@@ -256,10 +256,12 @@ parentPort.on('message', async (message) => {
       const { networkSignatureSvg } = await import('./network-signature.mjs')
       result = { svg: networkSignatureSvg(request.previews) }
     } else if (operation === 'gtfs-route-analysis') {
-      const { readGtfsRouteAnalysis } = await import('./gtfs-analysis-store.mjs')
-      result = readGtfsRouteAnalysis(storePath, request.routeId, {
-        sourceScope: request.sourceScope, serviceDate: request.serviceDate,
-      })
+      const { readGtfsRouteAnalyses } = await import('./gtfs-analysis-store.mjs')
+      const { routeIds, ...options } = request
+      const analyses = readGtfsRouteAnalyses(storePath, routeIds, options)
+      // A whole City's day is large; as text it reaches the page without being
+      // copied and serialized again on the server's own thread.
+      result = options.compact ? { json: JSON.stringify(analyses) } : analyses[0]
     } else if (operation === 'prepare-street') {
       const streetStore = await prepareStreetStore(request, (progress) => parentPort.postMessage({ type: 'progress', id, progress, workerInstance }))
       result = {

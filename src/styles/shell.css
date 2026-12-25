@@ -240,18 +240,6 @@
   justify-content: flex-end;
 }
 
-.topbar-project-action {
-  min-width: 0;
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  cursor: pointer;
-}
-
-.topbar-project-action svg {
-  flex: 0 0 auto;
-}
-
 .icon-button {
   width: 30px;
   min-width: 30px;

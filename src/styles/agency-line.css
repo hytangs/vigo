@@ -92,15 +92,17 @@
   .agency-view-switch button { padding: 4px 6px; font-size: 10px; }
   .view-agency .route-map-shell .map-live-card.has-vehicle-timing { max-height: calc(100% - 80px); }
 }
-.agency-trip-controls { display: flex; flex-wrap: wrap; gap: 12px; }
+.agency-trip-controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .agency-trip-controls label { display: grid; gap: 6px; min-width: 0; font-size: 12px; }
-.agency-trip-controls label:nth-child(2) { flex: 1; }
+.agency-trip-controls label:nth-child(3) { grid-column: 1 / -1; }
 .agency-trip-controls input, .agency-trip-controls select { min-height: 40px; max-width: 100%; padding: 8px; color: var(--text-2); background: var(--ink-3); border: 1px solid var(--line-2); border-radius: 6px; }
-.agency-trip-timetable h2 { margin: 24px 0 8px; color: var(--text-1); font-size: 24px; }
+.agency-trip-timetable h2 { margin: 24px 0 8px; color: var(--text-1); font-size: 20px; }
+.agency-panel .agency-trip-timetable h2 { margin: 22px 0 6px; }
+.agency-panel .agency-trip-table-scroll { margin-top: 14px; }
 .agency-trip-timetable p { color: var(--text-3); font-size: 12px; line-height: 1.6; }
 .agency-trip-table-scroll { overflow-x: auto; }
 .agency-trip-timetable table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
-.agency-trip-timetable th, .agency-trip-timetable td { padding: 14px 10px; text-align: left; border-bottom: 1px solid var(--line-2); }
+.agency-trip-timetable th, .agency-trip-timetable td { padding: 10px; text-align: left; border-bottom: 1px solid var(--line-2); }
 .agency-trip-timetable td { white-space: nowrap; }
 .agency-trip-timetable thead th { color: var(--text-3); font-weight: 500; }
 .agency-trip-timetable tbody th { border-left: 3px solid var(--line-color); color: var(--text-1); }

@@ -715,7 +715,7 @@ function openNationalStore(storePath, options = {}) {
   const hasConnectionPermissions = db.prepare(`
     SELECT 1 AS ready
     FROM sqlite_master
-    WHERE type='table' AND name='connection_permissions'
+    WHERE name='connection_permissions'
   `).get()?.ready === 1
   const staticTopology = inspectStaticTopologyDatabase(db)
   const sourceStorageSnapshot = staticTopologySourceStorageSnapshot(resolvedStorePath)

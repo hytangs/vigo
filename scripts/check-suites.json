@@ -7,6 +7,7 @@
     "test/check-service-calendar-boundaries.mjs",
     "test/check-agency-timezones.mjs",
     "test/check-standalone-prepared.mjs",
+    "test/check-compact-city.mjs",
     "test/check-standalone-parity.mjs",
     "test/check-standalone-station-access.mjs",
     "test/check-station-transfer-geometry.mjs",

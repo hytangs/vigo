@@ -29,14 +29,14 @@ export function AgencyRouteBadge({ name, color, mode, showMode = false }: {
 
 /**
  * A route as one compact row: its sign, what it serves (or its mode when the
- * sign already names it), and its current state underneath.
+ * sign already names it), and its current state underneath when it has one.
  */
 export function AgencyRouteRow({ route, severity, detailClassName, onSelect, children }: {
   route: Pick<AgencyRoute, 'id' | 'name' | 'longName' | 'color' | 'mode'>
   severity?: string
   detailClassName: string
   onSelect: () => void
-  children: ReactNode
+  children?: ReactNode
 }) {
   const named = Boolean(route.longName && route.longName !== route.name)
   return (
@@ -45,7 +45,7 @@ export function AgencyRouteRow({ route, severity, detailClassName, onSelect, chi
         <AgencyRouteBadge name={route.name} color={route.color} />
         <span className={named ? 'agency-route-row-title' : 'agency-route-row-title is-mode'}>{named ? route.longName : routeModeLabel(route.mode)}</span>
       </span>
-      <span className={detailClassName}>{children}</span>
+      {children ? <span className={detailClassName}>{children}</span> : null}
       <ChevronRight size={14} aria-hidden="true" />
     </button>
   )

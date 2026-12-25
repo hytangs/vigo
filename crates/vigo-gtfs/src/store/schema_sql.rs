@@ -68,17 +68,20 @@ pub const ROUTING_STORE_SCHEMA: &str = r#"
       can_alight INTEGER NOT NULL CHECK(can_alight IN (0, 1))
     ) WITHOUT ROWID;
   "#;
-pub const ROUTING_STORE_INDEXES: &str = r#"
-    CREATE TABLE IF NOT EXISTS stop_modes AS
+/// Boardable departures of every station and mode.
+pub fn stop_modes(calls: &str) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS stop_modes AS
       SELECT COALESCE(NULLIF(s.parent_station, ''), c.from_stop_id) AS stop_id,
-        r.route_type AS route_type, COUNT(*) AS departure_count
-      FROM connections c
+        r.route_type AS route_type, SUM(c.trips) AS departure_count
+      FROM {calls} c
       JOIN stops s ON s.stop_id=c.from_stop_id
       JOIN routes r ON r.route_id=c.route_id
-      LEFT JOIN connection_permissions permission
-        ON permission.trip_id=c.trip_id AND permission.stop_sequence=c.stop_sequence
-      WHERE COALESCE(permission.can_board, 1)=1
-      GROUP BY COALESCE(NULLIF(s.parent_station, ''), c.from_stop_id), r.route_type;
+      WHERE COALESCE(c.can_board, 1)=1
+      GROUP BY COALESCE(NULLIF(s.parent_station, ''), c.from_stop_id), r.route_type;"
+    )
+}
+pub const ROUTING_STORE_INDEXES: &str = r#"
     CREATE UNIQUE INDEX IF NOT EXISTS stop_modes_stop_type ON stop_modes(stop_id, route_type);
     CREATE INDEX IF NOT EXISTS stop_modes_type_stop ON stop_modes(route_type, stop_id);
     CREATE INDEX stops_lat_lon ON stops(lat, lon);

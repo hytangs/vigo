@@ -4,6 +4,7 @@ import type { HealthResponse, VigoRuntimeConfig } from '../app/runtimeConfig'
 import { formatNumber, type Appearance, type Basemap, type VigoProject } from '../domain'
 import { StudioSettings } from './StudioSettings'
 import { NetworkSignature } from './studio/CityLibrary'
+import { citySignatureUrl } from './studio/presentation'
 
 export type DataSection = 'feeds' | 'preferences'
 
@@ -65,7 +66,7 @@ export function CityPanel({
   return (
     <section ref={rootRef} className="city-surface" aria-labelledby="city-surface-title">
       <header className="city-surface-head">
-        {section === 'feeds' && routeCount ? <div className="city-surface-signature" aria-hidden="true"><NetworkSignature projectId={projectId} revision={`${projectRevision}:${routeCount}`} /></div> : null}
+        {section === 'feeds' && routeCount ? <div className="city-surface-signature" aria-hidden="true"><NetworkSignature url={citySignatureUrl(projectId, projectRevision, routeCount)} /></div> : null}
         <div className="city-surface-title">
           <span className="eyebrow">{section === 'feeds' ? 'City data' : 'Studio'}</span>
           <h1 id="city-surface-title">{section === 'feeds' ? projectName : 'Settings'}</h1>

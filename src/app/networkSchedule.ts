@@ -15,6 +15,19 @@ export function scheduleFeedReady(readyFeeds: string, feedId: string) {
   return readyFeeds === '*' || readyFeeds.split('\n').includes(feedId)
 }
 
+/** One read of a day: routes of one feed, so a large City still shows progress. */
+export function scheduleBatches(requests: Array<{ feedId: string; routeId: string }>, size = 250) {
+  const feeds = new Map<string, string[]>()
+  for (const { feedId, routeId } of requests) {
+    const routeIds = feeds.get(feedId)
+    if (routeIds) routeIds.push(routeId)
+    else feeds.set(feedId, [routeId])
+  }
+  return [...feeds].flatMap(([feedId, routeIds]) => Array.from({ length: Math.ceil(routeIds.length / size) }, (_, index) => (
+    { feedId, routeIds: routeIds.slice(index * size, (index + 1) * size) }
+  )))
+}
+
 // Keep `concurrency` reads going, starting the next as soon as one ends, so a
 // slow route does not hold up the rest. Results arrive in the order requested,
 // whichever is read first.

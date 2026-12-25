@@ -132,20 +132,9 @@ export type ScheduledStop = {
   shapeDistanceKm?: number
 }
 
-export type ScheduledServiceCalendar = {
-  startDate?: string
-  endDate?: string
-  weekdays?: number[]
-  addedDates?: string[]
-  removedDates?: string[]
-  calendarDatesOnly?: boolean
-}
-
 export type ScheduledTrip = {
   tripId: string
   serviceId?: string
-  serviceDays?: ServiceDay[]
-  serviceCalendar?: ScheduledServiceCalendar
   routeId: string
   patternId?: string
   directionId?: string
@@ -154,8 +143,11 @@ export type ScheduledTrip = {
   frequencyWindows?: { startSeconds: number; headwaySeconds: number; departures: number }[]
   /** Where the trip calls. Trips that call at the same stops share one list. */
   stops: ScheduledStop[]
-  /** Arrival and departure in service minutes at each stop, in turn. */
-  times: Array<number | null>
+  /**
+   * Arrival and departure at each stop, in turn, in seconds after the first
+   * departure. Trips that run at the same pace share one list.
+   */
+  times: number[]
 }
 
 export type RouteMetric = {

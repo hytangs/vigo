@@ -175,6 +175,7 @@ impl std::hash::Hasher for IdHasher {
 pub type IdMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<IdHasher>>;
 
 mod scan {
+    mod compact;
     mod pages;
     use super::*;
     use std::sync::{Arc, Mutex};
@@ -653,6 +654,52 @@ mod scan {
         }
     }
 
+    /// The blocks of the trips in `store`, from the pages of their table. Both
+    /// are in identifier byte order. None if a trip has several calendars or
+    /// the table is not as expected.
+    fn page_blocks(pages: &pages::Whole, store: &Store) -> Option<Blocks> {
+        if store.patterns.iter().any(|p| p.services.len() != 1) {
+            return None;
+        }
+        let (mut cursor, mut names, mut trips) = (0, Interner::default(), Vec::new());
+        pages.rows("trip_operations", &mut |[trip, block, _]| {
+            let (pages::Value::Text(trip), true) = (trip, cursor < store.trips.len()) else {
+                return Ok(());
+            };
+            while store.id(cursor).as_bytes() < trip {
+                cursor += 1;
+                if cursor == store.trips.len() {
+                    return Ok(());
+                }
+            }
+            if let pages::Value::Text(block) = block
+                && same(store.id(cursor).as_bytes(), trip)
+            {
+                let pattern = &store.patterns[store.trips[cursor].pattern as usize];
+                trips.push([cursor as u32, pattern.services[0], names.intern(block)?]);
+            }
+            Ok(())
+        })?;
+        // Renumber calendars and blocks by identifier.
+        let ranks = |names: &[String]| {
+            let mut order: Vec<u32> = (0..names.len() as u32).collect();
+            order.sort_unstable_by_key(|&id| &names[id as usize]);
+            let mut rank = vec![0; names.len()];
+            for (position, &id) in order.iter().enumerate() {
+                rank[id as usize] = position as u32;
+            }
+            rank
+        };
+        let (services, blocks) = (ranks(&store.services), ranks(&names.names));
+        for [_, service, block] in &mut trips {
+            *service = services[*service as usize];
+            *block = blocks[*block as usize];
+        }
+        let mut services = store.services.clone();
+        services.sort_unstable();
+        Some(Blocks { services, trips })
+    }
+
     /// Every block trip of the store, or None when its tables cannot be read
     /// as text, which callers then query themselves.
     fn read_blocks(path: &str, selected: Option<&str>) -> Option<BlockRows> {
@@ -792,6 +839,9 @@ mod scan {
                 }));
                 all.check()?;
             }
+            Ok(Self::new(all, frequencies))
+        }
+        fn new(all: Tables, frequencies: Map<String, Vec<f64>>) -> Self {
             let mut store = Self {
                 coverage: None,
                 routes: all.routes.names,
@@ -811,7 +861,7 @@ mod scan {
             store.trips.shrink_to_fit();
             store.steps.shrink_to_fit();
             store.offsets.shrink_to_fit();
-            Ok(store)
+            store
         }
 
         fn covers(&self, wanted: Option<&[String]>) -> bool {
@@ -1128,6 +1178,11 @@ mod scan {
     ) -> Result<Store> {
         let db = crate::open_reader(path).map_err(source_error)?;
         let _ = db.execute_batch("PRAGMA mmap_size=268435456;");
+        if crate::departures::is_compact(&db).map_err(source_error)?
+            && let Some(store) = build_compact(&db, path, has_permissions, services)?
+        {
+            return Ok(store);
+        }
         // The block dictionary and trip selection read independent tables.
         // Overlap both with permission resolution and the connection scan.
         let selected = services.and_then(|ids| service_filter(&db, ids));
@@ -1223,6 +1278,38 @@ mod scan {
         let mut store = Store::assemble(tables?, frequencies)?;
         store.blocks = blocks.map(|rows| rows.resolve(&store));
         Ok(store)
+    }
+
+    /// The same store from compact departures. Their few rows leave nothing
+    /// to split between threads.
+    fn build_compact(
+        db: &Connection,
+        path: &str,
+        has_permissions: bool,
+        services: Option<&[String]>,
+    ) -> Result<Option<Store>> {
+        let transaction = db.unchecked_transaction().map_err(source_error)?;
+        let pages = pages::Whole::open(&transaction, path);
+        let tables = compact::read(&transaction, pages.as_ref(), has_permissions, services)?;
+        let Some(tables) = tables else {
+            return Ok(None);
+        };
+        let mut store = Store::new(tables, frequency_departures(&transaction)?);
+        store.blocks = match pages.and_then(|pages| page_blocks(&pages, &store)) {
+            Some(blocks) => Some(blocks),
+            None => {
+                let filter = services.map(serde_json::to_string).transpose();
+                read_blocks(path, filter.map_err(source_error)?.as_deref())
+                    .map(|rows| rows.resolve(&store))
+            }
+        };
+        store.coverage = services.map(|ids| {
+            let mut ids = ids.to_vec();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        });
+        Ok(Some(store))
     }
 
     /// Runs `job` for every item on up to `workers` threads, each taking
@@ -1972,9 +2059,13 @@ mod tests {
              INSERT INTO trip_operations SELECT trip_id,'block' FROM trips WHERE service_id!='other';
              INSERT INTO connection_permissions VALUES('trip-15',1,0,1);"
         ).unwrap();
-        drop(db);
         let file = path.to_str().unwrap();
-        for id in ["first", "second", "first", "absent"] {
+        let services = ["first", "second", "first", "absent"];
+        for (round, id) in services.iter().chain(&services).enumerate() {
+            let id = *id;
+            if round == services.len() {
+                assert!(crate::departures::compact(&db).unwrap());
+            }
             let input = || ServiceTimetableInput {
                 store_path: file.into(),
                 stop_ids: vec!["A".into(), "B".into()],
@@ -1996,6 +2087,136 @@ mod tests {
             assert_eq!(blocks.trips.len(), if id == "absent" { 0 } else { 100 });
             assert!(stored_block_trips(file, &["other".into()]).is_none());
         }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn compact_departures_read_as_the_original_tables() {
+        // Patterns run on several calendars, or each on its own.
+        for (case, service) in ["n%3", "n%5%3"].into_iter().enumerate() {
+            compact_departures_of_calendars_read_as_the_original_tables(case, service);
+        }
+    }
+
+    fn compact_departures_of_calendars_read_as_the_original_tables(case: usize, service: &str) {
+        let path =
+            std::env::temp_dir().join(format!("vigo-compact-{}-{case}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Connection::open(&path).unwrap();
+        let columns =
+            "(departure INTEGER,arrival INTEGER,trip_id TEXT,route_id TEXT,service_id TEXT,
+            direction_id TEXT,from_stop_id TEXT,to_stop_id TEXT,stop_sequence INTEGER,
+            PRIMARY KEY(trip_id,stop_sequence)) WITHOUT ROWID";
+        db.execute_batch(&format!(
+            "CREATE TABLE connections{columns}; CREATE TABLE headway_connections{columns};
+             CREATE TABLE connection_permissions(trip_id TEXT,stop_sequence INTEGER,can_board INTEGER,
+               can_alight INTEGER,PRIMARY KEY(trip_id,stop_sequence)) WITHOUT ROWID;
+             CREATE TABLE frequencies(trip_id TEXT,start_time INTEGER,end_time INTEGER,headway_secs INTEGER,exact_times INTEGER);
+             CREATE TABLE trips(trip_id TEXT PRIMARY KEY,service_id TEXT);
+             CREATE TABLE trip_operations(trip_id TEXT PRIMARY KEY, block_id TEXT,
+               bikes_allowed INTEGER NOT NULL CHECK(bikes_allowed IN (0,1,2))) WITHOUT ROWID;
+             WITH RECURSIVE t(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM t WHERE n<499), c(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM c WHERE i<5)
+               INSERT INTO connections SELECT 20000+n*150+i*(300+n%7*20),20250+n*150+i*(300+n%7*20),printf('t%03d',n),'r'||(n%5),
+                 'day'||({service}),CASE n%5 WHEN 1 THEN NULL ELSE n%2 END,'s'||(i+n%4),'s'||(i+n%4+1+(n%11=0)),i*2+n%2 FROM t,c;
+             INSERT INTO headway_connections SELECT departure,arrival,trip_id||'h',route_id,service_id,direction_id,
+                 from_stop_id,to_stop_id,stop_sequence FROM connections WHERE trip_id LIKE 't%7' OR trip_id='t000';
+             INSERT INTO frequencies SELECT DISTINCT trip_id,30000,33600,900,0 FROM headway_connections;
+             INSERT INTO connection_permissions SELECT trip_id,stop_sequence,0,1 FROM connections WHERE stop_sequence=4 AND trip_id>'t3';
+             INSERT INTO connection_permissions SELECT trip_id,stop_sequence,1,0 FROM headway_connections WHERE stop_sequence=3;
+             INSERT INTO trips SELECT DISTINCT trip_id,service_id FROM connections UNION SELECT DISTINCT trip_id,service_id FROM headway_connections;
+             INSERT INTO trip_operations SELECT trip_id,CASE WHEN trip_id LIKE '%3' THEN NULL ELSE 'b'||(9-substr(trip_id,3,1)) END,1 FROM trips;"
+        ))
+        .unwrap();
+        let days: [&[(&str, i32)]; 4] = [
+            &[("day0", 0), ("day1", 0), ("day2", 0)],
+            &[("day0", 0), ("day2", -86_400), ("day0", 86_400)],
+            &[("day1", 0)],
+            &[("day2", 0), ("absent", 0)],
+        ];
+        type Trips = Option<Vec<(String, u32, u32, i64, i64)>>;
+        let read = |city: bool| -> Vec<(ServiceTimetableResult, Trips)> {
+            let mut results = vec![];
+            for day in days {
+                for (permissions, horizon) in
+                    [(true, None), (false, Some(60_000)), (true, Some(108_000))]
+                {
+                    let input = ServiceTimetableInput {
+                        store_path: path.to_str().unwrap().to_owned(),
+                        stop_ids: vec!["fixed".into(), "s2".into()],
+                        service_ids: vec![],
+                        has_connection_permissions: permissions,
+                        segment_count: None,
+                        service_instances: Some(
+                            day.iter()
+                                .map(|&(service, offset_seconds)| ServiceInstance {
+                                    service_id: service.into(),
+                                    offset_seconds,
+                                    service_date: format!("day{offset_seconds}"),
+                                })
+                                .collect(),
+                        ),
+                        maximum_departure_seconds: horizon,
+                    };
+                    let result = if city {
+                        read_city_service_timetable(input)
+                    } else {
+                        read_service_timetable(input)
+                    };
+                    let services: Vec<String> = day.iter().map(|d| d.0.to_owned()).collect();
+                    let blocks = stored_block_trips(path.to_str().unwrap(), &services).map(|b| {
+                        b.trips
+                            .into_iter()
+                            .map(|t| (t.trip, t.service, t.block, t.head, t.tail))
+                            .collect()
+                    });
+                    results.push((result.unwrap(), blocks));
+                }
+            }
+            results
+        };
+        let original = [read(false), read(true)];
+        assert!(original[0][0].0.departure_seconds.len() > 3_000);
+        assert!(crate::departures::compact(&db).unwrap());
+        for (city, original) in [false, true].into_iter().zip(&original) {
+            for (i, (compact, original)) in read(city).iter().zip(original).enumerate() {
+                assert!(compact.0 == original.0, "city={city}, read {i}");
+                // Without a slice's coverage the names' numbers are the store's.
+                let (Some(compact), Some(original)) = (&compact.1, &original.1) else {
+                    assert!(compact.1.is_none() && original.1.is_none());
+                    continue;
+                };
+                assert_eq!(compact.len(), original.len());
+                let mut names = HashMap::new();
+                for (a, b) in compact.iter().zip(original) {
+                    assert_eq!((&a.0, a.3, a.4), (&b.0, b.3, b.4));
+                    assert_eq!(*names.entry((0, a.1)).or_insert(b.1), b.1);
+                    assert_eq!(*names.entry((1, a.2)).or_insert(b.2), b.2);
+                }
+            }
+        }
+        // A trip in both tables is left to SQLite, which joins its rows.
+        assert!(crate::departures::expand(&db).unwrap());
+        db.execute_batch(
+            "INSERT INTO headway_connections SELECT departure+9000,arrival+9000,trip_id,route_id,service_id,direction_id,from_stop_id,to_stop_id,stop_sequence+40 FROM connections WHERE trip_id='t123';",
+        )
+        .unwrap();
+        let original = read(false);
+        assert!(crate::departures::compact(&db).unwrap());
+        assert!(read(false).iter().zip(&original).all(|(a, b)| a.0 == b.0));
+        // Damage is reported, not routed.
+        db.execute_batch("UPDATE connection_times SET arrivals=substr(arrivals,2) WHERE profile=1")
+            .unwrap();
+        let input = ServiceTimetableInput {
+            store_path: path.to_str().unwrap().to_owned(),
+            stop_ids: vec![],
+            service_ids: vec!["day0".into(), "day1".into()],
+            has_connection_permissions: true,
+            segment_count: None,
+            service_instances: None,
+            maximum_departure_seconds: None,
+        };
+        assert!(read_service_timetable(input).is_err());
+        drop(db);
         std::fs::remove_file(path).unwrap();
     }
 

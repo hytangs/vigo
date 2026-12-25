@@ -71,8 +71,7 @@ export function deriveOperationalState(context, snapshot, nowSeconds = Date.now(
     color: /^[0-9a-f]{6}$/i.test(route.color) ? `#${route.color}` : 'var(--text-3)', mode: route.route_type,
     trips: 0, reportingTrips: 0, maxDelaySeconds: null, events: 0, alerts: 0, serviceChanges: 0, headway: 'unknown', comparedPairs: 0, widestInterval: null,
   }]))
-  const active = coverage.serviceDate ? context.activeServices(coverage.serviceDate) : new Set()
-  for (const trip of context.trips) if (active.has(trip.service_id)) routes.get(trip.route_id).trips++
+  for (const line of coverage.serviceDate ? context.scheduledTrips(coverage.serviceDate) : []) routes.get(line.route_id).trips = line.trips
   const add = (type, identity, fields) => events.push({ id: eventId(type, ...identity), type, severity: 'info', observedAt: generatedAt, ...fields })
   const sourceFresh = (record) => feedByUrl.get(record.sourceUrl)?.status === 'fresh'
   const recordFresh = (record) => sourceFresh(record) && (!finite(record.timestamp) || nowSeconds - record.timestamp <= policy.freshnessSeconds && record.timestamp - nowSeconds <= policy.freshnessSeconds)

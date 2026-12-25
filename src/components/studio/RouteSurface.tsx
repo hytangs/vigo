@@ -467,7 +467,7 @@ export function RouteSurfaceView({
           />
         ) : null}
         {agencyFocus && (!isNetworkMap || routingFocus || analysisFocus) ? (
-          <div className="agency-map-context">
+          <div className="agency-map-context" data-map-occluder="top">
             <div>
               <span>{routingFocus ? 'Journey' : designFocus ? 'Scenario' : analysisFocus ? 'Reachable area' : isNetworkMap ? vehicleMode === 'live' ? 'Live network' : 'Scheduled network' : `Route ${selectedRoute?.shortName || selectedRoute?.longName || ''}`}</span>
               <small aria-live="polite">

@@ -212,12 +212,12 @@
 .agency-route-row {
   position: relative;
   display: grid;
-  grid-template-areas: "head chevron" "detail chevron";
+  grid-template-areas: "head chevron";
   grid-template-columns: minmax(0, 1fr) 14px;
   align-items: center;
   gap: 3px 8px;
   width: 100%;
-  min-height: 48px;
+  min-height: 38px;
   padding: 7px 10px 7px 12px;
   border: 0;
   color: var(--text-3);
@@ -227,6 +227,7 @@
   cursor: pointer;
 }
 
+.agency-route-row:has(> :is(.agency-route-list-detail, .agency-priority-description)) { grid-template-areas: "head chevron" "detail chevron"; min-height: 48px; }
 .kit-group > .agency-route-row:first-child { border-top-left-radius: var(--group-radius); border-top-right-radius: var(--group-radius); }
 .kit-group > .agency-route-row:last-child { border-bottom-left-radius: var(--group-radius); border-bottom-right-radius: var(--group-radius); }
 .agency-route-row:hover { background: var(--fill-1); }
@@ -305,7 +306,8 @@
 .agency-route-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
 .agency-route-toolbar > p { color: var(--text-3); font-size: var(--type-sm); }
 .agency-route-toolbar > .agency-route-sort { flex: 0 1 auto; max-width: 190px; height: 24px; padding-left: 6px; color: var(--text-2); background-color: transparent; font-size: var(--type-sm); text-align: right; }
-.agency-route-status { color: var(--watch); font-size: var(--type-sm); font-weight: 500; }
+.agency-route-status { color: var(--text-3); font-size: var(--type-sm); }
+.agency-route-status.needs-attention { color: var(--watch); font-weight: 500; }
 .agency-show-more { justify-self: center; height: 26px; color: var(--text-2); font-size: var(--type-sm); }
 .agency-show-more > span { color: var(--text-3); }
 .agency-route-empty { display: grid; justify-items: start; gap: 6px; padding: 18px 4px; color: var(--text-3); font-size: var(--type-sm); }
@@ -640,7 +642,7 @@
   .app-shell.has-stage .route-surface > .service-toolbar > * { pointer-events: auto; }
 
   .app-shell.has-stage .route-surface > .service-toolbar > .service-state-panel {
-    width: min(620px, 100%);
+    width: min(680px, 100%);
     border-radius: 12px;
     box-shadow: var(--elev-2);
   }
@@ -664,12 +666,13 @@
 .service-mode-switch { flex: none; }
 .service-mode-switch > button { padding: 0 12px; }
 
-.service-state-readout { display: flex; flex: 1 1 0; align-items: center; gap: 7px; min-width: 120px; }
+.service-state-readout { display: flex; flex: 1 1 0; align-items: center; gap: 8px; min-width: 120px; }
 .service-state-readout > svg { flex: none; color: var(--text-3); }
 .service-state-panel.is-live .service-state-readout > svg { color: var(--good); }
 .service-state-readout.tone-watch > svg { color: var(--watch); }
 .service-state-readout > strong { flex: none; font-size: var(--type-md); font-weight: 600; }
-.service-state-readout > small { min-width: 0; overflow: hidden; color: var(--text-3); font-size: var(--type-xs); text-overflow: ellipsis; white-space: nowrap; }
+.service-state-readout > small { min-width: 0; color: var(--text-3); font-size: var(--type-xs); line-height: 1.25; }
+.service-state-readout > small > b { display: block; color: var(--text-1); font-size: var(--type-sm); font-weight: 600; }
 
 .service-state-panel .service-clock-input {
   flex: none;
@@ -687,7 +690,8 @@
 
 .service-state-panel .service-clock-input:hover { background: var(--fill-2); }
 .service-state-panel .service-clock-input:focus { outline: 2px solid var(--signal-line); outline-offset: 0; background: var(--fill-2); }
-.service-now-button { padding: 0; border: 0; color: var(--signal-text); background: transparent; font: 500 var(--type-xs) var(--font-ui); cursor: pointer; }
+.service-now-button { flex: none; height: 24px; padding: 0 8px; border: 0; border-radius: 999px; color: var(--signal-text); background: var(--signal-soft); font: 600 var(--type-xs)/1 var(--font-ui); cursor: pointer; }
+.service-now-button:hover { background: var(--fill-3); }
 
 .service-playback-toggle {
   display: grid;
@@ -791,7 +795,7 @@
   .agency-facts > div { grid-template-columns: 96px minmax(0, 1fr); gap: 8px; }
   .network-layers > select { height: 34px; }
   .network-layer-toggles > .kit-icon-button { width: 36px; height: 32px; }
-  .agency-route-row { min-height: 56px; }
+  .agency-route-row { min-height: 48px; }
 }
 
 @media (max-width: 420px) {

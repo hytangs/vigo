@@ -4,33 +4,60 @@ import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { importTestModules } from './helpers/import-test-modules.mjs'
-import { readGtfsRouteAnalysis } from '../src/server/gtfs-analysis-store.mjs'
+import { readGtfsRouteAnalyses, readGtfsRouteAnalysis } from '../src/server/gtfs-analysis-store.mjs'
 
-const [{ scheduledVehiclesAtTime, scheduledVehicleDiagnostics, scheduledServiceEndMinutes }, { buildServiceVehicleFrame, serviceVehicleCount, serviceVehicleIsVisible }, { gtfsPatternTimetable }, { compactRouteAnalysis }, { scopePreviewToFeed }] = await importTestModules('scheduledVehicles.ts', 'serviceVehicles.ts', 'app/gtfsPresentation.ts', 'app/scheduledTrips.ts', 'networkTruth.ts')
-const readRouteAnalysis = (...args) => compactRouteAnalysis(readGtfsRouteAnalysis(...args))
+const [{ scheduledVehiclesAtTime, scheduledVehicleDiagnostics, scheduledServiceEndMinutes }, { buildServiceVehicleFrame, serviceVehicleCount, serviceVehicleIsVisible }, { gtfsPatternTimetable }, { arrivalMinutes, departureMinutes, openRouteAnalysis }, { scopePreviewToFeed }, { scheduleBatches }] = await importTestModules('scheduledVehicles.ts', 'serviceVehicles.ts', 'app/gtfsPresentation.ts', 'app/scheduledTrips.ts', 'networkTruth.ts', 'app/networkSchedule.ts')
 
 {
-  // A day keeps one stop list and one path for the trips and patterns that share them.
-  const call = (stopId, sequence, times) => ({ stopId, sequence, progress: (sequence - 1) / 2, ...times })
-  const sentTrip = (tripId, minutes, last = 'C') => ({ tripId, patternId: 'P', stopTimes: [
-    call('A', 1, { departureMinutes: minutes }), call('B', 2, { arrivalMinutes: minutes + 5, departureMinutes: minutes + 6 }), call(last, 3, { arrivalMinutes: minutes + 9 }),
-  ] })
-  const pattern = (id, scheduledTrips) => ({ id, routeId: 'R', stopIds: ['A', 'B', 'C'], coordinates: [[0, 0], [1, 1]], scheduledTrips })
-  const compact = compactRouteAnalysis({
-    routes: [pattern('P', [sentTrip('T1', 60), sentTrip('T2', 90), sentTrip('T3', 120, 'D')]), pattern('Q')],
-    stops: [], stopPairs: [{ id: 'P-1', patternId: 'P', fromStopId: 'A', toStopId: 'B', sequence: 1, medianRuntimeMinutes: 5, coordinates: [[0, 0], [1, 1]] }],
+  // A day keeps one stop list, one list of times and one line for the trips and patterns that share them.
+  const stopIds = ['A', 'B', 'C']
+  const day = openRouteAnalysis({
+    memberRouteIds: ['R'], lines: { L: [100000, 0, 0, 100000, 100000], M: [0, 1.5, 2.25, 1.75, 2.5] },
+    routes: [
+      { id: 'P', routeId: 'R', patternId: 'P', directionId: '0', stopIds, line: 'L', pairMinutes: [5, 3], schedule: {
+        services: ['S'], progress: [0, 0.5, 1], sequences: [[1, 2, 3], []], clocks: [[0, 0, 300, 360, 540, 540], []],
+        trips: [['T1', 0, 3600, 4140, 0, 0], ['T2', 0, 5400, 5940, 0, 0, [{ startSeconds: 5400, headwaySeconds: 600, departures: 2 }]], ['gap', 0, 0, 60, 1, 1]],
+      } },
+      { id: 'Q', routeId: 'R', stopIds, line: 'L' }, { id: 'M', stopIds, line: 'M' }, { id: 'N', stopIds, coordinates: [[0, 0], [1, 0]] },
+    ],
+    stops: [], stopPairs: [],
   })
-  const [first, second, other] = compact.routes[0].scheduledTrips
+  const [first, second, gap] = day.routes[0].scheduledTrips
   assert.equal(first.stops, second.stops)
-  assert.deepEqual([first.stops, other.stops].map((list) => list.map((item) => item.stopId).join('')), ['ABC', 'ABD'], 'Trips that end elsewhere keep their own stops')
-  assert.deepEqual(first.times, [60, 60, 65, 66, 69, 69], 'A stop with one published time uses it for both')
-  assert.equal(compact.routes[0].coordinates, compact.routes[1].coordinates)
-  assert.equal('scheduledTrips' in compact.routes[1], false, 'A pattern without a timetable still asks for one')
-  assert.deepEqual(Object.keys(compact.stopPairs[0]), ['id', 'patternId', 'fromStopId', 'toStopId', 'sequence', 'medianRuntimeMinutes'])
-  const [scoped, scopedSecond] = scopePreviewToFeed({ id: 'feed', name: 'Feed' }, compact).routes[0].scheduledTrips
+  assert.equal(first.times, second.times)
+  assert.deepEqual(first.stops[1], { stopId: 'B', sequence: 2, progress: 0.5 })
+  assert.deepEqual([arrivalMinutes(second, 1), departureMinutes(second, 1), arrivalMinutes(second, 3)], [95, 96, null])
+  assert.deepEqual([first.serviceId, first.directionId, first.firstDepartureMinutes, second.frequencyWindows.length], ['S', '0', 60, 1])
+  assert.deepEqual([gap.stops, gap.times], [[], []], 'A disconnected trip shows no invented times')
+  assert.deepEqual(day.routes.map((route) => route.coordinates), [[[0, 0], [1, 1]], [[0, 0], [1, 1]], [[1.5, 2.25], [1.75, 2.5]], [[0, 0], [1, 0]]])
+  assert.equal(day.routes[0].coordinates, day.routes[1].coordinates)
+  assert.equal('scheduledTrips' in day.routes[1], false, 'A pattern without a timetable still asks for one')
+  assert.deepEqual(day.stopPairs, [
+    { id: 'P--segment-1', patternId: 'P', fromStopId: 'A', toStopId: 'B', sequence: 1, medianRuntimeMinutes: 5 },
+    { id: 'P--segment-2', patternId: 'P', fromStopId: 'B', toStopId: 'C', sequence: 2, medianRuntimeMinutes: 3 },
+  ])
+  const [scoped, scopedSecond] = scopePreviewToFeed({ id: 'feed', name: 'Feed' }, day).routes[0].scheduledTrips
   assert.deepEqual(scoped.stops.map((item) => item.stopId), ['feed::A', 'feed::B', 'feed::C'])
   assert.equal(scoped.stops, scopedSecond.stops)
   assert.equal(scoped.times, first.times)
+
+  assert.deepEqual(scheduleBatches([...'abc'].map((routeId) => ({ feedId: 'one', routeId })).concat({ feedId: 'two', routeId: 'a' }), 2), [
+    { feedId: 'one', routeIds: ['a', 'b'] }, { feedId: 'one', routeIds: ['c'] }, { feedId: 'two', routeIds: ['a'] },
+  ])
+}
+
+/** The compact day, checked against the analysis with an object for every stop time. */
+const readRouteAnalysis = (storePath, routeId, options = {}) => {
+  const plain = readGtfsRouteAnalysis(storePath, routeId, options)
+  const day = openRouteAnalysis(JSON.parse(JSON.stringify(readGtfsRouteAnalyses(storePath, [routeId], { ...options, compact: true })[0])), options.serviceDate)
+  const read = (value) => JSON.parse(JSON.stringify(value))
+  assert.deepEqual(read(day.routes.map(({ scheduledTrips, ...route }) => ({ ...route, scheduledTrips: scheduledTrips?.map(({ stops, times, ...trip }) => ({
+    ...trip, stopTimes: stops.map((stop, index) => ({ ...stop, arrivalMinutes: arrivalMinutes({ ...trip, times }, index), departureMinutes: departureMinutes({ ...trip, times }, index) })),
+  })) }))), read(plain.routes.map(({ scheduledTrips, ...route }) => ({ ...route, scheduledTrips: scheduledTrips?.map(({ serviceDays, ...trip }) => trip) }))))
+  assert.deepEqual([...day.stopPairs].sort((a, b) => a.id.localeCompare(b.id)), plain.stopPairs.map(({ id, patternId, fromStopId, toStopId, sequence, medianRuntimeMinutes }) => (
+    { id, patternId, fromStopId, toStopId, sequence, medianRuntimeMinutes })).sort((a, b) => a.id.localeCompare(b.id)))
+  assert.deepEqual([read(day.stops), day.coverage.stopPairsIndexed], [read(plain.stops), plain.stopPairs.length])
+  return day
 }
 const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'vigo-schedule-projection-'))
 const storePath = path.join(directory, 'schedule.sqlite')
