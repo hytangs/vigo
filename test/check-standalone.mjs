@@ -496,7 +496,9 @@ try {
       const answer = lines[i].trace
       assert.ok(answer, JSON.stringify(lines[i]))
       assert.equal(answer.diagnostics.realtime.snapshot.generation, generation)
-      assert.equal(answer.timing.timetablePreparation?.resolvedUpdates, [7, 11].includes(i) ? 1 : undefined, JSON.stringify(answer.timing))
+      // Message 11 is the first to arrive by a time. It needs the whole day,
+      // which the live view of a departure does not hold.
+      assert.equal(answer.timing.timetablePreparation?.resolvedUpdates, i === 7 ? 1 : undefined, JSON.stringify(answer.timing))
       const { kind, ...q } = messages[i]
       const fresh = run(kind, { ...q, realtimeSnapshot: { feedTimestamp: stamp ?? feedTimestamp, tripUpdates: [row(delay), initial.tripUpdates[1]] } })
       const signature = r => [r.status, r.departureMinutes, r.arrivalMinutes, r.legs,
@@ -555,27 +557,29 @@ try {
   // Check the fast path itself and compare both clock directions with
   // independent full builds. A canceled trip must leave the fast path.
   const corrections = [600, 300, 1, 0, 65, null, 120, 121]
-  const corrected = corrections.flatMap((delaySeconds, i) => {
-    const tripUpdates = [delaySeconds == null
-      ? { tripId: 'T2', scheduleRelationship: 'CANCELED' } : { tripId: 'T2', delaySeconds }]
-    const snapshot = { feedTimestamp, tripUpdates, alerts: [] }
-    return [{ ...replace, id: 'correction-' + i, generation: i + 1, snapshot },
-      { ...ask, diagnostics: 'profile', realtimeGeneration: i + 1 },
-      { ...ask, timePreference: 'arrive_by', time: '08:45', realtimeGeneration: i + 1 }]
-  })
-  const correctionRun = spawnSync(binary, ['stream', '--city', city, '--stream-output=detailed'], {
-    env, encoding: 'utf8', input: corrected.map(q => JSON.stringify(q)).join('\n') + '\n' })
-  assert.equal(correctionRun.status, 0, correctionRun.stderr)
-  const replies = correctionRun.stdout.trim().split('\n').map(line => JSON.parse(line))
-  for (const [i, delay] of corrections.entries()) {
-    const trace = replies[3 * i + 1].trace
-    const incremental = i > 0 && delay != null && corrections[i - 1] != null
-    assert.equal(trace.timing.timetablePreparation?.incremental === true, incremental, JSON.stringify(trace.timing))
-    for (const direction of [1, 2]) {
-      const { kind, realtimeGeneration, ...request } = corrected[3 * i + direction]
-      const fresh = run(kind, { ...request, realtimeSnapshot: corrected[3 * i].snapshot })
-      const answer = replies[3 * i + direction].trace
-      assert.equal(answer.diagnostics.realtime.snapshot.generation, realtimeGeneration)
+  const departing = { ...ask, diagnostics: 'profile' }
+  const arriving = { ...departing, timePreference: 'arrive_by', time: '08:45' }
+  // Each direction keeps its own view, so a feed corrects one that is in use.
+  for (const requests of [[departing], [arriving], [departing, arriving]]) {
+    const corrected = corrections.map((delaySeconds, i) => {
+      const tripUpdates = [delaySeconds == null
+        ? { tripId: 'T2', scheduleRelationship: 'CANCELED' } : { tripId: 'T2', delaySeconds }]
+      return { ...replace, id: 'correction-' + i, generation: i + 1, snapshot: { feedTimestamp, tripUpdates, alerts: [] } }
+    })
+    const lines = corrected.flatMap(install => [install,
+      ...requests.map(request => ({ ...request, realtimeGeneration: install.generation }))])
+    const correctionRun = spawnSync(binary, ['stream', '--city', city, '--stream-output=detailed'], {
+      env, encoding: 'utf8', input: lines.map(q => JSON.stringify(q)).join('\n') + '\n' })
+    assert.equal(correctionRun.status, 0, correctionRun.stderr)
+    const replies = correctionRun.stdout.trim().split('\n').map(line => JSON.parse(line))
+    for (const [i, delay] of corrections.entries()) for (const [j, { kind, ...request }] of requests.entries()) {
+      const answer = replies[(requests.length + 1) * i + 1 + j].trace
+      const incremental = i > 0 && delay != null && corrections[i - 1] != null
+      if (requests.length === 1) {
+        assert.equal(answer.timing.timetablePreparation?.incremental === true, incremental, JSON.stringify(answer.timing))
+      }
+      const fresh = run(kind, { ...request, realtimeSnapshot: corrected[i].snapshot })
+      assert.equal(answer.diagnostics.realtime.snapshot.generation, i + 1)
       assert.deepEqual([answer.status, answer.departureMinutes, answer.arrivalMinutes, answer.legs],
         [fresh.status, fresh.departureMinutes, fresh.arrivalMinutes, fresh.legs])
       count++
