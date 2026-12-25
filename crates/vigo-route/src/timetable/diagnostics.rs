@@ -5,6 +5,7 @@ impl TimetableKernel {
         let source_array_bytes = self.source_bytes();
         let native_index_bytes = self.departure_events.capacity()
             * std::mem::size_of::<DepartureEvent>()
+            + self.lines.as_ref().map_or(0, |lines| lines.byte_length())
             + self.departure_offset.capacity() * std::mem::size_of::<u32>()
             + self.transfer_edges.capacity() * std::mem::size_of::<TransferEdge>()
             + self.transfer_offset.capacity() * std::mem::size_of::<u32>()

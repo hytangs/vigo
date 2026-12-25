@@ -513,7 +513,7 @@ Via-point routes compare complete journeys, so walking a segment can replace a s
 ### Several journeys
 
 - **Alternatives.** `"alternatives": 3` asks a depart-at transit Route for more journeys at the requested time. The default `pareto` ranking keeps genuine trade-offs between arrival, boardings and walking; `"alternativeRanking": "ranked"` lists the earliest distinct journeys, even when one beats another in every respect. At equal arrival, ranked puts less walking before fewer boardings, so a journey that walks less becomes the primary journey, even with one more boarding. See [alternative journeys](guides/rust-standalone.md#alternative-journeys).
-- **Departure windows.** The engine's `windowMinutes` repeats the search every minute toward later departures (or earlier deadlines) and keeps up to five distinct choices. The compiler's `departureWindowMinutes` is a centered depart-at window of ±0–30 minutes. Windows sample whole minutes; they are not continuous timetable profiles. See [journey windows](guides/rust-standalone.md#journey-windows).
+- **Departure windows.** The engine's `windowMinutes` repeats the search every minute toward later departures (or earlier deadlines) and keeps up to five distinct choices. The compiler's `departureWindowMinutes` is a centered depart-at window of ±0–30 minutes. Windows sample whole minutes; they are not continuous timetable profiles. `"windowChoices": "tradeoffs"` instead lists every journey in the window that no other beats on departure, arrival, boardings and walking. See [journey windows](guides/rust-standalone.md#journey-windows).
 - **Services on the same leg.** `sharedLegs: true` lists other trips that could replace one leg, with their observed frequency. See [shared-leg services](guides/rust-standalone.md#shared-leg-services).
 
 ### Read the Result
@@ -1142,11 +1142,11 @@ Choose a travel mode. Realtime transit departs now; Scheduled shows the date, ti
 
 #### Journey choices
 
-Sort journeys by **Earliest**, **Fewer transfers** or **Less walking**. Each card shows arrival, total time from your requested departure, transfers, walking, and its trade-off against the earliest arrival. Sorting keeps the selected journey and does not search again; arrow keys, Home and End select another, and **Details** opens its itinerary.
+Sort journeys by **Earliest**, **Fewer transfers**, **Less walking** or **Shortest**. Each card shows arrival, total time from your requested departure, transfers, walking, and its trade-off against the earliest arrival. Sorting keeps the selected journey and does not search again; arrow keys, Home and End select another, and **Details** opens its itinerary.
 
-Later departures add the engine's ranked search at the requested time to the window: up to 64 candidate vehicle chains within fifteen minutes of the earliest arrival, of which at most ten are shown, distinct lines and stops first. A journey is removed when another leaves no earlier, arrives no later, walks no more and boards no more, in the whole minutes Studio shows. Services are grouped only when their stops, ride geometry and access paths match. This is a bounded search, not every possible itinerary.
+**Later departures** lists every journey in the next 20 minutes that no other beats. A journey is left out when another leaves no earlier, arrives no later, walks no more and boards no more, in the whole minutes Studio shows, or when it arrives more than fifteen minutes after another that leaves as late. At most ten different journeys are listed; when there are more, those that differ most stay. Services are grouped only when their stops, ride geometry and access paths match.
 
-With **Arrive by**, Route options offers **Exact time** or **Earlier arrivals**. Earlier arrivals searches each deadline in the 20 minutes before the requested arrival and lists up to five distinct journeys, the latest departure first, plus a walk when possible. A deadline close to midnight searches the previous service day.
+With **Arrive by**, Route options offers **Exact time** or **Earlier arrivals**. Earlier arrivals chooses among the journeys that arrive in the 20 minutes before the requested time in the same way, the latest departure first, plus a walk when possible. A deadline shortly after midnight also searches the previous service day.
 
 #### Save a journey
 

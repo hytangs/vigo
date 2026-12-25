@@ -42,6 +42,8 @@ impl ScalarWorkspace {
 /// search for later alternatives needs all reachable runs instead.
 pub(super) enum ScalarGoal<'a> {
     Point,
+    /// As `Point`, without telling why there is no journey.
+    Within,
     Frontier,
     Deadline(&'a arrive::DeadlineBounds),
 }
@@ -49,6 +51,15 @@ pub(super) enum ScalarGoal<'a> {
 impl TimetableKernel {
     pub fn route_scalar_csa(&mut self, input: TimetableQueryInput) -> Result<TimetableQueryResult> {
         self.route_scalar_csa_impl::<true>(&input, ScalarGoal::Point)
+    }
+
+    /// The journey [`Self::route_scalar_csa`] finds. If there is none within
+    /// the boarding limit, this does not look for one beyond it to tell why.
+    pub fn route_within_limit_csa(
+        &mut self,
+        input: &TimetableQueryInput,
+    ) -> Result<TimetableQueryResult> {
+        self.route_scalar_csa_impl::<true>(input, ScalarGoal::Within)
     }
 
     /// Certify a journey and retain the forward reachability envelope for a
@@ -69,7 +80,7 @@ impl TimetableKernel {
             .map(Some)
     }
 
-    fn validate_scalar(&self, input: &TimetableQueryInput) -> Result<()> {
+    pub(super) fn validate_scalar(&self, input: &TimetableQueryInput) -> Result<()> {
         if input.origin_stops.len() != input.origin_walk_seconds.len()
             || input.origin_stops.len() != input.origin_candidate_indices.len()
             || input.destination_stops.len() != input.destination_walk_seconds.len()
@@ -100,7 +111,7 @@ impl TimetableKernel {
     fn certify_bound(
         &mut self,
         input: &TimetableQueryInput,
-        bound: patterns::Bound,
+        bound: lines::Bound,
         slack: f64,
     ) -> Result<TimetableParetoQueryResult> {
         self.point_rounds(
@@ -198,7 +209,11 @@ impl TimetableKernel {
                 _ => self.point_bound(input, maximum, 0.),
             };
             let bound = match proof {
-                Some(complete) if complete.arrival.is_finite() => complete,
+                Some(complete)
+                    if complete.arrival.is_finite() || matches!(goal, ScalarGoal::Within) =>
+                {
+                    complete
+                }
                 proof => {
                     // Distinguish no path at all from a binding boarding cap.
                     // The unrestricted scan also provides an envelope when no
@@ -225,14 +240,14 @@ impl TimetableKernel {
                         (unrestricted.best_arrival, unrestricted.best_boardings)
                         && boardings <= maximum
                     {
-                        patterns::Bound {
+                        lines::Bound {
                             arrival,
                             boardings,
                             scans,
                             corridor: None,
                         }
                     } else if let Some(no_path) = proof {
-                        patterns::Bound { scans, ..no_path }
+                        lines::Bound { scans, ..no_path }
                     } else {
                         let times = self.route_many_csa(TimetableManyQueryInput {
                             origin_stops: input.origin_stops.clone(),
@@ -250,7 +265,7 @@ impl TimetableKernel {
                             maximum_boardings: Some(maximum),
                         })?;
 
-                        patterns::Bound {
+                        lines::Bound {
                             arrival: times.best_arrivals[0],
                             boardings: maximum,
                             scans: scans.saturating_add(times.scanned_departures),
@@ -313,6 +328,7 @@ impl TimetableKernel {
             stop_count,
             run_count: _,
             calls,
+            lines: _,
             trip_start: _,
             departure_offset,
             departure_events,

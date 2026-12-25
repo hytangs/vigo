@@ -23,6 +23,9 @@
 //!   nonnegative a, b, c. At most five remain, one per public line family,
 //!   each labeled by the criterion it wins.
 //!
+//! `windowChoices: "tradeoffs"` weighs leaving later as well, for departures
+//! and arrival deadlines alike; see `tradeoffs`.
+//!
 //! `alternatives` with supported windows adds the ranked alternatives at the
 //! requested time; the combined list keeps distinct, nondominated services.
 //! `expandedWalkKm` adds transit journeys that a wider walking limit makes
@@ -41,6 +44,8 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+mod tradeoffs;
+
 /// Options this module owns; a fixed-departure search never sees them.
 const OPTIONS: [&str; 3] = ["windowChoices", "expandedWalkKm", "includeEarliestTransit"];
 const MAXIMUM_WINDOW_CHOICES: usize = 5;
@@ -48,7 +53,9 @@ const MAXIMUM_MERGED_CHOICES: usize = 10;
 
 /// Whether a route request asks for composed journey choices.
 pub(super) fn requested(q: &Value) -> bool {
-    q["windowChoices"] == "supported"
+    ["supported", "tradeoffs"]
+        .iter()
+        .any(|choices| q["windowChoices"] == *choices)
         || q.get("expandedWalkKm").is_some()
         || q["includeEarliestTransit"] == true
 }
@@ -57,8 +64,9 @@ pub(super) fn validate(q: &Value) -> Result<()> {
     if let Some(choices) = q.get("windowChoices")
         && choices != "supported"
         && choices != "frontier"
+        && choices != "tradeoffs"
     {
-        return fail("windowChoices must be frontier or supported");
+        return fail("windowChoices must be frontier, supported or tradeoffs");
     }
     flag(q, "includeEarliestTransit", false)?;
     if q.get("expandedWalkKm").is_some() {
@@ -66,6 +74,9 @@ pub(super) fn validate(q: &Value) -> Result<()> {
         if km <= number(q, "maxWalkKm", 1.2, 0., 100.)? {
             return fail("expandedWalkKm must exceed maxWalkKm");
         }
+    }
+    if q["windowChoices"] == "tradeoffs" {
+        tradeoffs::validate(q)?;
     }
     if q["windowChoices"] == "supported" {
         let window = number(q, "windowMinutes", 0., 0., 60.)?;
@@ -1156,6 +1167,14 @@ impl City {
             if !settled {
                 let mut walkq = q.clone();
                 walkq["allowLongWalk"] = json!(true);
+                // Only how long the walk takes matters, even if it would have
+                // to begin before the day does.
+                let mut opt = opt;
+                if opt.arrive {
+                    opt.time += 86_400.;
+                    opt.end = opt.time;
+                    opt.start = opt.time - number(q, "horizonMinutes", 480., 1., 2880.)? * 60.;
+                }
                 if let Ok(walk) = self.street_route(&walkq, &origin, &destination, &opt, "walk")
                     && walk["status"] == "ready"
                     && let Some(duration) = walk["durationMinutes"].as_f64()
@@ -1180,6 +1199,9 @@ impl City {
 
     fn route_journeys_inner(&mut self, q: &Value) -> Result<Value> {
         validate(q)?;
+        if q["windowChoices"] == "tradeoffs" {
+            return self.tradeoff_window(q);
+        }
         let evidence = flag(q, "includeEarliestTransit", false)?;
         let km = q
             .get("expandedWalkKm")
@@ -1218,6 +1240,28 @@ impl City {
         let Ok(wider) = searched else {
             return self.journeys_once(q, evidence);
         };
+        let preferred_m = number(q, "maxWalkKm", 1.2, 0., 100.)? * 1000.;
+        let walk_m = |leg: Option<&Value>| {
+            leg.filter(|leg| leg["kind"] == "walk")
+                .and_then(|leg| leg["distanceMeters"].as_f64())
+                .unwrap_or(0.)
+        };
+        let walks_farther =
+            |plan: &Value| walk_m(legs(plan).first()).max(walk_m(legs(plan).last())) > preferred_m;
+        // The date is wrong for a preferred search that would find no ride. The
+        // wider one tells, unless what it found takes a longer walk.
+        if self.ride_on_the_day {
+            let choices = wider["choices"].as_array().into_iter().flatten();
+            let mut today = choices
+                .filter(|p| p["status"] == "ready" && rides(p).next().is_some())
+                .filter(|p| depart(p) >= 0.)
+                .peekable();
+            if today.peek().is_none()
+                || today.all(walks_farther) && !self.ride_leaves_on_the_day(q)?
+            {
+                return fail("No ride leaves on the requested date");
+            }
+        }
         // Search the preferred walking limit only as far as a choice could
         // still matter: arriving more than one wider journey (at least 30
         // minutes) after the best wider arrival is never worth the saved
@@ -1261,20 +1305,14 @@ impl City {
         // often the same vehicles retimed to another window minute. Those
         // are not walking tradeoffs: drop repeated vehicle chains and mark
         // only journeys whose first or last walk exceeds the preferred limit.
-        let preferred_m = number(q, "maxWalkKm", 1.2, 0., 100.)? * 1000.;
         let vehicles: HashSet<_> = baseline.iter().map(witness).collect();
-        let walk_m = |leg: Option<&Value>| {
-            leg.filter(|leg| leg["kind"] == "walk")
-                .and_then(|leg| leg["distanceMeters"].as_f64())
-                .unwrap_or(0.)
-        };
         let mut extra = vec![];
         for plan in wider["choices"].as_array().into_iter().flatten() {
             if plan["status"] != "ready" || rides(plan).next().is_none() || !seen.insert(key(plan))
             {
                 continue;
             }
-            let expanded = walk_m(legs(plan).first()).max(walk_m(legs(plan).last())) > preferred_m;
+            let expanded = walks_farther(plan);
             if !expanded && vehicles.contains(&witness(plan)) {
                 continue;
             }
@@ -1352,6 +1390,22 @@ impl City {
         result["choices"] = Value::Array(choices);
         result["selectedChoice"] = json!(selected);
         Ok(result)
+    }
+
+    /// Whether an arrive-by request reaches its point by a ride that leaves on
+    /// the requested date, or this is not known without a full search.
+    fn ride_leaves_on_the_day(&mut self, q: &Value) -> Result<bool> {
+        let opt = Options::parse(q)?;
+        self.activate(&without_options(q))?;
+        let origin = self.point(&q["origin"])?;
+        let destination = self.point(&q["destination"])?;
+        let (a, b) = self.point_candidates(&origin, &destination, &opt)?;
+        if a.stops.is_empty() || b.stops.is_empty() {
+            return Ok(false);
+        }
+        let input = Self::matrix_input(&[a], &[b], &opt, true);
+        let t = self.timetable.as_mut().ok_or("Timetable is not active")?;
+        Ok(point::may_arrive(&mut t.kernel, &input))
     }
 
     fn journeys_once(&mut self, q: &Value, evidence: bool) -> Result<Value> {

@@ -123,6 +123,67 @@ pub(super) fn alternatives(
     Ok((journeys, None))
 }
 
+/// Journeys, and whether each takes a longer walk than usual.
+type Tradeoffs = Vec<(TimetableMatrixJourney, bool)>;
+
+/// The journeys worth choosing between in a window and the earliest that one
+/// worth taking could leave.
+/// `usual` counts the leading stops of `input` within the usual walk.
+pub(super) fn tradeoffs(
+    kernel: &mut TimetableKernel,
+    input: &TimetableMatrixQueryInput,
+    usual: [usize; 2],
+    window: TradeoffWindow,
+    slack: f64,
+) -> Result<Option<(Tradeoffs, f64)>> {
+    let result = kernel.window_tradeoffs(&TimetableTradeoffQuery {
+        origin_stops: input.origin_stops.clone(),
+        origin_walk_seconds: input.origin_walk_seconds.clone(),
+        destination_stops: input.destination_stops.clone(),
+        destination_walk_seconds: input.destination_walk_seconds.clone(),
+        usual_origins: usual[0],
+        usual_destinations: usual[1],
+        window,
+        slack,
+        maximum_boardings: input.maximum_boardings,
+        allow_pre_ride_transfers: input.allow_pre_ride_transfers[0],
+        allow_post_ride_transfers: input
+            .allow_post_ride_transfers
+            .as_ref()
+            .is_none_or(|allowed| allowed[0]),
+    })?;
+    if !result.complete {
+        return Ok(None);
+    }
+    let journeys = result
+        .journeys
+        .into_iter()
+        .map(|found| {
+            let journey = reconstruct(kernel, input, found.departure, found.journey.into())?;
+            Ok((journey, found.farther))
+        })
+        .collect::<Result<_>>()?;
+    Ok(Some((journeys, result.earliest)))
+}
+
+/// Whether an arrive-by search can find a journey, or this is not known
+/// without that search.
+pub(super) fn may_arrive(kernel: &mut TimetableKernel, input: &TimetableMatrixQueryInput) -> bool {
+    kernel.may_arrive_by(&TimetableArriveByQueryInput {
+        origin_stops: input.origin_stops.clone(),
+        origin_walk_seconds: input.origin_walk_seconds.clone(),
+        origin_candidate_indices: vec![],
+        destination_stops: input.destination_stops.clone(),
+        destination_walk_seconds: input.destination_walk_seconds.clone(),
+        destination_candidate_indices: vec![],
+        earliest: input.departure,
+        deadline: input.horizon,
+        allow_pre_ride_transfers: input.allow_pre_ride_transfers[0],
+        allow_post_ride_transfers: input.allow_post_ride_transfers.as_ref().map(|a| a[0]),
+        maximum_boardings: input.maximum_boardings,
+    })
+}
+
 /// One departure-window sample, searched as fixed-departure Route certifies
 /// a journey: a scalar connection scan proves the earliest arrival, then the
 /// exact bounded Pareto rounds certify boarding and walking ties. The rounds
@@ -387,7 +448,7 @@ pub(super) fn route_with_scalar(
         output.explicit_transfer_checks += f64::from(r.explicit_transfer_checks);
         r.into()
     } else {
-        let r = kernel.route_scalar_csa(TimetableQueryInput {
+        let r = kernel.route_within_limit_csa(&TimetableQueryInput {
             origin_stops: input.origin_stops.clone(),
             origin_walk_seconds: input.origin_walk_seconds.clone(),
             origin_candidate_indices: (0..input.origin_stops.len() as u32).collect(),

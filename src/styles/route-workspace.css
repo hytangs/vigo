@@ -257,6 +257,8 @@
 .pathfinder-access-reason { grid-column: 2; }
 
 .pathfinder-results { display: grid; gap: 8px; min-width: 0; }
+/* Four orders fit a narrow panel only at the width of their words. */
+.pathfinder-choice-sort > button { flex: 1 1 auto; padding-inline: 4px; }
 .pathfinder-results-head { align-items: center; justify-content: flex-start; }
 .pathfinder-results-head > strong { color: var(--text-1); }
 .pathfinder-results-head > b { margin-left: auto; color: var(--text-3); font-weight: 400; }

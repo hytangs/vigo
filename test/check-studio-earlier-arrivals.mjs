@@ -9,8 +9,8 @@ import { buildNativeStreetCchIndex } from '../src/server/native-routing-kernel.m
 import { nativeRouteRequest, onServiceDate } from '../src/server/studio-route-plans.mjs'
 import { startInMemoryVigoApi } from './helpers/in-memory-vigo-api.mjs'
 
-// Arrive-by "Earlier arrivals": the latest departure for each deadline in the
-// 20 minutes before the requested arrival, answered by the native runtime.
+// Arrive-by "Earlier arrivals": every journey worth choosing that arrives in
+// the 20 minutes before the requested arrival, answered by the native runtime.
 
 // A service day starts at local noon minus 12 hours, so it lasts 23 or 25
 // hours across a daylight-saving change.
@@ -21,13 +21,14 @@ assert.equal(shifted('2026-03-07', '2026-03-08', 'America/New_York').departureMi
 assert.equal(shifted('2026-10-31', '2026-11-01', 'America/New_York').legs[0].arrivalMinutes, 30)
 assert.equal(shifted('2026-10-31', '2026-11-01').departureMinutes, 60, 'Without a zone the clock moves by whole days')
 
-// Arrival windows use the public earlier-deadline search; depart-at keeps supported choices.
+// Windows offer every journey worth choosing, for either clock.
 const body = { mode: 'transit', timePreference: 'arrive', arriveMinutes: 510, departMinutes: 510, serviceDate: '2026-07-15',
   origin: { coordinate: [-77.0501, 38.9001] }, destination: { coordinate: [-77.0299, 38.9099] }, departureWindowMinutes: 20 }
 assert.equal(nativeRouteRequest(body).windowMinutes, 20)
-assert.equal(nativeRouteRequest(body).windowChoices, undefined)
+assert.equal(nativeRouteRequest(body).windowChoices, 'tradeoffs')
 assert.equal(nativeRouteRequest({ ...body, departureWindowMinutes: 0 }).windowMinutes, undefined)
-assert.equal(nativeRouteRequest({ ...body, timePreference: 'depart' }).windowChoices, 'supported')
+assert.equal(nativeRouteRequest({ ...body, departureWindowMinutes: 0 }).windowChoices, undefined)
+assert.equal(nativeRouteRequest({ ...body, timePreference: 'depart' }).windowChoices, 'tradeoffs')
 
 const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vigo-earlier-arrivals-'))
 const meta = path.join(root, 'cities', 'fixture', '.vigo')
@@ -72,7 +73,7 @@ try {
     assert.equal((await post('national-route', { ...driveBody, maxWalkKm: 0 })).choices[0].status, 'blocked')
   }
 
-  // Choosing Arrive by opens the preceding service day's timetable too.
+  // Choosing Arrive by opens the timetable before the first request.
   await post('national-ready', { feedId: 'feed', mode: 'transit', routingDataMode: 'scheduled', serviceDate: '2026-07-15',
     serviceDay: 'weekday', allowStreetTransfers: true, minimumTransferBufferMinutes: 0, timePreference: 'arrive' })
 

@@ -151,10 +151,23 @@ impl TimetableKernel {
             ));
         }
         let transfer_buffer_seconds = self.minimum_transfer_buffer_seconds;
+        // An earlier scan of the same request is free to reuse. Otherwise the
+        // lines find what can still arrive in time sooner than a new scan.
+        let scanned = || {
+            let identity = &self.query.forward_workspace.scalar_identity;
+            identity.as_ref().is_some_and(|it| it.matches(&input))
+        };
+        let supplied = match supplied {
+            None if restriction_mode == ParetoRestrictionMode::Both && !scanned() => {
+                self.corridor_within(&input)
+            }
+            supplied => supplied,
+        };
         let Self {
             stop_count,
             run_count,
             calls,
+            lines: _,
             trip_start: _,
             departure_offset,
             departure_events,

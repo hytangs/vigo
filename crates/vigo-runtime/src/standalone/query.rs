@@ -150,6 +150,33 @@ impl Options {
         })
     }
 }
+/// Whether a scheduled arrive-by request can find its answer among journeys
+/// that leave on the requested date. It then asks for the journey that leaves
+/// last, or for those worth choosing between, which leave little earlier.
+fn may_leave_on_the_day(command: &str, query: &Value) -> bool {
+    let tradeoffs = query["windowChoices"] == "tradeoffs";
+    command == "route"
+        && query["mode"].as_str().unwrap_or("transit") == "transit"
+        && !uses_live_snapshot(command, query)
+        && [
+            "realtimeSnapshot",
+            "alternatives",
+            "sharedLegs",
+            "windowMinutes",
+            "departureWindowMinutes",
+            "windowChoices",
+            "journeyPolicy",
+            "scenario",
+            "flex",
+            "waypoints",
+            "via",
+        ]
+        .iter()
+        .all(|key| {
+            let weighed = ["sharedLegs", "windowMinutes", "windowChoices"].contains(key);
+            query.get(*key).is_none() || tradeoffs && weighed
+        })
+}
 /// Journeys of a Matrix whose walk paths are searched ahead together. Each
 /// window's paths are dropped before the next is searched, which bounds them.
 const WALK_PATHS_AHEAD_JOURNEYS: usize = 1024;
@@ -248,10 +275,18 @@ impl City {
         } else {
             None
         };
-        let clock_date = match clock_options.filter(|opt| opt.arrive) {
-            Some(opt) => self.shift_early_arrival(command, query.to_mut(), &opt)?,
-            None => None,
-        };
+        let mut clock_date = None;
+        let mut preceding = None;
+        if let Some(opt) = clock_options.filter(|opt| opt.arrive) {
+            if may_leave_on_the_day(command, &query) {
+                let mut earlier = query.as_ref().clone();
+                preceding = self
+                    .shift_early_arrival(command, &mut earlier, &opt)?
+                    .map(|date| (date, earlier));
+            } else {
+                clock_date = self.shift_early_arrival(command, query.to_mut(), &opt)?;
+            }
+        }
         let previous_preparations = self.timetable_preparations;
         let previous_evictions = self.timetable_cache.evictions;
         let previous_networks = (self.bike.is_some(), self.drive.is_some());
@@ -333,7 +368,49 @@ impl City {
                 query.to_mut()["realtimeSnapshot"].take(),
             ));
         }
-        let execution = self.execute(command, &query);
+        let started = Instant::now();
+        self.ride_on_the_day = preceding.is_some();
+        let mut execution = self.execute(command, &query);
+        self.ride_on_the_day = false;
+        // The latest departure wins an arrive-by search. A journey that leaves
+        // on the requested date therefore beats every one that left before
+        // midnight, and only a search that finds none needs the preceding
+        // date, whose timetable holds a whole day of service more.
+        // A composed request can offer rides beside a walk that wins, and
+        // those too can leave the evening before, unless the ride it reports
+        // leaves on the date: that is the last one within the walking limit,
+        // and a longer walk only finds later ones. Journeys to choose between
+        // tell the earliest that one of them could leave.
+        let composed = ["expandedWalkKm", "includeEarliestTransit"]
+            .iter()
+            .any(|key| request.get(*key).is_some());
+        let settled = |raw: &Value| {
+            if request["windowChoices"] == "tradeoffs" {
+                let earliest = raw["window"]["earliestWorthMinutes"].as_f64();
+                return raw["status"] == "ready" && earliest.is_some_and(|m| m >= 0.);
+            }
+            raw["status"] == "ready"
+                && raw["departureMinutes"].as_f64().is_some_and(|m| m >= 0.)
+                && (!composed
+                    || raw["mode"] == "transit"
+                    || raw["earliestTransit"]["departMinutes"]
+                        .as_f64()
+                        .is_some_and(|m| m >= 0.))
+        };
+        if let Some((date, mut earlier)) = preceding
+            && !execution.as_ref().is_ok_and(settled)
+        {
+            if let Some(limit) = earlier.get_mut("deadlineMs")
+                && let Some(ms) = limit.as_u64()
+            {
+                *limit = json!(
+                    ms.saturating_sub(started.elapsed().as_millis() as u64)
+                        .max(1)
+                );
+            }
+            execution = self.execute(command, &earlier);
+            clock_date = Some(date);
+        }
         self.query_inline = None;
         self.query_inline_key = None;
         self.omit_intermediate_stops = false;

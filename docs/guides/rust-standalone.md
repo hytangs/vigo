@@ -425,7 +425,37 @@ A window samples whole minutes; it is not a continuous profile of every departur
 | `expandedWalkKm` | 0.2–5, above `maxWalkKm`: also search with this walking budget and add choices that walk farther but arrive at least one minute earlier than every ordinary choice. They carry `expandedWalkingLimitKm` |
 | `includeEarliestTransit` | Add `earliestTransit`: the first boarding and arrival of the earliest transit choice, even when walking wins |
 
-With via points, each segment starts at the exact clock the previous one reaches its point. Arrive-by accepts `windowChoices` only without a window.
+With via points, each segment starts at the exact clock the previous one reaches its point. Arrive-by accepts `"supported"` only without a window.
+
+### Journeys worth choosing between
+
+`windowChoices: "tradeoffs"` finds every journey in the window that no other beats, for later departures (depart-at) and earlier deadlines (arrive-by) alike. A journey is left out when another leaves as late, arrives as soon, takes as few vehicles and as little walking, and is better in one of them, in whole minutes. Less than a minute's walk makes no difference. Leaving after the window earns nothing more, nor does arriving before it.
+
+One search covers the whole window: no minute is sampled, and `alternativeSearch.coverage` is `complete`. A request with too many ways to compare falls back to sampled minutes, as `coverage` then says. Journeys that repeat the same lines and stops at other times are one choice, listed with all its departures. At most ten choices are listed. When there are more, the best by each measure stay, then those that differ most from the ones already listed.
+
+| Field | Meaning |
+| --- | --- |
+| `windowChoices` | `"tradeoffs"` |
+| `windowMinutes` | 1–240, required |
+| `alternativeSlackMinutes` | 0–120, default 15: how much later a journey may arrive than another that leaves as late. For a deadline, how much earlier it may leave than another that arrives as soon |
+| `maxTransfers` | Without it, a journey takes at most one ride more than the best ones at either end of the window: the quickest to arrive, or for a deadline the last to leave |
+| `expandedWalkKm` | Also admit journeys with this walking budget. One that needs it stays only where none within `maxWalkKm` is as good, and carries `expandedWalkingLimitKm` |
+| `includeEarliestTransit`, `sharedLegs`, `requireTransitRide` | As in other windows |
+
+Each journey departs at the last moment that still catches it within the window. A direct walk is listed when it fits `maxWalkKm` or is the quickest way, and hides rides that save neither time nor walking. Do not combine these choices with `alternatives`, `windowStepMinutes` or via points.
+
+```json query=route
+{
+  "origin": {"stopId": "A"},
+  "destination": {"stopId": "B"},
+  "serviceDate": "2026-07-15",
+  "time": "07:50",
+  "windowMinutes": 20,
+  "windowChoices": "tradeoffs",
+  "maxWalkKm": 0.2,
+  "requireTransitRide": true
+}
+```
 
 The compiler, `vigo-build`, offers a different window: `departureWindowMinutes` (or `--departure-window`), a centered depart-at profile of ±0–30 minutes. It rejects the engine's window fields.
 
@@ -1575,7 +1605,7 @@ Opening a City and answering the first transit query for a date prepares that da
 
 The first timetable a process prepares from a City's routing store also keeps that store's connections compacted in memory, with each trip's block: trips share their stop patterns and time profiles, so this costs a small fraction of the stored rows. That first read covers every trip, not one date's, so it takes somewhat longer than reading one date would. Preparing another date, a longer horizon, a realtime view or the block continuations of another service calendar then reads these instead of SQLite. They stay while the store file is unchanged and count in `cityCacheHeapBytes`.
 
-Each City retains up to eight inactive scheduled timetables, so switching back to a date or transfer policy reuses its arrays. The default budget is 128 MiB, or 1/32 of a smaller detected memory; without `VIGO_TIMETABLE_CACHE_BYTES`, a single City's budget grows to twice the size of a view it retires, up to 1/16 of memory, so a large City keeps its other service day. Setting the variable fixes the budget; `0` disables retention. Least recently used entries are evicted, and oversized entries are not kept. The two latest realtime views are also kept. Calendar rules load once per City, and equal timetable columns are shared across retained dates. In a collection, a member can borrow unused collection budget without evicting another member's dates.
+Each City retains up to eight inactive scheduled timetables, so switching back to a date or transfer policy reuses its arrays. The default budget is 128 MiB, or 1/32 of a smaller detected memory; without `VIGO_TIMETABLE_CACHE_BYTES`, a single City's budget grows to twice the size of a view it retires while as much memory is still free, so a large City keeps its other service day. Setting the variable fixes the budget; `0` disables retention. Least recently used entries are evicted, and oversized entries are not kept. The two latest realtime views are also kept. Calendar rules load once per City, and equal timetable columns are shared across retained dates. In a collection, a member can borrow unused collection budget without evicting another member's dates.
 
 ### Collections
 

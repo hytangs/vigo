@@ -11,7 +11,7 @@
 //! The port follows the server's functions one by one; keep the two in step.
 //! `test/check-studio-presentation.mjs` compares their bytes, and fails once
 //! the server's file differs from the one ported here:
-//! `src/server/studio-route-plans.mjs` at SHA-256 8b3c7aaf375612c75b346340ac49957f2fd466adc4a95118c8e584f7d200d35a.
+//! `src/server/studio-route-plans.mjs` at SHA-256 c28e85e8812cf88351f764bd961ca80f1fa5b1a827e8f0dd7debc2fc956e74e2.
 //!
 //! Studio measures a coordinate snap's straight hop with JavaScript's
 //! trigonometry, which Rust's does not match bit for bit. The body holds a

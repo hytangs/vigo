@@ -146,6 +146,7 @@ impl TimetableKernel {
             stop_count: _,
             run_count: _,
             calls,
+            lines: _,
             trip_start: _,
             departure_offset: _,
             departure_events: _,

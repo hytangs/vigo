@@ -115,6 +115,21 @@ impl TimetableKernel {
         Ok((bound, Some(witness)))
     }
 
+    /// Whether a journey can leave in time, or this is not known without a
+    /// full search.
+    pub fn may_arrive_by(&mut self, input: &TimetableArriveByQueryInput) -> bool {
+        let walks =
+            input.allow_pre_ride_transfers || input.allow_post_ride_transfers.unwrap_or(true);
+        let cap = input
+            .maximum_boardings
+            .map_or(MAX_PROFILE_BOARDINGS, |cap| cap as usize);
+        self.lines_for(walks, 1).is_none_or(|lines| {
+            latest::latest_departure(lines, self, input, cap, true)
+                .0
+                .is_some()
+        })
+    }
+
     fn arrive_by_scan(
         &mut self,
         input: TimetableArriveByQueryInput,
@@ -147,6 +162,29 @@ impl TimetableKernel {
 
         if let Some(cap) = input.maximum_boardings {
             boarding_layers(Some(cap))?;
+            let walks =
+                input.allow_pre_ride_transfers || input.allow_post_ride_transfers.unwrap_or(true);
+            if let Some(lines) = self.lines_for(walks, cap) {
+                let (latest, scanned) =
+                    latest::latest_departure(lines, self, &input, cap as usize, false);
+                let latest = latest.map(|(departure, _)| departure);
+                let elapsed = started.elapsed().as_nanos() as f64;
+                return Ok(TimetableArriveByQueryResult {
+                    supported: true,
+                    status: if latest.is_some() { "ready" } else { "blocked" }.to_owned(),
+                    reason: None,
+                    latest_departure: latest,
+                    candidate_count: u32::from(latest.is_some()),
+                    verified_candidates: u32::from(latest.is_some()),
+                    query_ns: elapsed,
+                    engine_query_ns: elapsed,
+                    scanned_departures: scanned,
+                    relaxed_stops: 0,
+                    expanded_trip_runs: 0,
+                    dominated_trip_boardings: 0,
+                    explicit_transfer_checks: 0,
+                });
+            }
             // The unrestricted latest departure is an upper bound for every
             // capped journey. Accept it only with a forward witness that fits
             // the cap and deadline. Otherwise the layered search below remains
@@ -260,6 +298,7 @@ impl TimetableKernel {
             stop_count: _,
             run_count: _,
             calls: _,
+            lines: _,
             trip_start: _,
             departure_offset: _,
             departure_events: _,
@@ -406,19 +445,20 @@ impl TimetableKernel {
             }
             let start = scan_time_offsets[time_index] as usize;
             let end = scan_time_offsets[time_index + 1] as usize;
+            let events = scan_events[start..end].iter();
+            let events = events.zip(&scan_arrivals[start..end]).enumerate();
             loop {
                 // In descending event order a newly opened run only helps
                 // earlier events. Revisit this bucket only when a changed
                 // stop deadline can admit an exit at this very timestamp.
                 let mut instant = false;
                 stats.scanned_departures += (end - start) as u32;
-                for connection in (start..end).rev() {
-                    let event = scan_events[connection];
+                for (k, (event, arrival)) in events.clone().rev() {
+                    let connection = start + k;
                     let flags = event.flags();
                     let stop = event.source_stop();
                     let run = event.run();
                     if bounds.through[run] < connection as i32 {
-                        let arrival = scan_arrivals[connection];
                         let direct = flags & SCAN_CAN_ALIGHT != 0
                             && departure + f64::from(arrival.duration())
                                 <= bounds.exit[arrival.to()];

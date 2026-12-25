@@ -8,7 +8,8 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 /// A stop decides by itself whether a piece ends before it, so two runs that
 /// share stops only in part still share the pieces of that part. One stop in
-/// this many ends a piece.
+/// this many ends a piece, and so does a vehicle that goes on from another
+/// stop than it arrived at.
 const CUT: u32 = 16;
 const MAX_PIECE: usize = 64;
 /// A piece's clocks count seconds from its first departure in 16 bits. One
@@ -33,11 +34,22 @@ struct Piece {
 /// Where a segment leads, its number counted from its piece's first, and what
 /// riders may do on it.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Hop {
-    from: u32,
-    to: u32,
+pub(super) struct Hop {
+    pub from: u32,
+    pub to: u32,
     sequence: u16,
     flags: u8,
+}
+
+impl Hop {
+    #[inline(always)]
+    pub fn can_board(&self) -> bool {
+        self.flags & BOARD != 0
+    }
+    #[inline(always)]
+    pub fn can_alight(&self) -> bool {
+        self.flags & ALIGHT != 0
+    }
 }
 
 /// One segment, as the timetable was given it.
@@ -104,6 +116,28 @@ impl Span<'_> {
             can_alight: hop.flags & ALIGHT != 0,
             gap: hop.flags & GAP != 0,
         }
+    }
+}
+
+/// The clocks of one piece.
+#[derive(Clone, Copy)]
+pub(super) struct Ride<'a> {
+    departure: u32,
+    /// From the piece's first segment on; empty for a long piece.
+    clocks: &'a [[u16; 2]],
+    duration: u32,
+}
+
+impl Ride<'_> {
+    #[inline(always)]
+    pub fn departure(&self, position: usize) -> u32 {
+        let clock = self.clocks.get(position);
+        self.departure + clock.map_or(0, |&[departure, _]| u32::from(departure))
+    }
+    #[inline(always)]
+    pub fn arrival(&self, position: usize) -> u32 {
+        let clock = self.clocks.get(position);
+        self.departure + clock.map_or(self.duration, |&[_, arrival]| u32::from(arrival))
     }
 }
 
@@ -190,6 +224,7 @@ impl Calls {
             while i < len
                 && run[i] == run[first]
                 && i - first < MAX_PIECE
+                && (i == first || to[i - 1] == from[i])
                 && (i - first < 2 || !ends_piece(from[i]))
             {
                 let (Ok(leave), Ok(reach), Ok(sequence)) = (
@@ -329,6 +364,36 @@ impl Calls {
             .flat_map(|span| (0..span.len()).map(move |k| (span.first + k, span.at(k))))
     }
 
+    /// Where riders can board in `range`, part of one run, and when it leaves
+    /// from there: the last first, and none that leaves before `time`.
+    #[inline(always)]
+    pub fn boardings_back(
+        &self,
+        range: std::ops::Range<usize>,
+        time: u32,
+        mut board: impl FnMut(usize, u32),
+    ) {
+        for span in self.spans(range).rev() {
+            let mut leaves = |hop: &Hop, departure: u32| {
+                if departure >= time && hop.can_board() {
+                    board(hop.from as usize, departure);
+                }
+                departure >= time
+            };
+            let all = if span.clocks.is_empty() {
+                leaves(&span.hops[0], span.departure)
+            } else {
+                let mut calls = span.hops.iter().zip(span.clocks).rev();
+                calls.all(|(hop, &[departure, _])| {
+                    leaves(hop, span.departure + u32::from(departure))
+                })
+            };
+            if !all {
+                return;
+            }
+        }
+    }
+
     #[inline]
     pub fn at(&self, segment: usize) -> Segment {
         self.span(self.piece(segment), segment, segment + 1).at(0)
@@ -342,6 +407,101 @@ impl Calls {
         }
         let [departure, _] = self.clocks[p.clock as usize + segment - p.first as usize];
         p.departure + u32::from(departure)
+    }
+
+    pub fn piece_count(&self) -> usize {
+        self.pieces.len()
+    }
+
+    /// Whether a piece follows another in its run, and whether the vehicle
+    /// moves to another stop in between, where riders may also leave it. A
+    /// run's pieces follow one another.
+    pub fn follows(&self, piece: u32) -> (bool, bool) {
+        let Some(before) = piece.checked_sub(1) else {
+            return (false, false);
+        };
+        if self.pieces[before as usize].run != self.pieces[piece as usize].run {
+            return (false, false);
+        }
+        let from = self.hops(self.shape(before));
+        let next = &self.hops(self.shape(piece))[0];
+        let moves = from[from.len() - 1].to != next.from && next.flags & GAP == 0;
+        (true, moves)
+    }
+
+    #[cfg(test)]
+    pub fn first_segment(&self, piece: u32) -> usize {
+        self.pieces[piece as usize].first as usize
+    }
+
+    /// Where a piece's hops are kept, and how many it has. Pieces with equal
+    /// hops keep them in the same place.
+    pub fn shape(&self, piece: u32) -> (u32, u32) {
+        let p = &self.pieces[piece as usize];
+        let end = self
+            .pieces
+            .get(piece as usize + 1)
+            .map_or(self.len, |next| next.first as usize);
+        (p.stops, end as u32 - p.first)
+    }
+
+    #[inline(always)]
+    pub fn hops(&self, (first, count): (u32, u32)) -> &[Hop] {
+        &self.hops[first as usize..][..count as usize]
+    }
+
+    /// Whether piece `a`, of the same shape as `b`, is never later than it.
+    pub fn never_later(&self, a: u32, b: u32) -> bool {
+        let (first, second) = (&self.pieces[a as usize], &self.pieces[b as usize]);
+        if first.clock == second.clock {
+            return first.departure <= second.departure;
+        }
+        (0..self.shape(a).1 as usize).all(|position| {
+            let (a, b) = (self.clock(first, position), self.clock(second, position));
+            a[0] <= b[0] && a[1] <= b[1]
+        })
+    }
+
+    #[inline(always)]
+    fn clock(&self, piece: &Piece, position: usize) -> [u32; 2] {
+        if piece.clock & LONG != 0 {
+            return [piece.departure, piece.departure + (piece.clock & !LONG)];
+        }
+        let [departure, arrival] = self.clocks[piece.clock as usize + position];
+        [
+            piece.departure + u32::from(departure),
+            piece.departure + u32::from(arrival),
+        ]
+    }
+
+    #[inline(always)]
+    pub fn ride(&self, piece: u32) -> Ride<'_> {
+        let piece = &self.pieces[piece as usize];
+        let (clocks, duration): (&[_], _) = if piece.clock & LONG != 0 {
+            (&[], piece.clock & !LONG)
+        } else {
+            (&self.clocks[piece.clock as usize..], 0)
+        };
+        Ride {
+            departure: piece.departure,
+            clocks,
+            duration,
+        }
+    }
+
+    /// When a piece first departs.
+    pub fn start(&self, piece: u32) -> u32 {
+        self.pieces[piece as usize].departure
+    }
+
+    #[inline(always)]
+    pub fn departure_at(&self, piece: u32, position: usize) -> u32 {
+        self.clock(&self.pieces[piece as usize], position)[0]
+    }
+
+    #[inline(always)]
+    pub fn arrival_at(&self, piece: u32, position: usize) -> u32 {
+        self.clock(&self.pieces[piece as usize], position)[1]
     }
 
     pub fn run(&self, segment: usize) -> u32 {
@@ -515,6 +675,16 @@ mod tests {
             forward.iter().for_each(|&(i, s)| same(i, s));
             let backward = calls.segments(from..to).rev().map(|s| s.0);
             assert!(backward.eq((from..to).rev()));
+            for time in [0, input.departure_seconds[from.midpoint(to).min(len - 1)]] {
+                let back = calls.segments(from..to).rev().map(|s| s.1);
+                let expected = back
+                    .take_while(|s| s.departure >= time)
+                    .filter(|s| s.can_board)
+                    .map(|s| (s.from as usize, s.departure));
+                let mut found = Vec::new();
+                calls.boardings_back(from..to, time, |stop, at| found.push((stop, at)));
+                assert!(expected.eq(found));
+            }
         }
     }
 

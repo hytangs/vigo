@@ -28,6 +28,7 @@ if(action?.routingQuery!==query||!action.subtitle.includes('Arrive by 08:20'))th
 if(!list()[0].textContent.includes('Earliest arrival'))throw Error('Wrong initial order');
 click(sort[1]);if(!list()[0].textContent.includes('0transfer'))throw Error('Fewer-transfer sorting failed');
 click(sort[2]);if(!list()[0].textContent.includes('8mwalk'))throw Error('Walking sorting failed');
+click(sort[3]);if(!list()[0].getAttribute('aria-label').includes('50m journey'))throw Error('Shortest-journey sorting failed');click(sort[2]);
 if(list().filter(e=>e.tabIndex===0).length!==1)throw Error('Roving tabindex failed');
 list()[0].focus();flushSync(()=>list()[0].dispatchEvent(new KeyboardEvent('keydown',{key:'End',bubbles:true})));
 if(list().at(-1).getAttribute('aria-checked')!=='true')throw Error('End key did not select last journey');

@@ -1,7 +1,6 @@
 mod transfer_rule;
 pub use transfer_rule::TransferRule;
 mod calls;
-mod patterns;
 use calls::Calls;
 /// Immutable schedule arrays. Forks of a kernel share them; each fork
 /// searches with its own query workspace.
@@ -31,8 +30,12 @@ pub use transfer_paths::*;
 
 mod interchange;
 mod journeys;
+mod latest;
+mod lines;
 mod shared_legs;
+mod tradeoffs;
 pub use shared_legs::*;
+pub use tradeoffs::*;
 mod overlay_quality;
 pub use journeys::{RideSegment, RideVisit, TimetableMatrixJourney, TimetableMatrixLeg};
 
@@ -2583,7 +2586,6 @@ struct ForwardRunEnvelope {
 }
 
 struct ForwardWorkspace {
-    patterns: patterns::Cache,
     run_layers: Vec<Vec<u8>>,
     changed_stops: Vec<usize>,
     layer_earliest: Vec<u32>,
@@ -2667,7 +2669,6 @@ impl ScalarEnvelopeIdentity {
 impl ForwardWorkspace {
     fn new(stop_count: usize, run_count: usize) -> Self {
         Self {
-            patterns: patterns::Cache::default(),
             run_layers: Vec::new(),
             changed_stops: Vec::new(),
             layer_earliest: Vec::new(),
@@ -2692,7 +2693,6 @@ impl ForwardWorkspace {
             + self.stop_layer_mask.capacity() * std::mem::size_of::<u32>()
             + self.run_layer_mask.capacity() * std::mem::size_of::<u32>()
             + self.scalar_runs.capacity() * std::mem::size_of::<u64>()
-            + self.patterns.byte_length()
             + self.scalar_first_boarding.capacity() * std::mem::size_of::<u32>()
             + self
                 .scalar_identity
@@ -3314,30 +3314,24 @@ fn build_exact_deadline_corridor(
             run_segments_scanned = run_segments_scanned.saturating_add((end - start) as u64);
             let carried = run_mask[run] != 0;
             let mut boardable = carried;
-            for (_, segment) in calls.segments(start..end).rev() {
-                if segment.departure < layer_minimum_time {
-                    break;
-                }
-                if segment.can_board {
-                    boardable = true;
-                    let stop = segment.from as usize;
-                    let deadline = segment.departure + 1;
-                    // Keep the run-specific episode boundary even when a carried
-                    // deadline is later; only this boundary permits one ingress edge.
-                    if need_transfers {
-                        if transfer_seed_deadlines[stop] == 0 {
-                            transfer_seed_stops.push(stop);
-                        }
-                        transfer_seed_deadlines[stop] = transfer_seed_deadlines[stop].max(deadline);
+            calls.boardings_back(start..end, layer_minimum_time, |stop, departure| {
+                boardable = true;
+                let deadline = departure + 1;
+                // Keep the run-specific episode boundary even when a carried
+                // deadline is later; only this boundary permits one ingress edge.
+                if need_transfers {
+                    if transfer_seed_deadlines[stop] == 0 {
+                        transfer_seed_stops.push(stop);
                     }
-                    if deadline > next_deadlines[stop] {
-                        if next_deadlines[stop] == 0 {
-                            next_stops.push(stop);
-                        }
-                        next_deadlines[stop] = deadline;
-                    }
+                    transfer_seed_deadlines[stop] = transfer_seed_deadlines[stop].max(deadline);
                 }
-            }
+                if deadline > next_deadlines[stop] {
+                    if next_deadlines[stop] == 0 {
+                        next_stops.push(stop);
+                    }
+                    next_deadlines[stop] = deadline;
+                }
+            });
             run_mask[run] = u8::from(boardable);
             processed_through[run] = run_through[run];
             if boardable && !carried {
@@ -3457,6 +3451,8 @@ pub struct TimetableKernel {
     stop_count: usize,
     run_count: usize,
     calls: Arc<Calls>,
+    /// The runs by line, unless the timetable is too small to gain from it.
+    lines: Option<Arc<lines::Lines>>,
     trip_start: Shared<u32>,
     // These offsets index native-owned compact event arrays, so keep them in
     // the same immutable ownership domain instead of retaining JS views.
@@ -3558,7 +3554,6 @@ impl TimetableQueryWorkspace {
         w.scalar_runs.resize(runs.div_ceil(u64::BITS as usize), 0);
         w.scalar_first_boarding.resize(runs, u32::MAX);
         w.scalar_identity = None;
-        w.patterns = patterns::Cache::default();
         if let Some(w) = &mut self.journey_workspace {
             w.rebind(stops, runs);
         }
@@ -3612,17 +3607,17 @@ impl TimetableKernel {
     /// workspace, so another thread can search beside this one. The schedule
     /// is shared, not copied, and the fork keeps this kernel's transfer buffer.
     pub fn fork(&self, query: Option<TimetableQueryWorkspace>) -> Self {
-        let mut query = TimetableQueryWorkspace::for_schedule(
+        let query = TimetableQueryWorkspace::for_schedule(
             query,
             self.stop_count,
             self.run_count,
             self.trip_start.len().saturating_sub(1),
         );
-        query.forward_workspace.patterns = self.query.forward_workspace.patterns.fork();
         Self {
             stop_count: self.stop_count,
             run_count: self.run_count,
             calls: Arc::clone(&self.calls),
+            lines: self.lines.clone(),
             trip_start: Arc::clone(&self.trip_start),
             departure_offset: Arc::clone(&self.departure_offset),
             departure_events: Arc::clone(&self.departure_events),
