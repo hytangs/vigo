@@ -201,12 +201,9 @@ pub fn rebuild_stop_access_roles(db: &Connection) -> Result<i64> {
     )?)
 }
 
-/// `createRoutingStoreIndexes(db, { forCity })`.
-pub fn create_indexes(db: &Connection, for_city: bool) -> Result<()> {
+/// `createRoutingStoreIndexes(db)`.
+pub fn create_indexes(db: &Connection) -> Result<()> {
     db.execute_batch(ROUTING_STORE_INDEXES)?;
-    if !for_city {
-        db.execute_batch(RAW_SQL_DEPARTURE_INDEX)?;
-    }
     rebuild_stop_access_roles(db)?;
     db.execute_batch(ROUTE_SERVICE_CATALOG_SCHEMA)?;
     db.execute_batch(ROUTE_SERVICE_CATALOG_REFRESH)?;
@@ -222,8 +219,8 @@ fn upsert(db: &Connection, key: &str, value: &Js) -> Result<()> {
     Ok(())
 }
 
-/// `compactNationalGtfsRuntimeStore(storePath)`: drop the raw departure
-/// index, mark it deferred, VACUUM, and retire derived sidecars.
+/// `compactNationalGtfsRuntimeStore(storePath)`: drop the departure index of
+/// older imports, mark it deferred, VACUUM, and retire derived sidecars.
 pub fn compact_runtime_store(store: &Path) -> Result<Js> {
     let resolved = resolve(store);
     let already_deferred = admit_compiler_input(&resolved)?
@@ -327,9 +324,6 @@ pub fn ensure_stop_access_roles(store: &Path) -> Result<Js> {
             .with("schemaVersion", STOP_ACCESS_ROLE_INDEX_VERSION)
             .with("stopCount", retained)
             .with("buildMs", elapsed(started)));
-    }
-    if metadata.get("departureIndexState").and_then(Js::as_str) != Some("deferred") {
-        db.execute_batch(RAW_SQL_DEPARTURE_INDEX)?;
     }
     db.execute_batch("PRAGMA busy_timeout=5000; BEGIN IMMEDIATE;")?;
     let stop_count = match (|| -> Result<i64> {

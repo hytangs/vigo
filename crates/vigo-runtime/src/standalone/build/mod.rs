@@ -1675,6 +1675,9 @@ pub(crate) fn stop_transfers(
         );
         DELETE FROM transfer_provenance WHERE provenance='osm_certified_radial';",
     )?;
+    // Every row carries the same evidence. The full text is in the metadata, so
+    // a row needs only enough of its digest to identify it.
+    let evidence = &format!("{:x}", Sha256::digest(&fingerprint))[..16];
     let mut inserted = 0usize;
     {
         let mut insert_transfer = transaction.prepare(
@@ -1690,7 +1693,7 @@ pub(crate) fn stop_transfers(
             if insert_transfer.execute(rusqlite::params![from, to, seconds])? != 1 {
                 continue;
             }
-            insert_provenance.execute(rusqlite::params![from, to, fingerprint, distance])?;
+            insert_provenance.execute(rusqlite::params![from, to, evidence, distance])?;
             inserted += 1;
         }
     }

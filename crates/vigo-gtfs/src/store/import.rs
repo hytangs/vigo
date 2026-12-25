@@ -1286,7 +1286,7 @@ fn import_into(
     };
     if !is_shared {
         state.report("Building routing indexes", 0.9, "");
-        create_indexes(db, options.for_city)?;
+        create_indexes(db)?;
     }
     let quarantined = compiled.quarantined_time_trip_count.unwrap_or(0.0);
     let samples = |list: &Option<Vec<String>>| Js::from(list.clone().unwrap_or_default());
@@ -1533,14 +1533,7 @@ fn import_into(
         .set("minimumServiceTimeSeconds", minimum_time)
         .set("maximumServiceTimeSeconds", maximum_time)
         .set("boardingAlightingModel", "sparse-connection-permissions-v1")
-        .set(
-            "departureIndexState",
-            if options.for_city {
-                "deferred"
-            } else {
-                "ready"
-            },
-        )
+        .set("departureIndexState", "deferred")
         .set("stopAccessRoleIndexVersion", STOP_ACCESS_ROLE_INDEX_VERSION)
         .set(
             "stopAccessRoleCount",
@@ -1919,7 +1912,7 @@ fn finalize_build(
     for_city: bool,
 ) -> Result<(Js, u64)> {
     db.execute_batch("PRAGMA optimize;")?;
-    drop(db);
+    super::pack_build_database(db, temp)?;
     if for_city {
         std::fs::rename(temp, output)?;
         let topology = Js::object()
@@ -2014,10 +2007,10 @@ pub fn build_city_store(
         }
         let db = slot.as_ref().expect("routing database is open");
         report(progress, "Building combined routing indexes", 0.9, "");
-        create_indexes(db, true)?;
+        create_indexes(db)?;
         let candidates = link_nearby_transfer_stops(db)?;
         let scopes: Vec<String> = descriptors.iter().map(|d| d.scope.clone()).collect();
-        let metadata = merged_metadata(db, &scopes, &sources, candidates, true)?;
+        let metadata = merged_metadata(db, &scopes, &sources, candidates)?;
         db.execute_batch("BEGIN IMMEDIATE")?;
         write_metadata(db, "INSERT INTO metadata VALUES(?,?)", &metadata)?;
         db.execute_batch("COMMIT")?;

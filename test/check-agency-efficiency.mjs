@@ -21,19 +21,20 @@ try {
   db.exec("INSERT INTO calendar_dates VALUES('S',20260914,2)")
   db.close()
   context = new AgencyContext(file, 'City X')
-  const trip = context.tripById.get('T1'), statement = context.referenceDepartures
-  const reference = (date, from, to) => statement.all('A', from, to).filter(row => context.activeServices(date).has(row.service_id))
+  const trip = context.tripById.get('T1'), statement = context.db.prepare('SELECT trip_id, service_id, departure, stop_sequence FROM connections WHERE from_stop_id=? AND departure BETWEEN ? AND ? ORDER BY departure, trip_id')
+  const reference = (date, from, to) => statement.all('A', from, to).filter(row => context.activeServices(date).has(row.service_id)).map(row => ({ ...row }))
   for (let seconds = 0; seconds <= 180; seconds++) {
     const from = 43500 + seconds, to = 44700 + seconds
     assert.deepEqual(context.expectedDepartures(trip, 'A', '2026-09-13', from, to), reference('2026-09-13', from, to), 'Moving exact bounds must match an uncached SQL read, including inclusive endpoints.')
   }
   assert.deepEqual(context.expectedDepartures(trip, 'A', '2026-09-14', 43500, 44700), [], 'Calendar exceptions remain part of the cache identity.')
   assert.deepEqual(context.expectedDepartures({ ...trip, direction_id: '1' }, 'A', '2026-09-13', 43500, 44700), [], 'Directions cannot share filtered timetable rows.')
-  context.referenceCache = new WeightedLruCache({ maxEntries: 2 })
+  context.referenceCache = new WeightedLruCache({ maxEntries: 1 })
+  context.expectedDepartures({ ...trip, direction_id: '1' }, 'A', '2026-09-13', 43500, 44700)
   for (const [from, to] of [[43500, 44700], [43199, 43200], [46800, 46801], [43500, 44700]]) {
     assert.deepEqual(context.expectedDepartures(trip, 'A', '2026-09-13', from, to), reference('2026-09-13', from, to))
   }
-  assert.equal(context.referenceCache.size, 2)
+  assert.equal(context.referenceCache.size, 1)
   assert.ok(context.referenceCache.snapshot().evictions > 0, 'Eviction is exercised, not just configured.')
   context.tripCache = new WeightedLruCache({ maxEntries: 1 })
   const first = tripCalls(context, 'T1')

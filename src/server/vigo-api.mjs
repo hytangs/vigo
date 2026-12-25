@@ -211,6 +211,15 @@ function makeId(prefix) {
   return `${prefix}_${crypto.randomBytes(5).toString('hex')}`
 }
 
+// Every departure of a merged City names its feed five times, so new names are
+// short. AnalysisOriginPicker recognizes this form.
+async function newFeedId(projectId, feeds) {
+  for (;;) {
+    const id = `f${crypto.randomInt(10)}${crypto.randomInt(36 ** 3).toString(36).padStart(3, '0')}`
+    if (!feeds.some((feed) => feed.id === id) && !await exists(routingStoreFile(projectId, id))) return id
+  }
+}
+
 function slugify(value) {
   const slug = value
     .trim()
@@ -2080,12 +2089,11 @@ async function buildProjectRoutingStore(projectId, { job, requestedServiceDate, 
 
 async function commitIndexedFeed(projectId, body, options = {}) {
   const project = await readProjectMetadata(projectId)
-  const feedId = typeof body.id === 'string' && body.id ? body.id : makeId('feed')
+  const feedId = body.id
   const replacedFeedIds = new Set(options.replaceFeedIds ?? [])
   const importedAt = now()
   const feed = {
     ...body,
-    id: feedId,
     importedAt,
     source: body.source ?? 'local-file',
   }
@@ -2433,7 +2441,7 @@ async function startNationalGtfsImport(projectId, body) {
     : ''
   const replaceProjectSchedule = body?.replaceProjectSchedule === true
   const replaceFeedIds = replaceProjectSchedule ? project.feeds.map((feed) => feed.id) : []
-  const feedId = makeId('feed')
+  const feedId = await newFeedId(projectId, project.feeds)
   const job = {
     schemaVersion: jobSchemaVersion,
     id: makeId('national_gtfs'),
@@ -3222,9 +3230,8 @@ function prepareNativeCity(selection, context, publication) {
     allowStreetTransfers: context.allowStreetTransfers !== false,
     minimumTransferBufferMinutes: Number(context.minimumTransferBufferMinutes ?? 0),
   }
-  const arriving = context.timePreference === 'arrive'
   const key = JSON.stringify([selection.layout.key, mode, ...(mode === 'transit'
-    ? [context.serviceDate ?? null, settings, arriving, publication?.id] : [])])
+    ? [context.serviceDate ?? null, settings, publication?.id] : [])])
   let preparation = nativePreparations.get(key)
   if (!preparation) {
     nativePreparationStats.started += 1
@@ -3242,12 +3249,6 @@ function prepareNativeCity(selection, context, publication) {
         queryNativeCity(selection, request, undefined, { afterPreparation: false, publication }),
         Promise.resolve().then(prepareNativeResultRendering),
       ])
-      // An arrive-by deadline within the search horizon of midnight runs on the
-      // preceding service day's clock: open that timetable too.
-      if (activate && arriving) {
-        await queryNativeCity(selection, { ...request, timePreference: 'arrive_by', timeMinutes: 479 }, undefined,
-          { afterPreparation: false })
-      }
       nativePreparationStats.completed += 1
       return {
         ready: true,
@@ -3255,7 +3256,6 @@ function prepareNativeCity(selection, context, publication) {
         mode,
         serviceDate: context.serviceDate ?? null,
         timetableActivated: activate,
-        precedingDayActivated: activate && arriving,
         preparationMs: Number((performance.now() - started).toFixed(1)),
         cityRevision: trace?.cityRevision ?? trace?.revisionId ?? null,
       }

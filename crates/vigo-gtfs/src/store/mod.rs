@@ -114,6 +114,24 @@ pub(crate) fn configure_build_database(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Close a finished build database with its pages full. Rows inserted one by
+/// one leave about an eighth of every page empty; a copy fills them.
+pub(crate) fn pack_build_database(db: Connection, path: &Path) -> Result<()> {
+    let packed = PathBuf::from(format!("{}.packed", path_text(path)));
+    remove_file(&packed);
+    let outcome = db
+        .execute("VACUUM INTO ?", [path_text(&packed)])
+        .map_err(Error::from)
+        .and_then(|_| {
+            drop(db);
+            Ok(std::fs::rename(&packed, path)?)
+        });
+    if outcome.is_err() {
+        remove_file(&packed);
+    }
+    outcome
+}
+
 /// A value bound the way node:sqlite binds JavaScript values: numbers are
 /// doubles, strings text, null NULL; `undefined` cannot be bound.
 #[derive(Clone, Debug)]

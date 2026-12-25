@@ -142,10 +142,6 @@ pub const ROUTE_SERVICE_CATALOG_REFRESH: &str = r#"
     FROM routes AS route
     LEFT JOIN route_trip_counts ON route_trip_counts.route_id=route.route_id;
   "#;
-pub const RAW_SQL_DEPARTURE_INDEX: &str = r#"
-    CREATE INDEX IF NOT EXISTS connections_from_departure_cover
-      ON connections(from_stop_id, departure, service_id, trip_id, stop_sequence, arrival, to_stop_id);
-  "#;
 pub const WHEELCHAIR_TABLES: &str = r#"
     CREATE TABLE IF NOT EXISTS wheelchair_stops(stop_id TEXT PRIMARY KEY, boarding INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS wheelchair_transfer_minimum(from_stop_id TEXT NOT NULL, to_stop_id TEXT NOT NULL, min_transfer_time INTEGER NOT NULL, PRIMARY KEY(from_stop_id,to_stop_id));

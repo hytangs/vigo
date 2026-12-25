@@ -143,13 +143,12 @@ fn number_field(metadata: &Js, key: &str) -> f64 {
     metadata.get(key).map_or(0.0, js_number_of)
 }
 
-/// `mergedGtfsMetadata(db, descriptors, metadataByStore, nearbyTransfers, forCity)`.
+/// `mergedGtfsMetadata(db, descriptors, metadataByStore, nearbyTransfers)`.
 pub(crate) fn merged_metadata(
     db: &Connection,
     scopes: &[String],
     sources: &[Js],
     candidates: f64,
-    for_city: bool,
 ) -> Result<Js> {
     let mut inventory = Js::object();
     for source in sources {
@@ -317,10 +316,7 @@ pub(crate) fn merged_metadata(
             count("connection_permissions")?,
         )
         .set("boardingAlightingModel", "sparse-connection-permissions-v1")
-        .set(
-            "departureIndexState",
-            if for_city { "deferred" } else { "ready" },
-        )
+        .set("departureIndexState", "deferred")
         .set("stopAccessRoleIndexVersion", STOP_ACCESS_ROLE_INDEX_VERSION)
         .set("stopAccessRoleCount", count("stop_access_roles")?)
         .set("calendarDateCount", count("calendar_dates")?)
@@ -591,9 +587,9 @@ pub fn merge_stores(
         report(progress, "Linking nearby interchanges", 0.76, "");
         let candidates = link_nearby_transfer_stops(&db)?;
         report(progress, "Building routing indexes", 0.88, "");
-        create_indexes(&db, for_city)?;
+        create_indexes(&db)?;
         let scopes: Vec<String> = descriptors.iter().map(|d| d.scope.clone()).collect();
-        let metadata = merged_metadata(&db, &scopes, &sources, candidates, for_city)?;
+        let metadata = merged_metadata(&db, &scopes, &sources, candidates)?;
         db.execute_batch("BEGIN IMMEDIATE")?;
         write_metadata(
             &db,
@@ -611,8 +607,14 @@ pub fn merge_stores(
             return Err(error);
         }
     };
-    db.execute_batch("PRAGMA optimize;")?;
-    drop(db);
+    let packed = db
+        .execute_batch("PRAGMA optimize;")
+        .map_err(Error::from)
+        .and_then(|()| super::pack_build_database(db, &temp));
+    if let Err(error) = packed {
+        cleanup_failed(&temp, output);
+        return Err(error);
+    }
     let (topology, bytes) = if for_city {
         std::fs::rename(&temp, output)?;
         (

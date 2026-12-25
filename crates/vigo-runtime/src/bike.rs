@@ -342,12 +342,22 @@ impl BikeKernel {
                 r.get::<_, u32>(0)
             })?
         };
-        let edge_count = db
-            .query_row("SELECT count(*) FROM bike_edges", [], |r| {
-                r.get::<_, u32>(0)
-            })?
-            .checked_add(timed_count)
-            .ok_or("Too many bicycle edges")? as usize;
+        // Size each node's run of edges first, so the arrays are allocated once.
+        for table in std::iter::once("bike_edges")
+            .chain((!edge_ids.is_empty()).then_some("bike_timed_edges"))
+        {
+            let mut edges = db.prepare(&format!("SELECT from_node FROM {table}"))?;
+            for from in edges.query_map([], |r| r.get::<_, i64>(0))? {
+                let from = *ids.get(&from?).ok_or("Missing bicycle edge source")?;
+                offsets[from as usize + 1] += 1;
+            }
+        }
+        for i in 1..offsets.len() {
+            offsets[i] = offsets[i]
+                .checked_add(offsets[i - 1])
+                .ok_or("Too many bicycle edges")?;
+        }
+        let edge_count = offsets[lons.len()] as usize;
         let mut targets = vec![0u32; edge_count];
         let mut distances = vec![0u32; edge_count];
         let mut attributes = vec![0u32; edge_count];
@@ -368,7 +378,7 @@ impl BikeKernel {
         let stress_prepared = stress_version.is_some();
         let stress = if stress_prepared { "stress" } else { "0" };
         // Sorting every edge would spill to temporary files. Rowid scans give
-        // the same order within a node: size each node's run, then fill it.
+        // the same order within a node.
         let mut sources = vec![format!(
             "SELECT from_node,to_node,distance_cm,way_id,attributes,0,{stress} FROM bike_edges ORDER BY rowid"
         )];
@@ -376,31 +386,6 @@ impl BikeKernel {
             sources.push(format!(
                 "SELECT from_node,to_node,distance_cm,way_id,attributes,window_id,{stress} FROM bike_timed_edges ORDER BY rowid"
             ));
-        }
-        for table in std::iter::once("bike_edges")
-            .chain((!edge_ids.is_empty()).then_some("bike_timed_edges"))
-        {
-            // The source index can count each run without decoding full edges
-            // or repeating the external-id lookup for every edge in that run.
-            let sql = format!("SELECT from_node,count(*) FROM {table} GROUP BY from_node");
-            for row in db
-                .prepare(&sql)?
-                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?)))?
-            {
-                let (from, count) = row?;
-                let from = *ids.get(&from).ok_or("Missing bicycle edge source")?;
-                offsets[from as usize + 1] = offsets[from as usize + 1]
-                    .checked_add(count)
-                    .ok_or("Too many bicycle edges")?;
-            }
-        }
-        for i in 1..offsets.len() {
-            offsets[i] = offsets[i]
-                .checked_add(offsets[i - 1])
-                .ok_or("Too many bicycle edges")?;
-        }
-        if offsets[lons.len()] as usize != edge_count {
-            return Err("Inconsistent bicycle edge count".into());
         }
         let mut next = offsets.clone();
         for sql in &sources {

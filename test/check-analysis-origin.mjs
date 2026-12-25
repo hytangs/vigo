@@ -41,8 +41,9 @@ try {
   const { analysisStopOrigin, analysisStopDisplayId, searchAnalysisStops, analysisCoordinateOrigin, AnalysisOriginPicker } = await server.ssrLoadModule('/src/components/AnalysisOriginPicker.tsx')
   assert.equal(analysisStopDisplayId('feed_6413c37eef::65471'), '65471')
   assert.equal(analysisStopDisplayId('feed_6413c37eef\u001f65471'), '65471')
+  assert.equal(analysisStopDisplayId('f4k0z::65471'), '65471', 'Short City feed IDs are recognized')
   assert.equal(analysisStopDisplayId('feed_6413c37eef::station::platform'), 'station::platform', 'Only the City namespace is removed')
-  for (const id of ['station::65471', 'north\u001fplatform', 'feed_custom::65471', 'feed_6413c37eef0::65471', 'feed_6413c37eef::']) assert.equal(analysisStopDisplayId(id), id, 'Unrecognized prefixes and original GTFS separators stay intact')
+  for (const id of ['station::65471', 'ferry::65471', 'f4k0z9::65471', 'north\u001fplatform', 'feed_custom::65471', 'feed_6413c37eef0::65471', 'feed_6413c37eef::']) assert.equal(analysisStopDisplayId(id), id, 'Unrecognized prefixes and original GTFS separators stay intact')
   const scopedStop = { ...stops[0], id: 'feed_6413c37eef::65471' }
   assert.equal(searchAnalysisStops([scopedStop], scopedStop.id)[0].id, scopedStop.id, 'Full internal identity remains searchable')
   assert.equal(analysisStopOrigin(scopedStop).stopId, scopedStop.id, 'Display formatting never alters routing identity')

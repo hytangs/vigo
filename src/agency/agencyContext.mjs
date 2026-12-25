@@ -43,10 +43,8 @@ export class AgencyContext {
         return [scope, dates.length ? { first: dates.reduce((a, b) => Math.min(a, b), Infinity), last: dates.reduce((a, b) => Math.max(a, b), -Infinity) } : null]
       }))
       this.departures = this.db.prepare('SELECT departure, arrival, from_stop_id, to_stop_id, stop_sequence FROM connections WHERE trip_id=? ORDER BY stop_sequence')
-      // The existing stop/departure covering index supplies these columns. Route
-      // and direction belong to the already-loaded trips; reading them from
-      // each connection forces thousands of extra disk lookups during refresh.
-      this.referenceDepartures = this.db.prepare('SELECT trip_id, service_id, departure, stop_sequence FROM connections WHERE from_stop_id=? AND departure BETWEEN ? AND ? ORDER BY departure, trip_id')
+      this.tripSpan = this.db.prepare('SELECT MIN(departure) AS first, MAX(departure) AS last FROM connections WHERE trip_id=?')
+      this.tripsByRoute = Map.groupBy(this.trips, trip => JSON.stringify([trip.route_id, trip.direction_id]))
       this.activeCache = new WeightedLruCache({ maxEntries: 16 })
       this.tripCache = new WeightedLruCache({ maxEntries: 4096, maxSegments: 250_000, maxBytes: 32 * 1024 * 1024 })
       this.referenceCache = new WeightedLruCache({ maxEntries: 16_384, maxSegments: 100_000, maxBytes: 16 * 1024 * 1024 })
@@ -128,21 +126,30 @@ export class AgencyContext {
     return rows
   }
 
-  expectedDepartures(trip, stopId, serviceDate, from, to) {
-    // Read whole service-clock hours so advancing the observation by seconds
-    // reuses static rows. Always apply the exact, inclusive request bounds below.
-    const first = Math.floor(from / 3600) * 3600, last = Math.ceil(to / 3600) * 3600
-    const key = JSON.stringify([trip.route_id, trip.direction_id, stopId, serviceDate, first, last])
-    let rows = this.referenceCache.get(key)
-    if (!rows) {
+  // Trips of the same route and direction on this service day, and when they run.
+  routeTrips(trip, serviceDate) {
+    const route = JSON.stringify([trip.route_id, trip.direction_id]), key = `${serviceDate} ${route}`
+    let trips = this.referenceCache.get(key)
+    if (!trips) {
       const active = this.activeServices(serviceDate)
-      rows = this.referenceDepartures.all(stopId, first, last).filter(row => {
-        const scheduled = this.tripById.get(row.trip_id)
-        return active.has(row.service_id) && scheduled?.route_id === trip.route_id && scheduled.direction_id === trip.direction_id
-      })
-      this.referenceCache.set(key, rows, { segments: rows.length, bytes: key.length * 2 + JSON.stringify(rows).length * 2 })
+      trips = (this.tripsByRoute.get(route) ?? []).filter(({ service_id }) => active.has(service_id))
+        .map(({ trip_id, service_id }) => ({ trip_id, service_id, ...this.tripSpan.get(trip_id) }))
+      this.referenceCache.set(key, trips, { segments: trips.length, bytes: key.length * 2 + JSON.stringify(trips).length * 2 })
     }
-    return rows.filter(row => row.departure >= from && row.departure <= to)
+    return trips
+  }
+
+  // The trips running around that time are mostly the reporting ones, whose
+  // calls are already loaded, so this needs no index by stop and departure.
+  expectedDepartures(trip, stopId, serviceDate, from, to) {
+    const rows = []
+    for (const { trip_id, service_id, first, last } of this.routeTrips(trip, serviceDate)) {
+      if (first > to || last < from || first === null) continue
+      for (const { from_stop_id, departure, stop_sequence } of this.tripDepartures(trip_id)) {
+        if (from_stop_id === stopId && departure >= from && departure <= to) rows.push({ trip_id, service_id, departure, stop_sequence })
+      }
+    }
+    return rows.sort((a, b) => a.departure - b.departure || (a.trip_id < b.trip_id ? -1 : a.trip_id > b.trip_id ? 1 : 0))
   }
 
 }
