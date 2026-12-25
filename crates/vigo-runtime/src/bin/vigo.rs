@@ -4,16 +4,18 @@ use std::alloc::{GlobalAlloc, Layout};
 /// Responses are trees of small JSON values; mimalloc allocates and frees
 /// them faster than the platform allocators. It also packs larger blocks
 /// several to a 4 MiB page and keeps the whole page while one of them lives,
-/// so what preparing a City frees would stay charged to the engine. Blocks
-/// from `LARGE` on therefore get a mapping of their own, which goes back to
-/// the system the moment they are freed.
+/// so what preparing a City frees would stay charged to the engine. While it
+/// prepares one, blocks from `LARGE` on therefore get a mapping of their own,
+/// which goes back to the system the moment they are freed. A search uses its
+/// large blocks again and again, and a new mapping each time costs more than
+/// the search.
 struct Allocator;
 
 const LARGE: usize = 128 * 1024;
 
 /// mimalloc maps a block by itself once its alignment exceeds 64 KiB.
 fn placed(layout: Layout, size: usize) -> Layout {
-    if size < LARGE {
+    if size < LARGE || !vigo_routing_kernel::preparing() {
         return layout;
     }
     layout.align_to(LARGE).unwrap_or(layout)

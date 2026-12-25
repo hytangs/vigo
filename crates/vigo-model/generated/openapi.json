@@ -426,7 +426,7 @@
             "type": "number"
           },
           "coverage": {
-            "description": "`requested_time` for requested alternatives, `sampled` for a window.",
+            "description": "`requested_time` for requested alternatives. For a window, `complete`\nwhen one search weighed all of it, or how its minutes were sampled.",
             "type": "string"
           },
           "direction": {
@@ -453,6 +453,10 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "sampledBecause": {
+            "description": "Why a window meant for one search was sampled:\n`too_many_ways_to_compare`.",
+            "type": "string"
           },
           "searches": {
             "format": "uint32",

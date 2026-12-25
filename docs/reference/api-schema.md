@@ -585,13 +585,14 @@ How alternatives were found: requested alternatives, or a journey window.
 | Field | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
 | `arrivalSlackMinutes` | number | Yes |  |  |
-| `coverage` | string | Yes |  | `requested_time` for requested alternatives, `sampled` for a window. |
+| `coverage` | string | Yes |  | `requested_time` for requested alternatives. For a window, `complete` when one search weighed all of it, or how its minutes were sampled. |
 | `direction` | string |  |  | Window sampling direction. |
 | `maximumJourneys` | integer | Yes |  | ≥ 0. Includes the primary journey. |
 | `minutes` | number |  |  |  |
 | `ranking` | string |  |  |  |
 | `reason` | string |  |  |  |
 | `reusedSamples` | integer |  |  | ≥ 0. Window samples answered by a previously certified search. |
+| `sampledBecause` | string |  |  | Why a window meant for one search was sampled: `too_many_ways_to_compare`. |
 | `searches` | integer |  |  | ≥ 0 |
 | `status` | string |  |  | `complete` or `unavailable`. |
 | `stepMinutes` | number |  |  |  |

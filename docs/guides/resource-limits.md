@@ -4,7 +4,7 @@ This page explains how VIGO uses CPU and memory, and how to size a deployment. T
 
 ## Processes and threads
 
-The HTTP service defaults to one supervised query worker with bounded admission, deadlines, cancellation and recovery. Set `serve --workers N` to run a fixed pool sharing these service limits. Each additional worker loads its own City and keeps independent caches. The service divides the default endpoint and shape geometry byte budgets among workers. Explicit cache limits apply per worker. A query can use several threads (`RAYON_NUM_THREADS`), and endpoint access searches run on up to four threads, following the available CPUs, Linux quotas and affinity. One query worker and two threads suit a 2 CPU, 2 GiB deployment.
+The HTTP service defaults to one supervised query worker with bounded admission, deadlines, cancellation and recovery. Set `serve --workers N` to run a fixed pool sharing these service limits. Each additional worker loads its own City and keeps independent caches. The service divides the default endpoint, shape geometry and inactive-timetable budgets among workers, and each counts only its share of the memory that is left as room for more. Explicit cache limits apply per worker. A query can use several threads (`RAYON_NUM_THREADS`), and endpoint access searches run on up to four threads, following the available CPUs, Linux quotas and affinity. One query worker and two threads suit a 2 CPU, 2 GiB deployment.
 
 More processes are not a free speedup: each one loads its own City. Python's `City.iter_run(queries, workers=2)` and the compiler's `stream --workers 2` run separate resident processes; measure before adding them. Python caps its one to four workers by CPU affinity, quota and visible memory limits, chooses one worker when memory capacity is unknown, and defaults to `workers=1`.
 
@@ -16,7 +16,7 @@ At startup, the engine reads the smallest of Linux physical memory, cgroup v2 `m
 | --- | ---: | ---: |
 | Endpoint cache, per role | 64 MiB | 1/64 |
 | Shape geometry cache | 64 MiB | 1/64 |
-| Inactive timetables | 128 MiB, growing to twice a retired view | 1/32, growing to 1/16 |
+| Inactive timetables | 128 MiB, growing to twice a retired view while the memory left is at least one view | 1/32, growing the same way |
 | HTTP pending request bytes | 64 MiB | 1/32 |
 | HTTP pending response bytes | 128 MiB | 1/16 |
 

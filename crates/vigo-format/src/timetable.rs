@@ -82,6 +82,12 @@ pub fn retained_service_store_bytes(path: &str) -> usize {
     scan::retained_bytes(path)
 }
 
+/// Forget the compacted rows of every store, which the next read builds
+/// again. False if none were kept.
+pub fn release_service_stores() -> bool {
+    scan::release()
+}
+
 fn source_error(error: impl std::fmt::Display) -> Error {
     Error::from_reason(format!("Native service timetable: {error}"))
 }
@@ -256,6 +262,23 @@ mod scan {
         (value + 0.0).to_bits()
     }
 
+    /// Equality of short identifiers, compared in place.
+    #[inline(always)]
+    fn same(a: &[u8], b: &[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        match (a.last_chunk::<8>(), b.last_chunk::<8>()) {
+            // The last eight bytes differ first between related identifiers,
+            // and cover what whole words leave over.
+            (Some(x), Some(y)) => {
+                let (a, b) = (a.as_chunks::<8>().0, b.as_chunks::<8>().0);
+                x == y && a.iter().zip(b).all(|(x, y)| x == y)
+            }
+            _ => a.iter().zip(b).all(|(x, y)| x == y),
+        }
+    }
+
     /// Identifiers interned by their bytes; a repeat of the last value is
     /// resolved without hashing.
     #[derive(Default)]
@@ -265,12 +288,23 @@ mod scan {
         last_id: Option<u32>,
     }
     impl Interner {
+        #[inline(always)]
         fn intern(&mut self, bytes: &[u8]) -> Result<u32> {
-            if let Some(id) = self.last_id
-                && self.names[id as usize].as_bytes() == bytes
+            self.intern_likely(bytes, self.last_id)
+        }
+        /// As `intern`, looking at `likely` before hashing.
+        #[inline(always)]
+        fn intern_likely(&mut self, bytes: &[u8], likely: Option<u32>) -> Result<u32> {
+            if let Some(id) = likely
+                && same(self.names[id as usize].as_bytes(), bytes)
             {
+                self.last_id = likely;
                 return Ok(id);
             }
+            self.search(bytes)
+        }
+        #[inline(never)]
+        fn search(&mut self, bytes: &[u8]) -> Result<u32> {
             let id = match self.index.get(bytes) {
                 Some(&id) => id,
                 None => {
@@ -331,6 +365,8 @@ mod scan {
         patterns: Vec<Pattern>,
         steps: Vec<Step>,
         pattern_index: Map<Box<[Step]>, u32>,
+        /// The last pattern to start at each stop.
+        started: Vec<u32>,
         /// Departure and arrival offsets from a trip's first departure.
         offsets: Vec<[i32; 2]>,
         profile_index: Map<Box<[i32]>, u32>,
@@ -339,6 +375,21 @@ mod scan {
     }
     impl Tables {
         fn pattern(&mut self, steps: &[Step]) -> u32 {
+            let stop = steps[0].from as usize;
+            if self.started.len() <= stop {
+                self.started.resize(self.stops.names.len(), UNKNOWN);
+            }
+            // Another trip of the line often started here before this one.
+            if let Some(pattern) = self.patterns.get(self.started[stop] as usize)
+                && self.steps[pattern.start as usize..pattern.end as usize] == *steps
+            {
+                return self.started[stop];
+            }
+            let id = self.search_pattern(steps);
+            self.started[stop] = id;
+            id
+        }
+        fn search_pattern(&mut self, steps: &[Step]) -> u32 {
             if let Some(&id) = self.pattern_index.get(steps) {
                 return id;
             }
@@ -402,6 +453,8 @@ mod scan {
         steps: Vec<Step>,
         times: Vec<[f64; 2]>,
         profile: Vec<[i32; 2]>,
+        /// The stop last seen after each stop.
+        next: Vec<u32>,
     }
     impl<'a> Builder<'a> {
         fn new(permissions: &'a Map<String, Map<u64, (bool, bool)>>) -> Self {
@@ -414,6 +467,7 @@ mod scan {
                 steps: vec![],
                 times: vec![],
                 profile: vec![],
+                next: vec![],
             }
         }
         fn row(&mut self, row: &rusqlite::Row) -> Result<()> {
@@ -451,7 +505,7 @@ mod scan {
             times: [f64; 2],
             headway: bool,
         ) -> Result<()> {
-            if !self.open || id != self.trip_id.as_slice() {
+            if !self.open || !same(id, &self.trip_id) {
                 self.finish_trip()?;
                 let text = std::str::from_utf8(id).map_err(source_error)?;
                 self.trip_permissions = self.permissions.get(text);
@@ -465,7 +519,17 @@ mod scan {
             // A trip's next row usually starts where the last one ended,
             // which the stop interner returns without hashing.
             let from = self.tables.stops.intern(from)?;
-            let to = self.tables.stops.intern(to)?;
+            let next = self.next.get(from as usize).copied();
+            let to = self
+                .tables
+                .stops
+                .intern_likely(to, next.filter(|&id| id != UNKNOWN))?;
+            if next != Some(to) {
+                if next.is_none() {
+                    self.next.resize(self.tables.stops.names.len(), UNKNOWN);
+                }
+                self.next[from as usize] = to;
+            }
             let (board, alight) = self
                 .trip_permissions
                 .and_then(|p| p.get(&key(sequence)).copied())
@@ -840,6 +904,12 @@ mod scan {
     const RETAINED_STORES: usize = 8;
     const RETAINED_STORE_BYTES: usize = 512 * 1024 * 1024;
 
+    pub(super) fn release() -> bool {
+        STORES
+            .lock()
+            .is_ok_and(|mut stores| !std::mem::take(&mut *stores).is_empty())
+    }
+
     pub(super) fn retained_bytes(path: &str) -> usize {
         STORES
             .lock()
@@ -1097,14 +1167,14 @@ mod scan {
             .and_then(|filter| selected_trips(&db, filter))
         {
             let transaction = db.unchecked_transaction().map_err(source_error)?;
-            let tree = pages::Tree::open(&transaction, path);
+            let tree = pages::Tree::open(&transaction, path, Some(&trips));
             let chunks: Vec<_> = trips
                 .chunks(trips.len().div_ceil(threads * 4).max(1))
                 .collect();
             let tables = on_workers(&chunks, threads, |ids| {
                 if let Some(rows) = tree
                     .as_ref()
-                    .and_then(|index| index.read(path, &permissions, ids))
+                    .and_then(|index| index.read(path, &permissions, pages::Wanted::Trips(ids)))
                 {
                     return Ok(rows);
                 }
@@ -1122,8 +1192,9 @@ mod scan {
             });
             return Ok(store);
         }
-        let bounds = trip_bounds(&db, threads * 4)?;
-        drop(db);
+        let transaction = db.unchecked_transaction().map_err(source_error)?;
+        let bounds = trip_bounds(&transaction, threads * 4)?;
+        let tree = pages::Tree::open(&transaction, path, None);
         let ranges: Vec<(Option<&str>, Option<&str>)> = (0..=bounds.len())
             .map(|i| {
                 (
@@ -1137,7 +1208,14 @@ mod scan {
         let (tables, blocks) = std::thread::scope(|scope| {
             let blocks = scope.spawn(|| read_blocks(path, None));
             let tables = on_workers(&ranges, threads, |&range| {
-                read_range(path, permissions, range, None)
+                let wanted = pages::Wanted::Between(range.0, range.1);
+                match tree
+                    .as_ref()
+                    .and_then(|tree| tree.read(path, permissions, wanted))
+                {
+                    Some(rows) => Ok(rows),
+                    None => read_range(path, permissions, range, None),
+                }
             });
             (tables, blocks.join().ok().flatten())
         });
@@ -1412,12 +1490,26 @@ mod scan {
             filled += rows(trip);
         }
         groups.push(start..store.trips.len());
-        let (context, stops, active) = (&context, &stops, &active);
+        let (context, stops, active, rows) = (&context, &stops, &active, &rows);
         let chunks = in_parallel(groups.into_iter().map(|range| {
             move || {
                 let store = context.store;
                 let mut chunk = Chunk::default();
                 let mut trip_rows = vec![];
+                // Most trips run once. Others make the columns grow.
+                let count = range.clone().map(|i| rows(&store.trips[i])).sum::<u64>() as usize;
+                for column in [
+                    &mut chunk.departure,
+                    &mut chunk.arrival,
+                    &mut chunk.from,
+                    &mut chunk.to,
+                    &mut chunk.sequence,
+                ] {
+                    column.reserve_exact(count);
+                }
+                for column in [&mut chunk.breaks, &mut chunk.board, &mut chunk.alight] {
+                    column.reserve_exact(count);
+                }
                 for index in range {
                     let trip = &store.trips[index];
                     if !active[trip.pattern as usize] {

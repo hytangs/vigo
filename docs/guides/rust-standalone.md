@@ -431,7 +431,7 @@ With via points, each segment starts at the exact clock the previous one reaches
 
 `windowChoices: "tradeoffs"` finds every journey in the window that no other beats, for later departures (depart-at) and earlier deadlines (arrive-by) alike. A journey is left out when another leaves as late, arrives as soon, takes as few vehicles and as little walking, and is better in one of them, in whole minutes. Less than a minute's walk makes no difference. Leaving after the window earns nothing more, nor does arriving before it.
 
-One search covers the whole window: no minute is sampled, and `alternativeSearch.coverage` is `complete`. A request with too many ways to compare falls back to sampled minutes, as `coverage` then says. Journeys that repeat the same lines and stops at other times are one choice, listed with all its departures. At most ten choices are listed. When there are more, the best by each measure stay, then those that differ most from the ones already listed.
+One search covers the whole window: no minute is sampled, and `alternativeSearch.coverage` is `complete`. A request with more ways to compare than two million, or than fit in the memory left on Linux, falls back to sampled minutes: `coverage` is then `sampled_with_catch_reuse`, `sampledBecause` is `too_many_ways_to_compare`, and `arrivalSlackMinutes` is 15 whatever `alternativeSlackMinutes` asked for. Journeys that repeat the same lines and stops at other times are one choice, listed with all its departures. At most ten choices are listed. When there are more, the best by each measure stay, then those that differ most from the ones already listed.
 
 | Field | Meaning |
 | --- | --- |
@@ -1454,7 +1454,7 @@ Server flags set the main limits; see [Server flags](#server-flags). Beyond them
 - Uploads and queued requests share a 64 MiB admission budget, and pending responses a 128 MiB budget. A worker result counts against the response budget while it is read, not after it is buffered, so a large result never exceeds it. Exhaustion returns 503, before `100 Continue` for uploads.
 - Headers are limited to 16 KiB and 64 entries. A worker result is limited to 64 MiB; split large matrices or rasters.
 - Writing a response has a 10-second deadline. A worker may take up to 60 seconds to open the City.
-- Waiting routes and matrices of up to 1,024 cells get up to 32 turns or 250 ms per worker before the oldest waiting analytical request, so a batch of Reach jobs cannot starve point queries. The running query always finishes first.
+- Of the waiting requests, the one that has waited longest for its size runs next: its wait divided by the time it is expected to take, which the service learns from requests like it. A point route passes a waiting Reach or a detailed Matrix. The oldest request lets others pass for at most 250 ms or 32 requests, so quick ones cannot starve it. The running query always finishes first; run more workers if quick requests must not wait for one.
 - `GET /healthz`, `/readyz`, `/v1/capabilities`, `/v1/realtime`, `/v1/traffic` and `DELETE /v1/requests/{id}` may use four connections beyond `--max-connections`, so a service saturated by data requests still reports its health and accepts cancellations.
 - A client that closes its connection while its query waits or runs cancels the query, as `DELETE /v1/requests/{id}` does. A client that half-closes its sending side counts as gone.
 
@@ -1605,7 +1605,7 @@ Opening a City and answering the first transit query for a date prepares that da
 
 The first timetable a process prepares from a City's routing store also keeps that store's connections compacted in memory, with each trip's block: trips share their stop patterns and time profiles, so this costs a small fraction of the stored rows. That first read covers every trip, not one date's, so it takes somewhat longer than reading one date would. Preparing another date, a longer horizon, a realtime view or the block continuations of another service calendar then reads these instead of SQLite. They stay while the store file is unchanged and count in `cityCacheHeapBytes`.
 
-Each City retains up to eight inactive scheduled timetables, so switching back to a date or transfer policy reuses its arrays. The default budget is 128 MiB, or 1/32 of a smaller detected memory; without `VIGO_TIMETABLE_CACHE_BYTES`, a single City's budget grows to twice the size of a view it retires while as much memory is still free, so a large City keeps its other service day. Setting the variable fixes the budget; `0` disables retention. Least recently used entries are evicted, and oversized entries are not kept. The two latest realtime views are also kept. Calendar rules load once per City, and equal timetable columns are shared across retained dates. In a collection, a member can borrow unused collection budget without evicting another member's dates.
+Each City retains up to eight inactive scheduled timetables, so switching back to a date or transfer policy reuses its arrays. The default budget is 128 MiB, or 1/32 of a smaller detected memory; without `VIGO_TIMETABLE_CACHE_BYTES`, a single City's budget grows to twice the size of a view it retires while as much memory is still free, so a large City keeps its other service day. A service with several workers divides both among them. Setting the variable fixes the budget; `0` disables retention. Least recently used entries are evicted, and oversized entries are not kept. The two latest realtime views are also kept. Calendar rules load once per City, and equal timetable columns are shared across retained dates. In a collection, a member can borrow unused collection budget without evicting another member's dates.
 
 ### Collections
 
@@ -1615,7 +1615,7 @@ Members share immutable street arrays and hierarchies by path, and equal timetab
 
 Opening validates every array of the street graph, its hierarchy and the access profile, then serves them from fresh read-only mappings. The process keeps resident only the pages its queries touch; the rest stay in the reclaimable file cache. Endpoint and shape caches have byte budgets shared by all resident members. Street search scratch is allocated only where a query writes; path scratch above 32 MiB and hierarchy workspaces above 64 MiB are dropped after each query. On Linux with glibc, freed pages are returned after timetable preparation, Matrix and Reach, and after `VIGO_IDLE_RELEASE_MS` of idleness. Caches hold prepared data and paths, never answers: every query is computed.
 
-The HTTP supervisor forwards the worker's JSON bytes without rebuilding them. `Server-Timing`'s `serialize` entry measures the supervisor; forwarded results report zero, and serialization in the worker counts in the end-to-end time.
+The HTTP supervisor forwards the worker's JSON bytes without rebuilding them. `Server-Timing`'s `serialize` entry measures the supervisor; forwarded results report zero, and serialization in the worker counts in the end-to-end time. `queue` is the wait for a worker, `install` the time that worker then took to install a newer live snapshot, and `compute` the query itself.
 
 ### Memory ledger
 

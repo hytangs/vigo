@@ -444,8 +444,13 @@ pub struct MatrixAccess {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AlternativeSearch {
-    /// `requested_time` for requested alternatives, `sampled` for a window.
+    /// `requested_time` for requested alternatives. For a window, `complete`
+    /// when one search weighed all of it, or how its minutes were sampled.
     pub coverage: String,
+    /// Why a window meant for one search was sampled:
+    /// `too_many_ways_to_compare`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampled_because: Option<String>,
     /// Includes the primary journey.
     pub maximum_journeys: u32,
     pub arrival_slack_minutes: Number,

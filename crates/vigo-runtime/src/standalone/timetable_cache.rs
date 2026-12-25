@@ -47,7 +47,7 @@ impl TimetableCache {
                 false,
             ),
             Err(std::env::VarError::NotPresent) => {
-                (crate::resources::cache_budget(DEFAULT_BYTES, 32), true)
+                (crate::resources::cache_share(DEFAULT_BYTES, 32), true)
             }
             Err(error) => return Err(error.into()),
         };
@@ -115,7 +115,7 @@ impl TimetableCache {
         let bytes = size_of::<Timetable>()
             + timetable.heap_bytes()
             + timetable.kernel.retained_schedule_bytes();
-        if self.grows && crate::resources::memory_available().is_none_or(|left| left >= bytes) {
+        if self.grows && crate::resources::memory_share().is_none_or(|left| left >= bytes) {
             self.budget = self.budget.max(bytes.saturating_mul(2));
         }
         if bytes > self.budget {

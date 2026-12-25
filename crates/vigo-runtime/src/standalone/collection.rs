@@ -97,12 +97,24 @@ impl Charge {
     }
 }
 impl Runtime {
+    /// What a request leaves to do behind its answer.
+    pub(crate) fn sort_lines_in_background(&self) {
+        match self {
+            Self::Single(city) => city.sort_lines_in_background(),
+            Self::Collection(collection) => {
+                if let Some((_, city)) = collection.cities.back() {
+                    city.sort_lines_in_background();
+                }
+            }
+        }
+    }
     /// Free the street search scratch an idle City holds and, with glibc,
     /// return the pages. A collection charges each resident's measured heap,
     /// so its Cities keep theirs.
     pub(crate) fn release_idle_memory(&mut self) {
         if let Self::Single(city) = self {
             city.street.release_street_scratch();
+            vigo_route::timetable::release_search_arrays();
             super::release_preparation_memory();
         }
     }
@@ -151,7 +163,15 @@ impl Runtime {
                     })()
                     .ok()
                     .flatten();
+                    let timetable: Option<super::city::Timetable> = timetable;
+                    let sort = timetable
+                        .as_ref()
+                        .and_then(|t| t.kernel.lines_to_sort(true));
                     let _ = prepared.send(timetable);
+                    if let Some(sort) = sort {
+                        let _preparation = crate::resources::Preparation::begin();
+                        sort();
+                    }
                 })?;
             city.set_timetable_opening(date, opening);
         }
@@ -220,6 +240,7 @@ impl Runtime {
         store: Option<&str>,
         first_day: Option<&std::sync::OnceLock<String>>,
     ) -> Result<Self> {
+        let _preparation = crate::resources::Preparation::begin();
         let root = fs::canonicalize(path)?;
         // A Studio project's `scenarios.json` is its scenario library, not a collection.
         if super::project::is_project(&root) {

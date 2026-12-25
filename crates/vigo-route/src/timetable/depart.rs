@@ -356,6 +356,7 @@ impl TimetableKernel {
                     profile_workspace: _,
                     journey_workspace: _,
                     terminals: _,
+                    kept_scans: _,
                 },
         } = self;
         let forbidden_same_stop = forbidden_same_stop.as_ref();

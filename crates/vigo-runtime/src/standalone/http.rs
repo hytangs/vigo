@@ -1,6 +1,10 @@
 //! Bounded HTTP/1.1 transport. Timetable work runs in a supervised copy of the
 //! same executable so deadlines can actually stop computation and reclaim it.
-use super::{Result, capabilities, fail, transport::error as json_error};
+use super::{
+    Result, capabilities, fail,
+    queue::{Costs, Passing, Work},
+    transport::error as json_error,
+};
 use serde_json::{Value, json, value::RawValue};
 use std::{
     collections::{HashMap, VecDeque},
@@ -88,7 +92,7 @@ impl Drop for ByteLease {
 struct Request {
     bytes: Vec<u8>,
     id: Option<String>,
-    short: bool,
+    work: Work,
 }
 fn array_len(raw: Option<&&RawValue>) -> Option<usize> {
     struct Count;
@@ -166,11 +170,14 @@ impl Request {
             }
             Ok(id)
         }).transpose()?;
-        let short = matches!(kind, "route" | "info")
-            || kind == "matrix"
-                && array_len(fields.get("origins"))
-                    .zip(array_len(fields.get("destinations")))
-                    .is_some_and(|(a, b)| a.saturating_mul(b) <= 1024);
+        let pairs = ["origins", "destinations"]
+            .iter()
+            .filter_map(|side| array_len(fields.get(*side)))
+            .fold(1, usize::saturating_mul);
+        let options = super::queue::OPTIONS
+            .iter()
+            .filter_map(|name| Some((*name, fields.get(*name)?.get())));
+        let work = Work::new(kind, options, pairs);
         let kind = serde_json::value::to_raw_value(kind).map_err(|e| e.to_string())?;
         fields.insert("kind".into(), &kind);
         let options: Vec<_> = flags
@@ -210,7 +217,7 @@ impl Request {
         if bytes.len() > WORKER_LINE_BYTES {
             return Err("Normalized request exceeds worker line limit".into());
         }
-        Ok(Self { bytes, id, short })
+        Ok(Self { bytes, id, work })
     }
 }
 
@@ -458,14 +465,15 @@ enum BodyData {
 }
 struct Body {
     data: BodyData,
-    queue_us: Option<u64>,
+    /// In the queue, then for a new live snapshot to be installed.
+    waited: Option<[Duration; 2]>,
     _lease: Option<ByteLease>,
 }
 impl From<Value> for Body {
     fn from(value: Value) -> Self {
         Self {
             data: BodyData::Json(value),
-            queue_us: None,
+            waited: None,
             _lease: None,
         }
     }
@@ -521,7 +529,7 @@ impl Worker {
             }
         }
         let child = command
-            .args(["_worker", "--city", city])
+            .args(["_worker", "--city", city, "--workers", &workers.to_string()])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -669,30 +677,6 @@ struct Job {
     response: SyncSender<(u16, Body)>,
     canceled: Arc<AtomicBool>,
 }
-// Route requests and small matrices can pass waiting analytical jobs. A bounded
-// burst is followed by the oldest analytical job, so a sustained
-// route stream cannot starve Reach. Running queries are never interrupted.
-fn next_job(pending: &mut VecDeque<Job>, short_streak: &mut usize, short_time: Duration) -> Job {
-    let now = Instant::now();
-    if let Some(index) = pending
-        .iter()
-        .position(|job| job.canceled.load(Ordering::Acquire) || job.deadline <= now)
-    {
-        return pending.remove(index).expect("expired pending job");
-    }
-    let desired_short = *short_streak < 32 && short_time < Duration::from_millis(250);
-    let index = pending
-        .iter()
-        .position(|job| job.query.short == desired_short)
-        .unwrap_or(0);
-    let job = pending.remove(index).expect("nonempty pending queue");
-    *short_streak = if job.query.short {
-        (*short_streak + 1).min(32)
-    } else {
-        0
-    };
-    job
-}
 // Consecutive-failure pacing: each failure doubles the wait up to a cap, and
 // callers report only the first failure of a streak so a persistent fault
 // cannot flood stderr.
@@ -766,8 +750,38 @@ fn restart(
 }
 #[derive(Default)]
 struct JobQueue {
+    /// Oldest first.
     pending: VecDeque<Job>,
     idle: usize,
+    costs: Costs,
+    passing: Passing,
+}
+impl JobQueue {
+    /// A request nobody waits for any more is answered at once. Otherwise
+    /// `queue` decides.
+    fn next(&mut self) -> Option<Job> {
+        let now = Instant::now();
+        let expired = self
+            .pending
+            .iter()
+            .position(|job| job.canceled.load(Ordering::Acquire) || job.deadline <= now);
+        let index = match expired {
+            Some(index) => {
+                if index == 0 {
+                    self.passing.left();
+                }
+                index
+            }
+            None => {
+                let waiting = self
+                    .pending
+                    .iter()
+                    .map(|job| (job.queued_at, job.query.work));
+                self.passing.next(waiting, &self.costs, now)
+            }
+        };
+        self.pending.remove(index)
+    }
 }
 struct State {
     traffic: Option<super::traffic_poll::Poller>,
@@ -1051,8 +1065,6 @@ fn supervise(
     let ready = &supervisor.ready[index];
     let mut worker = Some(worker);
     let mut backoff = Backoff::new(WORKER_RETRY_BASE, WORKER_RETRY_CAP);
-    let mut short_streak = 0;
-    let mut short_time = Duration::ZERO;
     loop {
         if worker.is_none() {
             restart(
@@ -1104,8 +1116,9 @@ fn supervise(
             }
             continue;
         }
-        let job = next_job(&mut jobs.pending, &mut short_streak, short_time);
+        let job = jobs.next().expect("nonempty pending queue");
         drop(jobs);
+        let queued = job.queued_at.elapsed();
         if job.canceled.load(Ordering::Acquire) {
             let _ = job.response.send((499, error("Query canceled")));
             continue;
@@ -1140,8 +1153,8 @@ fn supervise(
             let _ = job.response.send((503, error(e.to_string())));
             continue;
         }
-        let queue_us = job.queued_at.elapsed().as_micros() as u64;
-        let compute_started = Instant::now();
+        let started = Instant::now();
+        let installed = job.queued_at.elapsed().saturating_sub(queued);
         let mut response = match worker.as_mut() {
             None => (503, error("City worker is unavailable")),
             Some(w) => match w.query(
@@ -1155,14 +1168,21 @@ fn supervise(
                         .response_bytes
                         .reserve(v.bytes.capacity(), supervisor.response_capacity)
                 }) {
-                    Some(lease) => (
-                        if v.failed { 400 } else { 200 },
-                        Body {
-                            data: BodyData::Encoded(v),
-                            queue_us: None,
-                            _lease: Some(lease),
-                        },
-                    ),
+                    Some(lease) => {
+                        if !v.failed {
+                            let took = started.elapsed();
+                            let mut jobs = supervisor.jobs.lock().expect("worker queue");
+                            jobs.costs.learn(job.query.work, took);
+                        }
+                        (
+                            if v.failed { 400 } else { 200 },
+                            Body {
+                                data: BodyData::Encoded(v),
+                                waited: None,
+                                _lease: Some(lease),
+                            },
+                        )
+                    }
                     None => (503, error("Response memory capacity reached")),
                 },
                 Err(_) => {
@@ -1183,12 +1203,7 @@ fn supervise(
                 }
             },
         };
-        short_time = if job.query.short {
-            short_time.saturating_add(compute_started.elapsed())
-        } else {
-            Duration::ZERO
-        };
-        response.1.queue_us = Some(queue_us);
+        response.1.waited = Some([queued, installed]);
         let _ = job.response.send(response);
     }
 }
@@ -1745,14 +1760,14 @@ fn respond(
     body: Body,
     wire: &WireOptions,
 ) -> std::io::Result<()> {
-    let queue_us = body.queue_us;
+    let waited = body.waited.map_or(String::new(), |waited| {
+        let [queue, install] = waited.map(|time| time.as_secs_f64() * 1000.);
+        format!(", queue;dur={queue:.3}, install;dur={install:.3}")
+    });
     let mut value = match body.data {
         BodyData::Json(value) => value,
         BodyData::Encoded(output) => {
-            let mut timing = String::from("Server-Timing: serialize;dur=0");
-            if let Some(us) = queue_us {
-                timing.push_str(&format!(", queue;dur={:.3}", us as f64 / 1000.));
-            }
+            let mut timing = format!("Server-Timing: serialize;dur=0{waited}");
             if let Some(us) = output.compute_us {
                 timing.push_str(&format!(", compute;dur={:.3}", us / 1000.));
             }
@@ -1786,10 +1801,7 @@ fn respond(
     let started = Instant::now();
     let body = serde_json::to_vec(&value)?;
     let serialization_ms = started.elapsed().as_secs_f64() * 1000.;
-    let mut timing = format!("Server-Timing: serialize;dur={serialization_ms:.3}");
-    if let Some(us) = queue_us {
-        timing.push_str(&format!(", queue;dur={:.3}", us as f64 / 1000.));
-    }
+    let mut timing = format!("Server-Timing: serialize;dur={serialization_ms:.3}{waited}");
     if let Some(us) = value["meta"]["computeUs"].as_f64() {
         timing.push_str(&format!(", compute;dur={:.3}", us / 1000.));
     }
@@ -1974,113 +1986,48 @@ mod scheduling_tests {
         assert!(EncodedOutput::read(br#"{"journey":[1,broken]}"#.to_vec()).is_err());
     }
     #[test]
-    fn routes_pass_waiting_surfaces_without_starving_them() {
-        let mut queue = VecDeque::new();
-        let mut push = |kind: &str, id: usize| {
-            let (response, _) = mpsc::sync_channel(1);
-            queue.push_back(Job {
-                queued_at: Instant::now(),
-                query: Request::read(
-                    serde_json::to_string(&json!({"id":id.to_string()}))
-                        .unwrap()
-                        .as_bytes(),
-                    kind,
-                    "",
-                )
-                .unwrap(),
-                _lease: None,
-                deadline: Instant::now() + Duration::from_secs(60),
-                response,
-                canceled: Arc::new(AtomicBool::new(false)),
-            });
-        };
-        for id in 0..3 {
-            push("reach", id);
-        }
-        for id in 3..72 {
-            push("route", id);
-        }
-        let mut streak = 0;
-        let mut order = Vec::new();
-        while !queue.is_empty() {
-            order.push(
-                next_job(&mut queue, &mut streak, Duration::ZERO)
-                    .query
-                    .id
-                    .unwrap()
-                    .parse::<usize>()
-                    .unwrap(),
-            );
-        }
-        assert_eq!(
-            order,
-            (3..35)
-                .chain([0])
-                .chain(35..67)
-                .chain([1])
-                .chain(67..72)
-                .chain([2])
-                .collect::<Vec<_>>()
-        );
-    }
-    #[test]
-    fn expired_work_is_reclaimed_without_consuming_priority_burst() {
-        let mut pending = VecDeque::new();
+    fn requests_nobody_waits_for_leave_the_queue_first() {
+        let mut queue = JobQueue::default();
         for (kind, expired, canceled) in [
-            ("route", false, false),
+            ("reach", false, false),
             ("reach", true, false),
             ("route", false, true),
+            ("route", false, false),
         ] {
             let (response, _) = mpsc::sync_channel(1);
-            pending.push_back(Job {
+            queue.pending.push_back(Job {
                 queued_at: Instant::now(),
                 query: Request::read(b"{}", kind, "").unwrap(),
                 _lease: None,
-                deadline: if expired {
-                    Instant::now()
-                } else {
-                    Instant::now() + Duration::from_secs(60)
-                },
+                deadline: Instant::now() + Duration::from_secs(if expired { 0 } else { 60 }),
                 response,
                 canceled: Arc::new(AtomicBool::new(canceled)),
             });
         }
-        let mut streak = 5;
-        assert!(next_job(&mut pending, &mut streak, Duration::ZERO).deadline <= Instant::now());
-        assert_eq!(streak, 5);
-        assert!(
-            next_job(&mut pending, &mut streak, Duration::ZERO)
-                .canceled
-                .load(Ordering::Acquire)
-        );
-        assert_eq!(streak, 5);
-        assert!(
-            next_job(&mut pending, &mut streak, Duration::ZERO)
-                .query
-                .short
-        );
-        assert_eq!(streak, 6);
+        assert!(queue.next().unwrap().deadline <= Instant::now());
+        assert!(queue.next().unwrap().canceled.load(Ordering::Acquire));
+        // The route is quicker than the Reach that came before it.
+        thread::sleep(Duration::from_millis(1));
+        let [route, reach] = [(); 2].map(|_| queue.next().unwrap());
+        assert!(String::from_utf8_lossy(&route.query.bytes).contains("route"));
+        assert!(String::from_utf8_lossy(&reach.query.bytes).contains("reach"));
+        assert!(queue.next().is_none());
     }
 
     #[test]
-    fn encoded_queries_preserve_values_and_priority() {
-        for (origins, short) in [(1, true), (2, false)] {
+    fn encoded_queries_preserve_values_and_size() {
+        for origins in [1, 2] {
             let body = serde_json::to_vec_pretty(
                 &json!({"origins":vec![0;origins],"destinations":vec![0;1024], "text":"a\n\\\" b"}),
             )
             .unwrap();
             let query = Request::read(&body, "matrix", "includeGeometry=false").unwrap();
-            assert_eq!(query.short, short);
+            assert_eq!(query.work.pairs(), origins * 1024);
             assert_eq!(query.bytes.iter().filter(|&&b| b == b'\n').count(), 1);
             let value: Value = serde_json::from_slice(&query.bytes).unwrap();
             assert_eq!(value["text"], "a\n\\\" b");
             assert_eq!(value["includeGeometry"], false);
         }
-        assert!(
-            !Request::read(br#"{"operation":"street.surface"}"#, "native", "")
-                .unwrap()
-                .short
-        );
         assert!(Request::read(br#"{"id":7}"#, "route", "").is_err());
         assert!(
             Request::read(

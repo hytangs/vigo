@@ -66,21 +66,58 @@ struct LongEdges {
 }
 
 impl LongEdges {
-    fn new(mut crossings: Vec<([i32; 2], u32)>, unindexed: Vec<([u32; 2], [f64; 4])>) -> Self {
-        crossings.sort_unstable();
-        crossings.dedup();
+    /// Each crossing is a cell, numbered row by row, and a node.
+    fn new(
+        cell_count: usize,
+        columns: usize,
+        crossings: &[Vec<[u32; 2]>],
+        unindexed: Vec<([u32; 2], [f64; 4])>,
+    ) -> Self {
+        // Where the next node of each cell goes. Counting is far cheaper than
+        // sorting millions of crossings.
+        let mut next = vec![0_u32; cell_count + 1];
+        for &[cell, _] in crossings.iter().flatten() {
+            next[cell as usize + 1] += 1;
+        }
+        for cell in 0..cell_count {
+            next[cell + 1] += next[cell];
+        }
+        let mut nodes = vec![0; next[cell_count] as usize];
+        for &[cell, node] in crossings.iter().flatten() {
+            let next = &mut next[cell as usize];
+            nodes[*next as usize] = node;
+            *next += 1;
+        }
+        // Each `next` is now the end of its cell. Keep every node once.
         let mut index = Self {
-            nodes: crossings.iter().map(|(_, node)| *node).collect(),
             unindexed,
             ..Self::default()
         };
-        for (start, (cell, _)) in crossings.iter().enumerate() {
-            if index.cells.last() != Some(cell) {
-                index.cells.push(*cell);
-                index.offsets.push(start as u32);
+        let (mut start, mut kept) = (0, 0);
+        for (cell, &end) in next[..cell_count].iter().enumerate() {
+            let range = start..end as usize;
+            start = range.end;
+            if range.is_empty() {
+                continue;
+            }
+            index
+                .cells
+                .push([(cell / columns) as i32, (cell % columns) as i32]);
+            index.offsets.push(kept as u32);
+            nodes[range.clone()].sort_unstable();
+            let first = kept;
+            for i in range {
+                let node = nodes[i];
+                if kept == first || nodes[kept - 1] != node {
+                    nodes[kept] = node;
+                    kept += 1;
+                }
             }
         }
-        index.offsets.push(crossings.len() as u32);
+        index.offsets.push(kept as u32);
+        nodes.truncate(kept);
+        nodes.shrink_to_fit();
+        index.nodes = nodes;
         index.cells.shrink_to_fit();
         index.offsets.shrink_to_fit();
         index
@@ -290,6 +327,7 @@ impl Snapshot {
         let offsets = self.u32_array("edgeOffsets")?;
         let targets = self.u32_array("edgeTargets")?;
         let reciprocal = self.reciprocal_edge_flags();
+        let (rows, columns) = (self.header.spatial_rows, self.header.spatial_columns);
         let scan = |range: &Range<usize>| {
             let mut crossings = Vec::new();
             let mut unindexed = Vec::new();
@@ -315,20 +353,24 @@ impl Snapshot {
                         .saturating_mul(i64::from(north) - i64::from(south) + 1);
                     let nodes = [left as u32, right as u32];
                     // Very large segments must not allocate a dense world-sized
-                    // index. Keep them as bounded-box candidates instead.
-                    if count > 4096 {
+                    // index. Keep them as bounded-box candidates instead, and
+                    // any that a rounded coordinate puts outside the grid.
+                    let within = south >= 0
+                        && west >= 0
+                        && (north as usize) < rows
+                        && (east as usize) < columns;
+                    if count > 4096 || !within {
                         unindexed.push((nodes, bounds));
                         continue;
                     }
-                    for row in south..=north {
-                        for col in west..=east {
-                            crossings.extend(nodes.map(|node| ([row, col], node)));
+                    for row in south as usize..=north as usize {
+                        for col in west as usize..=east as usize {
+                            let cell = (row * columns + col) as u32;
+                            crossings.extend(nodes.map(|node| [cell, node]));
                         }
                     }
                 }
             }
-            crossings.sort_unstable();
-            crossings.dedup();
             (crossings, unindexed)
         };
         let size = lats.len().div_ceil(4).max(500_000);
@@ -336,13 +378,14 @@ impl Snapshot {
             .step_by(size)
             .map(|i| i..(i + size).min(lats.len()))
             .collect();
-        let mut groups = crate::map_on_endpoint_pool(&parts, scan).into_iter();
-        let (mut crossings, mut unindexed) = groups.next().unwrap_or_default();
-        for (more, extra) in groups {
-            crossings.extend(more);
-            unindexed.extend(extra);
-        }
-        self.long_edges = LongEdges::new(crossings, unindexed);
+        let groups = crate::map_on_endpoint_pool(&parts, scan).into_iter();
+        let (crossings, unindexed): (Vec<_>, Vec<_>) = groups.unzip();
+        self.long_edges = LongEdges::new(
+            rows * columns,
+            columns,
+            &crossings,
+            unindexed.into_iter().flatten().collect(),
+        );
         Ok(())
     }
 
@@ -547,16 +590,16 @@ mod long_edge_tests {
     #[test]
     fn cells_keep_each_node_once_in_order() {
         let index = LongEdges::new(
-            vec![
-                ([2, 1], 9),
-                ([-1, 4], 7),
-                ([2, 1], 3),
-                ([2, 1], 9),
-                ([2, -5], 3),
+            15,
+            5,
+            &[
+                vec![[11, 9], [4, 7], [11, 3]],
+                vec![],
+                vec![[11, 9], [10, 3]],
             ],
             vec![([1, 8], [0.0; 4])],
         );
-        assert_eq!(index.cells, [[-1, 4], [2, -5], [2, 1]]);
+        assert_eq!(index.cells, [[0, 4], [2, 0], [2, 1]]);
         assert_eq!(index.offsets, [0, 1, 2, 4]);
         assert_eq!(index.nodes, [7, 3, 3, 9]);
         #[cfg(feature = "standalone")]
@@ -565,7 +608,7 @@ mod long_edge_tests {
             assert!(!index.fits(9));
             assert!(!index.fits(8));
             assert!(!LongEdges::default().fits(10));
-            assert!(LongEdges::new(Vec::new(), Vec::new()).fits(0));
+            assert!(LongEdges::new(0, 1, &[], Vec::new()).fits(0));
         }
     }
 }

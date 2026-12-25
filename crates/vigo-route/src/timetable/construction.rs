@@ -151,11 +151,9 @@ impl TimetableKernel {
         let scan = || forward_index(&input, &segment_flags, &run_start, derive_departures);
         let rest = || {
             let calls = Calls::new(&input);
-            let lines = lines::Lines::new(&calls, stop_count);
-            (exits(), calls, lines)
+            (exits(), calls)
         };
-        let (forward, ((exit_event_offset, exit_events), calls, lines)) = if segment_count >= 65_536
-        {
+        let (forward, ((exit_event_offset, exit_events), calls)) = if segment_count >= 65_536 {
             executor.join(scan, rest)
         } else {
             (scan(), rest())
@@ -190,7 +188,7 @@ impl TimetableKernel {
             stop_count,
             run_count,
             calls: Arc::new(calls),
-            lines: lines.map(Arc::new),
+            lines: Arc::default(),
             trip_start: Arc::new(input.trip_start.to_vec()),
             departure_offset: Arc::new(forward.departure_offset),
             departure_events: Arc::new(forward.departure_events),

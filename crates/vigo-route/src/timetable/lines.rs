@@ -8,7 +8,10 @@
 //!
 //! This dominance is only for times. The final journey search still considers
 //! all feasible runs, including later ones with less walking.
+use super::arrays::Array;
 use super::*;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) const NEVER: u32 = u32::MAX;
 /// Smaller timetables are scanned faster than their lines are searched.
@@ -255,7 +258,7 @@ impl Lines {
 /// Lines waiting to be ridden, taken in order of their number, or against it
 /// with `BACK`. One that comes up behind waits for the next time around.
 struct Queue<const BACK: bool> {
-    words: Vec<u64>,
+    words: Array<u64>,
     len: usize,
     at: usize,
     behind: usize,
@@ -264,7 +267,7 @@ struct Queue<const BACK: bool> {
 impl<const BACK: bool> Queue<BACK> {
     fn new(len: usize) -> Self {
         Self {
-            words: vec![0; len.div_ceil(64)],
+            words: Array::filled(len.div_ceil(64), 0),
             len,
             at: 0,
             behind: usize::MAX,
@@ -306,11 +309,11 @@ impl<const BACK: bool> Queue<BACK> {
 }
 
 /// A set of pieces.
-struct Reached(Vec<u64>);
+struct Reached(Array<u64>);
 
 impl Reached {
     fn new(lines: &Lines) -> Self {
-        Self(vec![0; lines.places.len().div_ceil(64)])
+        Self(Array::filled(lines.places.len().div_ceil(64), 0))
     }
 
     /// Add `piece`. False if it was there.
@@ -326,7 +329,7 @@ impl Reached {
 /// The part of the timetable a last ride can use: up to which hop of each
 /// line, or from which on, and the lines that have one.
 pub(super) struct Part {
-    hop: Vec<u32>,
+    hop: Array<u32>,
     lines: Vec<u32>,
 }
 
@@ -340,7 +343,7 @@ impl Lines {
         departure: u32,
     ) -> Part {
         let mut part = Part {
-            hop: vec![0; self.lines.len()],
+            hop: Array::filled(self.lines.len(), 0),
             lines: Vec::new(),
         };
         let mut reached = Reached::new(self);
@@ -398,7 +401,7 @@ impl Lines {
     /// before `end`.
     fn leading_from(&self, k: &Calls, stops: impl Iterator<Item = (u32, u32)>, end: u32) -> Part {
         let mut part = Part {
-            hop: vec![NEVER; self.lines.len()],
+            hop: Array::filled(self.lines.len(), NEVER),
             lines: Vec::new(),
         };
         let mut reached = Reached::new(self);
@@ -443,15 +446,15 @@ struct Rides<'a> {
     clocks: &'a Calls,
     queue: Queue<false>,
     /// The first hop to board each line in the queue at.
-    first: Vec<u32>,
+    first: Array<u32>,
     /// The first slot a rider stays aboard into the line on, in this round
     /// and ever.
-    aboard: Vec<u32>,
-    entered: Vec<u32>,
+    aboard: Array<u32>,
+    entered: Array<u32>,
     /// The first slot of the line ever ridden to its end, and from which hop.
-    ridden: Vec<(u32, u32)>,
+    ridden: Array<(u32, u32)>,
     /// All slots from here on were boarded, and their runs followed.
-    boarded: Vec<u32>,
+    boarded: Array<u32>,
     reached: Reached,
     scans: u64,
 }
@@ -463,11 +466,11 @@ impl<'a> Rides<'a> {
             lines,
             clocks,
             queue: Queue::new(count),
-            first: vec![NEVER; count],
-            aboard: vec![NEVER; count],
-            entered: vec![NEVER; count],
-            ridden: vec![(NEVER, NEVER); count],
-            boarded: vec![NEVER; count],
+            first: Array::filled(count, NEVER),
+            aboard: Array::filled(count, NEVER),
+            entered: Array::filled(count, NEVER),
+            ridden: Array::filled(count, (NEVER, NEVER)),
+            boarded: Array::filled(count, NEVER),
             reached: Reached::new(lines),
             scans: 0,
         }
@@ -641,18 +644,18 @@ pub(super) struct RidesBack<'a> {
     clocks: &'a Calls,
     queue: Queue<true>,
     /// One past the last hop to leave each line in the queue at.
-    end: Vec<u32>,
+    end: Array<u32>,
     /// One past the last slot a rider can come aboard from the line on, in
     /// this round and ever.
-    aboard: Vec<u32>,
-    entered: Vec<u32>,
+    aboard: Array<u32>,
+    entered: Array<u32>,
     /// How many of the line's pieces were ever ridden back to its beginning,
     /// and from one past which hop.
-    ridden: Vec<(u32, u32)>,
+    ridden: Array<(u32, u32)>,
     /// How many pieces can be left in time in the line, and before it where
     /// they moved to, and had their runs followed.
-    left: Vec<u32>,
-    waited: Vec<u32>,
+    left: Array<u32>,
+    waited: Array<u32>,
     reached: Reached,
     pub scans: u64,
 }
@@ -664,12 +667,12 @@ impl<'a> RidesBack<'a> {
             lines,
             clocks,
             queue: Queue::new(count),
-            end: vec![0; count],
-            aboard: vec![0; count],
-            entered: vec![0; count],
-            ridden: vec![(0, 0); count],
-            left: vec![0; count],
-            waited: vec![0; count],
+            end: Array::filled(count, 0),
+            aboard: Array::filled(count, 0),
+            entered: Array::filled(count, 0),
+            ridden: Array::filled(count, (0, 0)),
+            left: Array::filled(count, 0),
+            waited: Array::filled(count, 0),
             reached: Reached::new(lines),
             scans: 0,
         }
@@ -898,9 +901,9 @@ impl Lines {
         deadline: f64,
     ) -> ExactDeadlineCorridor {
         let (mut layers, ..) = self.forward(k, q, cap, |_| deadline);
-        let stops = vec![NEVER; k.stop_count];
-        layers.arrivals.resize(cap, stops.clone());
-        layers.ready.resize(cap, stops);
+        let stops = || Array::filled(k.stop_count, NEVER);
+        layers.arrivals.resize_with(cap, stops);
+        layers.ready.resize_with(cap, stops);
         layers.backward(k, q, Goal::Until(deadline))
     }
 
@@ -917,7 +920,7 @@ impl Lines {
         let horizon = q.horizon.min(f64::from(EXIT_TIME_MASK)) as u32;
         let mut rides = Rides::new(self, &k.calls);
         let mut active = Vec::new();
-        let mut initial = vec![NEVER; n];
+        let mut initial = Array::filled(n, NEVER);
         for (&stop, &walk) in q.origin_stops.iter().zip(&q.origin_walk_seconds) {
             let t = (q.departure + walk).ceil() as u32;
             improve(&mut initial, &mut active, stop as usize, t);
@@ -936,8 +939,8 @@ impl Lines {
         // was already reached as early with fewer rides, that prefix can
         // replace this one in any feasible continuation. Access is not itself
         // a ride.
-        let mut seen_reach = vec![NEVER; n];
-        let mut seen_ready = vec![NEVER; n];
+        let mut seen_reach = Array::filled(n, NEVER);
+        let mut seen_ready = Array::filled(n, NEVER);
         let mut ready = vec![initial];
         let mut arrivals = Vec::with_capacity(cap);
         let mut best = f64::INFINITY;
@@ -956,7 +959,7 @@ impl Lines {
                 }
             }
             active.clear();
-            let mut reach = vec![NEVER; n];
+            let mut reach = Array::filled(n, NEVER);
             let mut changed = Vec::new();
             rides.ride(prev, cutoff, part.as_ref(), |stop, time| {
                 let stop = stop as usize;
@@ -974,7 +977,7 @@ impl Lines {
             }
             if round + 1 < cap {
                 let cutoff = horizon.min(latest(best) as u32);
-                let mut next = vec![NEVER; n];
+                let mut next = Array::filled(n, NEVER);
                 let mut offer = |stop: usize, time: u32| {
                     if time <= cutoff && time < seen_ready[stop] {
                         seen_ready[stop] = time;
@@ -1040,7 +1043,7 @@ fn pull(
     reach: &[u32],
     offer: &mut impl FnMut(usize, u32),
 ) {
-    let mut visited = vec![false; k.stop_count];
+    let mut visited = Array::filled(k.stop_count, false);
     for &line in &part.lines {
         let hops = k.calls.hops(lines.lines[line as usize].shape);
         for hop in &hops[..part.hop[line as usize] as usize] {
@@ -1074,8 +1077,8 @@ enum Goal {
 /// sooner than after fewer.
 pub(super) struct Layers {
     /// Before the first ride and after each but the last.
-    ready: Vec<Vec<u32>>,
-    arrivals: Vec<Vec<u32>>,
+    ready: Vec<Array<u32>>,
+    arrivals: Vec<Array<u32>>,
     scans: u32,
 }
 
@@ -1090,10 +1093,10 @@ fn improve(times: &mut [u32], active: &mut Vec<usize>, stop: usize, time: u32) {
     }
 }
 
-fn cumulative(layers: &mut [Vec<u32>]) {
+fn cumulative(layers: &mut [Array<u32>]) {
     for i in 1..layers.len() {
         let (before, after) = layers.split_at_mut(i);
-        for (t, &prior) in after[0].iter_mut().zip(&before[i - 1]) {
+        for (t, &prior) in after[0].iter_mut().zip(before[i - 1].iter()) {
             *t = (*t).min(prior);
         }
     }
@@ -1146,13 +1149,13 @@ impl Layers {
                 }
             }
         };
-        let mut end = vec![0u32; n];
+        let mut end = Array::filled(n, 0_u32);
         terminal(rides - 1, &mut end, &mut stops);
         let mut deadlines = vec![end];
         let mut layers = Vec::with_capacity(rides);
         let mut touched = Vec::new();
-        let mut through = vec![0u32; runs];
-        let mut seen = vec![false; runs];
+        let mut through = Array::filled(runs, 0_u32);
+        let mut seen = Array::filled(runs, false);
         let mut exits = 0u64;
         let mut segments = 0u64;
         let mut edges = 0u64;
@@ -1178,8 +1181,8 @@ impl Layers {
                     through[run] = through[run].max(e.through_segment(&k.run_start) + 1);
                 }
             }
-            let mut next = vec![0u32; n];
-            let mut mask = vec![0u8; runs];
+            let mut next = Array::filled(n, 0_u32);
+            let mut mask = Array::filled(runs, 0_u8);
             let prior = &ready[layer];
             for run in touched.drain(..) {
                 let end = std::mem::take(&mut through[run]) as usize;
@@ -1251,7 +1254,63 @@ impl Layers {
     }
 }
 
+/// A timetable's lines. Sorting them takes longer than answering a request
+/// without them, so a search only notes that it could have used them.
+#[derive(Default)]
+pub(super) struct Sorted {
+    /// `None` inside: the timetable is too small to gain from lines.
+    lines: OnceLock<Option<Lines>>,
+    wanted: AtomicBool,
+    begun: AtomicBool,
+}
+
+impl Sorted {
+    pub fn get(&self) -> Option<&Lines> {
+        self.lines.get()?.as_ref()
+    }
+
+    fn wanted(&self) -> Option<&Lines> {
+        let lines = self.lines.get();
+        if lines.is_none() {
+            self.wanted.store(true, Ordering::Relaxed);
+        }
+        lines?.as_ref()
+    }
+
+    /// The lines of a changed timetable, wanted if these were.
+    pub fn renewed(&self) -> Self {
+        let wanted = self.get().is_some() || self.wanted.load(Ordering::Relaxed);
+        Self {
+            wanted: wanted.into(),
+            ..Self::default()
+        }
+    }
+}
+
 impl TimetableKernel {
+    /// Sort the runs into lines now.
+    pub fn sort_lines(&self) {
+        let sort = || Lines::new(&self.calls, self.stop_count);
+        self.lines.lines.get_or_init(sort);
+    }
+
+    /// Sort them on another thread if a search would have used them, or in
+    /// any case with `anyway`. Searches meanwhile do without. `None` if
+    /// nothing is left to do.
+    pub fn lines_to_sort(&self, anyway: bool) -> Option<impl FnOnce() + Send + 'static> {
+        let sorted = &self.lines;
+        let due = anyway || sorted.wanted.load(Ordering::Relaxed);
+        if !due || sorted.lines.get().is_some() || sorted.begun.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        let (sorted, calls, stop_count) = (sorted.clone(), self.calls.clone(), self.stop_count);
+        Some(move || {
+            sorted
+                .lines
+                .get_or_init(move || Lines::new(&calls, stop_count));
+        })
+    }
+
     /// The lines, if they can answer this query.
     pub(super) fn lines_for(&self, allow_transfer_walks: bool, cap: u32) -> Option<&Lines> {
         let usable = (1..=4).contains(&cap)
@@ -1261,7 +1320,7 @@ impl TimetableKernel {
                 .profile_workspace
                 .identity_transfer_edges
                 .is_empty();
-        self.lines.as_deref().filter(|_| usable)
+        usable.then(|| self.lines.wanted()).flatten()
     }
 
     pub(super) fn point_bound(
@@ -1354,7 +1413,7 @@ pub(super) mod tests {
         }
         offsets.push(dep.len() as u32);
         let len = dep.len();
-        TimetableKernel::from_unindexed_departures(
+        let kernel = TimetableKernel::from_unindexed_departures(
             TimetableKernelInput {
                 stop_count: 5,
                 run_count: 8196,
@@ -1380,7 +1439,9 @@ pub(super) mod tests {
             },
             None,
         )
-        .unwrap()
+        .unwrap();
+        kernel.sort_lines();
+        kernel
     }
 
     fn query() -> TimetableQueryInput {
@@ -1453,7 +1514,7 @@ pub(super) mod tests {
         for bridges in [false, true] {
             let mut indexed = service(bridges);
             let mut fallback = service(bridges);
-            fallback.lines = None;
+            fallback.lines = Arc::default();
             for departure in [0.0, 0.5, 6., 10., 11.1, 12., 13., 21.] {
                 for horizon in [21., 24.9, 25., 30., 1800., 1820.] {
                     for cap in 1..=4 {
@@ -1605,10 +1666,7 @@ pub(super) mod tests {
         let mut k = service(false);
         let first = k.grouped_window_sample(&query(), 3.).unwrap().unwrap();
         let mut fork = k.fork(None);
-        assert!(Arc::ptr_eq(
-            k.lines.as_ref().unwrap(),
-            fork.lines.as_ref().unwrap()
-        ));
+        assert!(Arc::ptr_eq(&k.lines, &fork.lines));
         let change = SegmentClock {
             trip: 3,
             offset: 1,
@@ -1620,6 +1678,7 @@ pub(super) mod tests {
         assert_eq!(old.chain_trip_or_candidate, first.chain_trip_or_candidate);
         drop(fork);
         assert!(k.retime_segments(&[change]));
+        k.lines_to_sort(false).unwrap()();
         let new = k.grouped_window_sample(&query(), 3.).unwrap().unwrap();
         assert_eq!(first.chain_trip_or_candidate, [7, 3]);
         assert_eq!(new.chain_trip_or_candidate, [6, 1]);
@@ -1736,6 +1795,7 @@ pub(super) mod tests {
             None,
         )
         .unwrap();
+        k.sort_lines();
         (k, starts)
     }
 
@@ -1747,7 +1807,7 @@ pub(super) mod tests {
         for seed in 1..=6 {
             let mut k = random_service(seed, 20_000).0;
             let mut plain = k.fork(None);
-            plain.lines = None;
+            plain.lines = Arc::default();
             for request in 0..600 {
                 let mut some = |walk: u32| -> (Vec<u32>, Vec<f64>) {
                     (0..1 + random(&mut state, 3))
@@ -1828,10 +1888,11 @@ pub(super) mod tests {
                         allow_post_ride_transfers: Some(false),
                         maximum_boardings: Some(cap),
                     };
-                    // Without lines this says that a journey may exist.
-                    let may = k.may_arrive_by(&request);
-                    let r = k.route_arrive_by_csa(request).unwrap();
-                    assert_eq!(may, k.lines.is_none() || r.latest_departure.is_some());
+                    let r = k.route_arrive_by_csa(request.clone()).unwrap();
+                    assert_eq!(
+                        k.may_arrive_by(&request).unwrap(),
+                        r.latest_departure.is_some()
+                    );
                     (r.status, r.latest_departure)
                 });
                 assert_eq!(latest[0], latest[1], "service {seed}, request {request}");
@@ -1842,9 +1903,36 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn lines_are_sorted_once_a_search_could_have_used_them() {
+        let mut k = service(false);
+        k.lines = Arc::default();
+        assert!(k.lines_to_sort(false).is_none());
+        // Lines do not serve walks between stops.
+        let mut walks = query();
+        walks.allow_pre_ride_transfers = true;
+        k.route_scalar_csa(walks).unwrap();
+        assert!(k.lines_to_sort(false).is_none());
+        let first = k.route_scalar_csa(query()).unwrap();
+        let mut fork = k.fork(None);
+        let sort = k.lines_to_sort(false).unwrap();
+        // Only one thread does it, and searches go on meanwhile.
+        assert!(fork.lines_to_sort(false).is_none() && k.lines_to_sort(true).is_none());
+        let meanwhile = k.route_scalar_csa(query()).unwrap();
+        sort();
+        for k in [&mut k, &mut fork] {
+            assert!(k.lines.get().is_some() && k.lines_to_sort(true).is_none());
+            let after = k.route_scalar_csa(query()).unwrap();
+            for r in [&meanwhile, &after] {
+                assert_eq!(r.best_arrival, first.best_arrival);
+                assert_eq!(r.chain_trip_or_candidate, first.chain_trip_or_candidate);
+            }
+        }
+    }
+
+    #[test]
     fn a_line_holds_equal_pieces_in_order_at_every_stop() {
         let (k, starts) = random_service(7, 80_000);
-        let lines = k.lines.as_deref().unwrap();
+        let lines = k.lines.get().unwrap();
         let mut seen = vec![false; k.calls.piece_count()];
         let (mut shared, mut boards, mut exits) = (0, 0, 0);
         for (id, line) in lines.lines.iter().enumerate() {

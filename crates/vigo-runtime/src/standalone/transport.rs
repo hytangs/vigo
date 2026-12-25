@@ -9,6 +9,8 @@ use std::{
     time::Duration,
 };
 
+/// Without a request for this long, there is time for other work.
+const IDLE: Duration = Duration::from_millis(20);
 /// How long a stream waits for its next request before it frees its street
 /// search scratch; `VIGO_IDLE_RELEASE_MS=0` keeps it.
 fn idle_release_after() -> Result<Option<Duration>> {
@@ -294,7 +296,8 @@ fn run() -> Result<()> {
             .contains(&command.as_str()),
             "host" | "port" => ["serve", "health"].contains(&command.as_str()),
             "max-body-bytes" | "request-timeout-ms" | "query-timeout-ms" | "max-connections"
-            | "max-queue" | "workers" => command == "serve",
+            | "max-queue" => command == "serve",
+            "workers" => ["serve", "_worker"].contains(&command.as_str()),
             "request" => ["route", "matrix", "reach", "isochrone", "compare", "native"]
                 .contains(&command.as_str()),
             "output" | "pretty" | "format" => {
@@ -376,6 +379,9 @@ fn run_stream(command: &str, city_path: &str, options: &HashMap<String, String>)
     let store = options.get("routing-store").map(String::as_str);
     let first_day = Arc::new(OnceLock::new());
     // The server's own worker also receives live snapshots on this pipe.
+    if let Some(workers) = options.get("workers") {
+        crate::resources::share_among(workers.parse()?);
+    }
     let line_limit = if command == "_worker" {
         super::http::WORKER_INSTALL_BYTES
     } else {
@@ -484,7 +490,7 @@ fn run_stream(command: &str, city_path: &str, options: &HashMap<String, String>)
     let mut pending_line = None;
     loop {
         if streets_pending && pending_line.is_none() {
-            match received.recv_timeout(std::time::Duration::from_millis(20)) {
+            match received.recv_timeout(IDLE) {
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     streets_pending = false;
                     if let Some(modes) = deferred.take() {
@@ -497,6 +503,18 @@ fn run_stream(command: &str, city_path: &str, options: &HashMap<String, String>)
                 Ok(line) => {
                     streets_pending = automatic;
                     pending_line = Some(line);
+                }
+            }
+        }
+        if pending_line.is_none() {
+            city.sort_lines_in_background();
+            if super::memory_due() {
+                match received.recv_timeout(IDLE) {
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        super::release_memory_due();
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Ok(line) => pending_line = Some(line),
                 }
             }
         }

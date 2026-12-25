@@ -119,6 +119,8 @@ pub use network_tiles::node::{
 #[cfg(feature = "node")]
 pub use route_alternatives::route_alternative_request;
 mod resources;
+#[cfg(feature = "standalone")]
+pub use resources::preparing;
 mod shared_streets;
 mod snapshot_validation;
 mod street_kernel;

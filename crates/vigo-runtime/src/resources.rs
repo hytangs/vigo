@@ -1,4 +1,6 @@
 //! Resident capacity respects Linux memory controllers. Swap is not RAM.
+#[cfg(feature = "standalone")]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     fs,
     path::{Component, Path, PathBuf},
@@ -103,6 +105,30 @@ fn available(root: &Path, membership: &str, meminfo: &str) -> Option<usize> {
         .chain(machine)
         .min()
 }
+/// How many threads are preparing data at the moment.
+#[cfg(feature = "standalone")]
+static PREPARING: AtomicUsize = AtomicUsize::new(0);
+/// Whether large blocks are likely to serve only while data is prepared.
+#[cfg(feature = "standalone")]
+pub fn preparing() -> bool {
+    PREPARING.load(Ordering::Relaxed) != 0
+}
+/// Marks the preparation of a timetable or a network until it is dropped.
+#[cfg(feature = "standalone")]
+pub(crate) struct Preparation(());
+#[cfg(feature = "standalone")]
+impl Preparation {
+    pub(crate) fn begin() -> Self {
+        PREPARING.fetch_add(1, Ordering::Relaxed);
+        Self(())
+    }
+}
+#[cfg(feature = "standalone")]
+impl Drop for Preparation {
+    fn drop(&mut self) {
+        PREPARING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 static MEMORY: LazyLock<Option<usize>> = LazyLock::new(|| {
     if cfg!(target_os = "linux") {
         capacity(
@@ -129,6 +155,24 @@ pub(crate) fn memory_available() -> Option<usize> {
         &read(Path::new("/proc/self/cgroup")),
         &read(Path::new("/proc/meminfo")),
     )
+}
+/// How many workers like this one the service runs. Each loads its own City,
+/// and the machine's memory is for all of them.
+#[cfg(feature = "standalone")]
+static WORKERS: AtomicUsize = AtomicUsize::new(1);
+#[cfg(feature = "standalone")]
+pub(crate) fn share_among(workers: usize) {
+    WORKERS.store(workers.max(1), Ordering::Relaxed);
+}
+/// What this process may take for its own convenience, such as another cached
+/// timetable, so that every worker can do the same.
+#[cfg(feature = "standalone")]
+pub(crate) fn memory_share() -> Option<usize> {
+    memory_available().map(|left| left / WORKERS.load(Ordering::Relaxed))
+}
+#[cfg(feature = "standalone")]
+pub(crate) fn cache_share(default: usize, divisor: usize) -> usize {
+    cache_budget(default, divisor) / WORKERS.load(Ordering::Relaxed)
 }
 pub(crate) fn cache_budget(default: usize, divisor: usize) -> usize {
     memory_capacity().map_or(default, |bytes| default.min(bytes / divisor))

@@ -211,7 +211,7 @@ impl City {
             if let Ok(output) = &result {
                 super::memory::record_output(command, &Value::Null, output);
             }
-            super::release_preparation_memory();
+            super::release_memory_later();
             return result;
         }
         if request.get("allDay").is_some() {
@@ -222,7 +222,7 @@ impl City {
             if let Ok(output) = &result {
                 super::memory::record_output(command, &Value::Null, output);
             }
-            super::release_preparation_memory();
+            super::release_memory_later();
             return result;
         }
         let now = super::clock::depart_now(self, request)?;
@@ -339,10 +339,13 @@ impl City {
                 .all(|key| request.get(*key).is_none());
         // Ordinary single journeys do not need to construct a call list
         // that the client excludes. Multi-choice selection needs the full
-        // identity until the shared projection has decided the ordering.
-        self.omit_intermediate_stops = command == "route"
+        // identity until the shared projection has decided the ordering,
+        // except where a search has already told the choices apart.
+        self.unwanted_intermediate_stops = command == "route"
             && request["includeIntermediateStops"] == false
-            && !self.full_access_evidence
+            && request["sharedLegs"] != true
+            && !self.full_access_evidence;
+        self.omit_intermediate_stops = self.unwanted_intermediate_stops
             && [
                 "alternatives",
                 "sharedLegs",
@@ -389,6 +392,10 @@ impl City {
                 let earliest = raw["window"]["earliestWorthMinutes"].as_f64();
                 return raw["status"] == "ready" && earliest.is_some_and(|m| m >= 0.);
             }
+            // Another date brings no stop into reach.
+            if !composed && raw["status"] == "blocked" && raw["reason"] == "no_access" {
+                return true;
+            }
             raw["status"] == "ready"
                 && raw["departureMinutes"].as_f64().is_some_and(|m| m >= 0.)
                 && (!composed
@@ -414,6 +421,7 @@ impl City {
         self.query_inline = None;
         self.query_inline_key = None;
         self.omit_intermediate_stops = false;
+        self.unwanted_intermediate_stops = false;
         self.omit_leg_lines = false;
         self.select_public_choices = false;
         self.profile_point_search = false;
@@ -429,7 +437,7 @@ impl City {
             Ok(raw) => raw,
             Err(error) => {
                 if release_memory {
-                    super::release_preparation_memory();
+                    super::release_memory_later();
                 }
                 return Err(error);
             }
@@ -475,7 +483,7 @@ impl City {
             result["trace"] = raw;
             super::memory::record_output(command, &Value::Null, &result);
             if release_memory {
-                super::release_preparation_memory();
+                super::release_memory_later();
             }
             return Ok(result);
         }
@@ -515,7 +523,7 @@ impl City {
             super::memory::record_output(command, &Value::Null, &result);
         }
         if release_memory {
-            super::release_preparation_memory();
+            super::release_memory_later();
         }
         Ok(result)
     }
@@ -1460,6 +1468,20 @@ impl City {
                 return Ok(json!({"status":"flex_witness","mode":"transit"}));
             }
         }
+        // Nothing leaves on the requested date if a walk would have to begin
+        // before it does as well. A walk is never shorter than the straight
+        // line, less a margin for edge lengths measured another way.
+        if self.ride_on_the_day
+            && journey.is_none()
+            && !(a.stops.is_empty() || b.stops.is_empty())
+            && vigo_route::geo::haversine_km(origin.coordinate, destination.coordinate)
+                / opt.walk_speed.unwrap_or(self.speed)
+                * 3600.
+                * 0.99
+                > opt.time
+        {
+            return fail("No journey leaves on the requested date");
+        }
         let mut catch = f64::INFINITY;
         if let (Some(j), Some(t)) = (journey.as_mut(), self.timetable.as_ref()) {
             let input = Self::matrix_input(
@@ -2124,6 +2146,26 @@ impl City {
             .collect();
         let include_geometry = flag(q, "includeGeometry", false)?;
         let compact = q["journeyFormat"] == "compact";
+        // Compare with walking first, so that no journey is built where the
+        // direct walk is as quick. Its distance, if it is taken.
+        let walked: Vec<Option<f64>> = if flag(q, "requireTransitRide", false)? {
+            vec![None; durations.len()]
+        } else {
+            self.matrix_walk_distances(q, &search_origins, &search_destinations, &opt)?
+                .into_iter()
+                .enumerate()
+                .map(|(i, distance)| {
+                    let minutes = distance / self.speed * 3.6 / 60.;
+                    let exact = search_origins[i / search_width].stop.is_some()
+                        || search_destinations[i % search_width].stop.is_some();
+                    let taken = !(exact && !durations[i].is_finite())
+                        && minutes.is_finite()
+                        && minutes <= durations[i]
+                        && minutes <= (opt.end - opt.start) / 60.;
+                    taken.then_some(distance)
+                })
+                .collect()
+        };
         let mut materialization = super::materialize::MatrixMaterializationCache::default();
         let mut journeys = result
             .journeys
@@ -2158,14 +2200,15 @@ impl City {
                     if include_geometry && !compact && i % WALK_PATHS_AHEAD_JOURNEYS == 0 {
                         let window =
                             (i..rows.len().min(i + WALK_PATHS_AHEAD_JOURNEYS)).filter_map(|k| {
-                                let journey = rows[k].as_ref().filter(|_| usable[k])?;
+                                let built = usable[k] && walked[k].is_none();
+                                let journey = rows[k].as_ref().filter(|_| built)?;
                                 let (points, access) = endpoints(k);
                                 Some((journey, points, access))
                             });
                         self.search_walk_paths_ahead(window, &opt, &mut materialization);
                     }
                     adjusted?;
-                    let Some(j) = j else {
+                    let Some(j) = j.as_ref().filter(|_| walked[i].is_none()) else {
                         values.push(Value::Null);
                         continue;
                     };
@@ -2186,55 +2229,46 @@ impl City {
                 Ok(values)
             })
             .transpose()?;
-        if !flag(q, "requireTransitRide", false)? {
-            let distances =
-                self.matrix_walk_distances(q, &search_origins, &search_destinations, &opt)?;
-            for (i, &distance) in distances.iter().enumerate() {
-                let minutes = distance / self.speed * 3.6 / 60.;
-                let exact = search_origins[i / search_width].stop.is_some()
-                    || search_destinations[i % search_width].stop.is_some();
-                if !(exact && !durations[i].is_finite())
-                    && minutes.is_finite()
-                    && minutes <= durations[i]
-                    && minutes <= (opt.end - opt.start) / 60.
-                {
-                    durations[i] = minutes;
-                    if let Some(ref mut journeys) = journeys {
-                        let departure = if opt.arrive {
-                            opt.time / 60. - minutes
-                        } else {
-                            opt.time / 60.
-                        };
-                        let mut leg = json!({"kind":"walk","fromStopId":null,"toStopId":null,
-                            "departureMinutes":departure,"arrivalMinutes":departure+minutes,"durationMinutes":minutes});
-                        if !compact {
-                            leg["distanceMeters"] = json!(distance);
-                        }
-                        if include_geometry {
-                            let origin = &search_origins[i / search_width];
-                            let destination = &search_destinations[i % search_width];
-                            let path = self.street.route_path(StreetPathInput {
-                                origin_lon: origin.coordinate[0],
-                                origin_lat: origin.coordinate[1],
-                                destination_lon: destination.coordinate[0],
-                                destination_lat: destination.coordinate[1],
-                                maximum_distance_m: self.direct_walk_limit(q, &opt)?,
-                                maximum_points: 512,
-                            })?;
-                            if !path.found {
-                                return fail("Matrix selected walk could not be materialized");
-                            }
-                            leg["coordinates"] = json!(walking_coordinates(
-                                &path.coordinates,
-                                origin.coordinate,
-                                destination.coordinate
-                            ));
-                        }
-                        journeys[i] = json!({"mode":"walk","departureMinutes":departure,"arrivalMinutes":departure+minutes,
-                            "durationMinutes":minutes,"distanceMeters":distance,"transfers":0,
-                            "walkMinutes":minutes,"rideMinutes":0,"waitMinutes":0,"legs":[leg]});
-                    }
+        for (i, distance) in walked.into_iter().enumerate() {
+            let Some(distance) = distance else {
+                continue;
+            };
+            let minutes = distance / self.speed * 3.6 / 60.;
+            durations[i] = minutes;
+            if let Some(ref mut journeys) = journeys {
+                let departure = if opt.arrive {
+                    opt.time / 60. - minutes
+                } else {
+                    opt.time / 60.
+                };
+                let mut leg = json!({"kind":"walk","fromStopId":null,"toStopId":null,
+                    "departureMinutes":departure,"arrivalMinutes":departure+minutes,"durationMinutes":minutes});
+                if !compact {
+                    leg["distanceMeters"] = json!(distance);
                 }
+                if include_geometry {
+                    let origin = &search_origins[i / search_width];
+                    let destination = &search_destinations[i % search_width];
+                    let path = self.street.route_path(StreetPathInput {
+                        origin_lon: origin.coordinate[0],
+                        origin_lat: origin.coordinate[1],
+                        destination_lon: destination.coordinate[0],
+                        destination_lat: destination.coordinate[1],
+                        maximum_distance_m: self.direct_walk_limit(q, &opt)?,
+                        maximum_points: 512,
+                    })?;
+                    if !path.found {
+                        return fail("Matrix selected walk could not be materialized");
+                    }
+                    leg["coordinates"] = json!(walking_coordinates(
+                        &path.coordinates,
+                        origin.coordinate,
+                        destination.coordinate
+                    ));
+                }
+                journeys[i] = json!({"mode":"walk","departureMinutes":departure,"arrivalMinutes":departure+minutes,
+                    "durationMinutes":minutes,"distanceMeters":distance,"transfers":0,
+                    "walkMinutes":minutes,"rideMinutes":0,"waitMinutes":0,"legs":[leg]});
             }
         }
         // Resolve both transit and direct walking once per distinct pair.

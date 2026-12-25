@@ -28,6 +28,9 @@ pub use preparation::*;
 mod transfer_paths;
 pub use transfer_paths::*;
 
+mod arrays;
+use arrays::Array;
+pub use arrays::release_search_arrays;
 mod interchange;
 mod journeys;
 mod latest;
@@ -2390,8 +2393,8 @@ fn execute_marked_run_round(
 }
 
 struct ExactDeadlineCorridor {
-    stop_deadlines: Vec<Vec<u32>>,
-    run_layers: Vec<Vec<u8>>,
+    stop_deadlines: Vec<Array<u32>>,
+    run_layers: Vec<Array<u8>>,
     exit_events_scanned: u64,
     run_segments_scanned: u64,
     transfer_edges_scanned: u64,
@@ -2476,7 +2479,7 @@ fn build_open_deadline_corridor(
     run_end: &[u32],
 ) -> ExactDeadlineCorridor {
     let stop_deadlines = (0..=boarding_upper_bound)
-        .map(|_| vec![u32::MAX; stop_count])
+        .map(|_| Array::filled(stop_count, u32::MAX))
         .collect();
     let mut structure =
         CorridorStructureStats::new(stop_count, run_count, segment_count, boarding_upper_bound);
@@ -2485,7 +2488,7 @@ fn build_open_deadline_corridor(
     let mut run_layers = Vec::with_capacity(boarding_upper_bound);
     for remaining in 0..boarding_upper_bound {
         if !apply_forward_filter {
-            run_layers.push(vec![1; run_count]);
+            run_layers.push(Array::filled(run_count, 1));
             structure.retained_run_layer_memberships += run_count as u64;
             structure.retained_segment_layer_memberships += segment_count as u64;
             structure.retained_unique_runs = run_count as u32;
@@ -2493,24 +2496,22 @@ fn build_open_deadline_corridor(
         }
         let forward_round = boarding_upper_bound - remaining - 1;
         let forward_runs = forward_run_layers.map(|layers| &layers[forward_round]);
-        run_layers.push(
-            (0..run_count)
-                .map(|run| {
-                    let retained = bit_is_set(forward_universal_runs, run)
-                        || forward_runs.is_some_and(|runs| runs[run] != 0);
-                    if retained {
-                        structure.retained_run_layer_memberships += 1;
-                        structure.retained_segment_layer_memberships +=
-                            u64::from(run_end[run].saturating_sub(run_start[run]));
-                        if !retained_runs[run] {
-                            retained_runs[run] = true;
-                            structure.retained_unique_runs += 1;
-                        }
-                    }
-                    u8::from(retained)
-                })
-                .collect(),
-        );
+        let mut mask = Array::filled(run_count, 0);
+        for (run, kept) in mask.iter_mut().enumerate() {
+            let retained = bit_is_set(forward_universal_runs, run)
+                || forward_runs.is_some_and(|runs| runs[run] != 0);
+            if retained {
+                *kept = 1;
+                structure.retained_run_layer_memberships += 1;
+                structure.retained_segment_layer_memberships +=
+                    u64::from(run_end[run].saturating_sub(run_start[run]));
+                if !retained_runs[run] {
+                    retained_runs[run] = true;
+                    structure.retained_unique_runs += 1;
+                }
+            }
+        }
+        run_layers.push(mask);
     }
     ExactDeadlineCorridor {
         stop_deadlines,
@@ -2532,7 +2533,10 @@ fn corridor_structure_stats(
 ) -> CorridorStructureStats {
     let run_count = run_start.len();
     let boarding_upper_bound = corridor.run_layers.len();
-    let stop_count = corridor.stop_deadlines.first().map_or(0, Vec::len);
+    let stop_count = corridor
+        .stop_deadlines
+        .first()
+        .map_or(0, |stops| stops.len());
     let segment_count = run_start
         .iter()
         .zip(run_end)
@@ -3171,7 +3175,7 @@ fn build_exact_deadline_corridor(
     walk_reluctance: f64,
 ) -> ExactDeadlineCorridor {
     let minimum_time = departure_lower_bound.floor().max(0.0) as u32;
-    let mut initial_deadlines = vec![0_u32; stop_count];
+    let mut initial_deadlines = Array::filled(stop_count, 0_u32);
     let mut initial_stops = Vec::new();
     for index in 0..destination_stops.len() {
         let stop = destination_stops[index] as usize;
@@ -3212,7 +3216,7 @@ fn build_exact_deadline_corridor(
 
     let mut stop_deadlines = vec![initial_deadlines];
     let mut stop_lists = vec![initial_stops];
-    let mut run_layers: Vec<Vec<u8>> = Vec::with_capacity(boarding_upper_bound);
+    let mut run_layers: Vec<Array<u8>> = Vec::with_capacity(boarding_upper_bound);
     let mut structure =
         CorridorStructureStats::new(stop_count, run_count, segment_count, boarding_upper_bound);
     // Layer masks only grow in the incremental case; otherwise retain a union.
@@ -3224,15 +3228,15 @@ fn build_exact_deadline_corridor(
     // Per-round forward envelopes can change eligibility, so retain a fresh
     // reverse scan for that case.
     let incremental = forward_run_layers.is_none();
-    let mut run_through = vec![0_u32; run_count];
-    let mut processed_through = vec![0_u32; run_count];
-    let mut transfer_seed_deadlines = vec![0_u32; stop_count];
+    let mut run_through = Array::filled(run_count, 0_u32);
+    let mut processed_through = Array::filled(run_count, 0_u32);
+    let mut transfer_seed_deadlines = Array::filled(stop_count, 0_u32);
     // Exit events are sorted by time at each stop. A stop's first range
     // starts at the minimum time. Incremental deadlines only grow, and a stop
     // is processed whenever its deadline does, so each later range starts
     // where the stop's previous range ended. Otherwise every round restarts
     // at the minimum time.
-    let mut range_start = vec![u32::MAX; stop_count];
+    let mut range_start = Array::filled(stop_count, u32::MAX);
     for remaining in 0..boarding_upper_bound {
         let forward_round = boarding_upper_bound - remaining - 1;
         let forward_runs = forward_run_layers.map(|layers| &layers[forward_round]);
@@ -3241,7 +3245,7 @@ fn build_exact_deadline_corridor(
         let mut run_mask = if incremental && remaining > 0 {
             run_layers[remaining - 1].clone()
         } else {
-            vec![0_u8; run_count]
+            Array::filled(run_count, 0)
         };
         if !incremental {
             run_through.fill(0);
@@ -3451,8 +3455,8 @@ pub struct TimetableKernel {
     stop_count: usize,
     run_count: usize,
     calls: Arc<Calls>,
-    /// The runs by line, unless the timetable is too small to gain from it.
-    lines: Option<Arc<lines::Lines>>,
+    /// The runs by line, once they are sorted.
+    lines: Arc<lines::Sorted>,
     trip_start: Shared<u32>,
     // These offsets index native-owned compact event arrays, so keep them in
     // the same immutable ownership domain instead of retaining JS views.
@@ -3486,6 +3490,7 @@ pub struct TimetableQueryWorkspace {
     profile_workspace: ProfileWorkspace,
     journey_workspace: Option<journeys::JourneyWorkspace>,
     terminals: many::Terminals,
+    kept_scans: [Option<arrive::KeptScan>; 2],
 }
 
 impl TimetableQueryWorkspace {
@@ -3497,6 +3502,7 @@ impl TimetableQueryWorkspace {
             profile_workspace: ProfileWorkspace::new(stops * STATE_STRIDE, runs),
             journey_workspace: None,
             terminals: many::Terminals::default(),
+            kept_scans: [None, None],
         }
     }
     pub fn byte_length(&self) -> usize {
@@ -3513,6 +3519,7 @@ impl TimetableQueryWorkspace {
     fn rebind(&mut self, stops: usize, runs: usize, trips: usize) {
         // Epochs must invalidate all labels, even when two schedules have the
         // same dimensions. Scalar continuation belongs to one request only.
+        self.kept_scans = [None, None];
         let w = &mut self.workspace;
         w.ensure_dimensions(
             stops.max(w.active_state_mask.len()),
@@ -3617,7 +3624,7 @@ impl TimetableKernel {
             stop_count: self.stop_count,
             run_count: self.run_count,
             calls: Arc::clone(&self.calls),
-            lines: self.lines.clone(),
+            lines: Arc::clone(&self.lines),
             trip_start: Arc::clone(&self.trip_start),
             departure_offset: Arc::clone(&self.departure_offset),
             departure_events: Arc::clone(&self.departure_events),

@@ -1,28 +1,39 @@
 //! The latest departure that still arrives in time, searched over the
 //! timetable's lines from the destination back. The mirror of the bound in
 //! `lines`: each round adds one ride before those already taken.
+use super::arrays::Array;
 use super::lines::{Lines, RidesBack};
 use super::*;
 
 /// The latest departure within `cap` rides, if any, with the fewest rides it
-/// takes, and the work to find it. With `any`, a journey in time will do.
+/// takes, and the work to find it.
 /// Times are kept one second later than they are, so that zero is never.
 pub(super) fn latest_departure(
     lines: &Lines,
     k: &TimetableKernel,
     q: &TimetableArriveByQueryInput,
     cap: usize,
-    any: bool,
 ) -> (Option<(f64, u32)>, u32) {
+    // Nothing before the first ride to leave an origin can matter.
+    let first = earliest_boardable_departure(
+        &k.departure_offset,
+        &k.departure_events,
+        &q.origin_stops,
+        &q.origin_walk_seconds,
+        q.earliest,
+    );
+    if first > q.deadline {
+        return (None, 0);
+    }
     let n = k.stop_count;
-    let mut access = vec![f64::INFINITY; n];
+    let mut access = Array::filled(n, f64::INFINITY);
     let mut nearest = f64::INFINITY;
     for (&stop, &walk) in q.origin_stops.iter().zip(&q.origin_walk_seconds) {
         let offset = &mut access[stop as usize];
         *offset = offset.min(walk);
         nearest = nearest.min(walk);
     }
-    let mut until = vec![0_u32; n];
+    let mut until = Array::filled(n, 0_u32);
     let mut active = Vec::new();
     for (&stop, &walk) in q.destination_stops.iter().zip(&q.destination_walk_seconds) {
         let deadline = q.deadline - walk;
@@ -34,12 +45,7 @@ pub(super) fn latest_departure(
     let mut best = f64::NEG_INFINITY;
     let mut boardings = 0;
     // Rides that leave before this cannot improve the departure.
-    let floor = |best: f64| {
-        if any && best >= q.earliest {
-            return u32::MAX;
-        }
-        (best.max(q.earliest) + nearest).floor() as u32
-    };
+    let floor = |best: f64| (best.max(q.earliest) + nearest).max(first).floor() as u32;
     let mut rides = RidesBack::new(lines, &k.calls);
     // The first ride must leave an origin.
     let first_rides = |rides: &RidesBack, best: f64| {
@@ -48,11 +54,12 @@ pub(super) fn latest_departure(
         rides.leading_out(stops, q.deadline.min(f64::from(EXIT_TIME_MASK)) as u32)
     };
     let mut part = (cap == 1).then(|| first_rides(&rides, best));
-    let mut boarded = vec![0_u32; n];
-    let mut seen_boarded = vec![0_u32; n];
-    let mut seen_until = until.clone();
+    let mut boarded = Array::filled(n, 0_u32);
+    let mut seen_boarded = Array::filled(n, 0_u32);
+    let mut seen_until = Array::filled(n, 0_u32);
+    seen_until.copy_from_slice(&until);
     for round in 1..=cap {
-        if active.is_empty() || any && best >= q.earliest {
+        if active.is_empty() {
             break;
         }
         for &stop in &active {
@@ -88,7 +95,7 @@ pub(super) fn latest_departure(
         };
         if round + 1 == cap {
             let first = first_rides(&rides, best);
-            let mut visited = vec![false; n];
+            let mut visited = Array::filled(n, false);
             rides.exits_in(&first, |stop| {
                 if !std::mem::replace(&mut visited[stop as usize], true) {
                     offer(stop as usize, pull(k, &boarded, stop as usize));

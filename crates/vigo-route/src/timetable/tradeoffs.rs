@@ -6,6 +6,7 @@
 //! beside when they arrived and how far they walked, and rounds add one ride
 //! at a time. The corridor of everything that can still arrive in time keeps
 //! the rounds small, and journeys already found rule out what they beat.
+use super::arrays::Array;
 use super::lines::NEVER;
 use super::*;
 
@@ -55,6 +56,18 @@ pub struct TimetableTradeoffQuery {
     pub maximum_boardings: Option<u32>,
     pub allow_pre_ride_transfers: bool,
     pub allow_post_ride_transfers: bool,
+    /// How many ways to be somewhere the search may keep, at most and by
+    /// default `MAXIMUM_LABELS`.
+    pub maximum_labels: Option<usize>,
+    /// Asked now and then whether to give the search up.
+    pub stop: Option<fn() -> bool>,
+}
+
+impl TimetableTradeoffQuery {
+    pub const MAXIMUM_LABELS: usize = MAX_PARETO_LABELS;
+    /// The memory one label can take, counting that its arrays are copied to
+    /// twice their size when they are full.
+    pub const LABEL_BYTES: usize = 3 * (size_of::<Label>() + size_of::<Step>());
 }
 
 /// A journey and the last moment to leave for it.
@@ -74,6 +87,8 @@ pub struct TimetableTradeoffResult {
     /// Rides, stops and transfers looked at.
     pub scans: u32,
     pub labels: u32,
+    /// How many stretches of the window were searched on their own.
+    pub searches: u32,
     /// The earliest a journey could leave to be worth offering, even if that
     /// is before the timetable begins. Unbounded if none tells.
     pub earliest: f64,
@@ -153,6 +168,8 @@ struct Bounds {
     start: f64,
     horizon: f64,
     deadline: f64,
+    /// The longest a journey can take and be worth offering.
+    longest: f64,
 }
 
 /// What a rider gains by leaving later or arriving sooner.
@@ -248,12 +265,18 @@ struct Search<'a> {
     post_ride_transfers: bool,
     labels: Vec<Label>,
     steps: Vec<Step>,
+    /// How many labels it may keep, and whether it needed more or was told to
+    /// stop.
+    limit: usize,
+    full: bool,
+    stop: Option<fn() -> bool>,
+    turns: u32,
     /// The newest label at each stop, first of those that still need time to
     /// change vehicles there, then of those that walked to it.
-    newest: Vec<u32>,
+    newest: Array<u32>,
     /// The walk from each stop and the destination's stop it is, within the
     /// usual walk and beyond it.
-    egress: Vec<[(f64, u32); 2]>,
+    egress: Array<[(f64, u32); 2]>,
     found: Vec<Found>,
     /// The soonest arrival and the latest departure among those found: they
     /// rule out nothing that arrives before or leaves after.
@@ -263,6 +286,16 @@ struct Search<'a> {
 }
 
 impl Search<'_> {
+    /// Whether the search has to give up.
+    #[inline]
+    fn over(&mut self) -> bool {
+        self.turns = self.turns.wrapping_add(1);
+        if self.turns.is_multiple_of(256) && self.stop.is_some_and(|stop| stop()) {
+            self.full = true;
+        }
+        self.full
+    }
+
     /// Keep a label unless something is as good.
     fn offer(&mut self, label: Label, step: Step) {
         self.scans += 1;
@@ -302,6 +335,10 @@ impl Search<'_> {
         }
         let arrival = f64::from(label.arrival);
         if ridden && self.beaten(label.way, arrival, label.rides) {
+            return;
+        }
+        if self.labels.len() >= self.limit {
+            self.full = true;
             return;
         }
         let id = self.labels.len() as u32;
@@ -370,6 +407,9 @@ impl Search<'_> {
         let k = self.k;
         let identity = &k.query.profile_workspace.identity_transfer_edges;
         for id in from..self.labels.len() {
+            if self.over() {
+                return;
+            }
             let label = self.labels[id];
             if label.dropped {
                 continue;
@@ -465,6 +505,9 @@ impl Search<'_> {
         touched.sort_unstable();
         let mut aboard: Vec<Aboard> = Vec::new();
         for &run in &touched {
+            if self.over() {
+                return;
+            }
             let first = std::mem::replace(&mut runs.first[run as usize], NEVER);
             let run = run as usize;
             let trip = k.calls.run_trip(run);
@@ -598,10 +641,10 @@ impl Search<'_> {
 
 /// The runs a round follows, and from when.
 struct Runs {
-    first: Vec<u32>,
+    first: Array<u32>,
     touched: Vec<u32>,
     /// Which of those who wait are at each stop.
-    waiting: Vec<[u32; 2]>,
+    waiting: Array<[u32; 2]>,
 }
 
 impl Runs {
@@ -672,6 +715,7 @@ impl TimetableKernel {
             journeys: Vec::new(),
             scans: 0,
             labels: 0,
+            searches: 0,
             earliest: f64::NEG_INFINITY,
         };
         // From when to when a journey can be worth taking, and in how many
@@ -722,7 +766,68 @@ impl TimetableKernel {
 
     /// Add the journeys within `bounds` that leave before `before` to those
     /// found earlier, and leave out what they beat.
+    ///
+    /// A long window is searched in equal stretches, the latest first. Everything
+    /// found by then leaves later than what follows, so it tells by when the
+    /// next stretch has to arrive, and a rider at a stop is compared only with
+    /// those who left at about the same time. Its length changes the work, not
+    /// what is found: each stretch reads its journeys to their end, so shorter
+    /// ones read more, and longer ones compare more.
     fn search_tradeoffs(
+        &mut self,
+        q: &TimetableTradeoffQuery,
+        usual: bool,
+        bounds: Bounds,
+        cap: usize,
+        mut before: u32,
+        result: &mut TimetableTradeoffResult,
+    ) -> Result<()> {
+        // About when the last journey worth offering leaves.
+        let last = match q.window {
+            TradeoffWindow::Depart { until, .. } => until,
+            TradeoffWindow::Arrive { until, .. } => until - (bounds.longest - q.slack),
+        };
+        let last = last.min(f64::from(before));
+        let first = q.window.begin(bounds.start);
+        let whole = last - first;
+        let length = whole / (whole / (bounds.longest / 4.)).round().max(1.);
+        // Whether all ways are as far as each other.
+        let same = q.reach(true).contains(&0);
+        loop {
+            let start = (last.min(f64::from(before)) - length).floor().max(first);
+            let mut deadline = bounds.deadline;
+            for found in &result.journeys {
+                if found.farther && !same {
+                    continue;
+                }
+                // It rules out what leaves by now and arrives after this.
+                let arrival = found.journey.best_arrival;
+                let last = f64::from(before) - 1.;
+                match q.window {
+                    TradeoffWindow::Depart { .. } if found.departure >= last => {
+                        deadline = deadline.min(arrival + q.slack);
+                    }
+                    TradeoffWindow::Arrive { from, .. } if found.departure > last + q.slack => {
+                        deadline = deadline.min(arrival.max(from));
+                    }
+                    _ => {}
+                }
+            }
+            let stretch = Bounds {
+                start,
+                horizon: bounds.horizon.min(deadline),
+                deadline,
+                ..bounds
+            };
+            self.search_stretch(q, usual, stretch, cap, before, result)?;
+            if !result.complete || start <= first {
+                return Ok(());
+            }
+            before = start as u32;
+        }
+    }
+
+    fn search_stretch(
         &mut self,
         q: &TimetableTradeoffQuery,
         usual: bool,
@@ -735,10 +840,20 @@ impl TimetableKernel {
             start,
             horizon,
             deadline,
+            ..
         } = bounds;
+        let worth = Worth::new(q.window, q.slack);
+        // What leaves later and arrives after this stretch has to neither
+        // rules anything out in it nor is ruled out by it.
+        let late = deadline.max(worth.soonest);
+        let (apart, together): (Vec<_>, Vec<_>) = std::mem::take(&mut result.journeys)
+            .into_iter()
+            .partition(|found| {
+                found.departure >= f64::from(before) && found.journey.best_arrival > late
+            });
         let scalar = q.scalar(usual, q.window.begin(start), horizon);
         let corridor = self.window_corridor(&scalar, cap, deadline);
-        let mut egress = vec![[(f64::INFINITY, 0); 2]; self.stop_count];
+        let mut egress = Array::filled(self.stop_count, [(f64::INFINITY, 0); 2]);
         let ways = scalar.destination_stops.iter();
         let ways = ways.zip(&scalar.destination_walk_seconds);
         for (index, (&stop, &walk)) in ways.enumerate() {
@@ -757,7 +872,7 @@ impl TimetableKernel {
         let mut search = Search {
             k: self,
             corridor: &corridor,
-            worth: Worth::new(q.window, q.slack),
+            worth,
             before,
             horizon: horizon.min(f64::from(EXIT_TIME_MASK)) as u32,
             deadline,
@@ -765,9 +880,16 @@ impl TimetableKernel {
             post_ride_transfers: q.allow_post_ride_transfers,
             labels: Vec::new(),
             steps: Vec::new(),
-            newest: vec![NEVER; self.stop_count * 2],
+            limit: q
+                .maximum_labels
+                .unwrap_or(usize::MAX)
+                .min(MAX_PARETO_LABELS),
+            full: false,
+            stop: q.stop,
+            turns: 0,
+            newest: Array::filled(self.stop_count * 2, NEVER),
             egress,
-            found: (0..).zip(&result.journeys).map(Found::earlier).collect(),
+            found: (0..).zip(&together).map(Found::earlier).collect(),
             soonest: f64::INFINITY,
             latest: 0,
             scans: 0,
@@ -809,19 +931,15 @@ impl TimetableKernel {
             search.transfer(0, cap);
         }
         let mut runs = Runs {
-            first: vec![NEVER; self.run_count],
+            first: Array::filled(self.run_count, NEVER),
             touched: Vec::new(),
-            waiting: vec![[0; 2]; self.stop_count],
+            waiting: Array::filled(self.stop_count, [0; 2]),
         };
         let mut from = 0;
         for round in 1..=cap {
             let next = search.labels.len();
             search.ride(from, round, &mut runs);
-            if search.labels.len() > MAX_PARETO_LABELS {
-                result.complete = false;
-                return Ok(());
-            }
-            if search.labels.len() == next {
+            if search.full || search.labels.len() == next {
                 break;
             }
             if round < cap || q.allow_post_ride_transfers {
@@ -829,29 +947,31 @@ impl TimetableKernel {
             }
             from = next;
         }
-        let mut found = std::mem::take(&mut search.found);
-        found.sort_by(|a, b| {
-            a.arrival
-                .total_cmp(&b.arrival)
-                .then(b.way.leave.cmp(&a.way.leave))
-                .then(a.rides.cmp(&b.rides))
-                .then(a.way.walking.total_cmp(&b.way.walking))
-        });
-        let mut earlier: Vec<_> = std::mem::take(&mut result.journeys)
-            .into_iter()
-            .map(Some)
-            .collect();
-        let journeys = found.iter().map(|found| {
-            if found.earlier {
-                earlier[found.label as usize].take().unwrap()
-            } else {
-                search.journey(found)
-            }
-        });
-        result.journeys = journeys.collect();
         let scans = search.scans.min(u64::from(u32::MAX)) as u32;
         result.scans = result.scans.saturating_add(scans);
         result.labels = result.labels.saturating_add(search.labels.len() as u32);
+        result.searches += 1;
+        if search.full {
+            result.complete = false;
+            return Ok(());
+        }
+        let mut together: Vec<_> = together.into_iter().map(Some).collect();
+        result.journeys = apart;
+        for found in &search.found {
+            result.journeys.push(if found.earlier {
+                together[found.label as usize].take().unwrap()
+            } else {
+                search.journey(found)
+            });
+        }
+        result.journeys.sort_by(|a, b| {
+            let [x, y] = [&a.journey, &b.journey];
+            x.best_arrival
+                .total_cmp(&y.best_arrival)
+                .then(b.departure.total_cmp(&a.departure))
+                .then(x.best_boardings.cmp(&y.best_boardings))
+                .then(x.best_walking_seconds.total_cmp(&y.best_walking_seconds))
+        });
         Ok(())
     }
 
@@ -900,24 +1020,27 @@ impl TimetableKernel {
         usual: bool,
     ) -> Result<Option<(Bounds, usize)>> {
         let limit = MAX_PROFILE_BOARDINGS as u32;
-        let (start, horizon, deadline, last) = match q.window {
+        let (start, horizon, deadline, longest, last) = match q.window {
             TradeoffWindow::Depart {
                 from,
                 until,
                 horizon,
             } => {
+                let mut leave = until;
                 let mut last = self.quickest(&q.scalar(usual, until, horizon))?;
                 if last.is_none() {
                     // Nothing leaves that late: find the last that does.
                     let r = self.route_arrive_by_csa(q.arrive_by(usual, from, horizon))?;
-                    if let Some(until) = r.latest_departure {
-                        last = self.quickest(&q.scalar(usual, until, horizon))?;
+                    if let Some(latest) = r.latest_departure {
+                        leave = latest;
+                        last = self.quickest(&q.scalar(usual, latest, horizon))?;
                     }
                 }
                 let Some((arrival, last)) = last else {
                     return Ok(None);
                 };
-                (from, horizon, arrival + q.slack, last)
+                let deadline = arrival + q.slack;
+                (from, horizon, deadline, deadline - leave, last)
             }
             TradeoffWindow::Arrive {
                 from,
@@ -933,7 +1056,7 @@ impl TimetableKernel {
                         None => return Ok(None),
                     },
                 };
-                (start, until, until, last)
+                (start, until, until, from - start, last)
             }
         };
         let rides = match (q.maximum_boardings, q.window) {
@@ -950,6 +1073,7 @@ impl TimetableKernel {
             start,
             horizon,
             deadline,
+            longest,
         };
         Ok(Some((bounds, rides.clamp(1, limit) as usize)))
     }
@@ -961,7 +1085,7 @@ impl TimetableKernel {
             let cap = q
                 .maximum_boardings
                 .map_or(MAX_PROFILE_BOARDINGS, |n| n as usize);
-            return Ok(latest::latest_departure(lines, self, &q, cap, false).0);
+            return Ok(latest::latest_departure(lines, self, &q, cap).0);
         }
         let Some(leave) = self.route_arrive_by_csa(q.clone())?.latest_departure else {
             return Ok(None);
@@ -1243,11 +1367,11 @@ mod tests {
     #[test]
     fn a_window_holds_the_best_of_every_moment() {
         let mut state = 4_242;
-        let (mut journeys, mut several) = (0, 0);
+        let (mut journeys, mut several, mut stopped, mut searches) = (0, 0, 0, 0);
         for seed in 1..=4 {
             let mut k = random_service(seed, 20_000).0;
             let mut plain = k.fork(None);
-            plain.lines = None;
+            plain.lines = Arc::default();
             for request in 0..60 {
                 // The way to the first stop takes whole seconds.
                 let mut some = |parts: u32| -> (Vec<u32>, Vec<f64>) {
@@ -1269,7 +1393,7 @@ mod tests {
                 let (usual_origins, usual_destinations) =
                     (usual(&origin_stops), usual(&destination_stops));
                 let from = f64::from(3000 + random(&mut state, 16_000));
-                let until = from + f64::from(random(&mut state, 1500));
+                let until = from + f64::from(random(&mut state, 1500 << (request % 4)));
                 let mut q = TimetableTradeoffQuery {
                     usual_origins,
                     usual_destinations,
@@ -1294,6 +1418,8 @@ mod tests {
                     maximum_boardings: Some(cap),
                     allow_pre_ride_transfers: request % 6 >= 4,
                     allow_post_ride_transfers: request % 6 >= 4,
+                    maximum_labels: None,
+                    stop: None,
                 };
                 let expected = one_by_one(&mut plain, &q, cap);
                 for k in [&mut k, &mut plain] {
@@ -1306,6 +1432,31 @@ mod tests {
                 }
                 journeys += expected.len();
                 several += usize::from(expected.len() > 2);
+                // With room for fewer labels, the search says that it stopped.
+                let all = k.window_tradeoffs(&q).unwrap();
+                for limit in [
+                    0,
+                    1,
+                    all.labels / 3,
+                    all.labels.saturating_sub(1),
+                    all.labels,
+                ] {
+                    q.maximum_labels = Some(limit as usize);
+                    let some = k.window_tradeoffs(&q).unwrap();
+                    if some.complete {
+                        assert_eq!(check(&some, &q), expected);
+                    } else {
+                        stopped += 1;
+                    }
+                    assert!(some.complete || limit < all.labels);
+                    assert!(some.labels <= 2 * limit * some.searches);
+                    searches += u32::from(some.searches > 2);
+                }
+                q.maximum_labels = None;
+                q.stop = Some(|| true);
+                let some = k.window_tradeoffs(&q).unwrap();
+                assert!(!some.complete || check(&some, &q) == expected);
+                q.stop = None;
                 // Without a limit, the bounds decide how many rides to take.
                 q.maximum_boardings = None;
                 let found = check(&k.window_tradeoffs(&q).unwrap(), &q);
@@ -1313,5 +1464,6 @@ mod tests {
             }
         }
         assert!(journeys > 300 && several > 50, "{journeys} {several}");
+        assert!(stopped > 200 && searches > 100, "{stopped} {searches}");
     }
 }

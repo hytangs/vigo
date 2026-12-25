@@ -126,6 +126,18 @@ pub(super) fn alternatives(
 /// Journeys, and whether each takes a longer walk than usual.
 type Tradeoffs = Vec<(TimetableMatrixJourney, bool)>;
 
+/// How many labels a window search can keep in the memory that is left, if
+/// the system tells.
+fn labels_that_fit() -> Option<usize> {
+    let fit = || Some(crate::resources::memory_share()? / TimetableTradeoffQuery::LABEL_BYTES);
+    let labels = fit()?;
+    // What earlier requests left behind counts as used too.
+    if labels < TimetableTradeoffQuery::MAXIMUM_LABELS && super::release_memory_due() {
+        return fit();
+    }
+    Some(labels)
+}
+
 /// The journeys worth choosing between in a window and the earliest that one
 /// worth taking could leave.
 /// `usual` counts the leading stops of `input` within the usual walk.
@@ -151,8 +163,11 @@ pub(super) fn tradeoffs(
             .allow_post_ride_transfers
             .as_ref()
             .is_none_or(|allowed| allowed[0]),
+        maximum_labels: labels_that_fit(),
+        stop: Some(crate::deadline::expired),
     })?;
     if !result.complete {
+        super::within_deadline()?;
         return Ok(None);
     }
     let journeys = result
@@ -166,22 +181,25 @@ pub(super) fn tradeoffs(
     Ok(Some((journeys, result.earliest)))
 }
 
-/// Whether an arrive-by search can find a journey, or this is not known
-/// without that search.
-pub(super) fn may_arrive(kernel: &mut TimetableKernel, input: &TimetableMatrixQueryInput) -> bool {
-    kernel.may_arrive_by(&TimetableArriveByQueryInput {
+/// Whether an arrive-by search would find a journey. That search is then
+/// spared the scan that told.
+pub(super) fn may_arrive(
+    kernel: &mut TimetableKernel,
+    input: &TimetableMatrixQueryInput,
+) -> Result<bool> {
+    Ok(kernel.may_arrive_by(&TimetableArriveByQueryInput {
         origin_stops: input.origin_stops.clone(),
         origin_walk_seconds: input.origin_walk_seconds.clone(),
-        origin_candidate_indices: vec![],
+        origin_candidate_indices: (0..input.origin_stops.len() as u32).collect(),
         destination_stops: input.destination_stops.clone(),
         destination_walk_seconds: input.destination_walk_seconds.clone(),
-        destination_candidate_indices: vec![],
+        destination_candidate_indices: (0..input.destination_stops.len() as u32).collect(),
         earliest: input.departure,
         deadline: input.horizon,
         allow_pre_ride_transfers: input.allow_pre_ride_transfers[0],
         allow_post_ride_transfers: input.allow_post_ride_transfers.as_ref().map(|a| a[0]),
         maximum_boardings: input.maximum_boardings,
-    })
+    })?)
 }
 
 /// One departure-window sample, searched as fixed-departure Route certifies

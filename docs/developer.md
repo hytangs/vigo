@@ -871,12 +871,12 @@ Use a retained NDJSON request file containing public Route, Matrix, and Reach re
 node scripts/benchmark-service.mjs \
   --url http://127.0.0.1:8080 \
   --requests queries.ndjson --output results.json \
-  --rounds 20 --concurrency 4 --warmup 1 --city ./city
+  --rounds 20 --concurrency 4 --warmup 1 --city ./city --engine ./vigo
 ```
 
 Set `VIGO_API_TOKEN` if the service requires authentication. The benchmark does not write the token to its report and refuses to overwrite an existing result. It calls the service's `/v1/route`, `/v1/matrix`, and `/v1/reach` endpoints.
 
-The report retains every measured call, warmup calls, request-file hash, runtime capabilities, client platform, and optional unique-file City storage. Latency includes queueing, HTTP, response transfer, and JSON parsing. Quantiles use nearest rank. Successful results, valid no-journey results, HTTP failures, overload, service unavailability, timeouts, invalid responses, and transport failures are reported separately. Errors during warmup also fail the run.
+The report retains every measured call, warmup calls, request-file hash, runtime capabilities, client platform, and optional unique-file City storage. With `--engine`, it also records the hash of the engine you started and this checkout's commit and whether files differ from it, since builds between releases share a version number. Latency includes queueing, HTTP, response transfer, and JSON parsing. Quantiles use nearest rank. Successful results, valid no-journey results, HTTP failures, overload, service unavailability, timeouts, invalid responses, and transport failures are reported separately. Errors during warmup also fail the run.
 
 For a cold-start measurement, start a fresh service and use `--warmup 0 --rounds 1`. Measure readiness separately from the first query. For sustained use, retain the same workload and increase rounds; report how much the workload repeats and whether caches are enabled. Compare equivalent inputs, constraints, output detail, hardware limits, and runtime builds.
 

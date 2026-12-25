@@ -8,11 +8,28 @@ use std::{collections::HashSet, fs::File, io::Read};
 pub(super) struct Tree {
     root: u32,
     size: usize,
+    /// The rows of frequency templates in the store's order. SQLite reads
+    /// them from their own table, which rarely holds more than a few trips.
+    headway: Vec<Headway>,
+}
+/// The trips to read: some, in byte order, or all from one on and before
+/// another.
+#[derive(Clone, Copy)]
+pub(super) enum Wanted<'a> {
+    Trips(&'a [String]),
+    Between(Option<&'a str>, Option<&'a str>),
+}
+struct Headway {
+    /// Trip, route, service, direction, from and to.
+    names: [Vec<u8>; 6],
+    sequence: f64,
+    times: [f64; 2],
 }
 impl Tree {
-    pub(super) fn open(db: &Connection, path: &str) -> Option<Self> {
+    /// `trips` are the ones to read, in byte order, unless all are.
+    pub(super) fn open(db: &Connection, path: &str, trips: Option<&[String]>) -> Option<Self> {
         // This reader is only used for the exact VIGO schema, without WAL,
-        // alternate collations, generated columns or headway rows.
+        // alternate collations or generated columns.
         let (root, sql): (u32, String) = db
             .query_row(
                 "SELECT rootpage,sql FROM sqlite_master WHERE type='table' AND name='connections'",
@@ -26,8 +43,7 @@ impl Tree {
             "trip_idTEXTNOTNULL,route_idTEXTNOTNULL,service_idTEXTNOTNULL,direction_idTEXT,",
             "from_stop_idTEXTNOTNULL,to_stop_idTEXTNOTNULL,stop_sequenceINTEGERNOTNULL,",
             "PRIMARYKEY(trip_id,stop_sequence))WITHOUTROWID"
-        )) || columns(db).ok()?.contains("UNION")
-        {
+        )) {
             return None;
         }
         if generation(path).is_none() || std::path::Path::new(&format!("{path}-journal")).exists() {
@@ -43,22 +59,78 @@ impl Tree {
         {
             return None;
         }
-        Some(Self { root, size })
+        let headway = if columns(db).ok()?.contains("UNION") {
+            Self::headway(db, trips)?
+        } else {
+            Vec::new()
+        };
+        Some(Self {
+            root,
+            size,
+            headway,
+        })
+    }
+    fn headway(db: &Connection, trips: Option<&[String]>) -> Option<Vec<Headway>> {
+        let mut statement = db
+            .prepare(
+                "SELECT trip_id,route_id,service_id,direction_id,from_stop_id,to_stop_id,
+                 stop_sequence,departure,arrival FROM headway_connections
+                 ORDER BY trip_id,stop_sequence",
+            )
+            .ok()?;
+        let mut rows = statement.query([]).ok()?;
+        let mut kept = Vec::new();
+        while let Some(row) = rows.next().ok()? {
+            let trip = row.get_ref(0).ok()?.as_str().ok()?;
+            if trips.is_some_and(|ids| ids.binary_search_by(|id| id.as_str().cmp(trip)).is_err()) {
+                continue;
+            }
+            let mut names = <[Vec<u8>; 6]>::default();
+            for (i, name) in names.iter_mut().enumerate() {
+                match row.get_ref(i).ok()? {
+                    rusqlite::types::ValueRef::Null if i == 3 => {}
+                    value => name.extend_from_slice(value.as_bytes().ok()?),
+                }
+            }
+            kept.push(Headway {
+                names,
+                sequence: row.get(6).ok()?,
+                times: [row.get(7).ok()?, row.get(8).ok()?],
+            });
+        }
+        Some(kept)
     }
     pub(super) fn read(
         &self,
         path: &str,
         permissions: &Map<String, Map<u64, (bool, bool)>>,
-        trips: &[String],
+        wanted: Wanted,
     ) -> Option<Tables> {
+        let before = |trip: &str| {
+            self.headway
+                .partition_point(|row| row.names[0].as_slice() < trip.as_bytes())
+        };
+        let headway = match wanted {
+            Wanted::Trips(trips) => {
+                let last = trips.last()?.as_bytes();
+                let rows = &self.headway[before(trips.first()?)..];
+                &rows[..rows.partition_point(|row| row.names[0].as_slice() <= last)]
+            }
+            Wanted::Between(low, high) => {
+                let start = low.map_or(0, before);
+                &self.headway[start..high.map_or(self.headway.len(), before).max(start)]
+            }
+        };
         let mut scan = Scan {
+            headway,
             file: File::open(path).ok()?,
             builder: Builder::new(permissions),
             seen: HashSet::new(),
             buffers: Vec::new(),
             size: self.size,
         };
-        scan.visit(self.root, trips, 0)?;
+        scan.visit(self.root, wanted, 0)?;
+        scan.headway_before(None)?;
         scan.builder.finish_trip().ok()?;
         Some(scan.builder.tables)
     }
@@ -67,6 +139,8 @@ impl Tree {
 struct Scan<'a> {
     file: File,
     builder: Builder<'a>,
+    /// Those not yet built.
+    headway: &'a [Headway],
     seen: HashSet<u32>,
     buffers: Vec<Vec<u8>>,
     size: usize,
@@ -130,8 +204,25 @@ fn number(kind: usize, data: &mut &[u8]) -> Option<f64> {
 }
 
 impl Scan<'_> {
-    fn visit(&mut self, page: u32, mut ids: &[String], depth: u8) -> Option<()> {
-        if ids.is_empty() {
+    /// Build the frequency templates that come before `trip`, or all of them.
+    /// A trip with rows of both kinds is left to SQLite.
+    fn headway_before(&mut self, trip: Option<&[u8]>) -> Option<()> {
+        while let Some((row, rest)) = self.headway.split_first() {
+            match trip.map(|trip| trip.cmp(&row.names[0])) {
+                Some(std::cmp::Ordering::Less) => break,
+                Some(std::cmp::Ordering::Equal) => return None,
+                _ => {}
+            }
+            let names = row.names.each_ref().map(Vec::as_slice);
+            self.builder
+                .push(names, row.sequence, row.times, true)
+                .ok()?;
+            self.headway = rest;
+        }
+        Some(())
+    }
+    fn visit(&mut self, page: u32, mut wanted: Wanted, depth: u8) -> Option<()> {
+        if matches!(wanted, Wanted::Trips([])) {
             return Some(());
         }
         if page <= 1 || depth > 12 || !self.seen.insert(page) {
@@ -178,33 +269,48 @@ impl Scan<'_> {
             // straddle both children and the separator itself.
             // A leaf advances past each selected ID at most once. Only
             // interior separators can skip a large set of whole trips.
-            let (before, matched) = match ids.first()?.as_bytes().cmp(trip) {
-                std::cmp::Ordering::Equal => (0, true),
-                std::cmp::Ordering::Greater => (0, false),
-                std::cmp::Ordering::Less => {
-                    let before = if inner {
-                        ids.partition_point(|id| id.as_bytes() < trip)
+            let (left, matched) = match &mut wanted {
+                Wanted::Trips(ids) => {
+                    let id = ids.first()?.as_bytes();
+                    let (before, matched) = if same(id, trip) {
+                        (0, true)
+                    } else if id > trip {
+                        (0, false)
                     } else {
-                        1 + ids[1..]
-                            .iter()
-                            .take_while(|id| id.as_bytes() < trip)
-                            .count()
+                        let before = if inner {
+                            ids.partition_point(|id| id.as_bytes() < trip)
+                        } else {
+                            1 + ids[1..]
+                                .iter()
+                                .take_while(|id| id.as_bytes() < trip)
+                                .count()
+                        };
+                        (
+                            before,
+                            ids.get(before).is_some_and(|id| id.as_bytes() == trip),
+                        )
                     };
-                    (
-                        before,
-                        ids.get(before).is_some_and(|id| id.as_bytes() == trip),
-                    )
+                    let left = Wanted::Trips(&ids[..before + usize::from(matched)]);
+                    *ids = &ids[before..];
+                    (left, matched)
+                }
+                Wanted::Between(low, high) => {
+                    if low.is_some_and(|low| trip < low.as_bytes()) {
+                        continue;
+                    }
+                    let left = Wanted::Between(*low, *high);
+                    let matched = high.is_none_or(|high| trip < high.as_bytes());
+                    if !matched {
+                        // Everything after it is too late as well.
+                        wanted = Wanted::Trips(&[]);
+                    }
+                    (left, matched)
                 }
             };
             if inner {
-                self.visit(
-                    word(cell)?,
-                    &ids[..before + usize::from(matched)],
-                    depth + 1,
-                )?;
+                self.visit(word(cell)?, left, depth + 1)?;
             }
-            ids = &ids[before..];
-            if ids.is_empty() {
+            if matches!(wanted, Wanted::Trips([])) {
                 break;
             }
             if !matched {
@@ -224,6 +330,7 @@ impl Scan<'_> {
             if !data.is_empty() || payload.len() - header.len() != hlen {
                 return None;
             }
+            self.headway_before(Some(trip))?;
             self.builder
                 .push(
                     [trip, route, service, direction, from, to],
@@ -233,8 +340,8 @@ impl Scan<'_> {
                 )
                 .ok()?;
         }
-        if inner && !ids.is_empty() {
-            self.visit(word(&bytes[8..])?, ids, depth + 1)?;
+        if inner {
+            self.visit(word(&bytes[8..])?, wanted, depth + 1)?;
         }
         self.buffers.push(bytes);
         Some(())
@@ -290,8 +397,9 @@ mod tests {
         INSERT INTO connection_permissions VALUES('t00001',30,0,1);").unwrap();
         let file = path.to_str().unwrap();
         let ids = selected_trips(&db, &service_filter(&db, &["day".into()]).unwrap()).unwrap();
-        let table = Tree::open(&db, file).unwrap();
-        let data = table.read(file, &Map::default(), &ids).unwrap();
+        let table = Tree::open(&db, file, Some(&ids)).unwrap();
+        let some = Wanted::Trips(&ids);
+        let data = table.read(file, &Map::default(), some).unwrap();
         assert_eq!(data.trips.len(), 100);
         assert_eq!(data.steps.len(), 55);
         let input = || ServiceTimetableInput {
@@ -307,11 +415,87 @@ mod tests {
             read_city_service_timetable(input()).unwrap()
                 == read_service_timetable_sql(input()).unwrap()
         );
-        db.execute_batch("UPDATE connections SET route_id=hex(zeroblob(3000)) WHERE trip_id='t00001' AND stop_sequence=1;").unwrap();
+        // Frequency templates before, between and after the other trips, one
+        // of another calendar and one with a missing direction.
+        db.execute_batch(
+            "CREATE TABLE headway_connections AS SELECT * FROM connections WHERE 0;
+        CREATE TABLE frequencies(trip_id TEXT,start_time INTEGER,end_time INTEGER,
+          headway_secs INTEGER,exact_times INTEGER);
+        INSERT INTO trips VALUES('a','day'),('t00004x','day'),('t00005x','other'),('z','day');
+        WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<4)
+          INSERT INTO headway_connections SELECT 30000+i*60,30050+i*60,trip_id,'loop',service_id,
+          CASE WHEN trip_id='z' THEN NULL ELSE '1' END,'stop'||i,'other'||i,i FROM trips,seq
+          WHERE trip_id IN ('a','t00004x','t00005x','z');
+        INSERT INTO frequencies SELECT trip_id,30000,33600,600,0 FROM trips
+          WHERE trip_id IN ('a','t00004x','t00005x','z');",
+        )
+        .unwrap();
+        let ids = selected_trips(&db, &service_filter(&db, &["day".into()]).unwrap()).unwrap();
+        let table = Tree::open(&db, file, Some(&ids)).unwrap();
+        assert_eq!(table.headway.len(), 12);
+        let some = Wanted::Trips(&ids);
+        let data = table.read(file, &Map::default(), some).unwrap();
+        assert_eq!(data.trips.len(), 103);
+        assert!(data.ids.starts_with("at00001") && data.ids.contains("t00004t00004xt00007"));
+        // SQLite finds the same rows in the same order.
+        let json = serde_json::to_string(&ids).unwrap();
+        let rows = read_range(file, &Map::default(), (None, None), Some(&json)).unwrap();
+        let all = |t: &Tables| {
+            let names = [&t.routes, &t.directions, &t.services, &t.stops];
+            let trips = t.trips.iter();
+            let trips = trips.map(|t| (t.id_end, t.pattern, t.times, t.base.to_bits()));
+            let steps = t.steps.iter().map(|s| {
+                let place = [s.route, s.service, s.direction, s.from, s.to];
+                (place, s.sequence, s.flags)
+            });
+            (
+                t.ids.clone(),
+                names.map(|names| names.names.clone()),
+                trips.collect::<Vec<_>>(),
+                t.patterns
+                    .iter()
+                    .map(|p| [p.start, p.end])
+                    .collect::<Vec<_>>(),
+                steps.collect::<Vec<_>>(),
+                t.offsets.clone(),
+            )
+        };
+        assert!(all(&data) == all(&rows));
+        // The same goes for whole ranges, whether they begin or end at a trip,
+        // between two or beyond them all.
+        let table = Tree::open(&db, file, None).unwrap();
+        assert_eq!(table.headway.len(), 16);
+        let ends = [
+            None,
+            Some("a"),
+            Some("t00004x"),
+            Some("t00005"),
+            Some("t00170x"),
+            Some("zz"),
+        ];
+        for low in ends {
+            for high in ends {
+                let data = table.read(file, &Map::default(), Wanted::Between(low, high));
+                let rows = read_range(file, &Map::default(), (low, high), None).unwrap();
+                assert!(all(&data.unwrap()) == all(&rows), "{low:?} {high:?}");
+            }
+        }
+        // A trip with rows of both kinds is left to SQLite.
+        db.execute_batch(
+            "INSERT INTO headway_connections SELECT departure+1,arrival+1,trip_id,route_id,
+             service_id,direction_id,from_stop_id,to_stop_id,stop_sequence+100
+             FROM connections WHERE trip_id='t00007' AND stop_sequence<3;",
+        )
+        .unwrap();
+        let table = Tree::open(&db, file, Some(&ids)).unwrap();
+        assert!(table.read(file, &Map::default(), some).is_none());
+        let whole = Wanted::Between(None, None);
+        assert!(table.read(file, &Map::default(), whole).is_none());
+        db.execute_batch("DELETE FROM headway_connections; UPDATE connections SET route_id=hex(zeroblob(3000)) WHERE trip_id='t00001' AND stop_sequence=1;").unwrap();
         assert!(
-            Tree::open(&db, file)
+            Tree::open(&db, file, Some(&ids))
                 .unwrap()
-                .read(file, &Map::default(), &ids)
+                .read(file, &Map::default(), some)
                 .is_none()
         );
         assert!(

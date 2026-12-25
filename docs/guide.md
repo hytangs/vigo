@@ -1339,7 +1339,7 @@ Compose defaults to 2 CPUs, 2 GiB of memory and no swap, two native threads, two
 
 Other engine variables, such as `VIGO_RESIDENT_HEAP_BYTES` and `VIGO_PREPARE`, keep their [defaults](guides/rust-standalone.md#environment-variables) unless you add them to the Compose file. Before raising limits, read [Resource limits](guides/resource-limits.md): extra processes are not a free speedup, and swap is never counted as RAM.
 
-The worker keeps its City and workspaces, puts short queries first, and gives waiting analytical work a bounded turn. A deadline or cancellation stops running work and restarts the worker, and readiness is unavailable meanwhile. A full queue returns 503 instead of accepting unbounded work. Responses are limited to 64 MiB; split large matrices or omit geometry.
+The worker keeps its City and workspaces, lets quick queries pass longer ones that are waiting, and gives those a bounded turn. A deadline or cancellation stops running work and restarts the worker, and readiness is unavailable meanwhile. A full queue returns 503 instead of accepting unbounded work. Responses are limited to 64 MiB; split large matrices or omit geometry.
 
 `GET /healthz` checks the HTTP process and `GET /readyz` the worker. The container runs `vigo health` against `/readyz`; the probe loads no City and needs no shell or curl. The restart policy restarts exited containers, not merely unhealthy ones.
 

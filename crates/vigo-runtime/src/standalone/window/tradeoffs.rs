@@ -345,12 +345,19 @@ impl City {
                 point::tradeoffs(&mut t.kernel, &input, usual, window_seconds, slack)?
             else {
                 // Too much to weigh at once: try some of the window's minutes.
+                // They always use the usual slack.
                 let mut sampled = q.clone();
                 let choices = if opt.arrive { "frontier" } else { "supported" };
                 let object = sampled.as_object_mut().unwrap();
                 object.insert("windowChoices".into(), json!(choices));
                 object.remove("alternativeSlackMinutes");
-                return self.route_journeys_inner(&sampled);
+                let mut output = self.route_journeys_inner(&sampled)?;
+                if let Some(record) = output["window"].as_object_mut() {
+                    let slack = point::WINDOW_ARRIVAL_SLACK_SECONDS / 60.;
+                    record.insert("arrivalSlackMinutes".into(), json!(slack));
+                    record.insert("sampledBecause".into(), json!("too_many_ways_to_compare"));
+                }
+                return Ok(output);
             };
             earliest_worth = earliest;
             let mut journeys = vec![];
@@ -416,6 +423,8 @@ impl City {
         let mut values = vec![];
         let shared_legs = flag(q, "sharedLegs", false)?;
         let mut cache = MatrixMaterializationCache::default();
+        // The search has told these apart by what they ride.
+        self.omit_intermediate_stops = self.unwanted_intermediate_stops;
         for Choice {
             mut value,
             journey,
@@ -423,6 +432,7 @@ impl City {
             ..
         } in choices
         {
+            super::super::within_deadline()?;
             if let Some(mut journey) = journey {
                 let kernel = &self.timetable.as_ref().unwrap().kernel;
                 kernel.improve_interchanges(&mut journey);

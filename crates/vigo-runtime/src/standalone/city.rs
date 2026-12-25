@@ -653,6 +653,8 @@ pub struct City {
     pub(super) profile_point_search: bool,
     pub(super) omit_leg_lines: bool,
     pub(super) omit_intermediate_stops: bool,
+    /// The caller leaves them out, whether or not a comparison needs them.
+    pub(super) unwanted_intermediate_stops: bool,
     pub(crate) speed: f64,
     pub(crate) padding: f64,
     pub(crate) overhead: f64,
@@ -1311,6 +1313,7 @@ impl City {
             profile_point_search: false,
             omit_leg_lines: false,
             omit_intermediate_stops: false,
+            unwanted_intermediate_stops: false,
             speed,
             padding,
             overhead,
@@ -1785,6 +1788,7 @@ impl City {
             self.adopt_prepared_timetable(request["serviceDate"].as_str());
         }
         let started = std::time::Instant::now();
+        let _preparation = crate::resources::Preparation::begin();
         let result = self
             .activate_inner(request)
             .and_then(|()| self.apply_transfer_buffer(request));
@@ -2423,7 +2427,12 @@ impl City {
             selected.as_deref(),
             pending_dates.and_then(|job| job.join().ok()),
             &mut || {
-                let released = self.timetable_cache.evict_oldest();
+                // What earlier requests left behind counts as used too.
+                if super::release_memory_due() {
+                    return true;
+                }
+                let released =
+                    self.timetable_cache.evict_oldest() || vigo_format::release_service_stores();
                 if released {
                     super::release_preparation_memory();
                 }
@@ -2768,6 +2777,7 @@ impl City {
             self.bike = Some(bike);
             return Ok(());
         }
+        let _preparation = crate::resources::Preparation::begin();
         self.bike = Some(Arc::new(crate::bike::BikeKernel::open(
             &self.bike_source()?,
         )?));
@@ -2823,6 +2833,7 @@ impl City {
         std::thread::Builder::new()
             .name("vigo-bike-prepare".into())
             .spawn(move || {
+                let _preparation = crate::resources::Preparation::begin();
                 let Ok(bike) = crate::bike::BikeKernel::open(&source).map(Arc::new) else {
                     let _ = opened.send(None);
                     return;
@@ -2856,6 +2867,7 @@ impl City {
             self.drive = Some(drive);
             return Ok(());
         }
+        let _preparation = crate::resources::Preparation::begin();
         self.drive = Some(open_drive(&self.path)?);
         Ok(())
     }
@@ -2898,6 +2910,7 @@ impl City {
         std::thread::Builder::new()
             .name("vigo-drive-prepare".into())
             .spawn(move || {
+                let _preparation = crate::resources::Preparation::begin();
                 let drive = open_drive(&path).ok().map(|mut drive| {
                     drive.kernel.prepare_road_index();
                     drive.kernel.prepare_path_query();
@@ -2924,6 +2937,19 @@ impl City {
     ) {
         self.timetable_opening = Some((date, opening));
     }
+    /// Sort the timetable's lines behind the requests that could use them.
+    pub(crate) fn sort_lines_in_background(&self) {
+        let timetable = self.timetable.as_ref();
+        if let Some(sort) = timetable.and_then(|t| t.kernel.lines_to_sort(false)) {
+            // Without the thread, searches keep scanning the timetable.
+            let _ = std::thread::Builder::new()
+                .name("vigo-line-index".into())
+                .spawn(move || {
+                    let _preparation = crate::resources::Preparation::begin();
+                    sort();
+                });
+        }
+    }
     pub(crate) fn take_timetable(&mut self) -> Option<Timetable> {
         self.timetable.take()
     }
@@ -2946,6 +2972,7 @@ impl City {
     }
     /// Loads the pedestrian hierarchy and its path query before a request.
     pub(crate) fn prepare_streets(&mut self) -> Result<()> {
+        let _preparation = crate::resources::Preparation::begin();
         self.ensure_pedestrian_hierarchy()?;
         self.street.prepare_street_path_query();
         Ok(())

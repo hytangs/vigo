@@ -101,7 +101,7 @@ impl TimetableKernel {
         for (i, c) in plan {
             self.retime_one(i, c);
         }
-        self.lines = lines::Lines::new(&self.calls, self.stop_count).map(Arc::new);
+        self.lines = Arc::new(self.lines.renewed());
         self.query
             .rebind(self.stop_count, self.run_count, self.trip_start.len() - 1);
         true

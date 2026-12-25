@@ -191,17 +191,17 @@ impl Calls {
     /// The caller has checked that every run is one contiguous, chronological
     /// range of a single trip.
     pub fn new(input: &TimetableKernelInput) -> Self {
-        let departure = input.departure_seconds.as_ref();
-        let arrival = input.arrival_seconds.as_ref();
-        let from = input.from_stop.as_ref();
-        let to = input.to_stop.as_ref();
-        let sequence = input.sequence.as_ref();
-        let run = input.segment_run.as_ref();
-        let trip = input.segment_trip.as_ref();
-        let board = input.can_board.as_ref();
-        let alight = input.can_alight.as_ref();
-        let gap = input.continuity_break.as_ref();
-        let len = departure.len();
+        let len = input.departure_seconds.len();
+        let departure = &input.departure_seconds[..len];
+        let arrival = &input.arrival_seconds[..len];
+        let from = &input.from_stop[..len];
+        let to = &input.to_stop[..len];
+        let sequence = &input.sequence[..len];
+        let run = &input.segment_run[..len];
+        let trip = &input.segment_trip[..len];
+        let board = &input.can_board[..len];
+        let alight = &input.can_alight[..len];
+        let gap = &input.continuity_break[..len];
         let mut calls = Self {
             len,
             directory: vec![0; len.div_ceil(32)],
@@ -214,72 +214,104 @@ impl Calls {
         let (mut same_hops, mut same_clocks) = (HashMap::default(), HashMap::default());
         let mut hops = Vec::with_capacity(MAX_PIECE);
         let mut clocks = Vec::with_capacity(MAX_PIECE);
+        // A piece is mostly what a trip of its line had there before. These
+        // are the last piece to begin a run at each stop, and the last with
+        // the hops kept at each place, which the next one probably follows.
+        let mut began = vec![u32::MAX; input.stop_count as usize];
+        let mut latest: Vec<u32> = Vec::new();
+        let mut likely = None;
         let mut first = 0;
         while first < len {
             let (start, number) = (departure[first], sequence[first]);
-            let (mut hop_hash, mut clock_hash) = (Mix::default(), Mix::default());
-            hops.clear();
-            clocks.clear();
-            let mut i = first;
-            while i < len
-                && run[i] == run[first]
-                && i - first < MAX_PIECE
-                && (i == first || to[i - 1] == from[i])
-                && (i - first < 2 || !ends_piece(from[i]))
-            {
-                let (Ok(leave), Ok(reach), Ok(sequence)) = (
-                    u16::try_from(departure[i] - start),
-                    u16::try_from(arrival[i] - start),
-                    u16::try_from(sequence[i] - number),
-                ) else {
-                    break;
-                };
-                let flags = if board[i] != 0 { BOARD } else { 0 }
+            let hop = |i: usize| Hop {
+                from: from[i],
+                to: to[i],
+                sequence: (sequence[i] - number) as u16,
+                flags: if board[i] != 0 { BOARD } else { 0 }
                     | if alight[i] != 0 { ALIGHT } else { 0 }
-                    | if gap[i] != 0 { GAP } else { 0 };
-                let hop = Hop {
-                    from: from[i],
-                    to: to[i],
-                    sequence,
-                    flags,
-                };
-                hop_hash.add(u64::from(hop.from) | u64::from(hop.to) << 32);
-                hop_hash.add(u64::from(sequence) | u64::from(flags) << 16);
-                clock_hash.add(u64::from(leave) | u64::from(reach) << 16);
-                hops.push(hop);
-                clocks.push([leave, reach]);
-                i += 1;
-            }
-            let clock = if hops.is_empty() {
-                hops.push(Hop {
-                    from: from[first],
-                    to: to[first],
-                    sequence: 0,
-                    flags: if board[first] != 0 { BOARD } else { 0 }
-                        | if alight[first] != 0 { ALIGHT } else { 0 }
-                        | if gap[first] != 0 { GAP } else { 0 },
-                });
-                i += 1;
-                LONG | (arrival[first] - start)
-            } else {
-                keep(
-                    &mut calls.clocks,
-                    &mut same_clocks,
-                    clock_hash.finish(),
-                    &clocks,
-                )
+                    | if gap[i] != 0 { GAP } else { 0 },
             };
+            let clock = |i: usize| [(departure[i] - start) as u16, (arrival[i] - start) as u16];
+            let short = |value: u32| value <= u32::from(u16::MAX);
+            let mut end = first;
+            while end < len
+                && run[end] == run[first]
+                && end - first < MAX_PIECE
+                && (end == first || to[end - 1] == from[end])
+                && (end - first < 2 || !ends_piece(from[end]))
+                && short(departure[end] - start)
+                && short(arrival[end] - start)
+                && short(sequence[end] - number)
+            {
+                end += 1;
+            }
+            let long = end == first;
+            end += usize::from(long);
+            let begins = first == 0 || run[first - 1] != run[first];
+            if begins {
+                likely = began.get(from[first] as usize).copied();
+            }
+            let piece = calls.pieces.len() as u32;
+            let before = likely
+                .filter(|&before| before < piece)
+                .map(|before| (calls.shape(before), calls.pieces[before as usize].clock))
+                .filter(|&((_, count), _)| count as usize == end - first);
+            let stops = match before {
+                Some((shape, _))
+                    if (first..end)
+                        .zip(calls.hops(shape))
+                        .all(|(i, &kept)| hop(i) == kept) =>
+                {
+                    shape.0
+                }
+                _ => {
+                    let mut hash = Mix::default();
+                    hops.clear();
+                    hops.extend((first..end).map(hop));
+                    for hop in &hops {
+                        hash.add(u64::from(hop.from) | u64::from(hop.to) << 32);
+                        hash.add(u64::from(hop.sequence) | u64::from(hop.flags) << 16);
+                    }
+                    keep(&mut calls.hops, &mut same_hops, hash.finish(), &hops)
+                }
+            };
+            let clock = match before {
+                _ if long => LONG | (arrival[first] - start),
+                Some((_, kept))
+                    if kept & LONG == 0
+                        && (first..end)
+                            .zip(&calls.clocks[kept as usize..])
+                            .all(|(i, &kept)| clock(i) == kept) =>
+                {
+                    kept
+                }
+                _ => {
+                    let mut hash = Mix::default();
+                    clocks.clear();
+                    clocks.extend((first..end).map(clock));
+                    for &[leave, reach] in &clocks {
+                        hash.add(u64::from(leave) | u64::from(reach) << 16);
+                    }
+                    keep(&mut calls.clocks, &mut same_clocks, hash.finish(), &clocks)
+                }
+            };
+            latest.resize(calls.hops.len(), u32::MAX);
+            let followed = std::mem::replace(&mut latest[stops as usize], piece);
+            likely = followed.checked_add(1);
+            if begins && let Some(began) = began.get_mut(from[first] as usize) {
+                *began = piece;
+            }
             calls.directory[first / 32] |= 1 << (32 + first % 32);
             calls.pieces.push(Piece {
                 first: first as u32,
-                stops: keep(&mut calls.hops, &mut same_hops, hop_hash.finish(), &hops),
+                stops,
                 clock,
                 departure: start,
                 sequence: number,
                 run: run[first],
             });
             calls.run_trip[run[first] as usize] = trip[first];
-            first = i;
+            first = end;
         }
         let mut before = 0;
         for word in &mut calls.directory {

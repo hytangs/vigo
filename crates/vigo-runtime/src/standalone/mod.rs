@@ -31,6 +31,7 @@ mod predictions;
 mod prepared;
 mod project;
 mod query;
+mod queue;
 mod reach;
 mod realtime_poll;
 mod scenario;
@@ -131,6 +132,31 @@ pub(crate) fn share_allocator_with_sqlite() {
     }
 }
 
+/// Fails once the request has passed its deadline.
+pub(crate) fn within_deadline() -> Result<()> {
+    if crate::deadline::expired() {
+        return fail(crate::deadline::MESSAGE);
+    }
+    Ok(())
+}
+/// Whether earlier requests left memory behind that is worth returning.
+static MEMORY_DUE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Return this request's memory once its answer is written and no other
+/// request waits. Returning it takes milliseconds.
+pub(crate) fn release_memory_later() {
+    MEMORY_DUE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+pub(crate) fn memory_due() -> bool {
+    MEMORY_DUE.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// Return it now. False if there was none.
+pub(crate) fn release_memory_due() -> bool {
+    let due = MEMORY_DUE.swap(false, std::sync::atomic::Ordering::Relaxed);
+    if due {
+        release_preparation_memory();
+    }
+    due
+}
 // Timetable preparation, network opening and Reach or Matrix searches
 // allocate large temporary arrays. Return their freed pages instead of
 // leaving them charged to the worker. This never runs on a warm Route.
