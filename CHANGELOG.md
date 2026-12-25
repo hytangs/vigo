@@ -26,6 +26,7 @@
 - Studio opens a City with less work. Route patterns are now read in Rust, the route list and place names take fewer passes over the City's files, and local map tiles read each feature once.
 - The local map draws the sea again where a street extract cut the coastline. The added closure is never drawn as shore, and a closure that would put roads under water is not used.
 - Studio holds a loaded day's trips compactly, so its window uses less than half the memory it did in a large City. Switching between Network, Route, Analyze and Scenarios no longer rechecks every pair of route patterns.
+- On macOS the Studio window starts with the VIGO mark, which opens Cities, and has its own minimize, full screen and close controls on the right. They stay in reach over a dialog.
 - Studio no longer repeats timetable requests for a route that publishes no stop times. Opening such a route requested it without end, and one in a City made each return to Network load the whole day again. A retry now asks only for the routes that are missing.
 
 ## 1.0.6 — 2026-12-21

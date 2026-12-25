@@ -319,6 +319,18 @@ function sendDesktopEvent(name, detail = {}) {
   mainWindow.webContents.send('vigo-desktop-event', name, detail)
 }
 
+function sendWindowState() {
+  sendDesktopEvent('window', { fullScreen: mainWindow?.isFullScreen() === true })
+}
+
+// Studio draws its own window controls on macOS.
+const windowCommands = {
+  minimize: (window) => window.minimize(),
+  toggleFullScreen: (window) => window.setFullScreen(!window.isFullScreen()),
+  close: (window) => window.close(),
+  state: sendWindowState,
+}
+
 async function chooseDirectory() {
   const result = await dialog.showOpenDialog(mainWindow, {
     title: 'Choose VIGO City Folder',
@@ -369,6 +381,10 @@ function installDesktopBridge() {
   ipcMain.on('vigo-desktop-message', async (event, message) => {
     if (!trustedRenderer(event) || !message || typeof message !== 'object') return
     const action = String(message.action ?? '')
+    if (action === 'window') {
+      if (mainWindow && Object.hasOwn(windowCommands, message.command)) windowCommands[message.command](mainWindow)
+      return
+    }
     if (action === 'chooseHomeFolder') {
       const selectedPath = await chooseDirectory()
       sendDesktopEvent('folder', { path: selectedPath, cancelled: !selectedPath })
@@ -471,10 +487,7 @@ function createWindow() {
     show: false,
     title: 'VIGO Studio',
     icon: studioIconPath,
-    ...(process.platform === 'darwin' ? {
-      titleBarStyle: 'hiddenInset',
-      trafficLightPosition: { x: 16, y: 16 },
-    } : {}),
+    ...(process.platform === 'darwin' ? { titleBarStyle: 'hidden' } : {}),
     backgroundColor: '#f3f4f3',
     webPreferences: {
       preload: preloadPath,
@@ -484,6 +497,11 @@ function createWindow() {
       webSecurity: true,
     },
   })
+  if (process.platform === 'darwin') {
+    mainWindow.setWindowButtonVisibility(false)
+    mainWindow.on('enter-full-screen', sendWindowState)
+    mainWindow.on('leave-full-screen', sendWindowState)
+  }
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//iu.test(url)) void shell.openExternal(url)
     return { action: 'deny' }

@@ -186,7 +186,8 @@
   padding: 0 14px 0 0;
 }
 
-/* The packaged macOS window places its traffic lights inside this custom bar. */
+/* The macOS window has no bar of its own: this one moves it, starts with the
+   mark over the rail and ends with the window's controls. */
 [data-vigo-desktop="macos"] .topbar,
 [data-vigo-desktop="macos"] .page-projects .topbar,
 [data-vigo-desktop="macos"] .project-empty .topbar {
@@ -194,13 +195,29 @@
 }
 
 [data-vigo-desktop="macos"] .topbar-brand {
-  padding-left: 82px;
+  padding-left: 9px;
+}
+
+[data-vigo-desktop="macos"] .topbar-actions {
+  padding-right: 116px;
 }
 
 [data-vigo-desktop="macos"] .topbar-mark-button,
 [data-vigo-desktop="macos"] .search-palette,
-[data-vigo-desktop="macos"] .topbar-actions {
+[data-vigo-desktop="macos"] .topbar-actions,
+.window-controls {
   app-region: no-drag;
+}
+
+.window-controls {
+  position: fixed;
+  z-index: 200;
+  top: 0;
+  right: 8px;
+  height: var(--topbar-height);
+  display: flex;
+  align-items: center;
+  gap: 2px;
 }
 
 .topbar-project-action {

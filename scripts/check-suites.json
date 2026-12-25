@@ -148,6 +148,7 @@
     "test/check-city-delete-runtime.mjs",
     "test/check-polling.mjs",
     "test/check-engine-recovery-runtime.mjs",
+    "test/check-window-controls-runtime.mjs",
     "test/check-city-intake-runtime.mjs",
     "test/check-primary-navigation-runtime.mjs",
     "test/check-workspace-transitions-runtime.mjs",
