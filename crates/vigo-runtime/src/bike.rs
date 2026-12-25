@@ -3650,18 +3650,6 @@ mod tests {
     }
 
     #[test]
-    fn dated_movement_search_matches_exhaustive_paths_waits_preferences_and_caps() {
-        // Force both exact paths, including an immediate retry with the
-        // full distance bounds after the first label exceeds the budget.
-        use super::surface::hierarchy::{FORCE_MOVEMENTS, PROBE_LABELS};
-        for budget in [PROBE_LABELS, 0] {
-            FORCE_MOVEMENTS.set(Some(budget));
-            dated_search_matches_exhaustive_paths_waits_preferences_and_caps();
-            FORCE_MOVEMENTS.set(None);
-        }
-    }
-
-    #[test]
     fn dated_via_turns_use_actual_movements_including_partial_edges() {
         let nodes = [[0., 0.], [0.001, 0.], [0.002, 0.], [0.003, 0.]];
         let k = fixture_extra(&nodes,

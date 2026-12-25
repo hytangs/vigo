@@ -56,8 +56,8 @@ use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque, binary_heap::PeekMut};
 use std::fs::{self, File};
 use std::hash::Hasher;
 use std::io::{BufWriter, Write};
@@ -125,6 +125,8 @@ mod shared_streets;
 mod snapshot_validation;
 mod street_kernel;
 mod street_snapshot;
+#[cfg_attr(not(feature = "standalone"), allow(dead_code))]
+mod street_sweep;
 use street_kernel::open_street_cch_bundles;
 mod timetable;
 #[cfg(feature = "node")]
@@ -560,23 +562,29 @@ impl TileWorkspace {
     }
 }
 
+/// A distance and the source it is from, as one number: a smaller one is
+/// nearer, or as near and from the lower source.
+#[inline(always)]
+fn cch_label(distance: u32, source: u32) -> u64 {
+    u64::from(distance.min(cch::INF_WEIGHT)) << 32 | u64::from(source)
+}
+const UNLABELLED: u64 = u64::MAX;
+
 struct DynamicCchQuery {
-    // Zero means untouched; finite distances are stored as distance + 1.
-    // This keeps construction backed by lazy zero pages without adding a
-    // second random generation-array read to every hot CCH relaxation.
-    distances: cch::paged::PagedVec<u32>,
-    distance_sources: cch::paged::PagedVec<u32>,
+    // One `cch_label` for each node, so a relaxation reads and writes a single
+    // place instead of a distance here and its source in another array.
+    labels: cch::paged::PagedVec<u64>,
     source_generations: cch::paged::PagedVec<u32>,
     target_generations: cch::paged::PagedVec<u32>,
     generation: u32,
     forward_nodes: Vec<u32>,
+    cursors: BinaryHeap<Reverse<u32>>,
     target_nodes: Vec<u32>,
     target_ends: Vec<u32>,
     stack: Vec<u32>,
     output: Vec<u32>,
-    bucket_distances: Vec<u32>,
-    bucket_sources: Vec<u32>,
-    bucket_generations: Vec<u32>,
+    /// The `cch_label` of each target, unlabelled between queries.
+    bucket_labels: Vec<u64>,
     bucket_touched: Vec<u32>,
     bucket_output_targets: Vec<u32>,
     bucket_output_distances: Vec<u32>,
@@ -586,19 +594,17 @@ struct DynamicCchQuery {
 impl DynamicCchQuery {
     fn new(node_count: usize) -> Self {
         Self {
-            distances: cch::paged::PagedVec::new(node_count, 0),
-            distance_sources: cch::paged::PagedVec::new(node_count, 0),
+            labels: cch::paged::PagedVec::new(node_count, UNLABELLED),
             source_generations: cch::paged::PagedVec::new(node_count, 0),
             target_generations: cch::paged::PagedVec::new(node_count, 0),
             generation: 0,
             forward_nodes: Vec::new(),
+            cursors: BinaryHeap::new(),
             target_nodes: Vec::new(),
             target_ends: Vec::new(),
             stack: Vec::new(),
             output: Vec::new(),
-            bucket_distances: Vec::new(),
-            bucket_sources: Vec::new(),
-            bucket_generations: Vec::new(),
+            bucket_labels: Vec::new(),
             bucket_touched: Vec::new(),
             bucket_output_targets: Vec::new(),
             bucket_output_distances: Vec::new(),
@@ -609,26 +615,27 @@ impl DynamicCchQuery {
     fn begin(&mut self, node_count: usize) -> u32 {
         // In a scenario collection only the active caller needs these arrays.
         // Admission and idle scenarios keep an empty workspace.
-        if self.distances.len() != node_count || self.byte_length() > 64 * 1024 * 1024 {
+        if self.labels.len() != node_count || self.byte_length() > 64 * 1024 * 1024 {
             *self = Self::new(node_count);
         }
-        self.distances.recycle(0);
-        self.distance_sources.recycle(0);
+        self.labels.recycle(UNLABELLED);
         self.source_generations.recycle(0);
         self.target_generations.recycle(0);
         self.generation = self.generation.wrapping_add(1);
         if self.generation == 0 {
             self.source_generations.fill(0);
             self.target_generations.fill(0);
-            self.bucket_generations.fill(0);
             self.generation = 1;
         }
         self.forward_nodes.clear();
+        self.cursors.clear();
         self.target_nodes.clear();
         self.target_ends.clear();
         self.stack.clear();
         self.output.clear();
-        self.bucket_touched.clear();
+        for target in self.bucket_touched.drain(..) {
+            self.bucket_labels[target as usize] = UNLABELLED;
+        }
         self.bucket_output_targets.clear();
         self.bucket_output_distances.clear();
         self.bucket_output_sources.clear();
@@ -636,47 +643,18 @@ impl DynamicCchQuery {
     }
 
     #[inline(always)]
-    fn offer_distance(&mut self, node: u32, distance: u32, _generation: u32) {
-        let node_index = node as usize;
-        let encoded_distance = distance.min(cch::INF_WEIGHT).saturating_add(1);
-        let slot = &mut self.distances[node_index];
-        if *slot == 0 {
-            *slot = encoded_distance;
-            return;
+    fn offer(&mut self, node: u32, distance: u32, source: u32) {
+        let label = cch_label(distance, source);
+        let slot = &mut self.labels[node as usize];
+        if label < *slot {
+            *slot = label;
         }
-        if encoded_distance >= *slot {
-            return;
-        }
-        *slot = encoded_distance;
     }
 
     #[inline(always)]
-    fn offer_distance_from(&mut self, node: u32, distance: u32, source: u32, _generation: u32) {
-        let node_index = node as usize;
-        let encoded_distance = distance.min(cch::INF_WEIGHT).saturating_add(1);
-        let slot = &mut self.distances[node_index];
-        if *slot == 0 {
-            *slot = encoded_distance;
-            self.distance_sources[node_index] = source;
-            return;
-        }
-        if encoded_distance > *slot
-            || (encoded_distance == *slot && source >= self.distance_sources[node_index])
-        {
-            return;
-        }
-        *slot = encoded_distance;
-        self.distance_sources[node_index] = source;
-    }
-
-    #[inline(always)]
-    fn distance(&self, node: u32, _generation: u32) -> u32 {
-        let encoded_distance = self.distances[node as usize];
-        if encoded_distance == 0 {
-            cch::INF_WEIGHT
-        } else {
-            encoded_distance - 1
-        }
+    fn distance(&self, node: u32) -> u32 {
+        // No label is as far as no distance.
+        ((self.labels[node as usize] >> 32) as u32).min(cch::INF_WEIGHT)
     }
 
     fn distances(
@@ -694,7 +672,7 @@ impl DynamicCchQuery {
         let elimination_tree_parent = cch.elimination_tree_parent;
         for &(source, initial_distance) in sources {
             let ranked_source = cch.rank[source as usize];
-            self.offer_distance(ranked_source, initial_distance, generation);
+            self.offer(ranked_source, initial_distance, 0);
             let mut node = ranked_source;
             while node != u32::MAX {
                 if self.source_generations[node as usize] != generation {
@@ -710,18 +688,17 @@ impl DynamicCchQuery {
         self.forward_nodes.sort_unstable();
         for offset in 0..self.forward_nodes.len() {
             let node = self.forward_nodes[offset];
-            let distance = self.distance(node, generation);
+            let distance = self.distance(node);
             if distance == cch::INF_WEIGHT {
                 continue;
             }
             let start = cch.up_first_out[node as usize] as usize;
             let end = cch.up_first_out[node as usize + 1] as usize;
-            for edge in start..end {
-                let next = cch.up_head[edge];
-                let candidate = distance
-                    .saturating_add(metric.forward[edge])
-                    .min(cch::INF_WEIGHT);
-                self.offer_distance(next, candidate, generation);
+            for (&next, &weight) in cch.up_head[start..end]
+                .iter()
+                .zip(&metric.forward[start..end])
+            {
+                self.offer(next, distance.saturating_add(weight), 0);
             }
         }
 
@@ -753,23 +730,19 @@ impl DynamicCchQuery {
         while let Some(node) = self.stack.pop() {
             let start = cch.up_first_out[node as usize] as usize;
             let end = cch.up_first_out[node as usize + 1] as usize;
-            let mut best = self.distance(node, generation);
-            for edge in start..end {
-                let next_distance = self.distance(cch.up_head[edge], generation);
-                if next_distance == cch::INF_WEIGHT {
-                    continue;
-                }
-                best = best.min(
-                    next_distance
-                        .saturating_add(metric.backward[edge])
-                        .min(cch::INF_WEIGHT),
-                );
+            let mut best = self.distance(node);
+            for (&next, &weight) in cch.up_head[start..end]
+                .iter()
+                .zip(&metric.backward[start..end])
+            {
+                // Unreached is as far as distances go.
+                best = best.min(self.distance(next).saturating_add(weight));
             }
-            self.offer_distance(node, best, generation);
+            self.offer(node, best, 0);
         }
         self.output.reserve(self.target_nodes.len());
         for &target in &self.target_nodes {
-            self.output.push(self.distance(target, generation));
+            self.output.push(self.distance(target));
         }
         &self.output
     }
@@ -787,7 +760,7 @@ impl DynamicCchQuery {
         maximum_distance: u32,
         target_count: usize,
     ) -> (&[u32], &[u32], &[u32]) {
-        let generation = self.begin(cch.node_count() as usize);
+        self.begin(cch.node_count() as usize);
         if sources.is_empty() || target_count == 0 {
             return (
                 &self.bucket_output_targets,
@@ -795,101 +768,60 @@ impl DynamicCchQuery {
                 &self.bucket_output_sources,
             );
         }
-        if self.bucket_distances.len() != target_count {
-            self.bucket_distances = vec![cch::INF_WEIGHT; target_count];
-            self.bucket_sources = vec![u32::MAX; target_count];
-            self.bucket_generations = vec![0; target_count];
-            self.bucket_touched.clear();
+        if self.bucket_labels.len() != target_count {
+            self.bucket_labels = vec![UNLABELLED; target_count];
         }
         // Labels start at the sources and move only along up arcs, which
         // point to elimination-tree ancestors, so every label lies on an
-        // accepted source's ancestor chain. The chains are swept in ascending
-        // rank, a topological order, and the sweep ends once no label lies
-        // at or above the next node: the rest of every chain is unreached.
-        // A few sources merge their chains lazily from one cursor each;
-        // many sources collect and sort the chain union instead.
+        // accepted source's ancestor chain. One cursor climbs each chain, the
+        // lowest first: a topological order. Cursors that meet go on as one.
+        // The sweep ends once no label lies at or above the next node: the
+        // rest of every chain is unreached.
         let elimination_tree_parent = cch.elimination_tree_parent;
-        let lazy = sources.len() <= 8;
+        // Distances end where unreachable begins, with or without a limit.
+        let reach = maximum_distance.min(cch::INF_WEIGHT - 1);
         let mut highest = 0;
         for &(source, initial_distance) in sources {
-            if initial_distance > maximum_distance {
+            if initial_distance > reach {
                 continue;
             }
             let ranked_source = cch.rank[source as usize];
-            self.offer_distance_from(ranked_source, initial_distance, source, generation);
+            self.offer(ranked_source, initial_distance, source);
             highest = highest.max(ranked_source);
-            if lazy {
-                if !self.forward_nodes.contains(&ranked_source) {
-                    self.forward_nodes.push(ranked_source);
-                }
-                continue;
-            }
-            let mut node = ranked_source;
-            while node != u32::MAX {
-                if self.source_generations[node as usize] != generation {
-                    self.source_generations[node as usize] = generation;
-                    self.forward_nodes.push(node);
-                } else {
-                    break;
-                }
-                node = elimination_tree_parent[node as usize];
-            }
-        }
-        if !lazy {
-            self.forward_nodes.sort_unstable();
+            self.cursors.push(Reverse(ranked_source));
         }
         let bucket_entries = buckets.entries();
-        let mut offset = 0;
-        loop {
-            let node = if lazy {
-                let Some(&node) = self.forward_nodes.iter().min() else {
-                    break;
-                };
-                if node > highest {
-                    break;
+        while let Some(&Reverse(node)) = self.cursors.peek() {
+            if node > highest {
+                break;
+            }
+            // One cursor goes on from here, whatever number of them met.
+            let parent = elimination_tree_parent[node as usize];
+            let mut climbs = parent != u32::MAX;
+            while let Some(mut cursor) = self.cursors.peek_mut().filter(|cursor| cursor.0 == node) {
+                if std::mem::take(&mut climbs) {
+                    cursor.0 = parent;
+                } else {
+                    PeekMut::pop(cursor);
                 }
-                self.forward_nodes.retain(|&cursor| cursor != node);
-                let parent = elimination_tree_parent[node as usize];
-                if parent != u32::MAX && !self.forward_nodes.contains(&parent) {
-                    self.forward_nodes.push(parent);
-                }
-                node
-            } else {
-                match self.forward_nodes.get(offset) {
-                    Some(&node) if node <= highest => {
-                        offset += 1;
-                        node
-                    }
-                    _ => break,
-                }
-            };
-            let distance = self.distance(node, generation);
-            if distance == cch::INF_WEIGHT || distance > maximum_distance {
+            }
+            let label = self.labels[node as usize];
+            let (distance, source) = ((label >> 32) as u32, label as u32);
+            if distance > reach {
                 continue;
             }
             let edge_start = cch.up_first_out[node as usize] as usize;
             let edge_end = cch.up_first_out[node as usize + 1] as usize;
-            let source = self.distance_sources[node as usize];
-            if maximum_distance < cch::INF_WEIGHT {
-                // A feasible edge cannot exceed the remaining budget. Test
-                // before addition: no saturation or infinity clamp is needed
-                // for the overwhelmingly common finite walking envelope.
-                let remaining = maximum_distance - distance;
-                for (offset, &weight) in forward_weights[edge_start..edge_end].iter().enumerate() {
-                    if weight <= remaining {
-                        let head = cch.up_head[edge_start + offset];
-                        highest = highest.max(head);
-                        self.offer_distance_from(head, distance + weight, source, generation);
-                    }
-                }
-            } else {
-                for (offset, &weight) in forward_weights[edge_start..edge_end].iter().enumerate() {
-                    let candidate = distance.saturating_add(weight).min(cch::INF_WEIGHT);
-                    if candidate <= maximum_distance {
-                        let head = cch.up_head[edge_start + offset];
-                        highest = highest.max(head);
-                        self.offer_distance_from(head, candidate, source, generation);
-                    }
+            // An edge within reach cannot exceed what is left of it, so the
+            // sum needs no clamp.
+            let remaining = reach - distance;
+            for (&weight, &head) in forward_weights[edge_start..edge_end]
+                .iter()
+                .zip(&cch.up_head[edge_start..edge_end])
+            {
+                if weight <= remaining {
+                    highest = highest.max(head);
+                    self.offer(head, distance + weight, source);
                 }
             }
             let (bucket_start, bucket_end) = buckets.range(node as usize);
@@ -899,18 +831,14 @@ impl DynamicCchQuery {
                     // Each node bucket is sorted by target-side distance.
                     break;
                 }
-                let target = entry.target_index as usize;
-                if self.bucket_generations[target] == generation
-                    && candidate >= self.bucket_distances[target]
-                {
+                let best = &mut self.bucket_labels[entry.target_index as usize];
+                if *best == UNLABELLED {
+                    self.bucket_touched.push(entry.target_index);
+                } else if candidate >= (*best >> 32) as u32 {
+                    // As near as another node reached first: that one stays.
                     continue;
                 }
-                if self.bucket_generations[target] != generation {
-                    self.bucket_generations[target] = generation;
-                    self.bucket_touched.push(entry.target_index);
-                }
-                self.bucket_distances[target] = candidate;
-                self.bucket_sources[target] = self.distance_sources[node as usize];
+                *best = cch_label(candidate, source);
             }
         }
         self.bucket_output_targets
@@ -920,11 +848,10 @@ impl DynamicCchQuery {
         self.bucket_output_sources
             .reserve(self.bucket_touched.len());
         for &target in &self.bucket_touched {
+            let label = self.bucket_labels[target as usize];
             self.bucket_output_targets.push(target);
-            self.bucket_output_distances
-                .push(self.bucket_distances[target as usize]);
-            self.bucket_output_sources
-                .push(self.bucket_sources[target as usize]);
+            self.bucket_output_distances.push((label >> 32) as u32);
+            self.bucket_output_sources.push(label as u32);
         }
         (
             &self.bucket_output_targets,
@@ -934,18 +861,16 @@ impl DynamicCchQuery {
     }
 
     fn byte_length(&self) -> usize {
-        self.distances.byte_length()
-            + self.distance_sources.byte_length()
+        self.labels.byte_length()
             + self.source_generations.byte_length()
             + self.target_generations.byte_length()
             + self.forward_nodes.capacity() * size_of::<u32>()
+            + self.cursors.capacity() * size_of::<u32>()
             + self.target_nodes.capacity() * size_of::<u32>()
             + self.target_ends.capacity() * size_of::<u32>()
             + self.stack.capacity() * size_of::<u32>()
             + self.output.capacity() * size_of::<u32>()
-            + self.bucket_distances.capacity() * size_of::<u32>()
-            + self.bucket_sources.capacity() * size_of::<u32>()
-            + self.bucket_generations.capacity() * size_of::<u32>()
+            + self.bucket_labels.capacity() * size_of::<u64>()
             + self.bucket_touched.capacity() * size_of::<u32>()
             + self.bucket_output_targets.capacity() * size_of::<u32>()
             + self.bucket_output_distances.capacity() * size_of::<u32>()
@@ -1322,6 +1247,7 @@ struct StreetCchIndex {
     streets: Arc<street_snapshot::SnapshotStreets>,
     forward_query: DynamicCchQuery,
     reverse_query: DynamicCchQuery,
+    sweep: street_sweep::StreetSweep,
     origin_member_workspace: CchMemberWorkspace,
     destination_member_workspace: CchMemberWorkspace,
     origin_buckets: Option<CchTargetBuckets>,
@@ -1434,13 +1360,13 @@ struct AccessProfile {
     targets: Vec<Target>,
     // Derived after preparing/loading a profile; never changes persisted stop snaps.
     #[serde(skip)]
-    public_components: HashSet<i32>,
+    public_components: vigo_format::IdSet<i32>,
 }
 
 impl AccessProfile {
     fn index_public_components(&mut self, snapshot: &Snapshot) -> napi::Result<()> {
         let components = snapshot.i32_array("componentByNode")?;
-        self.public_components = HashSet::new();
+        self.public_components = Default::default();
         for &node in &self.target_nodes {
             self.public_components.insert(components[node as usize]);
         }
@@ -1640,7 +1566,7 @@ impl AccessProfile {
                     snap_distance_m,
                 }
             })?,
-            public_components: HashSet::new(),
+            public_components: Default::default(),
         };
         (encoded.at == end).then_some(profile)
     }
@@ -3655,7 +3581,7 @@ impl CoordinateKernel {
             target_nodes,
             target_offsets,
             targets,
-            public_components: HashSet::new(),
+            public_components: Default::default(),
         });
         self.path_memo.clear();
         self.stop_path_memo.clear();
@@ -3805,7 +3731,6 @@ impl CoordinateKernel {
                     .map_err(Error::from_reason)?;
                     Ok((origin, destination))
                 };
-                let length = mmap.len();
                 let (origin, destination) = buckets(mmap)?;
                 let target_count = profile.target_nodes.len();
                 let validate = |b: &CchTargetBuckets| {
@@ -3813,24 +3738,9 @@ impl CoordinateKernel {
                 };
                 // Independent directions can validate concurrently. Both
                 // must pass before the serving mapping is installed.
-                if length >= 8 * 1024 * 1024
-                    && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
-                {
-                    std::thread::scope(|scope| {
-                        let worker = std::thread::Builder::new()
-                            .spawn_scoped(scope, || validate(&destination))
-                            .ok();
-                        let first = validate(&origin);
-                        let second = worker.map_or_else(
-                            || validate(&destination),
-                            |w| w.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
-                        );
-                        first.and(second)
-                    })
-                } else {
-                    validate(&origin).and_then(|()| validate(&destination))
-                }
-                .map_err(Error::from_reason)?;
+                let (first, second) =
+                    join_endpoint_access(|| validate(&origin), || validate(&destination));
+                first.and(second).map_err(Error::from_reason)?;
                 let (origin, destination) = buckets(Arc::clone(&serving))?;
                 index.origin_buckets = Some(origin);
                 index.destination_buckets = Some(destination);
@@ -5425,19 +5335,15 @@ impl CoordinateKernel {
         };
         // Each source is independent. Keep one local street-search workspace per
         // batch and concatenate disjoint source ranges in their original order.
-        const BATCH_SIZE: usize = 128;
+        const MEMBERS_PER_TASK: usize = 128;
         let members = profile.member_lons.len();
-        let batches = if members <= BATCH_SIZE {
-            vec![batch(0..members, &mut self.origin_workspace)?]
-        } else {
-            (0..members.div_ceil(BATCH_SIZE))
-                .into_par_iter()
-                .map_init(TileWorkspace::new, |workspace, index| {
-                    let start = index * BATCH_SIZE;
-                    batch(start..members.min(start + BATCH_SIZE), workspace)
-                })
-                .collect::<napi::Result<Vec<_>>>()?
-        };
+        let batches = (0..members.div_ceil(MEMBERS_PER_TASK))
+            .into_par_iter()
+            .map_init(TileWorkspace::new, |workspace, index| {
+                let start = index * MEMBERS_PER_TASK;
+                batch(start..members.min(start + MEMBERS_PER_TASK), workspace)
+            })
+            .collect::<napi::Result<Vec<_>>>()?;
         let edge_count = batches.iter().map(|batch| batch.edges.len()).sum();
         let mut from_member_indices = Vec::with_capacity(edge_count);
         let mut to_member_indices = Vec::with_capacity(edge_count);
@@ -5485,6 +5391,7 @@ impl CoordinateKernel {
         let cch_resident_bytes = self.street_cch.as_ref().map_or(0, |index| {
             index.forward_query.byte_length()
                 + index.reverse_query.byte_length()
+                + index.sweep.byte_length()
                 + index
                     .path_query
                     .as_ref()
@@ -6155,7 +6062,7 @@ fn street_attachment_in_components(
     workspace: &mut SnapWorkspace,
     longitude: f64,
     latitude: f64,
-    components: Option<&HashSet<i32>>,
+    components: Option<&vigo_format::IdSet<i32>>,
 ) -> napi::Result<(Vec<Snap>, Option<ReciprocalEdgeSnap>)> {
     if !longitude.is_finite() || !latitude.is_finite() {
         return Err(Error::from_reason(
@@ -7270,6 +7177,7 @@ fn directed_node_path_distance_m(snapshot: &Snapshot, nodes: &[u32]) -> napi::Re
 struct CchCoordinateTargets {
     #[cfg_attr(feature = "node", allow(dead_code))]
     attachments: Vec<Option<edge_attachment::EdgeAttachment>>,
+    #[cfg_attr(feature = "node", allow(dead_code))]
     coordinates: Vec<(f64, f64)>,
     nodes: Vec<u32>,
     snap_units: Vec<u32>,
@@ -7368,76 +7276,51 @@ fn cch_coordinate_targets_from_snap_sets(
     }
 }
 
-fn cch_distances_to_coordinate_targets(
+/// Visits the street distance from each source, given as nodes with their own
+/// distances, to each target; infinite beyond the limit.
+fn cch_coordinate_distances(
     index: &mut StreetCchIndex,
-    sources: &[(u32, u32)],
+    sources: &[Vec<(u32, u32)>],
     targets: &CchCoordinateTargets,
     maximum_distance_m: f64,
-    buckets: Option<&CchTargetBuckets>,
     reverse: bool,
-) -> Vec<f64> {
-    let maximum_distance_units = cch_distance_units(maximum_distance_m);
+    mut visit: impl FnMut(usize, usize, f64) -> napi::Result<()>,
+) -> napi::Result<()> {
+    let limit = cch_distance_units(maximum_distance_m);
     let StreetCchIndex {
         structure,
         metric,
-        forward_query,
-        reverse_query,
+        sweep,
         ..
     } = index;
+    let view = structure.view();
     let metric = metric.view();
-    let metric = if reverse {
-        cch::bundle::MetricView {
-            forward: metric.backward,
-            backward: metric.forward,
-        }
+    let (climb, descent) = if reverse {
+        (metric.backward, metric.forward)
     } else {
-        metric
+        (metric.forward, metric.backward)
     };
-    let query = if reverse {
-        reverse_query
-    } else {
-        forward_query
-    };
-    let mut bucket_distances;
-    let raw = if let Some(buckets) = buckets {
-        let (indices, distances, _) = query.range_targets(
-            &structure.view(),
-            metric.forward,
-            buckets,
-            sources,
-            maximum_distance_units,
-            targets.nodes.len(),
-        );
-        bucket_distances = vec![cch::INF_WEIGHT; targets.nodes.len()];
-        for (&target, &distance) in indices.iter().zip(distances) {
-            bucket_distances[target as usize] = distance;
-        }
-        &bucket_distances
-    } else {
-        query.distances(&structure.view(), &metric, sources, &targets.nodes)
-    };
-    let mut distances_m = vec![f64::INFINITY; targets.coordinates.len()];
-    for (target, distance_m) in distances_m.iter_mut().enumerate() {
-        let mut best = cch::INF_WEIGHT;
-        let start = targets.offsets[target];
-        let end = targets.offsets[target + 1];
-        for (&graph_distance, &snap_units) in
-            raw[start..end].iter().zip(&targets.snap_units[start..end])
-        {
-            if graph_distance == cch::INF_WEIGHT {
-                continue;
+    let mut toward = sweep.toward(&view, climb, descent, &targets.nodes);
+    for (pass, sources) in sources.chunks(street_sweep::LANES).enumerate() {
+        let mut distances = toward.pass(sources, limit).zip(&targets.snap_units);
+        for (target, snaps) in targets.offsets.windows(2).enumerate() {
+            let mut best = [cch::INF_WEIGHT; street_sweep::LANES];
+            for (row, &snap_units) in distances.by_ref().take(snaps[1] - snaps[0]) {
+                for (best, &distance) in best.iter_mut().zip(row) {
+                    *best = (*best).min(distance.saturating_add(snap_units));
+                }
             }
-            best = best.min(
-                graph_distance
-                    .saturating_add(snap_units)
-                    .min(cch::INF_WEIGHT),
-            );
-        }
-        if best <= maximum_distance_units {
-            *distance_m = best as f64 / CCH_DISTANCE_UNITS_PER_METER;
+            for (lane, &units) in best[..sources.len()].iter().enumerate() {
+                let distance_m = if units <= limit {
+                    f64::from(units) / CCH_DISTANCE_UNITS_PER_METER
+                } else {
+                    f64::INFINITY
+                };
+                visit(pass * street_sweep::LANES + lane, target, distance_m)?;
+            }
         }
     }
-    distances_m
+    Ok(())
 }
 
 #[cfg(feature = "standalone")]
@@ -7466,14 +7349,19 @@ fn run_cch_coordinate_distances(
         .map(|snap| (snap.node, cch_distance_units(snap.distance_m)))
         .filter(|(_, distance)| *distance <= maximum_distance_units)
         .collect::<Vec<_>>();
-    let mut distances_m = cch_distances_to_coordinate_targets(
+    let source_count = sources.len() as u32;
+    let mut distances_m = vec![f64::INFINITY; targets.coordinates.len()];
+    cch_coordinate_distances(
         index,
-        &sources,
+        &[sources],
         targets,
         maximum_distance_m,
-        None,
         false,
-    );
+        |_, target, distance| {
+            distances_m[target] = distance;
+            Ok(())
+        },
+    )?;
     for (target, &(longitude, latitude)) in targets.coordinates.iter().enumerate() {
         if let Some(direct) =
             edge_attachment::distance(snapshot, attachment, targets.attachments[target])?
@@ -7487,34 +7375,9 @@ fn run_cch_coordinate_distances(
     }
     Ok((
         distances_m,
-        sources.len() as u32,
+        source_count,
         started.elapsed().as_nanos() as f64,
     ))
-}
-
-fn coordinate_matrix_buckets(
-    index: &StreetCchIndex,
-    targets: &CchCoordinateTargets,
-    origin_count: usize,
-    maximum_distance_m: f64,
-    reverse: bool,
-) -> napi::Result<Option<CchTargetBuckets>> {
-    // Amortize target-side distances across matrix rows. Small queries use the
-    // resident elimination-tree workspace and avoid graph-sized bucket setup.
-    if origin_count < 32 || targets.nodes.len() < 8 {
-        return Ok(None);
-    }
-    build_cch_target_buckets(
-        &index.structure.view(),
-        if reverse {
-            index.metric.view().forward
-        } else {
-            index.metric.view().backward
-        },
-        &targets.nodes,
-        cch_distance_units(maximum_distance_m),
-    )
-    .map(Some)
 }
 
 #[cfg(feature = "standalone")]
@@ -7526,42 +7389,40 @@ fn run_cch_coordinate_distance_matrix(
 ) -> napi::Result<(Vec<f64>, u32, f64)> {
     let started = Instant::now();
     let target_count = targets.coordinates.len();
-    let buckets =
-        coordinate_matrix_buckets(index, targets, target_count, maximum_distance_m, false)?;
+    let sources = targets
+        .offsets
+        .windows(2)
+        .map(|snaps| {
+            (snaps[0]..snaps[1])
+                .map(|snap| (targets.nodes[snap], targets.snap_units[snap]))
+                .collect()
+        })
+        .collect::<Vec<_>>();
     let mut distances_m = vec![f64::INFINITY; target_count * target_count];
     let mut ready_pairs = 0_u32;
-    for source in 0..target_count {
-        let sources = (targets.offsets[source]..targets.offsets[source + 1])
-            .map(|snap_index| (targets.nodes[snap_index], targets.snap_units[snap_index]))
-            .collect::<Vec<_>>();
-        let row = cch_distances_to_coordinate_targets(
-            index,
-            &sources,
-            targets,
-            maximum_distance_m,
-            buckets.as_ref(),
-            false,
-        );
-        for (target, &row_distance) in row.iter().enumerate() {
-            let matrix_index = source * target_count + target;
-            if targets.coordinates[source] == targets.coordinates[target] {
-                distances_m[matrix_index] = 0.0;
-                ready_pairs = ready_pairs.saturating_add(1);
-                continue;
-            }
-            let row_distance = edge_attachment::distance(
-                snapshot,
-                targets.attachments[source],
-                targets.attachments[target],
-            )?
-            .filter(|d| *d <= maximum_distance_m)
-            .map_or(row_distance, |d| d.min(row_distance));
-            if row_distance.is_finite() {
-                distances_m[matrix_index] = row_distance;
-                ready_pairs = ready_pairs.saturating_add(1);
-            }
-        }
-    }
+    cch_coordinate_distances(
+        index,
+        &sources,
+        targets,
+        maximum_distance_m,
+        false,
+        |source, target, street_m| {
+            let distance = if targets.coordinates[source] == targets.coordinates[target] {
+                0.0
+            } else {
+                edge_attachment::distance(
+                    snapshot,
+                    targets.attachments[source],
+                    targets.attachments[target],
+                )?
+                .filter(|d| *d <= maximum_distance_m)
+                .map_or(street_m, |d| d.min(street_m))
+            };
+            distances_m[source * target_count + target] = distance;
+            ready_pairs += u32::from(distance.is_finite());
+            Ok(())
+        },
+    )?;
     Ok((
         distances_m,
         ready_pairs,
@@ -8319,7 +8180,7 @@ mod linked_rows_tests {
                 member: 0,
                 snap_distance_m: 4.0,
             }],
-            public_components: HashSet::new(),
+            public_components: Default::default(),
         }
     }
 

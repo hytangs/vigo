@@ -8,9 +8,6 @@ use packed::Packed;
 
 // Per CoordinateKernel; accounted with native caches and released with the graph.
 const MAX_BYTES: usize = 32 * 1024 * 1024;
-// Small references do not need compression to fit. Bound this faster path so
-// larger references keep the compact representation and its memory savings.
-const PLAIN_BYTES: usize = 8 * 1024 * 1024;
 type SeedKey = (u64, u64, u64, bool, bool);
 
 #[derive(Clone, Copy)]
@@ -45,7 +42,8 @@ struct Baseline {
     limits: [f64; 3],
     reverse: bool,
     seeds: Box<[Seed]>,
-    reference: Reference,
+    labels: Packed<4>,
+    segments: Packed<8>,
     raster: Option<Raster>,
 }
 
@@ -57,45 +55,20 @@ struct Label {
     walk: f64,
 }
 
-enum Reference {
-    Plain {
-        labels: Box<[Label]>,
-        segments: Box<[Segment]>,
-    },
-    Packed {
-        labels: Packed<4>,
-        segments: Packed<8>,
-    },
-}
-
-impl Reference {
-    fn bytes(&self) -> usize {
-        match self {
-            Self::Plain { labels, segments } => {
-                std::mem::size_of_val(&**labels) + std::mem::size_of_val(&**segments)
-            }
-            Self::Packed { labels, segments } => labels.bytes() + segments.bytes(),
-        }
-    }
-}
-
 impl Baseline {
     fn labels(&self, speed: f64, mut visit: impl FnMut(Label)) {
-        match &self.reference {
-            Reference::Plain { labels, .. } => labels.iter().copied().for_each(visit),
-            Reference::Packed { labels, .. } => labels.for_each(|[node, duration, walk, seed]| {
-                let walk = f64::from_bits(walk);
-                visit(Label {
-                    node: node as u32,
-                    seed: seed as u32,
-                    walk,
-                    duration: f64::from_bits(
-                        duration
-                            ^ predicted_duration(&self.seeds[seed as usize], walk, speed).to_bits(),
-                    ),
-                });
-            }),
-        }
+        self.labels.for_each(|[node, duration, walk, seed]| {
+            let walk = f64::from_bits(walk);
+            visit(Label {
+                node: node as u32,
+                seed: seed as u32,
+                walk,
+                duration: f64::from_bits(
+                    duration
+                        ^ predicted_duration(&self.seeds[seed as usize], walk, speed).to_bits(),
+                ),
+            });
+        });
     }
 
     fn segments<const ENDPOINTS: bool>(
@@ -104,38 +77,29 @@ impl Baseline {
         graph: &StreetGraph<'_, ENDPOINTS>,
         mut visit: impl FnMut(Segment),
     ) {
-        match &self.reference {
-            Reference::Plain { segments, .. } => segments.iter().copied().for_each(visit),
-            Reference::Packed { segments, .. } => {
-                segments.for_each(|[edge, node, start, end, from, to, walk, seed]| {
-                    let start = f64::from_bits(start);
-                    let end = f64::from_bits(end);
-                    let walk = f64::from_bits(walk);
-                    let distance = (end - start) * graph.distance(edge as usize);
-                    let from = f64::from_bits(
-                        from ^ predicted_duration(
-                            &self.seeds[seed as usize],
-                            walk - distance,
-                            speed,
-                        )
+        self.segments
+            .for_each(|[edge, node, start, end, from, to, walk, seed]| {
+                let start = f64::from_bits(start);
+                let end = f64::from_bits(end);
+                let walk = f64::from_bits(walk);
+                let distance = (end - start) * graph.distance(edge as usize);
+                let from = f64::from_bits(
+                    from ^ predicted_duration(&self.seeds[seed as usize], walk - distance, speed)
                         .to_bits(),
-                    );
-                    let to = f64::from_bits(
-                        to ^ (from + distance * (60.0 / (speed * 1000.0))).to_bits(),
-                    );
-                    visit(Segment {
-                        edge: edge as usize,
-                        from_node: node as u32,
-                        start,
-                        end,
-                        start_minutes: from,
-                        end_minutes: to,
-                        end_walk_m: walk,
-                        seed: seed as u32,
-                    });
-                })
-            }
-        }
+                );
+                let to =
+                    f64::from_bits(to ^ (from + distance * (60.0 / (speed * 1000.0))).to_bits());
+                visit(Segment {
+                    edge: edge as usize,
+                    from_node: node as u32,
+                    start,
+                    end,
+                    start_minutes: from,
+                    end_minutes: to,
+                    end_walk_m: walk,
+                    seed: seed as u32,
+                });
+            });
     }
 }
 
@@ -170,15 +134,13 @@ fn recorded_segments(profiles: &Profiles) -> impl Iterator<Item = Segment> + '_ 
 // Stable radix passes preserve the original label order within each node.
 // Sorting only indices avoids moving witnesses or comparing tuples O(n log n).
 fn order_labels(order: &mut Vec<u32>, labels: &SurfaceRecords<SurfaceLabel>) {
-    if order.len() < 65536 {
-        order.sort_unstable_by_key(|&i| (labels[i as usize].node, i));
-        return;
-    }
+    let highest = order.iter().map(|&i| labels[i as usize].node).max();
+    let bits = u32::BITS - highest.unwrap_or(0).leading_zeros();
     let mut scratch = vec![0; order.len()];
-    let mut counts = vec![0_usize; 1 << 16];
-    for shift in [0, 16] {
+    let mut counts = [0_usize; 1 << 11];
+    for shift in (0..bits).step_by(11) {
         counts.fill(0);
-        let digit = |i: u32| ((labels[i as usize].node >> shift) & 65535) as usize;
+        let digit = |i: u32| (labels[i as usize].node >> shift) as usize % (1 << 11);
         for &i in order.iter() {
             counts[digit(i)] += 1;
         }
@@ -214,7 +176,8 @@ impl SurfaceReuseCache {
         self.baseline.as_ref().map_or(0, |b| {
             std::mem::size_of::<Baseline>()
                 + b.seeds.len() * std::mem::size_of::<Seed>()
-                + b.reference.bytes()
+                + b.labels.bytes()
+                + b.segments.bytes()
                 + b.raster.as_ref().map_or(0, |r| {
                     std::mem::size_of::<Raster>()
                         + 8 * (r.bounds.capacity()
@@ -343,35 +306,6 @@ impl SurfaceReuseCache {
             return;
         };
         let label_count = labels.iter().filter(|l| l.active()).count();
-        let segment_count =
-            reached.derived + reached.recorded.records.len() - reached.recorded.free.len();
-        let plain_bytes = label_count * std::mem::size_of::<Label>()
-            + segment_count * std::mem::size_of::<Segment>();
-        if plain_bytes <= PLAIN_BYTES.min(budget) {
-            let mut plain_labels = Vec::with_capacity(label_count);
-            plain_labels.extend(labels.iter().filter(|l| l.active()).map(|l| Label {
-                node: l.node,
-                seed: l.seed_index,
-                duration: l.duration_minutes,
-                walk: l.walk_distance_m,
-            }));
-            let mut plain_segments = Vec::with_capacity(segment_count);
-            plain_segments.extend(segments(reached, graph, minutes_per_meter));
-            self.baseline = Some(Baseline {
-                limits: limits(input),
-                reverse: input.reverse_direction == Some(true),
-                seeds: (0..input.seed_durations_minutes.len())
-                    .map(|i| seed(input, endpoints, i))
-                    .collect(),
-                reference: Reference::Plain {
-                    labels: plain_labels.into_boxed_slice(),
-                    segments: plain_segments.into_boxed_slice(),
-                },
-                raster: None,
-            });
-            debug_assert!(self.byte_length() <= MAX_BYTES);
-            return;
-        }
         // Group neighboring nodes without changing the original order within a
         // frontier. Sorting only indices keeps the temporary working set small.
         let mut order = Vec::with_capacity(label_count);
@@ -434,7 +368,8 @@ impl SurfaceReuseCache {
             seeds: (0..input.seed_durations_minutes.len())
                 .map(|i| seed(input, endpoints, i))
                 .collect(),
-            reference: Reference::Packed { labels, segments },
+            labels,
+            segments,
             raster: None,
         });
         debug_assert!(self.byte_length() <= MAX_BYTES);
@@ -487,7 +422,7 @@ mod tests {
     }
 
     #[test]
-    fn plain_and_packed_references_restore_identical_bits_and_replace_each_other() {
+    fn references_restore_identical_bits_and_replace_each_other() {
         let input = StreetSurfaceInput {
             surface_reuse: Some("baseline".into()),
             bounds: vec![0., 0., 1., 1.],
@@ -548,13 +483,6 @@ mod tests {
             }
             cache.remember(&input, None, &graph, &reached);
             assert!(cache.byte_length() <= MAX_BYTES);
-            assert_eq!(
-                matches!(
-                    cache.baseline.as_ref().unwrap().reference,
-                    Reference::Plain { .. }
-                ),
-                count == 32
-            );
             let mut restored = Reached::new(count, count);
             let (skip, reused) = cache.restore(&input, None, &graph, &mut restored).unwrap();
             assert_eq!(skip, vec![true]);

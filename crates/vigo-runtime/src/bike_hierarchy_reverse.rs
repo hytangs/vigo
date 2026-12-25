@@ -717,7 +717,6 @@ pub(in crate::bike::surface) fn measure(
                     starts: destination,
                     ends: origins,
                     target_nodes: &terminal_nodes,
-                    target_states: &terminal_states,
                     options,
                     clock,
                     rate,
@@ -730,9 +729,7 @@ pub(in crate::bike::surface) fn measure(
                     lower_start: temporal::StartTime::Seconds(&lower_start),
                     lower_start_price: &lower_start,
                     lower_remaining: &lower_start,
-                    lower_remaining_meters: &[],
-                    lower_through_gates: &[],
-                    priced: &[],
+                    nearby: None,
                     steady: &free,
                     reversed: true,
                     continuation: None,
@@ -914,15 +911,6 @@ pub(in crate::bike::surface) fn measure(
                         .collect::<Vec<_>>(),
                 )
             };
-            let profile_states: Vec<_> = if full_profile {
-                terminal_states
-                    .iter()
-                    .copied()
-                    .chain(gates.iter().map(|gate| gate.from))
-                    .collect()
-            } else {
-                ports.iter().map(|&(state, _)| state).collect()
-            };
             let query = temporal::Query {
                 reverse: &reverse,
                 kernel,
@@ -931,7 +919,6 @@ pub(in crate::bike::surface) fn measure(
                 starts: destination,
                 ends: origins,
                 target_nodes: &terminal_nodes,
-                target_states: &profile_states,
                 options,
                 clock,
                 rate,
@@ -943,9 +930,7 @@ pub(in crate::bike::surface) fn measure(
                 lower_start: temporal::StartTime::Seconds(&lower_start),
                 lower_start_price: &lower_start_price,
                 lower_remaining: port_bounds.as_deref().unwrap_or(&remaining),
-                lower_remaining_meters: &[],
-                lower_through_gates: &[],
-                priced: &[],
+                nearby: None,
                 steady: &admitted,
                 reversed: true,
                 continuation: None,

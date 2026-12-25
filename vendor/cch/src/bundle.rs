@@ -381,9 +381,6 @@ impl CchBundle {
         // An opening caller may hold a shared-bundle admission lock. Use
         // scoped readers, never a global pool whose threads could be waiting
         // for that lock. A denied spawn just leaves more work for the caller.
-        if self.node_count < 100_000 {
-            return (0..self.node_count).try_for_each(check);
-        }
         use std::sync::atomic::{AtomicUsize, Ordering};
         const BATCH: usize = 16_384;
         let next = AtomicUsize::new(0);
@@ -394,7 +391,9 @@ impl CchBundle {
             }
             (start..self.node_count.min(start + BATCH)).try_for_each(check)?;
         };
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get().min(4))
+            .min(self.node_count.div_ceil(BATCH));
         std::thread::scope(|scope| {
             let readers: Vec<_> = (1..workers)
                 .filter_map(|_| {

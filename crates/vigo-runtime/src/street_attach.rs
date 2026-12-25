@@ -234,7 +234,7 @@ pub(crate) fn attach(
     workspace: &mut SnapWorkspace,
     longitude: f64,
     latitude: f64,
-    components: Option<&HashSet<i32>>,
+    components: Option<&vigo_format::IdSet<i32>>,
 ) -> (Vec<Snap>, Option<ReciprocalEdgeSnap>) {
     let eligible =
         |node: u32| components.is_none_or(|c| c.contains(&layout.components[node as usize]));
@@ -383,7 +383,7 @@ mod tests {
         long_edges: &[[u32; 2]],
         longitude: f64,
         latitude: f64,
-        components: Option<&HashSet<i32>>,
+        components: Option<&vigo_format::IdSet<i32>>,
     ) -> (Vec<Snap>, Option<ReciprocalEdgeSnap>) {
         let mut ordered = Vec::new();
         if let Some(scan) = RadiusScan::new(layout, longitude, latitude, RECOVERY_SNAP_RADIUS_M) {
@@ -658,7 +658,7 @@ mod tests {
             let layout = layout(&network);
             let mut rng = Rng(seed);
             let mut workspace = SnapWorkspace::default();
-            let restricted: HashSet<i32> = [0, 2].into_iter().collect();
+            let restricted: vigo_format::IdSet<i32> = [0, 2].into_iter().collect();
             for q in 0..1500 {
                 // Random points, points on nodes, edge midpoints and points
                 // just outside the grid.

@@ -21,8 +21,6 @@ pub(super) mod reverse;
 mod scoped;
 #[path = "bike_hierarchy_temporal.rs"]
 mod temporal;
-#[cfg(test)]
-pub(in crate::bike) use temporal::{FORCE_MOVEMENTS, PROBE_LABELS};
 
 const NONE: u32 = u32::MAX;
 const VIA: u32 = 1 << 31;
@@ -190,6 +188,7 @@ impl RankGraph {
 
     /// Input movements that set arc `low -> high` in one direction, in
     /// ascending movement order (the first one, then any parallel extras).
+    #[cfg(test)]
     fn arc_inputs<'a>(
         &'a self,
         movements: &'a MovementGraph,
@@ -553,12 +552,9 @@ impl Hierarchy {
         for level in cch::Levels::from_parents(&graph.elimination_tree_parent).iter() {
             // SAFETY: see TriangleArcs; x belongs to this height only.
             let relax = |x: usize| unsafe { shared.relax(graph, x) };
-            if level.len() < 256 {
-                level.iter().for_each(|&x| relax(x as usize));
-            } else {
-                use rayon::prelude::*;
-                level.par_iter().for_each(|&x| relax(x as usize));
-            }
+            use rayon::prelude::*;
+            let ranks = level.par_iter().with_min_len(cch::RANKS_PER_TASK);
+            ranks.for_each(|&x| relax(x as usize));
         }
     }
 
@@ -908,10 +904,12 @@ impl ArcCosts for &[u32] {
 // Physical and wait-price bounds can only rule out routes. Quantize these
 // shortcut weights downward; the preference metrics that pick a path and
 // the original movement values that report its time remain unrounded.
+#[cfg(any(feature = "standalone", test))]
 struct LowerBounds {
     up: index::Column<u32>,
     down: index::Column<u32>,
 }
+#[cfg(any(feature = "standalone", test))]
 impl LowerBounds {
     fn new(weights: Weights) -> Self {
         let encode = |arcs: Arcs| {
@@ -1249,12 +1247,9 @@ impl Weights {
                     failed.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             };
-            if level.len() < 256 {
-                level.iter().for_each(|&x| rebuild(x));
-            } else {
-                use rayon::prelude::*;
-                level.par_iter().for_each(|&x| rebuild(x));
-            }
+            use rayon::prelude::*;
+            let ranks = level.par_iter().with_min_len(cch::RANKS_PER_TASK);
+            ranks.for_each(|&x| rebuild(x));
         }
         if failed.into_inner() {
             return None;
@@ -1346,17 +1341,12 @@ fn together<A: Send, B: Send>(
         (first(), second())
     }
 }
-/// Per-metre charges of the distance-limit bounds, as multiples of the
-/// least price per metre.
-const METER_CHARGES: [f64; 4] = [1., 2., 4., 8.];
 struct Prepared {
     movements: std::sync::Arc<MovementGraph>,
     hierarchy: Hierarchy,
     #[cfg(any(feature = "standalone", test))]
     physical: std::sync::OnceLock<LowerBounds>,
     point_bounds: std::sync::Mutex<point_guard::PointBounds>,
-    meters: std::sync::OnceLock<LowerBounds>,
-    meter_priced: std::sync::OnceLock<Vec<(f64, LowerBounds)>>,
     optimistic: std::sync::OnceLock<PreferencePatches>,
     #[cfg(any(feature = "standalone", test))]
     dual: std::sync::OnceLock<LowerBounds>,
@@ -1451,8 +1441,6 @@ impl Prepared {
             #[cfg(any(feature = "standalone", test))]
             physical: std::sync::OnceLock::new(),
             point_bounds: Default::default(),
-            meters: std::sync::OnceLock::new(),
-            meter_priced: std::sync::OnceLock::new(),
             optimistic: optimistic
                 .map(std::sync::OnceLock::from)
                 .unwrap_or_default(),
@@ -1515,8 +1503,6 @@ impl Prepared {
             #[cfg(any(feature = "standalone", test))]
             physical: std::sync::OnceLock::new(),
             point_bounds: Default::default(),
-            meters: std::sync::OnceLock::new(),
-            meter_priced: std::sync::OnceLock::new(),
             optimistic: std::sync::OnceLock::from(optimistic),
             #[cfg(any(feature = "standalone", test))]
             dual: std::sync::OnceLock::new(),
@@ -1586,72 +1572,6 @@ impl Prepared {
         })
     }
 
-    /// Ride lengths over every movement the profile allows, rounded down.
-    fn meters(&self, kernel: &BikeKernel, options: BikeOptions) -> &LowerBounds {
-        self.meters.get_or_init(|| {
-            LowerBounds::new(Weights::weighted(
-                kernel,
-                &self.movements,
-                &self.hierarchy.graph,
-                options,
-                false,
-                false,
-                |road| kernel.distances[road as usize] as f64 / 100.,
-            ))
-        })
-    }
-
-    /// Ride prices over every allowed movement with a charge added per
-    /// metre, rounded down, for charges at multiples of the least price per
-    /// metre of any road the profile allows. Which charge bounds a binding
-    /// distance limit best varies from route to route.
-    fn meter_priced(&self, kernel: &BikeKernel, options: BikeOptions) -> &[(f64, LowerBounds)] {
-        self.meter_priced.get_or_init(|| {
-            // Each road can appear in several movements and in every
-            // customization. Evaluate its bicycle preference once.
-            let prices: Vec<_> = (0..kernel.targets.len() as u32)
-                .map(|edge| {
-                    if kernel.allowed_edge(edge, options) {
-                        kernel.metric(edge, options).1
-                    } else {
-                        f64::INFINITY
-                    }
-                })
-                .collect();
-            let least = prices.iter().copied().fold(f64::INFINITY, f64::min);
-            // At a single road price per metre, adding a charge leaves every
-            // pair of road paths in the same order. Distance and the original
-            // price already provide lower bounds, including at timed gates.
-            if !(least.is_finite() && least > 0.)
-                || prices
-                    .iter()
-                    .all(|&price| price == least || !price.is_finite())
-            {
-                return Vec::new();
-            }
-            METER_CHARGES
-                .iter()
-                .map(|&multiple| {
-                    let per_meter = least * multiple;
-                    let bounds = LowerBounds::new(Weights::weighted(
-                        kernel,
-                        &self.movements,
-                        &self.hierarchy.graph,
-                        options,
-                        false,
-                        false,
-                        |road| {
-                            (prices[road as usize] + per_meter)
-                                * kernel.distances[road as usize] as f64
-                                / 100.
-                        },
-                    ));
-                    (per_meter, bounds)
-                })
-                .collect()
-        })
-    }
-
     fn optimistic(&self, kernel: &BikeKernel, options: BikeOptions) -> &PreferencePatches {
         self.optimistic.get_or_init(|| {
             PreferencePatches::new(
@@ -1706,8 +1626,6 @@ impl PreparedSlot {
         // before the next preset allocates its columns, unless still in use.
         if let Some(data) = std::sync::Arc::get_mut(&mut self.data) {
             data.physical.take();
-            data.meters.take();
-            data.meter_priced.take();
             data.dual.take();
             data.guards = Default::default();
             data.point_bounds = Default::default();
@@ -1801,16 +1719,9 @@ impl BikeKernel {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .bytes;
-            heap += [p.physical.get(), p.dual.get(), p.meters.get()]
+            heap += [p.physical.get(), p.dual.get()]
                 .into_iter()
                 .flatten()
-                .chain(
-                    p.meter_priced
-                        .get()
-                        .into_iter()
-                        .flatten()
-                        .map(|(_, bounds)| bounds),
-                )
                 .map(|bounds| 4 * (bounds.up.capacity() + bounds.down.capacity()))
                 .sum::<usize>();
             if let Some(patches) = p.optimistic.get() {
@@ -2204,7 +2115,6 @@ pub(super) fn measure(
             starts,
             ends,
             target_nodes: &nodes,
-            target_states: &targets,
             options,
             clock,
             rate,
@@ -2220,9 +2130,7 @@ pub(super) fn measure(
             lower_start: temporal::StartTime::Seconds(&lower_start),
             lower_start_price: &lower_start,
             lower_remaining: &lower_start,
-            lower_remaining_meters: &[],
-            lower_through_gates: &[],
-            priced: &[],
+            nearby: None,
         };
         let mut groups: Vec<_> = (0..bounds.len())
             .filter(|&cell| possible[cell] && bounds[cell] >= cutoff_cap)
@@ -2558,7 +2466,6 @@ pub(super) fn measure(
             }
         }
         gates = surviving;
-        let port_states: Vec<_> = gates.iter().map(|gate| gate.from).collect();
         let port_seeds: Vec<_> = gates
             .iter()
             .zip(gate_remaining)
@@ -2587,14 +2494,6 @@ pub(super) fn measure(
                     .map(|value| value / rate * (1. - 1e-9))
                     .collect()
             };
-            let states: Vec<_> = if constrained {
-                port_states
-                    .into_iter()
-                    .chain(targets.iter().copied())
-                    .collect()
-            } else {
-                port_states
-            };
             drop(workspace);
             let query = temporal::Query {
                 reverse: &std::cell::OnceCell::new(),
@@ -2604,7 +2503,6 @@ pub(super) fn measure(
                 starts,
                 ends,
                 target_nodes: &nodes,
-                target_states: &states,
                 options,
                 clock,
                 rate,
@@ -2619,9 +2517,7 @@ pub(super) fn measure(
                 lower_start: temporal::StartTime::Seconds(&lower_start),
                 lower_start_price: &lower_start_price,
                 lower_remaining: &before_gates,
-                lower_remaining_meters: &[],
-                lower_through_gates: &[],
-                priced: &[],
+                nearby: None,
             };
             let (roots, terminals) = query.run(&gates, &lower_remaining, &mut masks)?;
             post_gate_roots = roots;

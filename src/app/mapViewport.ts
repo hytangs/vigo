@@ -20,7 +20,7 @@ export function previewStopBounds(preview: Pick<MapPreview, 'stops'>): MapViewpo
   // large city's initial camera away from its service area.
   longitude.sort((left, right) => left - right)
   latitude.sort((left, right) => left - right)
-  const trim = longitude.length >= 500 ? Math.floor(longitude.length * 0.02) : 0
+  const trim = Math.floor(longitude.length * 0.02)
   return [
     [longitude[trim], latitude[trim]],
     [longitude[longitude.length - trim - 1], latitude[latitude.length - trim - 1]],

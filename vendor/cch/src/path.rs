@@ -27,17 +27,11 @@ enum Dir {
 }
 
 /// Find the up-arc id from `tail` to `head`, or `None` if no such arc exists.
-/// Keep the short adjacency case linear; high-degree separator nodes use
-/// their sorted heads to avoid scanning the whole range during unpacking.
 fn find_up_arc(cch: &CchView, tail: u32, head: u32) -> Option<u32> {
     let from = cch.up_first_out[tail as usize];
     let to = cch.up_first_out[tail as usize + 1];
     let heads = &cch.up_head[from as usize..to as usize];
-    let offset = if heads.len() <= 16 {
-        heads.iter().position(|&value| value == head)
-    } else {
-        heads.binary_search(&head).ok()
-    };
+    let offset = heads.binary_search(&head).ok();
     offset.map(|index| from + index as u32)
 }
 

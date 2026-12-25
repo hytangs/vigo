@@ -620,6 +620,7 @@ fn run_stream(command: &str, city_path: &str, options: &HashMap<String, String>)
                 // Studio's presentation inputs ride along; the query
                 // never sees them, so its fingerprint stays the same.
                 let studio = q.as_object_mut().and_then(|fields| fields.remove("studio"));
+                let mut journeys = None;
                 let mut result = apply_flags(&mut q, options)
                     .and_then(|()| {
                         if stream_output == "analysis" {
@@ -633,7 +634,9 @@ fn run_stream(command: &str, city_path: &str, options: &HashMap<String, String>)
                         } else if stream_output == "detailed" {
                             city.execute_detailed(&kind, &q)
                         } else {
-                            city.execute_public(&kind, &q)
+                            let (result, written) = city.execute_written(&kind, &q)?;
+                            journeys = written;
+                            Ok(result)
                         }
                     })
                     .unwrap_or_else(error);
@@ -657,15 +660,15 @@ fn run_stream(command: &str, city_path: &str, options: &HashMap<String, String>)
                 if let Some(id) = id {
                     result["id"] = id;
                 }
-                result
+                (result, journeys)
             }
-            Err(e) => error(e),
+            Err(e) => (error(e), None),
         };
-        let mut result = result;
+        let (mut result, journeys) = result;
         if command == "stream" {
             result["sequence"] = json!(sequence);
         }
-        write_json(&mut stdout, &result, false)?;
+        write_answer(&mut stdout, &result, journeys.as_ref())?;
         outstanding.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         crate::defer_drop(result);
     }
@@ -714,6 +717,39 @@ fn write_json(out: &mut impl Write, value: &Value, pretty: bool) -> io::Result<(
     out.flush()
 }
 
+/// Writes one Result, with its journeys in their place if they come beside it.
+fn write_answer(
+    out: &mut impl Write,
+    result: &Value,
+    journeys: Option<&crate::presentation::WrittenJourneys>,
+) -> io::Result<()> {
+    let (Some(journeys), Some(fields)) = (journeys, result.as_object()) else {
+        return write_json(out, result, false);
+    };
+    const KEY: &str = "journeys";
+    let mut pending = true;
+    let mut separator: &[u8] = b"{";
+    for (key, item) in fields {
+        if pending && key.as_str() > KEY {
+            pending = false;
+            out.write_all(separator)?;
+            journeys.write(out)?;
+            separator = b",";
+        }
+        out.write_all(separator)?;
+        serde_json::to_writer(&mut *out, key).map_err(io::Error::from)?;
+        out.write_all(b":")?;
+        write_compact(out, item)?;
+        separator = b",";
+    }
+    if pending {
+        out.write_all(separator)?;
+        journeys.write(out)?;
+    }
+    out.write_all(b"}\n")?;
+    out.flush()
+}
+
 /// Compact JSON, byte for byte what `serde_json::to_writer` writes: keys,
 /// strings and numbers go through `serde_json` itself. A long array carrying
 /// enough work, such as a matrix row of journeys, is serialized on the
@@ -723,11 +759,12 @@ fn write_compact(out: &mut impl Write, value: &Value) -> io::Result<()> {
     match value {
         Value::Array(items) => {
             out.write_all(b"[")?;
-            if let Some(per_item) = crate::presentation::shared_work(items) {
-                let window = (WINDOW_NODES / per_item).max(1);
-                for (index, items) in items.chunks(window).enumerate() {
-                    for (chunk, bytes) in serialized_chunks(items, per_item).iter().enumerate() {
-                        if index + chunk > 0 {
+            if let Some(count) = crate::presentation::values_per_task(items) {
+                for (index, items) in items.chunks(WINDOW_TASKS * count).enumerate() {
+                    let tasks: Vec<_> = items.chunks(count).collect();
+                    let written = crate::map_on_endpoint_pool(&tasks, |items| serialized(items));
+                    for (task, bytes) in written.iter().enumerate() {
+                        if index + task > 0 {
                             out.write_all(b",")?;
                         }
                         out.write_all(bytes)?;
@@ -759,29 +796,19 @@ fn write_compact(out: &mut impl Write, value: &Value) -> io::Result<()> {
     }
 }
 
-/// JSON nodes of a long array held serialized at once, a few megabytes.
-const WINDOW_NODES: usize = 1 << 18;
+/// Tasks of a long array whose text is held at once.
+const WINDOW_TASKS: usize = 16;
 
-/// The elements of `items` as comma-separated compact JSON, split into chunks
-/// of about `SHARED_NODES` nodes, serialized in parallel and kept in order.
-fn serialized_chunks(items: &[Value], per_item: usize) -> Vec<Vec<u8>> {
-    if items.len() < 2 || items.len() * per_item <= crate::presentation::SHARED_NODES {
-        let mut bytes = Vec::new();
-        for (index, item) in items.iter().enumerate() {
-            if index > 0 {
-                bytes.push(b',');
-            }
-            serde_json::to_writer(&mut bytes, item).expect("JSON values serialize");
+/// `items` as comma-separated compact JSON.
+fn serialized(items: &[Value]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            bytes.push(b',');
         }
-        return vec![bytes];
+        serde_json::to_writer(&mut bytes, item).expect("JSON values serialize");
     }
-    let (left, right) = items.split_at(items.len() / 2);
-    let (mut left, right) = crate::join_endpoint_access(
-        || serialized_chunks(left, per_item),
-        || serialized_chunks(right, per_item),
-    );
-    left.extend(right);
-    left
+    bytes
 }
 fn output(value: &Value, options: &HashMap<String, String>) -> Result<()> {
     let format = options.get("format").map(String::as_str).unwrap_or("auto");
@@ -1093,6 +1120,31 @@ mod tests {
     }
 
     #[test]
+    fn written_journeys_take_their_place_among_the_fields() {
+        let end = serde_json::json!({"coordinate":[-77., 38.]});
+        let request = serde_json::json!({"origins":[end],"destinations":[end]});
+        let raw =
+            serde_json::json!({"journeys":[[{"departure":0,"arrival":60,"legs":[]}]],"rides":[]});
+        let expected = crate::presentation::format_owned(
+            "matrix",
+            &request,
+            serde_json::json!({"journeys":raw["journeys"]}),
+        );
+        let (_, written) = crate::presentation::format_written("matrix", &request, raw);
+        for mut result in [
+            serde_json::json!({}),
+            serde_json::json!({"id":1}),
+            serde_json::json!({"kind":"matrix"}),
+            serde_json::json!({"id":"a\nb","kind":"matrix"}),
+        ] {
+            let mut actual = Vec::new();
+            super::write_answer(&mut actual, &result, written.as_ref()).unwrap();
+            result["journeys"] = expected["journeys"].clone();
+            assert_eq!(String::from_utf8(actual).unwrap(), format!("{result}\n"));
+        }
+    }
+
+    #[test]
     fn compact_json_matches_serde_json_for_long_and_nested_arrays() {
         let journey = |i: usize, points: usize| {
             let line: Vec<_> = (0..points)
@@ -1107,7 +1159,6 @@ mod tests {
             serde_json::json!([]),
             serde_json::json!({}),
         ];
-        let (mut windows, mut chunks) = (0, 0);
         for points in [0, 200] {
             for n in [1_usize, 2, 63, 64, 127, 128, 129, 1000, 3000] {
                 let cells: Vec<_> = (0..n)
@@ -1119,20 +1170,15 @@ mod tests {
                         }
                     })
                     .collect();
-                if let Some(per_item) = crate::presentation::shared_work(&cells) {
-                    windows = windows.max(n.div_ceil((super::WINDOW_NODES / per_item).max(1)));
-                    chunks = chunks.max(super::serialized_chunks(&cells, per_item).len());
-                }
                 values.push(serde_json::json!({"journeys":[cells.clone()],"durations":[(0..n).collect::<Vec<_>>()],
                     "rows":cells.iter().map(|c| vec![c.clone()]).collect::<Vec<_>>(),"numbers":(0..n).map(|i| i as f64 / 3.).collect::<Vec<_>>()}));
                 values.push(serde_json::Value::Array(cells));
             }
         }
-        // The cases cross window and chunk boundaries.
-        assert!(
-            windows > 2 && chunks > 8,
-            "{windows} windows, {chunks} chunks"
-        );
+        // The cases cross task and window boundaries.
+        const {
+            assert!(3000 > 2 * super::WINDOW_TASKS * crate::presentation::RESULTS_PER_TASK);
+        }
         for value in values {
             let mut expected = serde_json::to_vec(&value).unwrap();
             expected.push(b'\n');

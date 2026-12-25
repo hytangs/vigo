@@ -290,7 +290,7 @@ function mapContentBounds(...collections: FeatureCollection[]): LngLatBoundsLike
   if (!coordinates.length) return null
   const longitude = coordinates.map((coordinate) => coordinate[0]).sort((left, right) => left - right)
   const latitude = coordinates.map((coordinate) => coordinate[1]).sort((left, right) => left - right)
-  const trim = coordinates.length >= 500 ? Math.floor(coordinates.length * 0.02) : 0
+  const trim = Math.floor(coordinates.length * 0.02)
   return new maplibregl.LngLatBounds(
     [longitude[trim], latitude[trim]],
     [longitude[longitude.length - trim - 1], latitude[latitude.length - trim - 1]],

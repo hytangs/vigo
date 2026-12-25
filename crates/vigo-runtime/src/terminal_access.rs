@@ -6,6 +6,7 @@
 //! unchanged public graph, so these streets cannot become through shortcuts.
 use super::*;
 use std::cmp::Reverse;
+use vigo_format::{IdMap, IdSet};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,7 +33,7 @@ pub(crate) struct TerminalAccessGraph {
     edge_targets: Vec<u32>,
     edge_distances: Vec<f64>,
     boundary: Vec<bool>,
-    cells: HashMap<(i32, i32), Vec<u32>>,
+    cells: IdMap<(i32, i32), Vec<u32>>,
     public_count: u32,
 }
 
@@ -41,8 +42,8 @@ pub(crate) struct TerminalAttachment {
     pub(crate) boundary_snaps: Vec<Snap>,
     pub(crate) original_snaps: Vec<Snap>,
     pub(crate) budget_truncated: bool,
-    distances: HashMap<u32, f64>,
-    predecessors: HashMap<u32, u32>,
+    distances: IdMap<u32, f64>,
+    predecessors: IdMap<u32, u32>,
 }
 
 impl TerminalAttachment {
@@ -148,7 +149,7 @@ impl TerminalAccessGraph {
         let source_lons = snapshot.f64_array("nodeLons")?;
         let source_lats = snapshot.f64_array("nodeLats")?;
         let mut public_to_local = vec![u32::MAX; public_count];
-        let mut cells: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+        let mut cells: IdMap<(i32, i32), Vec<u32>> = IdMap::default();
         for i in 0..count {
             let lon = file.node_lons[i];
             let lat = file.node_lats[i];
@@ -357,7 +358,7 @@ impl TerminalAccessGraph {
             RECOVERY_SNAP_RADIUS_M / 1000.0 / (111.32 * lat.to_radians().cos().abs()).max(1.0);
         let min = access_cell(lat - delta_lat, lon - delta_lon);
         let max = access_cell(lat + delta_lat, lon + delta_lon);
-        let mut nearby = HashSet::new();
+        let mut nearby = IdSet::default();
         for y in min.0..=max.0 {
             for x in min.1..=max.1 {
                 if let Some(nodes) = self.cells.get(&(y, x)) {
@@ -446,8 +447,8 @@ impl TerminalAccessGraph {
         })?;
         let edge_indices = snapshot.u32_array("reverseEdgeIndices")?;
         let edge_distances = snapshot.f64_array("edgeDistances")?;
-        let mut distances = HashMap::new();
-        let mut predecessors = HashMap::new();
+        let mut distances = IdMap::default();
+        let mut predecessors = IdMap::default();
         let mut queue = BinaryHeap::new();
         let mut boundary_snaps = Vec::new();
         let mut budget_truncated = false;

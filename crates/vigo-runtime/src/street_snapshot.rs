@@ -373,11 +373,7 @@ impl Snapshot {
             }
             (crossings, unindexed)
         };
-        let size = lats.len().div_ceil(4).max(500_000);
-        let parts: Vec<_> = (0..lats.len())
-            .step_by(size)
-            .map(|i| i..(i + size).min(lats.len()))
-            .collect();
+        let parts = [0, 1, 2, 3].map(|i| lats.len() * i / 4..lats.len() * (i + 1) / 4);
         let groups = crate::map_on_endpoint_pool(&parts, scan).into_iter();
         let (crossings, unindexed): (Vec<_>, Vec<_>) = groups.unzip();
         self.long_edges = LongEdges::new(
@@ -498,16 +494,11 @@ impl Snapshot {
             all_values(node_lats, |v| v.is_finite() & (-90.0..=90.0).contains(v))
                 && all_values(node_lons, |v| v.is_finite() & (-180.0..=180.0).contains(v))
         };
-        let valid = if self.header.edge_count < 1_000_000 {
-            adjacency() && reverse() && weights() && coordinates()
-        } else {
-            let ((a, b), (c, d)) = crate::join_endpoint_access(
-                || crate::join_endpoint_access(adjacency, reverse),
-                || crate::join_endpoint_access(weights, coordinates),
-            );
-            a && b && c && d
-        };
-        if !valid {
+        let ((a, b), (c, d)) = crate::join_endpoint_access(
+            || crate::join_endpoint_access(adjacency, reverse),
+            || crate::join_endpoint_access(weights, coordinates),
+        );
+        if !(a && b && c && d) {
             return Err(Error::from_reason(
                 "Street accelerator snapshot topology is inconsistent.",
             ));

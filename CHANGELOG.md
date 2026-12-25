@@ -25,6 +25,11 @@
 - A window search keeps only as many partial journeys as fit in the memory that is left, stops at the request's deadline, and says so when it samples instead: `alternativeSearch.sampledBecause`.
 - The HTTP service runs the request that has waited longest for its size, by what requests like it took before. A point route no longer waits behind detailed matrices. `Server-Timing` states the time to install a live snapshot apart from the queue, and several workers divide the room for inactive timetables.
 - Matrix compares with walking before it builds a journey, and a departure window leaves out intermediate stops that the request does not want.
+- A Matrix with journeys builds and writes each ride once, however many of its journeys take it, so a large detailed Matrix takes less processor time and memory. The street search that finds the stops within walking distance does less work as well. The answers are unchanged.
+- A fixed size no longer decides which method answers a request. Matrix walks, bicycle tables, live updates, Reach and the timetable index each use one exact method for small and large requests. The answers are unchanged.
+- The index that skips rides now also serves requests that allow more than three transfers.
+- A dated bicycle route close to its distance limit finds its bounds on the streets it can still use. It no longer builds distance metrics for the whole City, which the first such request for each bicycle profile waited for and which stayed in memory.
+- Walks from many places to many places share one pass over the street hierarchy for up to 16 starting places, so large walking tables take a fraction of the work.
 - Freed memory is returned after an answer is sent, not before.
 - Network's full-day schedules start the next route as soon as one is read, so a slow route holds up nothing else. An import that has no room to pack its tables keeps them as they are.
 - The first request on a City opens its files in parallel and reads street files ahead of validation. This matters most when the files are not in the system's file cache.

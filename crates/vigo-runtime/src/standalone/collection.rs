@@ -1,6 +1,7 @@
 //! A bounded set of scenario Cities backed by shared immutable street data.
 //! Scenario selectors never mutate a City's timetable, access profile or traffic.
 use super::{City, Result, fail};
+use crate::presentation::WrittenJourneys;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -9,6 +10,9 @@ use std::{
     path::{Path, PathBuf},
     time::Instant,
 };
+
+/// A Result, and the journeys of a Matrix if they are written out beside it.
+type Answer = (Value, Option<WrittenJourneys>);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -342,24 +346,37 @@ impl Runtime {
         }
     }
     pub(crate) fn execute_public(&mut self, kind: &str, request: &Value) -> Result<Value> {
-        self.execute_output(kind, request, false)
+        self.execute_output(kind, request, |city, request| {
+            Ok((city.execute_public(kind, request)?, None))
+        })
+        .map(|(result, _)| result)
     }
     pub(crate) fn execute_detailed(&mut self, kind: &str, request: &Value) -> Result<Value> {
-        self.execute_output(kind, request, true)
+        self.execute_output(kind, request, |city, request| {
+            Ok((city.execute_detailed(kind, request)?, None))
+        })
+        .map(|(result, _)| result)
     }
-    fn execute_output(&mut self, kind: &str, request: &Value, detailed: bool) -> Result<Value> {
+    /// See [`City::execute_written`].
+    pub(crate) fn execute_written(&mut self, kind: &str, request: &Value) -> Result<Answer> {
+        self.execute_output(kind, request, |city, request| {
+            city.execute_written(kind, request)
+        })
+    }
+    fn execute_output(
+        &mut self,
+        kind: &str,
+        request: &Value,
+        execute: impl FnOnce(&mut City, &Value) -> Result<Answer>,
+    ) -> Result<Answer> {
         match self {
             Self::Single(city) => {
                 city.adopt_prepared();
-                if detailed {
-                    city.execute_detailed(kind, request)
-                } else {
-                    city.execute_public(kind, request)
-                }
+                execute(city, request)
             }
             Self::Collection(c) => {
                 if kind == "info" && request.get("scenarioId").is_none() {
-                    return Ok(c.info());
+                    return Ok((c.info(), None));
                 }
                 let id = request
                     .get("scenarioId")
@@ -378,11 +395,7 @@ impl Runtime {
                 let execution_started = Instant::now();
                 let city = &mut c.cities.back_mut().unwrap().1;
                 city.query_workspace = c.query_workspace.take();
-                let result = if detailed {
-                    city.execute_detailed(kind, &query)
-                } else {
-                    city.execute_public(kind, &query)
-                };
+                let result = execute(city, &query);
                 let execution_ms = execution_started.elapsed().as_secs_f64() * 1000.;
                 let retention_started = Instant::now();
                 c.query_workspace = city.take_query_workspace();
@@ -392,9 +405,9 @@ impl Runtime {
                     "cityOpenMs":c.load_ms,"executionMs":execution_ms,
                     "retentionMs":retention_started.elapsed().as_secs_f64()*1000.,
                     "evictionMs":c.eviction_ms});
-                let mut result = result?;
+                let (mut result, journeys) = result?;
                 result["scenarioId"] = json!(id);
-                Ok(result)
+                Ok((result, journeys))
             }
         }
     }

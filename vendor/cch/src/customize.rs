@@ -58,6 +58,9 @@ impl Metric {
     }
 }
 
+/// The fewest ranks of one height that a thread takes at a time.
+pub const RANKS_PER_TASK: usize = 128;
+
 /// Elimination-tree level partition of a [`Cch`], grouping nodes by height so
 /// that same-level nodes have no ancestor/descendant relationship. Derived once
 /// (metric-independent) and reused across customizations. `nodes` lists every

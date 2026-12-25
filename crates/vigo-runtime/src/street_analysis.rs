@@ -14,6 +14,10 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::collections::{HashMap, VecDeque};
 
+/// Attachments retained, and the bytes of their street nodes.
+const RETAINED: usize = 16_384;
+const RETAINED_SNAP_BYTES: usize = 2 * 1024 * 1024;
+
 /// Exact graph-only attachments, after scenario-specific station exits have
 /// been resolved. This cache can follow the shared immutable street graph.
 #[derive(Default)]
@@ -38,18 +42,15 @@ impl SurfaceSnapCache {
             return Ok(value.clone());
         }
         let value = street_attachment_with_workspace(snapshot, reciprocal, workspace, lon, lat)?;
-        // Oversized fallback attachments are returned without retention.
-        if value.0.len() <= 8 {
-            if self.entries.len() == 16_384
-                && let Some(old) = self.order.pop_front()
-                && let Some(retired) = self.entries.remove(&old)
-            {
-                self.snap_bytes -= retired.0.capacity() * std::mem::size_of::<Snap>();
-            }
-            let cached = value.clone();
-            self.snap_bytes += cached.0.capacity() * std::mem::size_of::<Snap>();
-            self.entries.insert(key, cached);
-            self.order.push_back(key);
+        let retained = value.clone();
+        self.snap_bytes += retained.0.capacity() * std::mem::size_of::<Snap>();
+        self.entries.insert(key, retained);
+        self.order.push_back(key);
+        while (self.entries.len() > RETAINED || self.snap_bytes > RETAINED_SNAP_BYTES)
+            && let Some(oldest) = self.order.pop_front()
+            && let Some(retired) = self.entries.remove(&oldest)
+        {
+            self.snap_bytes -= retired.0.capacity() * std::mem::size_of::<Snap>();
         }
         Ok(value)
     }

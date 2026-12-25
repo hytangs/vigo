@@ -648,6 +648,10 @@ pub struct City {
     pub(crate) full_access_evidence: bool,
     pub(crate) indexed_matrix_journeys: bool,
     pub(crate) public_matrix_encoding: Option<vigo_model::MatrixArrayEncoding>,
+    /// The caller takes a Matrix's journeys as text, and this Matrix has some.
+    pub(super) write_matrix_journeys: bool,
+    pub(super) share_matrix_rides: bool,
+    pub(super) written_journeys: Option<crate::presentation::WrittenJourneys>,
     /// Only the outer public fixed-time Route may discard unpublished candidates.
     pub(super) select_public_choices: bool,
     pub(super) profile_point_search: bool,
@@ -724,10 +728,7 @@ impl City {
         request: &Value,
         materialize: bool,
     ) -> Result<()> {
-        if self.pending_pedestrian_profile.is_none()
-            || self.timetable.is_some()
-            || !std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
-        {
+        if self.pending_pedestrian_profile.is_none() || self.timetable.is_some() {
             self.ensure_pedestrian_hierarchy()?;
             return self.activate(request);
         }
@@ -1279,6 +1280,9 @@ impl City {
             full_access_evidence: false,
             indexed_matrix_journeys: false,
             public_matrix_encoding: None,
+            write_matrix_journeys: false,
+            share_matrix_rides: false,
+            written_journeys: None,
             select_public_choices: false,
             profile_point_search: false,
             omit_leg_lines: false,
@@ -1839,11 +1843,7 @@ impl City {
         });
         // Limit the search index, never the scheduled source or feed resolution.
         // Both the view key and correction context include these bounds.
-        let live_bounds = if clocked
-            && snapshot.is_some()
-            && inline_snapshot.is_none()
-            && self.stops.len() >= 1000
-        {
+        let live_bounds = if clocked && snapshot.is_some() && inline_snapshot.is_none() {
             super::live_window::bounds(request)
         } else {
             None
@@ -2141,11 +2141,7 @@ impl City {
             let stations = self.transfers_for(&base.names.stop_ids);
             // Predictions usually preserve the scheduled stop set. Overlap walking
             // preparation with the first overlay and check the exact final inputs below.
-            if self.transfer_index.is_none()
-                && self.timetable.is_none()
-                && base.arrays.stop_count >= 1000
-                && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
-            {
+            if self.transfer_index.is_none() && self.timetable.is_none() {
                 pending_links = self.linked_candidates.prepare_first(
                     &self.routing_db,
                     &linked_services,
@@ -2344,7 +2340,7 @@ impl City {
                 slot,
             )?;
             source_read_ms = source_started.elapsed().as_secs_f64() * 1000.;
-            if self.timetable.is_none() && arrays.stop_count >= 1000 {
+            if self.timetable.is_none() {
                 pending_links = self.linked_candidates.prepare_first(
                     &self.routing_db,
                     &linked_services,
@@ -2371,11 +2367,7 @@ impl City {
         // physical trip appears in at least one run before window filtering.
         let transfers = self.transfers_for(&names.stop_ids);
         let retained = transfers.retained(&source);
-        if pending_transfers.is_none()
-            && self.transfer_index.is_none()
-            && source.stop_count >= 1000
-            && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
-        {
+        if pending_transfers.is_none() && self.transfer_index.is_none() {
             // The scheduled service is already final. Resolve its footpaths
             // while compiling through trips, before assembling the scan.
             let inputs = transfers.clone();

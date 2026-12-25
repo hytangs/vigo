@@ -89,7 +89,7 @@ function networkBounds(feeds) {
   if (!count) return null
   const lon = longitudes.subarray(0, count).sort()
   const lat = latitudes.subarray(0, count).sort()
-  const trim = count >= 500 ? Math.floor(count * 0.02) : 0
+  const trim = Math.floor(count * 0.02)
   return [[lon[trim], lat[trim]], [lon[count - trim - 1], lat[count - trim - 1]]]
 }
 

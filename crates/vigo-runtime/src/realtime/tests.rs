@@ -1606,3 +1606,34 @@ fn large_snapshot_preserves_feed_order_and_global_duplicate_checks() {
     assert_eq!(result.outcomes[510], Outcome::Invalid);
     assert_eq!(result.canceled[128], 1);
 }
+
+#[test]
+fn identifiers_match_exactly_or_without_their_scope() {
+    let ids = [
+        "",
+        "7",
+        "17",
+        "a\u{1f}7",
+        "b\u{1f}7",
+        "a\u{1f}17",
+        "a\u{1f}",
+        "a\u{1f}b\u{1f}7",
+        "b",
+        "\u{1f}7",
+        "\u{e9}7",
+    ];
+    for supplied in ids {
+        for actual in ids {
+            let expected = if supplied.contains('\u{1f}') {
+                supplied == actual
+            } else {
+                local_id(actual) == supplied
+            };
+            assert_eq!(
+                same_id(supplied, actual),
+                expected,
+                "{supplied:?} {actual:?}"
+            );
+        }
+    }
+}

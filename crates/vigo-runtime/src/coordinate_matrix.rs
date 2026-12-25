@@ -346,27 +346,22 @@ impl CoordinateKernel {
                 "Rust street matrix routing requires a loaded current CCH index.",
             ));
         };
-        let buckets = coordinate_matrix_buckets(
+        let sources = source_snaps
+            .iter()
+            .map(|snaps| {
+                snaps
+                    .iter()
+                    .map(|snap| (snap.node, cch_distance_units(snap.distance_m)))
+                    .collect()
+            })
+            .collect::<Vec<_>>();
+        cch_coordinate_distances(
             index,
+            &sources,
             &targets,
-            source_snaps.len(),
             input.maximum_distance_m,
             reverse,
-        )?;
-        for (source, source_snap_set) in source_snaps.iter().enumerate() {
-            let sources = source_snap_set
-                .iter()
-                .map(|snap| (snap.node, cch_distance_units(snap.distance_m)))
-                .collect::<Vec<_>>();
-            let row = cch_distances_to_coordinate_targets(
-                index,
-                &sources,
-                &targets,
-                input.maximum_distance_m,
-                buckets.as_ref(),
-                reverse,
-            );
-            for (target, distance) in row.iter().copied().enumerate() {
+            |source, target, distance| {
                 let (origin, destination) = if reverse {
                     (target, source)
                 } else {
@@ -402,8 +397,9 @@ impl CoordinateKernel {
                     distances_m[matrix_index] = distance;
                     ready_pairs = ready_pairs.saturating_add(1);
                 }
-            }
-        }
+                Ok(())
+            },
+        )?;
 
         Ok((
             StreetMatrixResult {

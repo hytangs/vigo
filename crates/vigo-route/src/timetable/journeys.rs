@@ -530,7 +530,9 @@ pub(super) struct JourneyWorkspace {
     labels: Labels,
     boarding_labels: Vec<Vec<usize>>,
     boarding_stops: Vec<usize>,
-    run_generation: Vec<u32>,
+    /// The round a run was last found in, and the first time a rider can
+    /// board it there, or in reverse the last time one can leave it.
+    run_generation: Vec<[u32; 2]>,
     run_epoch: u32,
     runs: Vec<usize>,
 }
@@ -548,8 +550,8 @@ impl JourneyWorkspace {
         self.boarding_labels
             .resize_with(stops.max(self.boarding_labels.len()), Vec::new);
         self.run_generation
-            .resize(runs.max(self.run_generation.len()), 0);
-        self.run_generation.fill(0);
+            .resize(runs.max(self.run_generation.len()), [0; 2]);
+        self.run_generation.fill([0; 2]);
         self.run_epoch = 0;
         self.runs.clear();
     }
@@ -564,7 +566,7 @@ impl JourneyWorkspace {
             },
             boarding_labels: vec![Vec::new(); stops],
             boarding_stops: Vec::new(),
-            run_generation: vec![0; runs],
+            run_generation: vec![[0; 2]; runs],
             run_epoch: 0,
             runs: Vec::new(),
         }
@@ -586,7 +588,7 @@ impl JourneyWorkspace {
                 * std::mem::size_of::<usize>()
             + self.labels.fronts.iter().map(Vec::capacity).sum::<usize>()
                 * std::mem::size_of::<FrontierLabel>()
-            + self.run_generation.capacity() * std::mem::size_of::<u32>()
+            + self.run_generation.capacity() * std::mem::size_of::<[u32; 2]>()
     }
 }
 
@@ -931,13 +933,18 @@ impl TimetableKernel {
                 runs.clear();
                 *run_epoch = run_epoch.wrapping_add(1);
                 if *run_epoch == 0 {
-                    run_generation.fill(0);
+                    run_generation.fill([0; 2]);
                     *run_epoch = 1;
                 }
-                let mut mark = |run: usize| {
-                    if run_generation[run] != *run_epoch {
-                        run_generation[run] = *run_epoch;
+                let mut mark = |run: usize, time: u32| {
+                    let [epoch, best] = &mut run_generation[run];
+                    if *epoch != *run_epoch {
+                        [*epoch, *best] = [*run_epoch, time];
                         runs.push(run);
+                    } else if reverse {
+                        *best = time.max(*best);
+                    } else {
+                        *best = time.min(*best);
                     }
                 };
                 for &stop in boarding_stops.iter() {
@@ -970,7 +977,7 @@ impl TimetableKernel {
                             if f64::from(event.time()) > -ready {
                                 break;
                             }
-                            mark(event.run());
+                            mark(event.run(), event.time());
                         }
                     } else {
                         let latest = if labels.opposite_times.is_empty() {
@@ -990,7 +997,7 @@ impl TimetableKernel {
                             if f64::from(event.departure()) > latest {
                                 break;
                             }
-                            mark(event.run());
+                            mark(event.run(), event.departure());
                         }
                     }
                 }
@@ -999,14 +1006,24 @@ impl TimetableKernel {
                 output.expanded_trip_runs += runs.len() as f64;
                 for &run in runs.iter() {
                     // Stops outside the time window cannot be ridden, nor
-                    // matter to a bridge at its edge.
+                    // matter to a bridge at its edge. Neither do those before
+                    // the first that a rider can board at, or in reverse
+                    // after the last that one can leave at.
                     let whole = self.run_start[run] as usize..self.run_end[run] as usize;
-                    let first = self
-                        .calls
-                        .departing(whole.clone(), minimum_time.ceil() as u32);
+                    let (mut from, mut until) = (
+                        minimum_time.ceil() as u32,
+                        maximum_time.floor().max(0.) as u32,
+                    );
+                    let [_, useful] = run_generation[run];
+                    if reverse {
+                        until = until.min(useful);
+                    } else {
+                        from = from.max(useful);
+                    }
+                    let first = self.calls.departing(whole.clone(), from);
                     let last = self
                         .calls
-                        .departing(first..whole.end, (maximum_time.floor() + 1.).max(0.) as u32);
+                        .departing(first..whole.end, until.saturating_add(1));
                     ride.clear();
                     ride.extend(self.calls.segments(first..last).map(|s| s.1));
                     output.scanned_departures += ride.len() as f64;
@@ -1417,7 +1434,7 @@ mod workspace_tests {
             );
             let workspace = kernel.query.journey_workspace.as_mut().unwrap();
             workspace.run_epoch = u32::MAX;
-            workspace.run_generation.fill(1);
+            workspace.run_generation.fill([1; 2]);
             let result = kernel.route_matrix_csa(query(reverse, true)).unwrap();
             assert_eq!(result.times, vec![if reverse { 10.0 } else { 20.0 }]);
             let journey = result.journeys.unwrap().remove(0).unwrap();

@@ -14,11 +14,6 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) const NEVER: u32 = u32::MAX;
-/// Smaller timetables are scanned faster than their lines are searched.
-const MIN_SEGMENTS: usize = 8192;
-/// More lines are always correct. Pieces that keep overtaking each other must
-/// not make every new one of them search a long chain.
-const MAX_TRIED: usize = 32;
 
 /// How a piece relates to the one before it in its run.
 const FOLLOWS: u32 = 1 << 31;
@@ -90,10 +85,7 @@ fn by_stop(visits: Vec<(u32, Visit)>, stop_count: usize) -> (Vec<u32>, Vec<Visit
 }
 
 impl Lines {
-    pub fn new(k: &Calls, stop_count: usize) -> Option<Self> {
-        if k.len() < MIN_SEGMENTS {
-            return None;
-        }
+    pub fn new(k: &Calls, stop_count: usize) -> Self {
         struct Open {
             shape: (u32, u32),
             last: u32,
@@ -122,14 +114,8 @@ impl Lines {
             let shape = k.shape(piece);
             let latest = latest.entry(shape).or_insert(NEVER);
             let mut line = *latest;
-            let mut tried = 0;
             while line != NEVER && !k.never_later(open[line as usize].last, piece) {
-                tried += 1;
-                line = if tried == MAX_TRIED {
-                    NEVER
-                } else {
-                    open[line as usize].previous
-                };
+                line = open[line as usize].previous;
             }
             if line == NEVER {
                 line = open.len() as u32;
@@ -214,7 +200,7 @@ impl Lines {
         let (board_offset, boards) = by_stop(boards, stop_count);
         let (exit_offset, exits) = by_stop(exits, stop_count);
         lines.shrink_to_fit();
-        Some(Self {
+        Self {
             lines,
             pieces,
             starts,
@@ -223,7 +209,7 @@ impl Lines {
             boards,
             exit_offset,
             exits,
-        })
+        }
     }
 
     pub fn byte_length(&self) -> usize {
@@ -1258,15 +1244,14 @@ impl Layers {
 /// without them, so a search only notes that it could have used them.
 #[derive(Default)]
 pub(super) struct Sorted {
-    /// `None` inside: the timetable is too small to gain from lines.
-    lines: OnceLock<Option<Lines>>,
+    lines: OnceLock<Lines>,
     wanted: AtomicBool,
     begun: AtomicBool,
 }
 
 impl Sorted {
     pub fn get(&self) -> Option<&Lines> {
-        self.lines.get()?.as_ref()
+        self.lines.get()
     }
 
     fn wanted(&self) -> Option<&Lines> {
@@ -1274,7 +1259,7 @@ impl Sorted {
         if lines.is_none() {
             self.wanted.store(true, Ordering::Relaxed);
         }
-        lines?.as_ref()
+        lines
     }
 
     /// The lines of a changed timetable, wanted if these were.
@@ -1313,7 +1298,7 @@ impl TimetableKernel {
 
     /// The lines, if they can answer this query.
     pub(super) fn lines_for(&self, allow_transfer_walks: bool, cap: u32) -> Option<&Lines> {
-        let usable = (1..=4).contains(&cap)
+        let usable = cap > 0
             && !allow_transfer_walks
             && self
                 .query
@@ -1517,7 +1502,7 @@ pub(super) mod tests {
             fallback.lines = Arc::default();
             for departure in [0.0, 0.5, 6., 10., 11.1, 12., 13., 21.] {
                 for horizon in [21., 24.9, 25., 30., 1800., 1820.] {
-                    for cap in 1..=4 {
+                    for cap in (1..=8).chain([32]) {
                         let q = TimetableQueryInput {
                             departure,
                             horizon,
@@ -1754,7 +1739,6 @@ pub(super) mod tests {
         }
         starts.push(dep.len() as u32);
         let len = dep.len();
-        assert!(len > MIN_SEGMENTS);
         let (mut offsets, mut targets, mut durations) = (vec![0], Vec::new(), Vec::new());
         let mut forbidden = Vec::new();
         let mut minimum = Vec::new();
@@ -1819,7 +1803,7 @@ pub(super) mod tests {
                 };
                 let (origin_stops, origin_walk_seconds) = some(600);
                 let (destination_stops, destination_walk_seconds) = some(600);
-                let cap = 1 + random(&mut state, 4);
+                let cap = 1 + random(&mut state, [4, 32][request % 2]);
                 let q = TimetableQueryInput {
                     origin_candidate_indices: (0..origin_stops.len() as u32).collect(),
                     destination_candidate_indices: (0..destination_stops.len() as u32).collect(),

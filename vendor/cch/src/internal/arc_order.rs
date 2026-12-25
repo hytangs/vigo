@@ -2,10 +2,6 @@
 pub(crate) fn arc_order(node_count: usize, tail: &[u32], head: &[u32]) -> Vec<u32> {
     assert_eq!(tail.len(), head.len());
     let mut order: Vec<u32> = (0..u32::try_from(tail.len()).expect("arc count fits u32")).collect();
-    if tail.len() < 512 {
-        order.sort_by_key(|&i| (tail[i as usize], head[i as usize]));
-        return order;
-    }
     let mut scratch = vec![0; order.len()];
     let mut positions = vec![0usize; node_count + 1];
     for keys in [head, tail] {

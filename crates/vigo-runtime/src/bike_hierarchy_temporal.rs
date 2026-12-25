@@ -9,25 +9,12 @@ pub(super) struct Gate {
     pub scope: u32,
 }
 type CompactMap<V> = HashMap<u32, V, BuildHasherDefault<crate::IntegerHasher>>;
-/// Above this many hierarchy ranks inside the price corridor, dated gates
-/// are resolved by searching movements instead of customizing profiles.
-/// Profile work grows much faster than the corridor: retained grids with
-/// 1,500–2,600 corridor ranks customize in milliseconds, while a 44,000-rank
-/// corridor took 14 s against 3 s for the movement search.
-const CUSTOMIZED_CORRIDOR_RANKS: usize = 16_384;
-/// Number of labels to try before building the charged distance metrics.
-pub(in crate::bike) const PROBE_LABELS: usize = 8_192;
-#[cfg(test)]
-thread_local! {
-    // An exhaustive test can force the wide search and vary its probe
-    // budget without changing queries in tests on other threads.
-    pub(in crate::bike) static FORCE_MOVEMENTS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-}
 /// Settled labels one dated movement search may hold.
 const SEARCHED_LABELS: usize = 16_000_000;
-/// Profile variants one customization may hold before the movement search
-/// takes over. Retained grids stay near 10,000.
-const PROFILE_PATHS: usize = 500_000;
+/// Extra charges per metre that bound a binding distance limit, as multiples
+/// of the least price per metre in reach. Each gives a valid bound, and which
+/// is best varies from route to route.
+const METER_CHARGES: [f64; 4] = [1., 2., 4., 8.];
 
 /// Elapsed seconds in heap order.
 #[derive(PartialEq)]
@@ -44,14 +31,11 @@ impl Ord for Earliest {
     }
 }
 
-#[derive(Clone)]
 struct Path {
     seconds: f64,
     excess: f64,
     meters: f64,
     scope: u32,
-    id: u32,
-    parts: [u32; 2],
 }
 
 #[derive(Clone, Copy)]
@@ -98,30 +82,14 @@ impl Trail {
         id
     }
 
-    fn movements(&self, mut trail: u32, profiles: &Profiles, reversed: bool) -> Vec<u32> {
-        let mut parts = Vec::new();
+    fn movements(&self, mut trail: u32, reversed: bool) -> Vec<u32> {
+        let mut movements = Vec::new();
         while trail != NONE {
-            let (parent, step) = self.legs[trail as usize];
-            parts.push(step);
+            let (parent, movement) = self.legs[trail as usize];
+            movements.push(movement);
             trail = parent;
         }
-        let mut movements = Vec::new();
-        let mut stack = Vec::new();
-        for step in parts.into_iter().rev() {
-            stack.push(step);
-            while let Some(part) = stack.pop() {
-                if part & VIA != 0 {
-                    movements.push(part & !VIA);
-                } else {
-                    let [left, right] = profiles.paths[part as usize].parts;
-                    if right != NONE {
-                        stack.push(right);
-                    }
-                    stack.push(left);
-                }
-            }
-        }
-        if reversed {
+        if !reversed {
             movements.reverse();
         }
         movements
@@ -157,66 +125,102 @@ pub(super) struct PointWitness {
     pub steps: Vec<u32>,
 }
 
-#[derive(Clone, Copy, Default)]
-struct Range {
-    start: u32,
-    count: u32,
+/// The states a point query can still use, and lower bounds on what each adds
+/// to a journey. A state counts only if an ending through it can keep to the
+/// price ceiling and the distance limit.
+pub(super) struct Nearby {
+    /// One more than each rank's place in the bounds. Zero is out of reach.
+    places: Vec<u32>,
+    /// Metres still needed to an ending, or nothing when the limit cannot bind.
+    meters: Vec<f64>,
+    /// The least price of an ending that crosses a dated gate or terminal.
+    through_gates: Vec<f64>,
+    priced: Vec<Priced>,
 }
 
-struct Profiles {
-    up: CompactMap<Range>,
-    down: CompactMap<Range>,
-    paths: Vec<Path>,
-}
-
-impl Profiles {
-    fn get(&self, arc: usize, up: bool) -> &[Path] {
-        let ranges = if up { &self.up } else { &self.down };
-        ranges.get(&(arc as u32)).map_or(&[], |range| {
-            &self.paths[range.start as usize..(range.start + range.count) as usize]
-        })
-    }
-
-    fn store(&mut self, arc: usize, up: bool, list: &mut Vec<Path>) -> Result<(), String> {
-        if list.is_empty() {
-            return Ok(());
-        }
-        if self.paths.len() + list.len() > PROFILE_PATHS {
-            return Err("Temporal contraction exceeded its path workspace".into());
-        }
-        let range = Range {
-            start: self.paths.len() as u32,
-            count: list.len() as u32,
-        };
-        if up {
-            self.up.insert(arc as u32, range);
-        } else {
-            self.down.insert(arc as u32, range);
-        }
-        for (i, path) in list.iter_mut().enumerate() {
-            path.id = range.start + i as u32;
-        }
-        self.paths.append(list);
-        Ok(())
+impl Nearby {
+    fn place(&self, rank: usize) -> Option<usize> {
+        (self.places[rank] as usize).checked_sub(1)
     }
 }
 
 /// The least price plus `per_meter` for each metre of an ending from each
-/// rank. An ending within the distance limit costs at least that, less
+/// place. An ending within the distance limit costs at least that, less
 /// `per_meter` for each metre the limit still allows after the label.
-pub(super) struct Priced {
-    pub per_meter: f64,
-    pub remaining: std::sync::Arc<Vec<f64>>,
-    /// The same for endings that cross a dated gate or dated terminal, or
-    /// nothing when none is in reach.
-    pub through_gates: std::sync::Arc<Vec<f64>>,
+struct Priced {
+    per_meter: f64,
+    remaining: Vec<f64>,
+    /// The same for endings that cross a dated gate or terminal.
+    through_gates: Vec<f64>,
+}
+
+/// A movement that leads on from the place `from`.
+#[derive(Clone, Copy)]
+struct Onward {
+    from: u32,
+    price: f64,
+    meters: f64,
+}
+
+/// The movements between places, by the place each leads to.
+struct Surroundings {
+    places: Vec<u32>,
+    /// The least metres from the start to each place.
+    reached: Vec<f64>,
+    offsets: Vec<u32>,
+    onward: Vec<Onward>,
+}
+
+impl Surroundings {
+    /// The least of `cost` from each place to an ending, given what the
+    /// endings themselves cost, rounded down. Places that `skip` rules out
+    /// lead nowhere.
+    fn back(
+        &self,
+        ranks: &[u32],
+        endings: impl IntoIterator<Item = (u32, f64)>,
+        cost: impl Fn(&Onward) -> f64,
+        skip: impl Fn(usize, f64) -> bool,
+    ) -> Vec<f64> {
+        let mut least = vec![f64::INFINITY; self.reached.len()];
+        let mut queue = std::collections::BinaryHeap::new();
+        let offer = |least: &mut [f64],
+                     queue: &mut std::collections::BinaryHeap<_>,
+                     place: u32,
+                     value: f64| {
+            let known = &mut least[place as usize];
+            if value < *known && !skip(place as usize, value) {
+                *known = value;
+                queue.push(std::cmp::Reverse((Earliest(value), place)));
+            }
+        };
+        for (state, value) in endings {
+            if let Some(place) = self.places[ranks[state as usize] as usize].checked_sub(1) {
+                offer(&mut least, &mut queue, place, value);
+            }
+        }
+        while let Some(std::cmp::Reverse((Earliest(value), place))) = queue.pop() {
+            let place = place as usize;
+            if value > least[place] {
+                continue;
+            }
+            for onward in
+                &self.onward[self.offsets[place] as usize..self.offsets[place + 1] as usize]
+            {
+                offer(&mut least, &mut queue, onward.from, value + cost(onward));
+            }
+        }
+        for value in &mut least {
+            *value *= 1. - 1e-9;
+        }
+        least
+    }
 }
 
 type ReverseMovements = (Vec<u32>, Vec<u32>);
 
 /// Query-specific indexes shared by the candidate and exact passes.
 struct MovementIndex<'a> {
-    corridor: usize,
     crossing: CompactMap<Vec<usize>>,
     reverse: Option<&'a ReverseMovements>,
     targets: HashSet<u32>,
@@ -236,7 +240,7 @@ struct Pass {
 
 /// What one run of the movement search found.
 struct Searched {
-    sweep: ProfileSweep,
+    found: Found,
     /// Whether the endings are the cheapest ones.
     exact: bool,
     settled: usize,
@@ -244,7 +248,7 @@ struct Searched {
 
 type GateRoots = Vec<(u32, Label)>;
 type TerminalCosts = Vec<(f64, f64)>;
-type ProfileSweep = (GateRoots, TerminalCosts, Option<PointWitness>);
+type Found = (GateRoots, TerminalCosts, Option<PointWitness>);
 
 #[derive(Clone, Copy)]
 pub(super) enum StartTime<'a> {
@@ -262,7 +266,6 @@ pub(super) struct Query<'a> {
     pub starts: &'a Attachment,
     pub ends: &'a SurfaceEnds,
     pub target_nodes: &'a [u32],
-    pub target_states: &'a [u32],
     pub options: BikeOptions,
     pub clock: Option<BikeClock>,
     pub rate: f64,
@@ -274,14 +277,8 @@ pub(super) struct Query<'a> {
     pub lower_start: StartTime<'a>,
     pub lower_start_price: &'a [f64],
     pub lower_remaining: &'a [f64],
-    /// Ride and walk metres still needed from each rank to an ending, or
-    /// nothing. Only the movement search prunes by it.
-    pub lower_remaining_meters: &'a [f64],
-    /// The least price of an ending from each rank that crosses a dated gate
-    /// or a dated terminal, or nothing. Only the point witness search uses it.
-    pub lower_through_gates: &'a [f64],
-    /// Lower bounds on endings that charge each metre extra; see `Priced`.
-    pub priced: &'a [Priced],
+    /// Bounds that only the search for a point witness uses.
+    pub nearby: Option<&'a Nearby>,
     pub steady: &'a [bool],
     pub reversed: bool,
     pub continuation: Option<&'a BikeContinuation>,
@@ -301,17 +298,6 @@ impl Query<'_> {
         }
     }
 
-    fn viable(&self, from: usize, to: usize, path: &Path) -> bool {
-        let entry = self.earliest_entry(from);
-        let exit = entry + path.seconds;
-        path.meters <= self.distance_limit
-            && exit <= self.horizon
-            && self.lower_start_price[from]
-                + self.rate * (path.seconds + self.lower_remaining[to])
-                + path.excess
-                <= self.cap * (1. + 1e-8)
-    }
-
     /// Whether the distance limit can bind inside the horizon.
     pub(super) fn constrained(&self) -> bool {
         self.distance_limit < self.horizon * self.maximum_speed
@@ -321,7 +307,7 @@ impl Query<'_> {
     /// target state still adds to reach an ending, counted as `finish` and
     /// `finish_arrival` count them. Every variant of a target node starts
     /// from that node's least terminal.
-    pub(super) fn terminal_seeds(&self, price: f64, meters: f64) -> Vec<(u32, f64)> {
+    fn terminal_seeds(&self, price: f64, meters: f64) -> Vec<(u32, f64)> {
         let graph = self.kernel.graph();
         let mut seeds = Vec::new();
         for &node in self.target_nodes {
@@ -368,94 +354,29 @@ impl Query<'_> {
     /// dated gate or a dated terminal.
     fn through_gates(&self, label: &Label, rank: usize) -> f64 {
         let price = self.rate * label.elapsed + label.excess;
-        let Some(&plain) = self.lower_through_gates.get(rank) else {
+        let Some(nearby) = self.nearby else {
             return price;
         };
+        let Some(place) = nearby.place(rank) else {
+            return f64::INFINITY;
+        };
         let unused = self.distance_limit - label.meters;
-        self.priced.iter().fold(price + plain, |least, bound| {
-            bound.through_gates.get(rank).map_or(least, |&cost| {
-                least.max(price + cost - bound.per_meter * unused)
+        nearby
+            .priced
+            .iter()
+            .fold(price + nearby.through_gates[place], |least, bound| {
+                least.max(price + bound.through_gates[place] - bound.per_meter * unused)
             })
-        })
     }
 
     /// Whether every ending from `rank` exceeds the distance limit.
     fn too_far(&self, rank: usize, meters: f64) -> bool {
-        meters + self.lower_remaining_meters.get(rank).copied().unwrap_or(0.) > self.distance_limit
-    }
-
-    fn put_path(&self, values: &mut Vec<Path>, mut candidate: Path, masks: &mut SurfaceMasks) {
-        for prior in values.iter_mut() {
-            if masks.intersect(prior.scope, candidate.scope) == 0 {
-                continue;
-            }
-            if prior.excess <= candidate.excess
-                && (!self.constrained() || prior.meters <= candidate.meters)
-                && prior.seconds <= candidate.seconds
-            {
-                candidate.scope = masks.subtract(candidate.scope, prior.scope);
-            } else if candidate.excess <= prior.excess
-                && (!self.constrained() || candidate.meters <= prior.meters)
-                && candidate.seconds <= prior.seconds
-            {
-                prior.scope = masks.subtract(prior.scope, candidate.scope);
-            }
-            if candidate.scope == 0 {
-                break;
-            }
-        }
-        values.retain(|path| path.scope != 0);
-        if candidate.scope != 0 {
-            values.push(candidate);
-        }
-    }
-
-    fn join(
-        &self,
-        from: usize,
-        to: usize,
-        values: &mut Vec<Path>,
-        left: &[Path],
-        right: &[Path],
-        masks: &mut SurfaceMasks,
-    ) {
-        for a in left {
-            let entry = self.earliest_entry(from);
-            let middle = entry + a.seconds;
-            if middle > self.horizon {
-                continue;
-            }
-            for b in right {
-                let scope = masks.intersect(a.scope, b.scope);
-                if scope == 0 {
-                    continue;
-                }
-                let excess = a.excess + b.excess;
-                let meters = a.meters + b.meters;
-                let exit = middle + b.seconds;
-                if meters > self.distance_limit
-                    || exit > self.horizon
-                    || self.lower_start_price[from]
-                        + self.rate * (a.seconds + b.seconds + self.lower_remaining[to])
-                        + excess
-                        > self.cap * (1. + 1e-8)
-                {
-                    continue;
-                }
-                self.put_path(
-                    values,
-                    Path {
-                        seconds: a.seconds + b.seconds,
-                        excess,
-                        meters,
-                        scope,
-                        id: NONE,
-                        parts: [a.id, b.id],
-                    },
-                    masks,
-                );
-            }
-        }
+        let remaining = self.nearby.map_or(0., |nearby| {
+            nearby.place(rank).map_or(f64::INFINITY, |place| {
+                nearby.meters.get(place).copied().unwrap_or(0.)
+            })
+        });
+        meters + remaining > self.distance_limit
     }
 
     fn direct(&self, input: u32, masks: &SurfaceMasks) -> Option<Path> {
@@ -482,99 +403,7 @@ impl Query<'_> {
             meters,
             excess: ((price - self.rate * seconds) * meters).max(0.),
             scope,
-            id: NONE,
-            parts: [input | VIA, NONE],
         })
-    }
-
-    fn customize(&self, masks: &mut SurfaceMasks) -> Result<Profiles, String> {
-        let graph = &self.hierarchy.graph;
-        let mut result = Profiles {
-            up: CompactMap::default(),
-            down: CompactMap::default(),
-            paths: Vec::new(),
-        };
-        let mut index = vec![0; graph.node_count()];
-        let mut upward = Vec::<Vec<Path>>::new();
-        let mut downward = Vec::<Vec<Path>>::new();
-        for x in 0..graph.node_count() {
-            // Every gate prefix through this rank pays both bounds. The
-            // bounds use a relaxation of all movements, so no child shortcut
-            // whose witness visits an excluded rank can affect a gate.
-            if self.lower_start_price[x] + self.rate * self.lower_remaining[x]
-                > self.cap * (1. + 1e-8)
-            {
-                continue;
-            }
-            let start = graph.up_first_out[x] as usize;
-            let end = graph.up_first_out[x + 1] as usize;
-            if upward.len() < end - start {
-                upward.resize_with(end - start, Vec::new);
-                downward.resize_with(end - start, Vec::new);
-            }
-            for (i, arc) in (start..end).enumerate() {
-                let y = graph.up_head[arc] as usize;
-                index[y] = i;
-                let mut fwd = graph.arc_inputs(self.movements, x, y, true);
-                let mut bwd = graph.arc_inputs(self.movements, x, y, false);
-                if self.reversed {
-                    std::mem::swap(&mut fwd, &mut bwd);
-                }
-                for input in fwd {
-                    if let Some(path) = self.direct(input, masks)
-                        && self.viable(x, y, &path)
-                    {
-                        self.put_path(&mut upward[i], path, masks);
-                    }
-                }
-                for input in bwd {
-                    if let Some(path) = self.direct(input, masks)
-                        && self.viable(y, x, &path)
-                    {
-                        self.put_path(&mut downward[i], path, masks);
-                    }
-                }
-            }
-            for i in graph.down_first_out[x]..graph.down_first_out[x + 1] {
-                let y = graph.down_head[i as usize] as usize;
-                let bottom = graph.down_to_up[i as usize] as usize;
-                let into_x = result.get(bottom, true);
-                let out_of_x = result.get(bottom, false);
-                if into_x.is_empty() && out_of_x.is_empty() {
-                    continue;
-                }
-                for mid in
-                    (graph.up_first_out[y] as usize..graph.up_first_out[y + 1] as usize).rev()
-                {
-                    let z = graph.up_head[mid] as usize;
-                    if z <= x {
-                        break;
-                    }
-                    let top = index[z];
-                    self.join(
-                        x,
-                        z,
-                        &mut upward[top],
-                        out_of_x,
-                        result.get(mid, true),
-                        masks,
-                    );
-                    self.join(
-                        z,
-                        x,
-                        &mut downward[top],
-                        result.get(mid, false),
-                        into_x,
-                        masks,
-                    );
-                }
-            }
-            for (i, arc) in (start..end).enumerate() {
-                result.store(arc, true, &mut upward[i])?;
-                result.store(arc, false, &mut downward[i])?;
-            }
-        }
-        Ok(result)
     }
 
     fn put_label(
@@ -605,46 +434,6 @@ impl Query<'_> {
             true
         } else {
             false
-        }
-    }
-
-    fn extend(
-        &self,
-        labels: &mut Vec<Label>,
-        from: &[Label],
-        paths: &[Path],
-        rank: usize,
-        masks: &mut SurfaceMasks,
-        trail: &mut Trail,
-    ) {
-        for a in from {
-            for b in paths {
-                let scope = masks.intersect(a.scope, b.scope);
-                if scope == 0 {
-                    continue;
-                }
-                let elapsed = a.elapsed + b.seconds;
-                let excess = a.excess + b.excess;
-                let meters = a.meters + b.meters;
-                if meters <= self.distance_limit
-                    && elapsed <= self.horizon
-                    && self.rate * (elapsed + self.lower_remaining[rank]) + excess
-                        <= self.cap * (1. + 1e-8)
-                    && self.put_label(
-                        labels,
-                        Label {
-                            elapsed,
-                            excess,
-                            meters,
-                            scope,
-                            ..*a
-                        },
-                        masks,
-                    )
-                {
-                    labels.last_mut().unwrap().trail = trail.step(a.trail, b.id);
-                }
-            }
         }
     }
 
@@ -728,72 +517,6 @@ impl Query<'_> {
             }
         }
         Ok(sources)
-    }
-
-    fn sweep(
-        &self,
-        profiles: &Profiles,
-        seeds: &[(u32, Label)],
-        masks: &mut SurfaceMasks,
-        trail: &mut Trail,
-    ) -> CompactMap<Vec<Label>> {
-        let hierarchy = self.hierarchy;
-        let graph = &hierarchy.graph;
-        let mut up = CompactMap::<Vec<Label>>::default();
-        for &(state, label) in seeds {
-            let rank = graph.rank[state as usize];
-            self.put_label(up.entry(rank).or_default(), label, masks);
-        }
-        for rank in hierarchy.search_space(seeds.iter().map(|(state, _)| *state)) {
-            let Some(values) = up.get(&rank).cloned() else {
-                continue;
-            };
-            for arc in graph.up_first_out[rank as usize] as usize
-                ..graph.up_first_out[rank as usize + 1] as usize
-            {
-                let paths = profiles.get(arc, true);
-                if paths.is_empty() {
-                    continue;
-                }
-                let to = graph.up_head[arc];
-                self.extend(
-                    up.entry(to).or_default(),
-                    &values,
-                    paths,
-                    to as usize,
-                    masks,
-                    trail,
-                );
-            }
-        }
-        let mut down = CompactMap::<Vec<Label>>::default();
-        for rank in hierarchy
-            .search_space(self.target_states.iter().copied())
-            .into_iter()
-            .rev()
-        {
-            let mut values = up.remove(&rank).unwrap_or_default();
-            for arc in graph.up_first_out[rank as usize] as usize
-                ..graph.up_first_out[rank as usize + 1] as usize
-            {
-                let to = graph.up_head[arc];
-                let Some(from) = down.get(&to) else {
-                    continue;
-                };
-                self.extend(
-                    &mut values,
-                    from,
-                    profiles.get(arc, false),
-                    rank as usize,
-                    masks,
-                    trail,
-                );
-            }
-            if !values.is_empty() {
-                down.insert(rank, values);
-            }
-        }
-        down
     }
 
     /// Each cell's cheapest ending, or with `earliest` its earliest one.
@@ -1066,7 +789,7 @@ impl Query<'_> {
         final_remaining: &[f64],
         masks: &mut SurfaceMasks,
     ) -> Result<(GateRoots, TerminalCosts), String> {
-        self.run_profiles(gates, final_remaining, masks, false)
+        self.search(gates, final_remaining, masks, false)
             .map(|(roots, values, _)| (roots, values))
     }
 
@@ -1076,7 +799,7 @@ impl Query<'_> {
         final_remaining: &[f64],
         masks: &mut SurfaceMasks,
     ) -> Result<Option<PointWitness>, String> {
-        self.run_profiles(gates, final_remaining, masks, true)
+        self.search(gates, final_remaining, masks, true)
             .map(|(_, _, point)| point)
     }
 
@@ -1326,32 +1049,6 @@ impl Query<'_> {
         Ok(endings.into_iter().map(|ending| ending.value).collect())
     }
 
-    /// Whether dated gates are resolved by searching movements from the
-    /// start, before any profile is customized.
-    pub(super) fn searches_movements(&self) -> bool {
-        self.wide(
-            self.corridor_ranks()
-                .take(CUSTOMIZED_CORRIDOR_RANKS + 1)
-                .count(),
-        )
-    }
-
-    fn wide(&self, corridor: usize) -> bool {
-        let wide = corridor > CUSTOMIZED_CORRIDOR_RANKS;
-        #[cfg(test)]
-        let wide = wide || FORCE_MOVEMENTS.get().is_some();
-        wide
-    }
-
-    /// Hierarchy ranks inside the price corridor.
-    fn corridor_ranks(&self) -> impl Iterator<Item = (&f64, &f64)> {
-        let ceiling = self.cap * (1. + 1e-8);
-        self.lower_start_price
-            .iter()
-            .zip(self.lower_remaining)
-            .filter(move |&(start, remaining)| start + self.rate * remaining <= ceiling)
-    }
-
     /// Inserts a label into one state's undominated set, as `put_label`
     /// does, where the set holds indices into `arena`. A label that
     /// `through_gates` prices above `bound` reaches no ending within `bound`
@@ -1405,7 +1102,7 @@ impl Query<'_> {
         Some(index)
     }
 
-    fn movement_index(&self, gates: &[Gate], corridor: usize) -> MovementIndex<'_> {
+    fn movement_index(&self, gates: &[Gate]) -> MovementIndex<'_> {
         let mut crossing = CompactMap::<Vec<usize>>::default();
         for (index, gate) in gates.iter().enumerate() {
             crossing.entry(gate.input).or_default().push(index);
@@ -1413,33 +1110,209 @@ impl Query<'_> {
         // An arrival search walks movements backwards: (movement, tail) by head.
         let reverse = self.reversed.then(|| self.reverse_movements());
         MovementIndex {
-            corridor,
             crossing,
             reverse,
             targets: self.target_nodes.iter().copied().collect(),
         }
     }
 
-    /// Try the exact, clock-aware search with the bounds we already have.
-    /// An unfinished pass supplies no witness. A caller can then justify the
-    /// cost of stronger graph-wide bounds and use the full label workspace.
-    pub(super) fn point_within(
+    /// What `gates` and the terminals at `dated` leave to bound a point
+    /// witness by: the states between start and end, and for each the least
+    /// that an ending from there still adds.
+    pub(super) fn nearby(
         &self,
         gates: &[Gate],
-        final_remaining: &[f64],
+        dated: &[u32],
         masks: &mut SurfaceMasks,
-    ) -> Result<Option<PointWitness>, String> {
-        let labels = PROBE_LABELS;
-        #[cfg(test)]
-        let labels = FORCE_MOVEMENTS.get().unwrap_or(labels);
-        let index = self.movement_index(gates, self.corridor_ranks().count());
-        let pass = Pass {
-            clockless: false,
-            incumbent: f64::INFINITY,
-            labels,
+    ) -> Result<Nearby, String> {
+        let around = self.surroundings(gates, masks)?;
+        let ranks = &*self.hierarchy.graph.rank;
+        let meters = if self.constrained() {
+            let limit = self.distance_limit * (1. + 1e-9);
+            around.back(
+                ranks,
+                self.terminal_seeds(0., 1.),
+                |onward| onward.meters,
+                |place, meters| around.reached[place] + meters > limit,
+            )
+        } else {
+            Vec::new()
         };
-        let searched = self.search_movements(gates, final_remaining, masks, true, pass, &index)?;
-        Ok(searched.and_then(|s| s.sweep.2))
+        let useless = |place: usize, _: f64| meters.get(place) == Some(&f64::INFINITY);
+        // What each dated gate and terminal costs on the way to an ending.
+        let through = |per_meter: f64, remaining: &dyn Fn(usize) -> f64| {
+            let crossings = gates.iter().map(|gate| {
+                let road = self.movements.roads[gate.input as usize];
+                let meters = self.kernel.distances[road as usize] as f64 / 100.;
+                let exit = if self.reversed {
+                    gate.original_from
+                } else {
+                    self.movements.input.head[gate.input as usize]
+                };
+                let price = self.kernel.metric(road, self.options).1 + per_meter;
+                (
+                    gate.from,
+                    price * meters + remaining(ranks[exit as usize] as usize),
+                )
+            });
+            let endings = crossings.chain(dated.iter().map(|&state| (state, 0.)));
+            around.back(
+                ranks,
+                endings,
+                |onward| onward.price + per_meter * onward.meters,
+                useless,
+            )
+        };
+        let through_gates = through(0., &|rank| self.rate * self.lower_remaining[rank]);
+        let rates = || {
+            let ridden = around.onward.iter().filter(|onward| onward.meters > 0.);
+            ridden.map(|onward| onward.price / onward.meters)
+        };
+        let least = rates().fold(f64::INFINITY, f64::min);
+        // At a single price per metre, adding a charge leaves every pair of
+        // ways in the same order: distance and price are bounds enough.
+        let varied = least > 0. && rates().any(|rate| rate > least * (1. + 1e-9));
+        let priced = METER_CHARGES
+            .iter()
+            .filter(|_| self.constrained() && varied)
+            .map(|multiple| {
+                let per_meter = least * multiple;
+                let remaining = around.back(
+                    ranks,
+                    self.terminal_seeds(1., per_meter),
+                    |onward| onward.price + per_meter * onward.meters,
+                    useless,
+                );
+                let through_gates = through(per_meter, &|rank| {
+                    let place = (around.places[rank] as usize).checked_sub(1);
+                    place.map_or(f64::INFINITY, |place| remaining[place])
+                });
+                // The bounds are rounded down; the charge they take back for
+                // each unused metre is rounded up.
+                Priced {
+                    per_meter: per_meter * (1. + 1e-9),
+                    remaining,
+                    through_gates,
+                }
+            })
+            .collect();
+        Ok(Nearby {
+            places: around.places,
+            meters,
+            through_gates,
+            priced,
+        })
+    }
+
+    /// The states that a way from the start can use within the price ceiling
+    /// and the distance limit, and the movements between them.
+    fn surroundings(
+        &self,
+        gates: &[Gate],
+        masks: &mut SurfaceMasks,
+    ) -> Result<Surroundings, String> {
+        let index = self.movement_index(gates);
+        let ranks = &*self.hierarchy.graph.rank;
+        let ceiling = self.cap * (1. + 1e-8);
+        let usable = |rank: usize, meters: f64| {
+            meters <= self.distance_limit
+                && self.lower_start_price[rank] + self.rate * self.lower_remaining[rank] <= ceiling
+        };
+        let mut places = vec![0u32; ranks.len()];
+        let mut reached = Vec::<f64>::new();
+        // Nearest first, so that each place knows its least metres before the
+        // movements from there are listed.
+        let mut queue = std::collections::BinaryHeap::new();
+        for (state, label) in self.initial(masks)? {
+            queue.push(std::cmp::Reverse((Earliest(label.meters), state)));
+        }
+        let mut settled = Vec::new();
+        let mut steps = Vec::new();
+        let mut found = Vec::<(u32, Onward)>::new();
+        while let Some(std::cmp::Reverse((Earliest(meters), state))) = queue.pop() {
+            let rank = ranks[state as usize] as usize;
+            if places[rank] == 0 {
+                if !usable(rank, meters) {
+                    continue;
+                }
+                places[rank] = reached.len() as u32 + 1;
+                reached.push(meters);
+                settled.push(false);
+            }
+            let from = places[rank] - 1;
+            if std::mem::replace(&mut settled[from as usize], true) {
+                continue;
+            }
+            if from & 4095 == 0 && crate::deadline::expired() {
+                return Err(crate::deadline::MESSAGE.into());
+            }
+            self.steps(index.reverse, state, &mut steps);
+            for &(movement, to) in &steps {
+                let (price, length) = if self.steady[movement as usize] {
+                    let Some(path) = self.direct(movement, masks) else {
+                        continue;
+                    };
+                    (self.rate * path.seconds + path.excess, path.meters)
+                } else {
+                    let crossing = index.crossing.get(&movement).into_iter().flatten();
+                    if !crossing.into_iter().any(|&gate| gates[gate].from == state) {
+                        continue;
+                    }
+                    let road = self.movements.roads[movement as usize];
+                    let length = self.kernel.distances[road as usize] as f64 / 100.;
+                    (self.kernel.metric(road, self.options).1 * length, length)
+                };
+                let rank = ranks[to as usize] as usize;
+                let meters = reached[from as usize] + length;
+                if !usable(rank, meters) {
+                    continue;
+                }
+                if places[rank] == 0 {
+                    places[rank] = reached.len() as u32 + 1;
+                    reached.push(f64::INFINITY);
+                    settled.push(false);
+                }
+                let place = places[rank] - 1;
+                if meters < reached[place as usize] {
+                    reached[place as usize] = meters;
+                    queue.push(std::cmp::Reverse((Earliest(meters), to)));
+                }
+                found.push((
+                    place,
+                    Onward {
+                        from,
+                        price,
+                        meters: length,
+                    },
+                ));
+            }
+        }
+        let mut offsets = vec![0u32; reached.len() + 1];
+        for &(place, _) in &found {
+            offsets[place as usize] += 1;
+        }
+        for i in 1..offsets.len() {
+            offsets[i] += offsets[i - 1];
+        }
+        let mut onward = vec![
+            Onward {
+                from: 0,
+                price: 0.,
+                meters: 0.
+            };
+            found.len()
+        ];
+        for (place, movement) in found {
+            let next = &mut offsets[place as usize];
+            *next -= 1;
+            onward[*next as usize] = movement;
+        }
+        Ok(Surroundings {
+            places,
+            reached,
+            offsets,
+            onward,
+        })
     }
 
     /// The movement search. A point witness first searches without clocks:
@@ -1448,18 +1321,19 @@ impl Query<'_> {
     /// exact when no label it replaced could reach a dated gate or terminal
     /// within its best ending; otherwise its price bounds the exact search
     /// that follows. Both share one label workspace.
-    fn search_wide(
+    fn search(
         &self,
         gates: &[Gate],
         final_remaining: &[f64],
         masks: &mut SurfaceMasks,
         witness: bool,
-        corridor: usize,
-    ) -> Result<ProfileSweep, String> {
-        let index = self.movement_index(gates, corridor);
+    ) -> Result<Found, String> {
+        let index = self.movement_index(gates);
         let exhausted = || "Dated movement search exceeded its label workspace".to_owned();
         // Without a dated gate in reach, the exact search is already clockless.
-        let dated = self.lower_through_gates.iter().any(|cost| cost.is_finite());
+        let dated = self
+            .nearby
+            .is_some_and(|nearby| nearby.through_gates.iter().any(|cost| cost.is_finite()));
         let mut pass = Pass {
             clockless: false,
             incumbent: f64::INFINITY,
@@ -1474,25 +1348,23 @@ impl Query<'_> {
                 .search_movements(gates, final_remaining, masks, witness, clockless, &index)?
                 .ok_or_else(exhausted)?;
             if first.exact {
-                return Ok(first.sweep);
+                return Ok(first.found);
             }
             pass.incumbent = first
-                .sweep
+                .found
                 .1
                 .first()
                 .map_or(f64::INFINITY, |&(cost, _)| cost);
             pass.labels -= first.settled;
         }
         self.search_movements(gates, final_remaining, masks, witness, pass, &index)?
-            .map(|searched| searched.sweep)
+            .map(|searched| searched.found)
             .ok_or_else(exhausted)
     }
 
-    /// The labels the profile sweep reaches, found by one time-dependent
-    /// search over the movement graph itself. Every dated gate is applied at
-    /// the label's actual time, and roots and endings are reported as
-    /// `run_profiles` reports them. Labels are settled in order of elapsed
-    /// time, except for a point witness: it settles them in order of their
+    /// One time-dependent search over the movement graph itself. Every dated
+    /// gate is applied at the label's actual time. Labels are settled in
+    /// order of elapsed time, except for a point witness: it settles them in order of their
     /// least possible price and stops once that exceeds an ending it found,
     /// since no unsettled label can then end as cheaply.
     fn search_movements(
@@ -1537,13 +1409,17 @@ impl Query<'_> {
         let key = |label: &Label, rank: usize| {
             if by_price {
                 let price = self.rate * label.elapsed + label.excess;
+                let least = price + self.rate * self.lower_remaining[rank];
+                let Some(nearby) = self.nearby else {
+                    return least;
+                };
+                let Some(place) = nearby.place(rank) else {
+                    return f64::INFINITY;
+                };
                 let unused = self.distance_limit - label.meters;
-                self.priced.iter().fold(
-                    price + self.rate * self.lower_remaining[rank],
-                    |least, bound| {
-                        least.max(price + bound.remaining[rank] - bound.per_meter * unused)
-                    },
-                )
+                nearby.priced.iter().fold(least, |least, bound| {
+                    least.max(price + bound.remaining[place] - bound.per_meter * unused)
+                })
             } else {
                 label.elapsed
             }
@@ -1653,7 +1529,7 @@ impl Query<'_> {
                         |label: &Label| through(label, rank),
                         bound,
                     ) {
-                        arena[added as usize].trail = trail.step(prefix.trail, movement | VIA);
+                        arena[added as usize].trail = trail.step(prefix.trail, movement);
                         queue.push(Next(key(&next, rank), to, added));
                     }
                     continue;
@@ -1745,7 +1621,7 @@ impl Query<'_> {
                     }
                     let next = Label {
                         scope: known,
-                        trail: trail.step(prefix.trail, gate.input | VIA),
+                        trail: trail.step(prefix.trail, gate.input),
                         ..next
                     };
                     self.put_label(previous, next, masks);
@@ -1782,17 +1658,12 @@ impl Query<'_> {
         };
         trace("BIKE_TEMPORAL_HIERARCHY", || {
             serde_json::json!({
-                "variableMovements":gates.len(),"movementSearch":true,"clockless":clockless,"corridorRanks":indexes.corridor,"postGateRoots":roots.len(),
+                "variableMovements":gates.len(),"clockless":clockless,"nearbyStates":self.nearby.map(|nearby| nearby.through_gates.len()),"postGateRoots":roots.len(),
                 "settledLabels":settled,"movementSearchMs":search_ms,
                 "portalLabelCount":gate_prefixes.values().map(Vec::len).sum::<usize>(),
                 "partialGateTerminalsMs":ms(started),
             })
         });
-        let empty = Profiles {
-            up: CompactMap::default(),
-            down: CompactMap::default(),
-            paths: Vec::new(),
-        };
         let point = endings
             .first()
             .filter(|result| witness && result.value.0.is_finite())
@@ -1805,7 +1676,7 @@ impl Query<'_> {
                     destination: if self.reversed { a } else { b },
                     seed_state: result.label.map(|label| label.state),
                     steps: result.label.map_or_else(Vec::new, |label| {
-                        trail.movements(label.trail, &empty, self.reversed)
+                        trail.movements(label.trail, self.reversed)
                     }),
                 }
             });
@@ -1815,7 +1686,7 @@ impl Query<'_> {
             .first()
             .map_or(f64::INFINITY, |ending| ending.value.0);
         Ok(Some(Searched {
-            sweep: (
+            found: (
                 roots,
                 endings.into_iter().map(|ending| ending.value).collect(),
                 point,
@@ -1823,185 +1694,5 @@ impl Query<'_> {
             exact: !clockless || clock_free.get() > ceiling.min(cheapest * (1. + 1e-9)),
             settled,
         }))
-    }
-
-    fn run_profiles(
-        &self,
-        gates: &[Gate],
-        final_remaining: &[f64],
-        masks: &mut SurfaceMasks,
-        witness: bool,
-    ) -> Result<ProfileSweep, String> {
-        let corridor = self.corridor_ranks().count();
-        if self.wide(corridor) {
-            return self.search_wide(gates, final_remaining, masks, witness, corridor);
-        }
-        let mut trail = Trail {
-            enabled: witness,
-            legs: Vec::new(),
-        };
-        let started = Instant::now();
-        // A corridor whose profiles outgrow their workspace is resolved by the
-        // movement search instead.
-        let Ok(profiles) = self.customize(masks) else {
-            return self.search_wide(gates, final_remaining, masks, witness, corridor);
-        };
-        let customize_ms = ms(started);
-        let started = Instant::now();
-        let mut pending = self.initial(masks)?;
-        let mut gate_prefixes = CompactMap::<Vec<Label>>::default();
-        let mut gate_exits = CompactMap::<Vec<Label>>::default();
-        let mut rounds = 0;
-        while !pending.is_empty() && !gates.is_empty() {
-            rounds += 1;
-            if rounds > 128 {
-                return self.search_wide(gates, final_remaining, masks, witness, corridor);
-            }
-            let reached = self.sweep(&profiles, &pending, masks, &mut trail);
-            pending.clear();
-            for gate in gates {
-                let rank = self.hierarchy.graph.rank[gate.from as usize];
-                let Some(prefixes) = reached.get(&rank) else {
-                    continue;
-                };
-                let state = self.movements.states.state(gate.original_from);
-                let incoming = (state.incoming != NONE).then_some(state.incoming);
-                let history = &self.movements.states.turns[state.turns as usize];
-                let edge = self.movements.roads[gate.input as usize];
-                let next_forward = self.movements.input.head[gate.input as usize];
-                let to = if self.reversed {
-                    gate.original_from
-                } else {
-                    next_forward
-                };
-                let required = self.movements.states.state(next_forward).turns as usize;
-                let meters = self.kernel.distances[edge as usize] as f64 / 100.;
-                let (seconds, price) = self.kernel.metric(edge, self.options);
-                for prefix in prefixes {
-                    let scope = masks.intersect(prefix.scope, gate.scope);
-                    if scope == 0 {
-                        continue;
-                    }
-                    self.put_label(gate_prefixes.entry(rank).or_default(), *prefix, masks);
-                    let elapsed = if self.reversed {
-                        self.kernel
-                            .latest_arrival_movement(
-                                history,
-                                incoming,
-                                state.node,
-                                edge,
-                                Some(&self.movements.states.turns[required]),
-                                self.clock,
-                                -prefix.elapsed - seconds * meters,
-                                -self.horizon,
-                            )?
-                            .map(|entry| -entry)
-                    } else {
-                        self.kernel
-                            .movements(
-                                history,
-                                incoming,
-                                state.node,
-                                edge,
-                                self.clock,
-                                prefix.elapsed,
-                                MovementPolicy::Wait,
-                                true,
-                            )?
-                            .into_iter()
-                            .find(|(_, turns)| *turns == self.movements.states.turns[required])
-                            .map(|(departure, _)| departure + seconds * meters)
-                    };
-                    let Some(elapsed) = elapsed else {
-                        continue;
-                    };
-                    let next = Label {
-                        elapsed,
-                        excess: prefix.excess + (price - self.rate * seconds).max(0.) * meters,
-                        meters: prefix.meters + meters,
-                        scope,
-                        ..*prefix
-                    };
-                    let remaining =
-                        final_remaining[self.hierarchy.graph.rank[to as usize] as usize];
-                    if next.meters > self.distance_limit
-                        || next.elapsed > self.horizon
-                        || self.rate * (next.elapsed + remaining) + next.excess
-                            > self.cap * (1. + 1e-8)
-                    {
-                        continue;
-                    }
-                    let previous = gate_exits.entry(to).or_default();
-                    let before = previous.len();
-                    let known = previous.iter().fold(next.scope, |mut unknown, known| {
-                        if known.elapsed <= next.elapsed
-                            && known.excess <= next.excess
-                            && (!self.constrained() || known.meters <= next.meters)
-                        {
-                            unknown = masks.subtract(unknown, known.scope);
-                        }
-                        unknown
-                    });
-                    if known != 0 {
-                        let next = Label {
-                            scope: known,
-                            trail: trail.step(prefix.trail, gate.input | VIA),
-                            ..next
-                        };
-                        self.put_label(previous, next, masks);
-                        pending.push((to, next));
-                    } else {
-                        debug_assert_eq!(previous.len(), before);
-                    }
-                }
-            }
-        }
-        let sweep_ms = ms(started);
-        let roots: Vec<_> = gate_exits
-            .into_iter()
-            .flat_map(|(node, labels)| labels.into_iter().map(move |label| (node, label)))
-            .collect();
-        let started = Instant::now();
-        let endings = if self.constrained() || self.reversed || witness {
-            // The scalar minimum cannot certify a binding distance limit.
-            // Keep all undominated metres, price and time on the same
-            // ranked shortcuts through the terminal sweep.
-            let mut seeds = self.initial(masks)?;
-            seeds.extend_from_slice(&roots);
-            let values = self.sweep(&profiles, &seeds, masks, &mut trail);
-            self.finish(TerminalLabels::Ranked(&values), masks, false)?
-        } else {
-            self.finish(TerminalLabels::Ranked(&gate_prefixes), masks, false)?
-        };
-        trace("BIKE_TEMPORAL_HIERARCHY", || {
-            serde_json::json!({
-                "variableMovements":gates.len(),"rounds":rounds,"corridorRanks":corridor,"postGateRoots":roots.len(),
-                "profileVariants":profiles.paths.len(),
-                "portalLabelCount":gate_prefixes.values().map(Vec::len).sum::<usize>(),
-                "profileCustomizationMs":customize_ms,"rankSweepMs":sweep_ms,
-                "partialGateTerminalsMs":ms(started),
-            })
-        });
-        let point = endings
-            .first()
-            .filter(|result| witness && result.value.0.is_finite())
-            .map(|result| {
-                let (a, b) = (result.seed as usize, result.terminal as usize);
-                PointWitness {
-                    cost: result.value.0,
-                    elapsed: result.value.1,
-                    origin: if self.reversed { b } else { a },
-                    destination: if self.reversed { a } else { b },
-                    seed_state: result.label.map(|label| label.state),
-                    steps: result.label.map_or_else(Vec::new, |label| {
-                        trail.movements(label.trail, &profiles, self.reversed)
-                    }),
-                }
-            });
-        Ok((
-            roots,
-            endings.into_iter().map(|ending| ending.value).collect(),
-            point,
-        ))
     }
 }

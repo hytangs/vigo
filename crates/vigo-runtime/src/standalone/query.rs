@@ -205,6 +205,19 @@ impl City {
     pub fn execute_detailed(&mut self, command: &str, request: &Value) -> Result<Value> {
         self.execute_output(command, request, true)
     }
+    /// The public Result. The journeys of a Matrix may come beside it, written
+    /// out already; it then lacks them.
+    pub(crate) fn execute_written(
+        &mut self,
+        command: &str,
+        request: &Value,
+    ) -> Result<(Value, Option<crate::presentation::WrittenJourneys>)> {
+        self.write_matrix_journeys = command == "matrix";
+        let result = self.execute_output(command, request, false);
+        self.write_matrix_journeys = false;
+        let journeys = self.written_journeys.take();
+        Ok((result?, journeys))
+    }
     fn execute_output(&mut self, command: &str, request: &Value, detailed: bool) -> Result<Value> {
         if request.get("monteCarlo").is_some() {
             let result = self.monte_carlo(command, request, detailed);
@@ -309,6 +322,9 @@ impl City {
         } else {
             vigo_model::MatrixArrayEncoding::Json
         });
+        self.share_matrix_rides = self.write_matrix_journeys
+            && self.public_matrix_encoding.is_some()
+            && request["includeJourneys"] == true;
         self.profile_point_search =
             matches!(request["diagnostics"].as_str(), Some("profile" | "trace"));
         self.select_public_choices = command == "route"
@@ -429,6 +445,7 @@ impl City {
         self.full_access_evidence = false;
         self.indexed_matrix_journeys = false;
         self.public_matrix_encoding = None;
+        self.share_matrix_rides = false;
         let release_memory = previous_preparations != self.timetable_preparations
             || previous_evictions != self.timetable_cache.evictions
             || previous_networks != (self.bike.is_some(), self.drive.is_some())
@@ -509,7 +526,8 @@ impl City {
             // both trees as they existed at formatting time.
             let raw_bytes =
                 super::memory::output_accounting().then(|| super::memory::Heap::heap_bytes(&raw));
-            let result = crate::presentation::format_owned(command, projection, raw);
+            let (result, journeys) = crate::presentation::format_written(command, projection, raw);
+            self.written_journeys = journeys;
             if let Some(raw_bytes) = raw_bytes {
                 super::memory::record_output_bytes(command, raw_bytes, &result);
             }
@@ -2166,7 +2184,11 @@ impl City {
                 })
                 .collect()
         };
-        let mut materialization = super::materialize::MatrixMaterializationCache::default();
+        let mut materialization = if self.share_matrix_rides && !compact {
+            super::materialize::MatrixMaterializationCache::sharing_rides()
+        } else {
+            super::materialize::MatrixMaterializationCache::default()
+        };
         let mut journeys = result
             .journeys
             .take()
@@ -2353,6 +2375,9 @@ impl City {
             "searchPairs":search_origins.len() * search_destinations.len(),
             "uniqueOrigins":search_origins.len(),
             "uniqueDestinations":search_destinations.len()});
+        if let Some(rides) = materialization.take_rides() {
+            output["rides"] = Value::Array(rides);
+        }
         if !origin_access.is_empty() || !destination_access.is_empty() {
             output["access"] = json!({"origins":origin_access,"destinations":destination_access});
         }
@@ -2758,7 +2783,7 @@ impl City {
                     opt.arrive,
                     Some(opt.time),
                 )?;
-                let diagnostics = json!({"algorithm":if r.shared_fields > 0 {"bike_movement_cch_matrix"} else {"bike_movement_cch"},
+                let diagnostics = json!({"algorithm":"bike_movement_cch_matrix",
                     "sharedFields":r.shared_fields,
                     "certifiedPairs":r.certified_pairs,"pointQueries":r.point_queries,
                     "uniqueOrigins":r.unique_origins,"uniqueDestinations":r.unique_destinations,

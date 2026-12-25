@@ -190,6 +190,44 @@ fn reusable_cch_targets_match_dijkstra_after_empty_queries_and_epoch_wrap() {
 }
 
 #[test]
+fn street_passes_match_dijkstra_for_any_number_of_places() {
+    let mut state = 7_u32;
+    let mut next = |bound: u32| {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        (state >> 16) % bound
+    };
+    let mut sweep = street_sweep::StreetSweep::new();
+    for seed in 1..=12 {
+        let graph = fixture(seed);
+        let structure = cch::Cch::build(&graph, &cch::degree_order(&graph));
+        let metric = structure.customize(&graph.weight);
+        let view = structure.view();
+        for count in [1, 2, 3, 5, 16] {
+            let targets: Vec<_> = (0..1 + next(20)).map(|_| next(31)).collect();
+            let limit = [40, cch::INF_WEIGHT - 1][seed as usize % 2];
+            let metric = metric.view();
+            let mut toward = sweep.toward(&view, metric.forward, metric.backward, &targets);
+            // The next pass starts from other places.
+            for _ in 0..3 {
+                let places: Vec<Vec<_>> = (0..count)
+                    .map(|_| (0..next(4)).map(|_| (next(31), next(30))).collect())
+                    .collect();
+                let expected: Vec<_> = places
+                    .iter()
+                    .map(|sources| reference_distances(&graph, sources))
+                    .collect();
+                for (&target, row) in targets.iter().zip(toward.pass(&places, limit)) {
+                    for (expected, &distance) in expected.iter().zip(row) {
+                        let expected = expected[target as usize];
+                        assert!(distance == expected || distance.min(expected) > limit);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn owned_and_borrowed_paths_match_one_shot_across_metric_changes() {
     for seed in 1..=8 {
         let graph = fixture(seed);

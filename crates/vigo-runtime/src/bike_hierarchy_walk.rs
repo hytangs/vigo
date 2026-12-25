@@ -210,17 +210,9 @@ pub(super) struct WalkHierarchy {
     structure: Topology,
     nodes: index::Column<u32>,
     forward: Metric,
-    backward: Backward,
-}
-
-/// Walking links almost always exist in both directions with equal lengths,
-/// so the backward metric differs from the forward one on very few arcs.
-enum Backward {
-    /// Bit-identical to the forward metric.
-    Same,
-    /// The forward metric except on these arcs.
-    Sparse(Overrides),
-    Full(Metric),
+    /// Walking links almost always exist in both directions with equal lengths,
+    /// so the backward metric is the forward one except on a few arcs.
+    backward: Option<Overrides>,
 }
 
 struct Overrides {
@@ -471,47 +463,35 @@ impl WalkHierarchy {
         for level in levels.iter() {
             // SAFETY: see WalkTriangles; each rank appears once per height.
             let relax = |&x: &u32| unsafe { shared.relax(&view, x as usize) };
-            if level.len() < 256 {
-                level.iter().for_each(relax);
-            } else {
-                use rayon::prelude::*;
-                level.par_iter().for_each(relax);
-            }
+            use rayon::prelude::*;
+            let ranks = level.par_iter().with_min_len(cch::RANKS_PER_TASK);
+            ranks.for_each(relax);
         }
-        let backward = match backward {
-            None => Backward::Same,
-            Some(full) => {
-                let differing: Vec<usize> = (0..full.meters.len())
-                    .filter(|&arc| {
-                        full.meters[arc].to_bits() != forward.meters[arc].to_bits()
-                            || full.via[arc] != forward.via[arc]
-                    })
-                    .collect();
-                if differing.len() > full.meters.len() / 8 {
-                    Backward::Full(full)
-                } else {
-                    let words = view.rank.len().div_ceil(64);
-                    let (mut tails, mut heads) = (vec![0u64; words], vec![0u64; words]);
-                    for x in 0..view.rank.len() {
-                        let arcs = view.up_first_out[x] as usize..view.up_first_out[x + 1] as usize;
-                        for arc in arcs {
-                            if differing.binary_search(&arc).is_ok() {
-                                tails[x / 64] |= 1 << (x % 64);
-                                let y = view.up_head[arc] as usize;
-                                heads[y / 64] |= 1 << (y % 64);
-                            }
-                        }
+        let backward = backward.map(|full| {
+            let words = view.rank.len().div_ceil(64);
+            let mut overrides = Overrides {
+                arcs: Vec::new(),
+                meters: Vec::new(),
+                via: Vec::new(),
+                tails: vec![0; words],
+                heads: vec![0; words],
+            };
+            for x in 0..view.rank.len() {
+                for arc in view.up_first_out[x] as usize..view.up_first_out[x + 1] as usize {
+                    let (meters, via) = (full.meters[arc], full.via[arc]);
+                    if meters.to_bits() != forward.meters[arc].to_bits() || via != forward.via[arc]
+                    {
+                        overrides.arcs.push(arc as u32);
+                        overrides.meters.push(meters);
+                        overrides.via.push(via);
+                        overrides.tails[x / 64] |= 1 << (x % 64);
+                        let y = view.up_head[arc] as usize;
+                        overrides.heads[y / 64] |= 1 << (y % 64);
                     }
-                    Backward::Sparse(Overrides {
-                        arcs: differing.iter().map(|&arc| arc as u32).collect(),
-                        meters: differing.iter().map(|&arc| full.meters[arc]).collect(),
-                        via: differing.iter().map(|&arc| full.via[arc]).collect(),
-                        tails,
-                        heads,
-                    })
                 }
             }
-        };
+            overrides
+        });
         Ok(Self {
             structure,
             nodes: nodes.into(),
@@ -529,17 +509,9 @@ impl WalkHierarchy {
     }
 
     fn backward(&self) -> Directed<'_> {
-        match &self.backward {
-            Backward::Same => self.forward(),
-            Backward::Sparse(overrides) => Directed {
-                overrides: Some(overrides),
-                ..self.forward()
-            },
-            Backward::Full(metric) => Directed {
-                meters: &metric.meters,
-                via: &metric.via,
-                overrides: None,
-            },
+        Directed {
+            overrides: self.backward.as_ref(),
+            ..self.forward()
         }
     }
 
@@ -547,16 +519,12 @@ impl WalkHierarchy {
     pub fn memory(&self) -> (usize, usize) {
         let full = |m: &Metric| m.meters.capacity() * 8 + m.via.capacity() * 4;
         let metrics = full(&self.forward)
-            + match &self.backward {
-                Backward::Same => 0,
-                Backward::Sparse(o) => {
-                    o.arcs.capacity() * 4
-                        + o.meters.capacity() * 8
-                        + o.via.capacity() * 4
-                        + (o.tails.capacity() + o.heads.capacity()) * 8
-                }
-                Backward::Full(metric) => full(metric),
-            };
+            + self.backward.as_ref().map_or(0, |o| {
+                o.arcs.capacity() * 4
+                    + o.meters.capacity() * 8
+                    + o.via.capacity() * 4
+                    + (o.tails.capacity() + o.heads.capacity()) * 8
+            });
         let topology = match &self.structure {
             Topology::Mapped(_) => 0,
             Topology::Owned(cch) => {

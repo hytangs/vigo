@@ -839,15 +839,10 @@ pub(super) fn compile_with_previous(
             continue;
         };
         // One pair of IDs suffices to recover all service dates via the
-        // schedule index. If the index exceeds its budget, rebuild on a
-        // terminal change instead of risking an incomplete dependency set.
+        // schedule index.
         if let Some(index) = &mut dependencies {
-            if index.len() + sources.len() + targets.len() > 524_288 {
-                dependencies = None;
-            } else {
-                let pair = (sources[0] as u32, targets[0] as u32);
-                index.extend(sources.iter().chain(targets).map(|&i| (i as u32, pair)));
-            }
+            let pair = (sources[0] as u32, targets[0] as u32);
+            index.extend(sources.iter().chain(targets).map(|&i| (i as u32, pair)));
         }
         for &source in sources {
             let end = starts[source + 1] as usize - 1;

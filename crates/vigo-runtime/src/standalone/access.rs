@@ -431,9 +431,7 @@ mod paths {
 
 impl AccessContext {
     pub(super) fn decode(text: &str) -> vigo_format::FormatResult<(Value, Self)> {
-        if text.len() >= 1024 * 1024
-            && let Some(result) = Self::parallel(text)
-        {
+        if let Some(result) = Self::parallel(text) {
             return Ok(result);
         }
         vigo_format::Snapshot::metadata(text)
@@ -450,10 +448,9 @@ impl AccessContext {
         // Check that the marker is a direct field of the outer metadata.
         // A nested or escaped occurrence cannot finish this JSON object.
         let prefix = head.strip_prefix("{\"metadata\":")?;
-        if prefix.len() > 65536
-            || !serde_json::from_str::<Value>(&format!("{prefix}}}"))
-                .ok()?
-                .is_object()
+        if !serde_json::from_str::<Value>(&format!("{prefix}}}"))
+            .ok()?
+            .is_object()
         {
             return None;
         }

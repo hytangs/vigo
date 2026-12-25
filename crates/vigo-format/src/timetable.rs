@@ -173,6 +173,8 @@ impl std::hash::Hasher for IdHasher {
 }
 /// A map keyed by prepared identifiers, hashed with [`IdHasher`].
 pub type IdMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<IdHasher>>;
+/// A set of prepared identifiers, hashed with [`IdHasher`].
+pub type IdSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<IdHasher>>;
 
 mod scan {
     mod compact;
@@ -1124,32 +1126,12 @@ mod scan {
         Ok(store)
     }
 
-    /// Restrict large compiled stores to whole active trips. Small stores,
-    /// missing indexes and broad selections keep the sequential range scan.
+    /// Restrict a compiled store to whole active trips. A store without the
+    /// index keeps the sequential range scan.
     fn service_filter(db: &Connection, services: &[String]) -> Option<String> {
-        let count: i64 = db
-            .query_row(
-                "SELECT count(*) FROM trips INDEXED BY trips_service",
-                [],
-                |r| r.get(0),
-            )
+        db.prepare("SELECT 1 FROM trips INDEXED BY trips_service")
             .ok()?;
-        if count < 20_000 {
-            return None;
-        }
-        let selected = serde_json::to_string(services).ok()?;
-        let active: i64 = db
-            .query_row(
-                "SELECT count(*) FROM trips INDEXED BY trips_service
-             WHERE service_id IN (SELECT value FROM json_each(?1))",
-                [&selected],
-                |r| r.get(0),
-            )
-            .ok()?;
-        if active >= count / 2 {
-            return None;
-        }
-        Some(selected)
+        serde_json::to_string(services).ok()
     }
 
     fn selected_trips(db: &Connection, selected: &str) -> Option<Vec<String>> {

@@ -1,6 +1,7 @@
 use super::query::{Candidates, Options, Point};
 use super::walking::{WalkPaths, street_path_key};
 use super::{City, Result, memory::Heap};
+use crate::presentation::SHARED_RIDE;
 use crate::{ShapeGeometry, StreetPathResult, TimetableMatrixJourney, TimetableMatrixLeg};
 use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
@@ -48,9 +49,41 @@ pub(crate) struct MatrixMaterializationCache {
     trip_details: HashMap<String, Value>,
     bytes: usize,
     parked: Option<Vec<Value>>,
+    rides: Option<SharedRides>,
     /// Walk paths searched ahead for this request, by exact search input.
     paths: HashMap<[u64; 6], StreetPathResult>,
 }
+
+/// The rides of a Matrix whose journeys are written out, each built once. A
+/// journey holds what its walks need to know of a ride, and the ride's number.
+#[derive(Default)]
+struct SharedRides {
+    /// By leg, departure and arrival.
+    numbers: HashMap<(LegKey, [u64; 2]), usize>,
+    outlines: Vec<Value>,
+    rides: Vec<Value>,
+}
+impl SharedRides {
+    fn key(leg: &TimetableMatrixLeg, access: [&Candidates; 2]) -> (LegKey, [u64; 2]) {
+        (
+            MatrixMaterializationCache::key(leg, access),
+            [leg.departure, leg.arrival].map(f64::to_bits),
+        )
+    }
+    fn keep(&mut self, key: (LegKey, [u64; 2]), ride: Value) -> Value {
+        let number = self.rides.len();
+        let mut outline = json!({"kind":"ride","route":{"type":ride["route"]["type"]}});
+        for end in ["fromStopId", "toStopId"] {
+            outline[end] = ride[end].clone();
+        }
+        outline[SHARED_RIDE] = json!(number);
+        self.numbers.insert(key, number);
+        self.outlines.push(outline.clone());
+        self.rides.push(ride);
+        outline
+    }
+}
+
 /// A request's cached journeys are freed with its response trees, off the
 /// request path: a departure window caches thousands of small legs.
 impl Drop for MatrixMaterializationCache {
@@ -73,6 +106,18 @@ impl MatrixMaterializationCache {
         let mut cache = Self::default();
         cache.parked = Some(vec![]);
         cache
+    }
+
+    /// A cache that keeps each ride once, for journeys that are written out.
+    pub(crate) fn sharing_rides() -> Self {
+        let mut cache = Self::default();
+        cache.rides = Some(SharedRides::default());
+        cache
+    }
+
+    /// The rides kept, by number, if this cache shares them.
+    pub(crate) fn take_rides(&mut self) -> Option<Vec<Value>> {
+        Some(self.rides.take()?.rides)
     }
 
     /// Move a journey's `PARKED_FIELDS` aside, when parking.
@@ -723,15 +768,41 @@ impl City {
     ) -> Result<Value> {
         let [origin, destination] = endpoints;
         let journey = self.expand_transfer_journey(journey)?;
-        let mut value = serde_json::to_value(journey.as_ref())?;
-        for (i, leg) in journey.legs.iter().enumerate() {
+        let TimetableMatrixJourney {
+            departure,
+            arrival,
+            boardings,
+            walking_seconds,
+            ride_seconds,
+            waiting_seconds,
+            legs,
+        } = journey.as_ref();
+        let mut value = json!({"departure":departure,"arrival":arrival,"boardings":boardings,
+            "walkingSeconds":walking_seconds,"rideSeconds":ride_seconds,
+            "waitingSeconds":waiting_seconds});
+        let mut values: Vec<Value> = Vec::with_capacity(legs.len());
+        for (i, leg) in legs.iter().enumerate() {
             let t = self.timetable.as_ref().ok_or("Timetable not active")?;
-            let v = &mut value["legs"][i];
+            let shared = cache
+                .as_ref()
+                .and_then(|c| c.rides.as_ref())
+                .filter(|_| leg.trip.is_some())
+                .map(|rides| (rides, SharedRides::key(leg, access)));
+            if let Some((rides, key)) = &shared
+                && let Some(&number) = rides.numbers.get(key)
+            {
+                values.push(rides.outlines[number].clone());
+                continue;
+            }
+            let shared = shared.map(|(_, key)| key);
+            values.push(serde_json::to_value(leg)?);
+            let v = values.last_mut().unwrap();
             // A small ranked response normally uses each ride once. With
             // lines disabled, copying and weighing its entire call list costs
             // more than reusing the City metadata. Still share street paths.
             let key = cache
                 .as_ref()
+                .filter(|_| shared.is_none())
                 .filter(|_| {
                     leg.trip.is_none() || !self.select_public_choices || !self.omit_leg_lines
                 })
@@ -884,12 +955,19 @@ impl City {
                 }
             }
             leg_clocks(v, leg);
+            if let (Some(rides), Some(key)) =
+                (cache.as_mut().and_then(|c| c.rides.as_mut()), shared)
+            {
+                *v = rides.keep(key, v.take());
+                continue;
+            }
             if let (Some(cache), Some(key)) = (cache.as_deref_mut(), key) {
                 // A parking cache saves and returns the light leg.
                 cache.park_leg(v);
                 cache.insert(key, v);
             }
         }
+        value["legs"] = Value::Array(values);
         value["departureMinutes"] = json!(journey.departure / 60.);
         value["arrivalMinutes"] = json!(journey.arrival / 60.);
         value["durationMinutes"] = json!((journey.arrival - journey.departure) / 60.);

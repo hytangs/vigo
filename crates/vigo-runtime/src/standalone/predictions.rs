@@ -224,7 +224,6 @@ impl Predictions {
     ) -> Option<usize> {
         let mut edits = HashMap::<u32, Vec<SegmentClock>>::new();
         let mut boundaries = HashSet::new();
-        let mut total = 0;
         for (a, b) in pairs {
             if a.trip != b.trip || a.stops.len() != b.stops.len() {
                 return None;
@@ -249,10 +248,6 @@ impl Predictions {
             for (j, (u, v)) in a.stops.windows(2).zip(b.stops.windows(2)).enumerate() {
                 if u[0].departure == v[0].departure && u[1].arrival == v[1].arrival {
                     continue;
-                }
-                total += 1;
-                if total > 256 {
-                    return None;
                 }
                 if (j == 0 && u[0].departure != v[0].departure)
                     || (j + 2 == a.stops.len() && u[1].arrival != v[1].arrival)
@@ -285,7 +280,7 @@ impl Predictions {
             }
             for (trip, part) in copies {
                 for c in &changes {
-                    if c.offset >= part.len || plan.len() >= 256 {
+                    if c.offset >= part.len {
                         return None;
                     }
                     plan.push(SegmentClock {

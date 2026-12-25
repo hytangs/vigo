@@ -1816,6 +1816,10 @@ fn respond(
     )
 }
 
+/// What TCP sends before it first waits for the client: ten segments, by RFC
+/// 6928. A body within it arrives no sooner for being smaller.
+const FIRST_FLIGHT: usize = 10 * 1460;
+
 fn accepts_gzip(value: &[u8]) -> bool {
     let mut wildcard = false;
     for coding in value.split(|&b| b == b',') {
@@ -1851,7 +1855,7 @@ fn respond_with_headers(
     let lease = wire
         .gzip
         .as_ref()
-        .filter(|_| body.len() >= 8192)
+        .filter(|_| body.len() > FIRST_FLIGHT)
         .and_then(|budget| budget.budget.reserve(body.len(), budget.limit));
     let mut compressed = Vec::new();
     let (body, encoding) = if lease.is_some() {
