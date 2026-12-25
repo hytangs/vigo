@@ -782,11 +782,11 @@ physical trip on a path keeps only its place there and, where its stop
 sequences skip numbers, those numbers; its times and stops are the path's. Limits
 (512 trips per path, 200,000 paths, and four times the original segment count
 with a 100,000-segment floor) fail explicitly rather than truncate results.
-Path retention is also capped at one million trip references. Before copying
-columns, an estimate including spare vector capacity, physical trip places, path
-storage and name tables must fit one eighth of detected memory capacity, up to
-512 MiB (512 MiB where the capacity is unknown).
-This bounds estimated additional allocations; it is not a process RSS guarantee.
+Path retention is also capped at one million trip references. Before writing
+the joined columns, their size and that of the name tables and physical trip
+places must fit the memory still free under the container's or machine's limit,
+counting file cache the system can take back. Where the system does not report
+it (macOS, Windows), this check is skipped.
 
 A public transit leg following an in-seat continuation has
 `continuation: { "type": "stay_aboard", "durationSeconds": 300 }`, for example.

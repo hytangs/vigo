@@ -27,10 +27,11 @@ pub(crate) struct TimetableCache {
     clock: u64,
     pub(crate) budget: usize,
     /// Without `VIGO_TIMETABLE_CACHE_BYTES`, the budget grows to retain one
-    /// inactive view of this City's own size, up to this limit. A large
-    /// City's other service day or clock is otherwise prepared again on
-    /// every switch, as arrive-by windows near the day's start do.
-    pub(crate) growth_limit: Option<usize>,
+    /// inactive view of this City's own size while there is room to prepare
+    /// another. A large City's other service day or clock is otherwise
+    /// prepared again on every switch, as arrive-by windows near the day's
+    /// start do.
+    pub(crate) grows: bool,
     pub(crate) bytes: usize,
     pub(crate) hits: u64,
     pub(crate) evictions: u64,
@@ -38,17 +39,16 @@ pub(crate) struct TimetableCache {
 
 impl TimetableCache {
     pub(crate) fn from_env() -> Result<Self> {
-        let (budget, growth_limit) = match std::env::var("VIGO_TIMETABLE_CACHE_BYTES") {
+        let (budget, grows) = match std::env::var("VIGO_TIMETABLE_CACHE_BYTES") {
             Ok(value) => (
                 value
                     .parse::<usize>()
                     .map_err(|_| "VIGO_TIMETABLE_CACHE_BYTES must be a nonnegative integer")?,
-                None,
+                false,
             ),
-            Err(std::env::VarError::NotPresent) => (
-                crate::resources::cache_budget(DEFAULT_BYTES, 32),
-                Some(crate::resources::memory_capacity().map_or(usize::MAX, |bytes| bytes / 16)),
-            ),
+            Err(std::env::VarError::NotPresent) => {
+                (crate::resources::cache_budget(DEFAULT_BYTES, 32), true)
+            }
             Err(error) => return Err(error.into()),
         };
         Ok(Self {
@@ -56,7 +56,7 @@ impl TimetableCache {
             sources: VecDeque::new(),
             clock: 0,
             budget,
-            growth_limit,
+            grows,
             bytes: 0,
             hits: 0,
             evictions: 0,
@@ -115,8 +115,8 @@ impl TimetableCache {
         let bytes = size_of::<Timetable>()
             + timetable.heap_bytes()
             + timetable.kernel.retained_schedule_bytes();
-        if let Some(limit) = self.growth_limit {
-            self.budget = self.budget.max(bytes.saturating_mul(2).min(limit));
+        if self.grows && crate::resources::memory_available().is_none_or(|left| left >= bytes) {
+            self.budget = self.budget.max(bytes.saturating_mul(2));
         }
         if bytes > self.budget {
             return;

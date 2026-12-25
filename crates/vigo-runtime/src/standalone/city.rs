@@ -617,6 +617,9 @@ pub struct City {
     pub(super) flex_witness: Option<super::flex_search::Witness>,
     /// While an arrive-by window samples, its choices' deferred shared services.
     pub(super) window_shared_legs: Option<Vec<super::shared_legs::DeferredSharedLegs>>,
+    /// Whether the current search is only wanted if a ride can leave on the
+    /// requested date: the preceding date is searched otherwise.
+    pub(super) ride_on_the_day: bool,
     /// How many seconds later the last collected depart-at search could start
     /// and still find and settle the same journeys.
     pub(super) window_catch: f64,
@@ -1286,6 +1289,7 @@ impl City {
             flex_overlay: None,
             flex_witness: None,
             window_shared_legs: None,
+            ride_on_the_day: false,
             window_catch: 0.,
             calendar,
             transfer_inputs,
@@ -2418,6 +2422,13 @@ impl City {
             predictions.is_some(),
             selected.as_deref(),
             pending_dates.and_then(|job| job.join().ok()),
+            &mut || {
+                let released = self.timetable_cache.evict_oldest();
+                if released {
+                    super::release_preparation_memory();
+                }
+                released
+            },
         )?;
         if snapshot.is_some() {
             self.retire_timetable();

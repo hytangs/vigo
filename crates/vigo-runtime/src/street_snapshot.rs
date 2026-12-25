@@ -40,7 +40,7 @@ struct ArrayDescriptor {
 }
 
 pub(crate) struct Snapshot {
-    pub(crate) mmap: Mmap,
+    pub(crate) mmap: Arc<Mmap>,
     pub(crate) header: Header,
     reciprocal_edge_flags_range: Range<usize>,
     long_edges: LongEdges,
@@ -113,19 +113,19 @@ impl LongEdges {
 pub(crate) struct SnapshotStreets {
     offsets: *const [u32],
     targets: *const [u32],
-    _snapshot: Arc<Snapshot>,
+    _mapping: Arc<Mmap>,
 }
 // SAFETY: both slices are immutable parts of the read-only file mapping that
-// `_snapshot` keeps open.
+// `_mapping` keeps open.
 unsafe impl Send for SnapshotStreets {}
 unsafe impl Sync for SnapshotStreets {}
 
 impl SnapshotStreets {
-    pub(crate) fn new(snapshot: &Arc<Snapshot>) -> napi::Result<Self> {
+    pub(crate) fn new(snapshot: &Snapshot) -> napi::Result<Self> {
         Ok(Self {
             offsets: snapshot.u32_array("edgeOffsets")?,
             targets: snapshot.u32_array("edgeTargets")?,
-            _snapshot: Arc::clone(snapshot),
+            _mapping: Arc::clone(&snapshot.mmap),
         })
     }
 }
@@ -232,7 +232,7 @@ impl Snapshot {
             Error::from_reason("Street snapshot reciprocalEdgeFlags exceeds or overflows its file.")
         })?;
         let mut snapshot = Self {
-            mmap,
+            mmap: Arc::new(mmap),
             header,
             reciprocal_edge_flags_range,
             long_edges: LongEdges::default(),
@@ -246,11 +246,11 @@ impl Snapshot {
         // mapping. Serve from a fresh one, so the process keeps resident only
         // the pages its queries touch; the file cache still holds the rest.
         let length = snapshot.mmap.len();
-        snapshot.mmap = unsafe {
+        snapshot.mmap = Arc::new(unsafe {
             Mmap::map(&file).map_err(|error| {
                 Error::from_reason(format!("Unable to memory-map street snapshot: {error}"))
             })?
-        };
+        });
         if snapshot.mmap.len() != length {
             return Err(Error::from_reason(
                 "Street accelerator snapshot changed while opening.",
