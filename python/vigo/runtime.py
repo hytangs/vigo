@@ -266,7 +266,7 @@ def _native_capabilities(raw: dict[str, Any]) -> dict[str, Any]:
     if (
         raw.get("runtime") != "rust" or raw.get("standalone") is not True
         or raw.get("cityFormat") != "vigo.city.v1"
-        or not re.fullmatch(r"1\.0\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", str(raw.get("version", "")))
+        or not re.fullmatch(r"1\.[01]\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", str(raw.get("version", "")))
         or not isinstance(commands, list)
         or not all(name in commands for name in ("build", "info", "route", "matrix", "reach", "stream", "capabilities"))
         or not isinstance(output, dict) or output.get("analysisSchema") != "vigo.analysis.v1"
@@ -334,7 +334,7 @@ def _runtime_capabilities(
         or not isinstance(capabilities, dict)
         or capabilities.get("schemaVersion") != "vigo.capabilities.v3"
         or capabilities.get("apiVersion") != API_VERSION
-        or not re.fullmatch(r"(?:0\.5|1\.0)\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", str(capabilities.get("productVersion", "")))
+        or not re.fullmatch(r"(?:0\.5|1\.[01])\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", str(capabilities.get("productVersion", "")))
         or capabilities.get("cityFormatVersion") != CITY_FORMAT_VERSION
         or capabilities.get("resultSchemaVersion") != RESULT_SCHEMA_VERSION
         or not isinstance(capabilities.get("publicCliCommands"), list)

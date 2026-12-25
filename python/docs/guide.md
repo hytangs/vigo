@@ -8,7 +8,7 @@ VIGO Python 1.1.0 gives scripts and notebooks a small set of objects for transpo
 
 ### Start with a working example
 
-- **[Your first query](#your-first-python-query)** Install the package, select Engine 1.0, and route using a prepared City.
+- **[Your first query](#your-first-python-query)** Install the package, select Engine 1.1, and route using a prepared City.
 - **[Build a City](reference.md#build-a-city)** Turn local GTFS and OSM inputs into a reusable network.
 - **[Calculate a matrix](reference.md#matrix)** Evaluate many origins and destinations together, with optional journeys.
 - **[Compare a service change](#compare-a-service-proposal)** Run baseline and Scenario queries on the same City.
@@ -53,7 +53,7 @@ Use a context manager, retain the open City, and request Matrix journeys or geom
 
 ## Your first Python query
 
-Install VIGO Python 1.1.0, select Engine 1.0, and open a prepared City. The example below asks for a journey from Harvard Square to South Station.
+Install VIGO Python 1.1.0, select Engine 1.1, and open a prepared City. The example below asks for a journey from Harvard Square to South Station.
 
 ### 1. Install
 

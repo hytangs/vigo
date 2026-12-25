@@ -20,8 +20,8 @@ HOSTS = {
 
 
 def validate_wheel(wheel: Path, commit: str, engine_version: str, python_version: str) -> dict:
-    if not re.fullmatch(r"1\.0\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", engine_version):
-        raise ValueError("Python 1.0 releases require an Engine 1.0 runtime")
+    if not re.fullmatch(r"1\.[01]\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", engine_version):
+        raise ValueError("This Python release requires an Engine 1.0 or 1.1 runtime")
     with zipfile.ZipFile(wheel) as archive:
         manifest = json.loads(archive.read("vigo/_runtime/manifest.json"))
         if (manifest.get("sourceCommit") != commit or manifest.get("sourceDirty") is not False
