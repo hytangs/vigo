@@ -7,6 +7,7 @@ import path from 'node:path'
 import { createRequire } from 'node:module'
 import { parseArgs } from 'node:util'
 import { fileURLToPath } from 'node:url'
+import { buildIdentity } from './lib/build-identity.mjs'
 import { timetableQueryFixture, timetableMatrixRequest } from '../test/helpers/timetable-query-fixture.mjs'
 
 const { values } = parseArgs({ options: {
@@ -17,7 +18,8 @@ const { values } = parseArgs({ options: {
 const samples = Number(values.samples)
 assert(Number.isInteger(samples) && samples >= 3 && samples <= 100000)
 const require = createRequire(import.meta.url)
-const current = require(path.resolve(values.binding ?? fileURLToPath(new URL('../crates/vigo-runtime/vigo-routing-kernel.node', import.meta.url))))
+const binding = path.resolve(values.binding ?? fileURLToPath(new URL('../crates/vigo-runtime/vigo-routing-kernel.node', import.meta.url)))
+const current = require(binding)
 const reference = values.reference ? require(path.resolve(values.reference)) : null
 const percentile = (values, p) => [...values].sort((a, b) => a - b)[Math.ceil(values.length * p) - 1]
 const results = []
@@ -81,6 +83,7 @@ const report = {
   boundary: 'Resident native timetable Matrix call including Node-API input/output conversion; native timing reported separately. Synthetic prepared timetable only; excludes City loading, street access, fares, geometry, JSON, HTTP and process startup.',
   state: 'No result cache. Prepared timetable and scratch memory remain resident. First request is per workload on a reused kernel, not a cold process or cold filesystem.',
   platform: `${process.platform}/${process.arch}`, node: process.version, samples,
+  build: buildIdentity(...(values.reference ? [values.reference] : []), binding),
   tailSubset: values.tail,
   quantiles: 'Empirical nearest-rank per workload; p99 requires at least 100 samples, p99.9 at least 1000. Extreme percentiles remain sensitive to scheduling and sample count.',
   results,
