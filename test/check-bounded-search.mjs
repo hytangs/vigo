@@ -568,7 +568,10 @@ for (const example of horizonCases) {
       assert.deepEqual([actual.bestArrival, actual.bestBoardings, actual.bestWalkingSeconds], expected, context)
       const usesForward = ['anchor+forward', 'anchor+both'].includes(restrictionMode)
       assert.equal(actual.scalarEnvelopeReused, reuseScalar && usesForward, context)
-      assert.equal(actual.forwardEnvelopeBuilt, !reuseScalar && usesForward, context)
+      // Without walks between rides, the service-day index gives both bounds
+      // at once, so no separate forward bound is built.
+      const indexed = restrictionMode === 'anchor+both' && !query.allowPostRideTransfers
+      assert.equal(actual.forwardEnvelopeBuilt, !reuseScalar && usesForward && !indexed, context)
       for (const result of [actual, ...(actual.alternatives ?? [])]) {
         result.chainKinds.forEach((kind, i) => {
           if (kind === 2) assert(result.chainArrivals[i] <= query.horizon, context)
