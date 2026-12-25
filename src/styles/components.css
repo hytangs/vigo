@@ -66,10 +66,6 @@
   opacity: 0.42;
 }
 
-.topbar-mark-button:hover {
-  background: var(--ink-4);
-}
-
 /* Responsive application shell */
 
 @media (max-width: 860px) {
@@ -83,10 +79,6 @@
   .project-empty .empty-workbench {
     padding: 10px;
   }
-}
-
-.topbar-mark-button {
-  border-radius: 7px;
 }
 
 .surface-panel,
