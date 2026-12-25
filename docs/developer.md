@@ -1,4 +1,4 @@
-# VIGO 1.0.6 developer guide
+# VIGO 1.1.0 developer guide
 
 The developer chapters of the [VIGO guide](guide.html): how VIGO is built, how to measure it, and how to check that it routes correctly. Edit a chapter, then run `npm run docs:build`.
 

@@ -1,6 +1,14 @@
 # Version history
 
-## 1.0.7 (in development)
+## 1.1.0 (in development)
+
+[Release notes](docs/releases/1.1.0.md) · API 1.0 · City format 1 · Result schema 1
+
+- **Compact Cities.** A new City stores each stop pattern, each set of running times and each boarding rule once, and for every trip only its first departure. The timetable takes a fraction of the space and gives every departure back exactly. City format 1 is unchanged: earlier versions open these Cities and return the same answers, though their first request takes longer. A timetable that could not be given back exactly keeps the original table. Existing Cities keep working; build or import again for the smaller layout.
+- **Faster first requests.** The engine reads compact departures straight from the file, without SQLite and without expanding them first. Beside the access context, a City carries a copy that is ready to read, so opening it no longer unpacks and parses the original.
+- **Studio opens and switches faster.** Network loads a whole service day in one request instead of one per route, the overview reads only the trips it shows, and opening a City no longer redraws its library picture.
+- **Clearer Studio.** The City name in the header opens a list of Cities with their networks. A map button shows the whole network, journey or result again. Bus routes draw thinner than rail, and dark line colors are lightened on the dark map. A trip that nobody reports on shows its timetable without empty prediction columns. The bar over a route's map no longer covers the route.
+- A scenario based on a timetable that has since been replaced says so, and **Use current timetables** repairs it.
 
 - Direct walking journeys round elapsed time once and preserve the requested departure or arrival. Matrix details use the same seconds as the matching cell. Legs on either side of a waypoint share one clock.
 - A zero GTFS pathway time triggers a warning and uses the missing-time rules. Build rejects fractional seconds. A lift with zero horizontal length and no timing or distance evidence no longer allows an instant transfer.
@@ -11,7 +19,7 @@
 - An arrive-by journey shortly after midnight is found on the requested date when it leaves after midnight, without preparing the previous date's timetable. Its Result then states the requested date and its clocks instead of the previous date's.
 - Arrive-by requests do not repeat a search that an earlier step of the same request made, and choices are put together without copying each finished journey.
 - The checks that refuse a timetable or keep a second service day compare the memory it needs with the memory the process has left under its container and system limits. A small container no longer refuses a City that fits.
-- New Cities take less disk space. Imports pack their tables, leave out two lookup indexes that repeat a table's columns, and store the shared transfer evidence once. Feeds imported in Studio get shorter IDs, which every departure of a merged City repeats. The City format is unchanged, and existing Cities keep working as they are.
+- Imports pack their tables, leave out two lookup indexes that repeat a table's columns, and store the shared transfer evidence once. Feeds imported in Studio get shorter IDs.
 - Network finds a route's scheduled departures from its trips instead of a separate index of every departure, and looks each stop up once per refresh instead of rereading every trip.
 - The first request on a City does less work. Rows of frequency-based trips are read beside the others instead of sending every trip through SQLite, stop names and stop patterns are recognized without hashing each one, and the index of long streets is built by counting. A service date on which most trips run is read from the timetable's pages in parallel.
 - A window search keeps only as many partial journeys as fit in the memory that is left, stops at the request's deadline, and says so when it samples instead: `alternativeSearch.sampledBecause`.

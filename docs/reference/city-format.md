@@ -65,6 +65,8 @@ Each extension below is optional: readers that predate it ignore it, and Cities 
 | [Street names](#add-street-names-to-an-existing-city) | `place_streets`, `place_areas` tables | Names for map points |
 | [Scenario street bases](#scenario-street-bases-and-endpoint-overlays) | `streets/<osm-sha256>/` | Shared streets in scenario collections |
 | [Feed timezones](#feed-timezones) | `timezone`, `sourceStores[].timezone` metadata | Feeds in different timezones on one City clock |
+| [Compact departures](#compact-departures) | `connections` as a view over `connection_trips` | Smaller timetables and faster first requests |
+| [Ready access context](#ready-access-context) | `*.access-context.columns.bin`, magic `VIGOAC01` | Opening a City without parsing its access context |
 
 ### Bicycle profile
 
@@ -192,6 +194,43 @@ a coordinate search to refresh already displayed labels. Studio also needs a
 build containing coordinate-search naming: quit an older running Studio before
 opening the updated application, because its single-instance lock otherwise
 keeps the older process active.
+
+### Compact departures
+
+A routing store may hold its departures in four tables instead of the
+`connections` table. `connections` is then a view with the same columns, units
+and rows, so every reader that uses SQL, the published reference runtime
+included, reads the same timetable.
+
+| Table | Columns |
+| --- | --- |
+| `connection_patterns` | `pattern`, `route_id`, `direction_id` |
+| `connection_calls` | `pattern`, `stop_sequence`, `position`, `from_stop_id`, `to_stop_id`, `can_board`, `can_alight` |
+| `connection_times` | `profile`, `departures`, `arrivals` |
+| `connection_trips` | `trip_id`, `service_id`, `pattern`, `profile`, `departure` |
+
+A trip has one pattern, one profile and its first departure in seconds after
+the start of the service day. `position` counts a pattern's calls from one. The
+character at that position in `departures` and `arrivals` is the time of the
+call in seconds after the trip's first departure: code points from 1 up to
+U+D7FF stand for 0 to 55294 seconds, and code points from U+10000 continue from
+there. `can_board` and `can_alight` repeat `connection_permissions`, which stays
+a table, and are null where it has no row.
+
+A writer uses this layout only when it gives back every row of the original
+table exactly. A reader that decodes the tables itself must first check that
+their definitions match, and otherwise read the view. Prepared files beside the
+store are bound to the store file, so changing the layout of an existing store
+means preparing them again.
+
+### Ready access context
+
+`<store>.access-context.columns.bin` holds the access context beside it in the
+form the current runtime keeps, so opening a City does not unpack and parse the
+portable file. Its header names the context it was made from. The portable
+context stays required and is the only source: a reader ignores this file when
+it is absent, damaged, made from another context or written for another
+version, and may delete or replace it at any time.
 
 ### Feed timezones
 

@@ -1,10 +1,10 @@
-# VIGO 1.0.6 guide
+# VIGO 1.1.0 guide
 
 The source of the [VIGO guide](guide.html), one offline page that also contains the [engine reference](guides/rust-standalone.md), the [public results reference](reference/results.md), [how VIGO computes answers](reference/methodology.md), [VIGO Python](../python/docs/guide.md) and the [developer guide](developer.md). `docs/navigation.json` arranges the chapters into pages. Edit a chapter, then run `npm run docs:build`.
 
 ## Build a network. Answer a transport question.
 
-VIGO 1.0.6 turns GTFS timetables and OpenStreetMap streets into a reusable City, then answers three questions about it: how to make a journey, how long every trip takes, and how far people can get. It runs on your own machine, explains each answer, and never needs an internet connection to route.
+VIGO 1.1.0 turns GTFS timetables and OpenStreetMap streets into a reusable City, then answers three questions about it: how to make a journey, how long every trip takes, and how far people can get. It runs on your own machine, explains each answer, and never needs an internet connection to route.
 
 ### Start here
 
@@ -57,7 +57,7 @@ Every answer carries its evidence. A Route Result says whether each walk follows
 
 ### Get help
 
-Search this guide with `/`. Check [Troubleshooting](#troubleshooting) and [Known limits](#known-limits) first. Report reproducible problems on [GitHub issues](https://github.com/hytangs/vigo/issues), following [Report a reproducible issue](#report-a-reproducible-issue), and report vulnerabilities through the [security policy](../SECURITY.md). Release history is in the [release notes](releases/1.0.6.md) and the [changelog](../CHANGELOG.md).
+Search this guide with `/`. Check [Troubleshooting](#troubleshooting) and [Known limits](#known-limits) first. Report reproducible problems on [GitHub issues](https://github.com/hytangs/vigo/issues), following [Report a reproducible issue](#report-a-reproducible-issue), and report vulnerabilities through the [security policy](../SECURITY.md). Release history is in the [release notes](releases/1.1.0.md) and the [changelog](../CHANGELOG.md).
 
 ## Install VIGO
 
@@ -128,7 +128,7 @@ From a source checkout, point them at `target/release/vigo` and `public/vigo.mjs
 
 **VIGO Studio** is the desktop workspace. It imports GTFS and OSM into its own project library and opens this guide offline under **Settings → Documentation**. See [VIGO Studio](#vigo-studio). macOS Studio builds are ad hoc signed, not notarized: if macOS blocks the first launch, verify the download's checksum, then choose **Open Anyway** under **System Settings → Privacy & Security**.
 
-**VIGO Python** is versioned separately. Platform wheels run the included Rust executable directly. If you installed an earlier 1.0.6 wheel, [reinstall the updated package](../python/docs/releases/1.0.6.md). Follow [your first Python query](../python/docs/guide.md#your-first-python-query).
+**VIGO Python** is versioned separately. Platform wheels run the included Rust executable directly. Follow [your first Python query](../python/docs/guide.md#your-first-python-query).
 
 ### Supported platforms
 
@@ -1200,7 +1200,7 @@ Check the affected trips and stops. If your version offers **Repair GTFS**, revi
 
 #### Street preparation reports a node mismatch
 
-With 1.0.6, retry **Add streets** or **Replace** using the original OSM file. Earlier versions could disagree about closed elevator outlines and long street segments. If a replacement fails validation, Studio keeps the previous streets and access settings. If the error persists, check that the file stayed unchanged during preparation. Keep the original GTFS and OSM files so you can reproduce the build.
+Retry **Add streets** or **Replace** using the original OSM file. Versions before 1.0.6 could disagree about closed elevator outlines and long street segments. If a replacement fails validation, Studio keeps the previous streets and access settings. If the error persists, check that the file stayed unchanged during preparation. Keep the original GTFS and OSM files so you can reproduce the build.
 
 #### Playback shows no trips
 
@@ -1279,7 +1279,7 @@ Run the engine as the HTTP service. It opens a prepared City or scenario collect
 From the repository root with Docker installed:
 
 ```sh
-docker build -f deploy/Dockerfile -t vigo:1.0.6 .
+docker build -f deploy/Dockerfile -t vigo:1.1.0 .
 ```
 
 The image contains the engine with this guide embedded, license notices and a Debian glibc runtime, and runs as UID/GID 65532. Its compiler matches `rust-toolchain.toml`; City data, JavaScript dependencies, desktop bundles and build caches are excluded. Check the image before using it:
@@ -1287,7 +1287,7 @@ The image contains the engine with this guide embedded, license notices and a De
 ```sh
 npm ci
 npm run build:cli-runtime
-npm run check:deployment -- --image vigo:1.0.6
+npm run check:deployment -- --image vigo:1.1.0
 ```
 
 The check builds public synthetic inputs and exercises the real Compose service: a read-only City, authentication, Route, Matrix, Reach, scenario switching, readiness, restart and resource limits, and it confirms that queries never change City files. CI runs it on Linux x64 and ARM64. The small fixture is not a metropolitan memory or latency result: measure your own City and requests before choosing production limits.
@@ -1297,7 +1297,7 @@ The check builds public synthetic inputs and exercises the real Compose service:
 Make the City directory readable by UID 65532, and keep every referenced directory inside the mounted City or collection.
 
 ```sh
-export VIGO_IMAGE=vigo:1.0.6
+export VIGO_IMAGE=vigo:1.1.0
 export VIGO_CITY=/absolute/path/to/prepared-city
 # Set VIGO_API_TOKEN through your shell or deployment secret store (16+ characters).
 docker compose -f deploy/compose.yml up -d --wait
@@ -1398,7 +1398,7 @@ vigo info --city ./city-next
 vigo route --city ./city-next --request route.json
 ```
 
-The runtime checks timetable, transfer, street, access and index formats separately, so the outer `vigo.city.v1` manifest is not enough, and editing a format marker cannot migrate contents. Some fixes, such as improved station or wheelchair preparation, apply only to Cities built after them; the [release notes](releases/1.0.6.md) say when to rebuild.
+The runtime checks timetable, transfer, street, access and index formats separately, so the outer `vigo.city.v1` manifest is not enough, and editing a format marker cannot migrate contents. Some fixes, such as improved station or wheelchair preparation, apply only to Cities built after them; the [release notes](releases/1.1.0.md) say when to rebuild.
 
 ### Validate, switch and recover
 

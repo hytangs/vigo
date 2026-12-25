@@ -6,26 +6,26 @@ VIGO Python is the Python interface to the [VIGO routing engine](https://github.
 
 The package imports as `vigo`. It is versioned separately from the engine: **VIGO Python V1 uses the VIGO V1 engine** and opens compatible prepared Cities.
 
-[Quickstart](docs/guide.md#your-first-python-query) · [Walkthrough notebook](examples/walkthrough.ipynb) · [Guide](docs/guide.md) · [API reference](docs/reference.md) · [Release notes](docs/releases/1.0.6.md)
+[Quickstart](docs/guide.md#your-first-python-query) · [Walkthrough notebook](examples/walkthrough.ipynb) · [Guide](docs/guide.md) · [API reference](docs/reference.md) · [Release notes](docs/releases/1.1.0.md)
 
 ## Install
 
 Python 3.10 or newer. Install the platform wheel for your operating system and CPU from the releases, substituting its filename:
 
 ```bash
-python -m pip install "/path/to/vigo-1.0.6-py3-none-PLATFORM.whl[speed]"
+python -m pip install "/path/to/vigo-1.1.0-py3-none-PLATFORM.whl[speed]"
 python -c "import vigo; print(vigo.__version__, vigo.resolve_runtime().product_version)"
 ```
 
 The platform wheel includes one Rust executable. Python runs it directly for builds and keeps it open for repeated queries. No Node.js, Studio or Rust installation is required. The optional `speed` and `progress` extras add faster JSON decoding and a build progress bar.
 
-**Updating an earlier 1.0.6 wheel?** Download the replacement archive, verify its SHA-256 and add `--force-reinstall` to the install command. Restart Python or your notebook kernel. To verify the active engine, run
+Verify the archive's SHA-256 before you install it, and restart Python or your notebook kernel after an update. To see which engine is active, run
 
 ```bash
 python -c "import vigo; print(vigo.resolve_runtime().capabilities['output']['analysisSchema'])"
 ```
 
-The new engine reports `vigo.analysis.v1`. A source install with `python -m pip install -e .` provides the wrapper alone. Point `VIGO_RUNTIME` at the matching Rust executable or [build a platform wheel](CONTRIBUTING.md#build-a-headless-wheel). See [runtime selection](docs/guide.md#select-a-runtime).
+It reports `vigo.analysis.v1`. A source install with `python -m pip install -e .` provides the wrapper alone. Point `VIGO_RUNTIME` at the matching Rust executable or [build a platform wheel](CONTRIBUTING.md#build-a-headless-wheel). See [runtime selection](docs/guide.md#select-a-runtime).
 
 ## Your first journey
 
