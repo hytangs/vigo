@@ -171,6 +171,23 @@ try {
   assert.equal(atlas.coverage.transportLod.stopPairsDeferred, 0)
   assert.equal(detail.summary.routes, 150, 'LOD must not rewrite exact project totals.')
   assert(Buffer.byteLength(responseText) < 10_000_000)
+
+  // Requests share one reading of the City's record until the file changes.
+  const metadata = async () => {
+    const answer = await apiRuntime.fetch(new URL(`api/projects/${projectId}?detail=metadata`, apiUrl))
+    return { status: answer.status, text: await answer.text() }
+  }
+  const recordFile = path.join(metaRoot, 'project.json')
+  const recorded = await metadata()
+  assert.equal(recorded.status, 200, recorded.text)
+  assert.deepEqual(await metadata(), recorded, 'A repeated reading must be the same.')
+  await fs.writeFile(recordFile, JSON.stringify({ ...project, name: 'Project routing atlas renames' }))
+  assert.equal(JSON.parse((await metadata()).text).project.name, 'Project routing atlas renames', 'An edited record must be read again.')
+  await fs.writeFile(`${recordFile}.next`, JSON.stringify({ ...project, name: 'Project routing atlas replaced' }))
+  await fs.rename(`${recordFile}.next`, recordFile)
+  assert.equal(JSON.parse((await metadata()).text).project.name, 'Project routing atlas replaced', 'A replaced record must be read again.')
+  await fs.rm(recordFile)
+  assert.equal((await metadata()).status, 404)
   console.log(JSON.stringify({
     check: 'project-atlas-api',
     responseBytes: Buffer.byteLength(responseText),

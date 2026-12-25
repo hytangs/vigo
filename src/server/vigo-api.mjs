@@ -1134,15 +1134,34 @@ async function markStorageInitialized(reason) {
   })
 }
 
+// Every request reads its City's record, and one with saved map previews takes
+// megabytes. Keep the part that requests need for as long as the file is the
+// same, as text: each reader gets its own copy.
+const compactProjectTexts = new Map()
+
+async function readCompactProject(projectFile) {
+  const identity = stats => [stats.dev, stats.ino, stats.size, stats.mtimeNs, stats.ctimeNs].join(':')
+  const current = identity(await fs.stat(projectFile, { bigint: true }))
+  const known = compactProjectTexts.get(projectFile)
+  if (known?.identity === current) return compactProjectMetadata(JSON.parse(known.text))
+  const project = compactProjectMetadata(await readJson(projectFile))
+  // A record replaced while it was read is not kept.
+  if (identity(await fs.stat(projectFile, { bigint: true })) === current) {
+    compactProjectTexts.set(projectFile, { identity: current, text: JSON.stringify(project) })
+  }
+  return project
+}
+
 async function readProjectMetadata(projectId) {
   const projectFile = path.join(projectMetaDir(projectId), 'project.json')
   if (!(await exists(projectFile))) {
+    compactProjectTexts.delete(projectFile)
     const error = new Error(`Project ${projectId} was not found.`)
     error.statusCode = 404
     throw error
   }
 
-  const project = compactProjectMetadata(await readJson(projectFile))
+  const project = await readCompactProject(projectFile)
   project.feeds = await Promise.all((project.feeds ?? []).map(async (feed) => {
     // Keep each feed's own store metadata authoritative in the project record.
     // Hydrated previews may use the merged project store below, but replacing a
@@ -1190,7 +1209,7 @@ async function listProjectsRaw({ hydrate = true } = {}) {
     try {
       // The City library needs saved summaries only. Opening a City still
       // validates its stores before exposing them to routing or analysis.
-      return hydrate ? await readProject(entry.name) : compactProjectMetadata(await readJson(projectFile))
+      return hydrate ? await readProject(entry.name) : await readCompactProject(projectFile)
     } catch {
       // Corrupt project metadata should not prevent the workbench opening.
       return null
