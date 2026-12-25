@@ -12,14 +12,106 @@ pub(super) struct Tree {
     /// them from their own table, which rarely holds more than a few trips.
     headway: Vec<Headway>,
 }
-/// The trips to read: some, in byte order, or all from one on and before
-/// another.
-#[derive(Clone, Copy)]
-pub(super) enum Wanted<'a> {
-    Trips(&'a [String]),
-    Between(Option<&'a str>, Option<&'a str>),
+/// Which trips to read. Every row asks, so each kind gets its own scan.
+pub(super) trait Wanted: Copy {
+    /// Whether none are left.
+    fn done(&self) -> bool;
+    /// Go on to `trip`: which are wanted before it, and whether it is one.
+    /// `None` if it comes before them all.
+    fn reach(&mut self, trip: &[u8], inner: bool) -> Option<(Self, bool)>;
+    /// The frequency templates among them.
+    fn headway(self, rows: &[Headway]) -> &[Headway];
 }
-struct Headway {
+/// Some trips, in byte order.
+#[derive(Clone, Copy)]
+pub(super) struct Trips<'a>(pub &'a [String]);
+/// All trips from one on and before another.
+#[derive(Clone, Copy)]
+pub(super) struct Between<'a> {
+    low: Option<&'a str>,
+    high: Option<&'a str>,
+    past: bool,
+}
+impl<'a> Between<'a> {
+    pub(super) fn new(low: Option<&'a str>, high: Option<&'a str>) -> Self {
+        Self {
+            low,
+            high,
+            past: false,
+        }
+    }
+}
+fn headway_from(rows: &[Headway], trip: &str) -> usize {
+    rows.partition_point(|row| row.names[0].as_slice() < trip.as_bytes())
+}
+impl Wanted for Trips<'_> {
+    #[inline(always)]
+    fn done(&self) -> bool {
+        self.0.is_empty()
+    }
+    // Index interior cells carry real connections. A trip may straddle both
+    // children and the separator itself. A leaf advances past each selected ID
+    // at most once. Only interior separators can skip a large set of whole
+    // trips.
+    #[inline(always)]
+    fn reach(&mut self, trip: &[u8], inner: bool) -> Option<(Self, bool)> {
+        let ids = self.0;
+        let id = ids[0].as_bytes();
+        let (before, matched) = if same(id, trip) {
+            (0, true)
+        } else if id > trip {
+            (0, false)
+        } else {
+            let before = if inner {
+                ids.partition_point(|id| id.as_bytes() < trip)
+            } else {
+                let rest = ids[1..].iter();
+                1 + rest.take_while(|id| id.as_bytes() < trip).count()
+            };
+            let next = ids.get(before);
+            (before, next.is_some_and(|id| id.as_bytes() == trip))
+        };
+        self.0 = &ids[before..];
+        Some((Self(&ids[..before + usize::from(matched)]), matched))
+    }
+    fn headway(self, rows: &[Headway]) -> &[Headway] {
+        let [first, .., last] = self.0 else {
+            let Some(only) = self.0.first() else {
+                return &[];
+            };
+            return Self::between(rows, only, only);
+        };
+        Self::between(rows, first, last)
+    }
+}
+impl Trips<'_> {
+    fn between<'r>(rows: &'r [Headway], first: &str, last: &str) -> &'r [Headway] {
+        let rows = &rows[headway_from(rows, first)..];
+        &rows[..rows.partition_point(|row| row.names[0].as_slice() <= last.as_bytes())]
+    }
+}
+impl Wanted for Between<'_> {
+    #[inline(always)]
+    fn done(&self) -> bool {
+        self.past
+    }
+    #[inline(always)]
+    fn reach(&mut self, trip: &[u8], _inner: bool) -> Option<(Self, bool)> {
+        if self.low.is_some_and(|low| trip < low.as_bytes()) {
+            return None;
+        }
+        let left = *self;
+        // Everything after the last is too late as well.
+        self.past = self.high.is_some_and(|high| trip >= high.as_bytes());
+        Some((left, !self.past))
+    }
+    fn headway(self, rows: &[Headway]) -> &[Headway] {
+        let from = |trip| headway_from(rows, trip);
+        let start = self.low.map_or(0, from);
+        &rows[start..self.high.map_or(rows.len(), from).max(start)]
+    }
+}
+pub(super) struct Headway {
     /// Trip, route, service, direction, from and to.
     names: [Vec<u8>; 6],
     sequence: f64,
@@ -104,25 +196,10 @@ impl Tree {
         &self,
         path: &str,
         permissions: &Map<String, Map<u64, (bool, bool)>>,
-        wanted: Wanted,
+        wanted: impl Wanted,
     ) -> Option<Tables> {
-        let before = |trip: &str| {
-            self.headway
-                .partition_point(|row| row.names[0].as_slice() < trip.as_bytes())
-        };
-        let headway = match wanted {
-            Wanted::Trips(trips) => {
-                let last = trips.last()?.as_bytes();
-                let rows = &self.headway[before(trips.first()?)..];
-                &rows[..rows.partition_point(|row| row.names[0].as_slice() <= last)]
-            }
-            Wanted::Between(low, high) => {
-                let start = low.map_or(0, before);
-                &self.headway[start..high.map_or(self.headway.len(), before).max(start)]
-            }
-        };
         let mut scan = Scan {
-            headway,
+            headway: wanted.headway(&self.headway),
             file: File::open(path).ok()?,
             builder: Builder::new(permissions),
             seen: HashSet::new(),
@@ -152,7 +229,7 @@ fn pair(bytes: &[u8]) -> Option<usize> {
     Some(u16::from_be_bytes(bytes.get(..2)?.try_into().ok()?) as usize)
 }
 // For a local record the length and serial types fit in three bytes.
-#[inline]
+#[inline(always)]
 fn length(bytes: &mut &[u8]) -> Option<usize> {
     let mut n = 0;
     for _ in 0..3 {
@@ -165,7 +242,7 @@ fn length(bytes: &mut &[u8]) -> Option<usize> {
     }
     None
 }
-#[inline]
+#[inline(always)]
 fn text<'a>(kind: usize, data: &mut &'a [u8]) -> Option<&'a [u8]> {
     if kind < 13 || kind.is_multiple_of(2) {
         return None;
@@ -174,7 +251,7 @@ fn text<'a>(kind: usize, data: &mut &'a [u8]) -> Option<&'a [u8]> {
     *data = rest;
     Some(value)
 }
-#[inline]
+#[inline(always)]
 fn number(kind: usize, data: &mut &[u8]) -> Option<f64> {
     fn take<const N: usize>(data: &mut &[u8]) -> Option<[u8; N]> {
         let (value, rest) = data.split_first_chunk::<N>()?;
@@ -221,8 +298,8 @@ impl Scan<'_> {
         }
         Some(())
     }
-    fn visit(&mut self, page: u32, mut wanted: Wanted, depth: u8) -> Option<()> {
-        if matches!(wanted, Wanted::Trips([])) {
+    fn visit(&mut self, page: u32, mut wanted: impl Wanted, depth: u8) -> Option<()> {
+        if wanted.done() {
             return Some(());
         }
         if page <= 1 || depth > 12 || !self.seen.insert(page) {
@@ -265,52 +342,13 @@ impl Scan<'_> {
             let hlen = length(&mut header)?;
             let mut data = payload.get(hlen..)?;
             let trip = text(length(&mut header)?, &mut data)?;
-            // Index interior cells carry real connections. A trip may
-            // straddle both children and the separator itself.
-            // A leaf advances past each selected ID at most once. Only
-            // interior separators can skip a large set of whole trips.
-            let (left, matched) = match &mut wanted {
-                Wanted::Trips(ids) => {
-                    let id = ids.first()?.as_bytes();
-                    let (before, matched) = if same(id, trip) {
-                        (0, true)
-                    } else if id > trip {
-                        (0, false)
-                    } else {
-                        let before = if inner {
-                            ids.partition_point(|id| id.as_bytes() < trip)
-                        } else {
-                            1 + ids[1..]
-                                .iter()
-                                .take_while(|id| id.as_bytes() < trip)
-                                .count()
-                        };
-                        (
-                            before,
-                            ids.get(before).is_some_and(|id| id.as_bytes() == trip),
-                        )
-                    };
-                    let left = Wanted::Trips(&ids[..before + usize::from(matched)]);
-                    *ids = &ids[before..];
-                    (left, matched)
-                }
-                Wanted::Between(low, high) => {
-                    if low.is_some_and(|low| trip < low.as_bytes()) {
-                        continue;
-                    }
-                    let left = Wanted::Between(*low, *high);
-                    let matched = high.is_none_or(|high| trip < high.as_bytes());
-                    if !matched {
-                        // Everything after it is too late as well.
-                        wanted = Wanted::Trips(&[]);
-                    }
-                    (left, matched)
-                }
+            let Some((left, matched)) = wanted.reach(trip, inner) else {
+                continue;
             };
             if inner {
                 self.visit(word(cell)?, left, depth + 1)?;
             }
-            if matches!(wanted, Wanted::Trips([])) {
+            if wanted.done() {
                 break;
             }
             if !matched {
@@ -330,7 +368,9 @@ impl Scan<'_> {
             if !data.is_empty() || payload.len() - header.len() != hlen {
                 return None;
             }
-            self.headway_before(Some(trip))?;
+            if !self.headway.is_empty() {
+                self.headway_before(Some(trip))?;
+            }
             self.builder
                 .push(
                     [trip, route, service, direction, from, to],
@@ -398,7 +438,7 @@ mod tests {
         let file = path.to_str().unwrap();
         let ids = selected_trips(&db, &service_filter(&db, &["day".into()]).unwrap()).unwrap();
         let table = Tree::open(&db, file, Some(&ids)).unwrap();
-        let some = Wanted::Trips(&ids);
+        let some = Trips(&ids);
         let data = table.read(file, &Map::default(), some).unwrap();
         assert_eq!(data.trips.len(), 100);
         assert_eq!(data.steps.len(), 55);
@@ -433,7 +473,7 @@ mod tests {
         let ids = selected_trips(&db, &service_filter(&db, &["day".into()]).unwrap()).unwrap();
         let table = Tree::open(&db, file, Some(&ids)).unwrap();
         assert_eq!(table.headway.len(), 12);
-        let some = Wanted::Trips(&ids);
+        let some = Trips(&ids);
         let data = table.read(file, &Map::default(), some).unwrap();
         assert_eq!(data.trips.len(), 103);
         assert!(data.ids.starts_with("at00001") && data.ids.contains("t00004t00004xt00007"));
@@ -475,7 +515,7 @@ mod tests {
         ];
         for low in ends {
             for high in ends {
-                let data = table.read(file, &Map::default(), Wanted::Between(low, high));
+                let data = table.read(file, &Map::default(), Between::new(low, high));
                 let rows = read_range(file, &Map::default(), (low, high), None).unwrap();
                 assert!(all(&data.unwrap()) == all(&rows), "{low:?} {high:?}");
             }
@@ -489,7 +529,7 @@ mod tests {
         .unwrap();
         let table = Tree::open(&db, file, Some(&ids)).unwrap();
         assert!(table.read(file, &Map::default(), some).is_none());
-        let whole = Wanted::Between(None, None);
+        let whole = Between::new(None, None);
         assert!(table.read(file, &Map::default(), whole).is_none());
         db.execute_batch("DELETE FROM headway_connections; UPDATE connections SET route_id=hex(zeroblob(3000)) WHERE trip_id='t00001' AND stop_sequence=1;").unwrap();
         assert!(

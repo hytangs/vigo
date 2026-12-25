@@ -498,6 +498,7 @@ mod scan {
                 row.get(9).map_err(source_error)?,
             )
         }
+        #[inline(always)]
         fn push(
             &mut self,
             [id, route, service, direction, from, to]: [&[u8]; 6],
@@ -1174,7 +1175,7 @@ mod scan {
             let tables = on_workers(&chunks, threads, |ids| {
                 if let Some(rows) = tree
                     .as_ref()
-                    .and_then(|index| index.read(path, &permissions, pages::Wanted::Trips(ids)))
+                    .and_then(|index| index.read(path, &permissions, pages::Trips(ids)))
                 {
                     return Ok(rows);
                 }
@@ -1208,7 +1209,7 @@ mod scan {
         let (tables, blocks) = std::thread::scope(|scope| {
             let blocks = scope.spawn(|| read_blocks(path, None));
             let tables = on_workers(&ranges, threads, |&range| {
-                let wanted = pages::Wanted::Between(range.0, range.1);
+                let wanted = pages::Between::new(range.0, range.1);
                 match tree
                     .as_ref()
                     .and_then(|tree| tree.read(path, permissions, wanted))
