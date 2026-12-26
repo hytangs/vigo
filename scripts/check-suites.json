@@ -2,6 +2,7 @@
   "check:standalone-runtime": [
     "test/check-format-050.mjs",
     "test/check-standalone.mjs",
+    "test/check-busy-stream.mjs",
     "test/check-scenario-collection.mjs",
     "test/check-scenario-endpoint-access.mjs",
     "test/check-service-calendar-boundaries.mjs",

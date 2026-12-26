@@ -4,6 +4,7 @@
 
 [Release notes](docs/releases/1.1.0.md) · API 1.0 · City format 1 · Result schema 1
 
+- Replace the original `build-5bca2e7c7b67` download. In that build, a program that sends requests without a pause, such as a Python loop, could run on without the index that skips useless rides. The corrected 1.1.0 build prepares it behind the first search that can use it. The answers are the same.
 - **Compact Cities.** A new City stores each stop pattern, each set of running times and each boarding rule once, and for every trip only its first departure. The timetable takes a fraction of the space and gives every departure back exactly. City format 1 is unchanged: earlier versions open these Cities and return the same answers, though their first request takes longer. A timetable that could not be given back exactly keeps the original table. Existing Cities keep working; build or import again for the smaller layout.
 - **Faster first requests.** The engine reads compact departures straight from the file, without SQLite and without expanding them first. Beside the access context, a City carries a copy that is ready to read, so opening it no longer unpacks and parses the original.
 - **Studio opens and switches faster.** Network loads a whole service day in one request instead of one per route, the overview reads only the trips it shows, opening a City no longer redraws its library picture, and a request no longer rereads the City's whole record.
