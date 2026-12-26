@@ -38,6 +38,7 @@ import {
   scenarioEdgeFeatures,
   scenarioSketchFeatures,
 } from './map/reachFeatures'
+import { vehicleHitLayerIds } from './map/vehicleMarkers'
 
 import type { GeoJsonProperties, Geometry } from 'geojson'
 import { Focus, Minus, Plus, X } from 'lucide-react'
@@ -1358,7 +1359,7 @@ export function VigoMap({
       }
       let clickedVehicle: ServiceVehicleFrame['vehicles'][number] | undefined
       if (effectiveLayers.routes && map.getLayer('vigo-vehicles')) {
-        const vehicleHit = map.queryRenderedFeatures(event.point, { layers: ['vigo-vehicle-headings', 'vigo-vehicles'] }).find(feature => textProperty(feature.properties, 'vehicleId'))
+        const vehicleHit = map.queryRenderedFeatures(event.point, { layers: vehicleHitLayerIds }).find(feature => textProperty(feature.properties, 'vehicleId'))
         if (vehicleHit?.properties) {
           const vehicleIndex = Math.round(numberProperty(vehicleHit.properties, 'vehicleIndex'))
           const vehicleId = textProperty(vehicleHit.properties, 'vehicleId')
@@ -1473,9 +1474,9 @@ export function VigoMap({
         map.getCanvas().style.cursor = onInspectReachPoint ? 'crosshair' : ''
         return
       }
-      const layersToQuery = ['vigo-vehicle-headings', 'vigo-vehicles', ...routeHitLayerIds].filter((layerId) => map.getLayer(layerId))
+      const layersToQuery = [...vehicleHitLayerIds, ...routeHitLayerIds].filter((layerId) => map.getLayer(layerId))
       const features = layersToQuery.length ? map.queryRenderedFeatures(event.point, { layers: layersToQuery }) : []
-      const vehicleHit = features.find(feature => (feature.layer.id === 'vigo-vehicles' || feature.layer.id === 'vigo-vehicle-headings') && textProperty(feature.properties, 'vehicleId'))
+      const vehicleHit = features.find(feature => vehicleHitLayerIds.includes(feature.layer.id) && textProperty(feature.properties, 'vehicleId'))
       const stop = vehicleHit ? undefined : renderedStopAtPoint(map, event.point)
       map.getCanvas().style.cursor = stop || features.length ? 'pointer' : ''
       if (vehicleHit) {

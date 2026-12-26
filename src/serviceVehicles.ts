@@ -2,6 +2,7 @@ import { vehicleOccupancyIndicator, bunchingPartner, vehicleAlerts, vehicleAlert
 import type { OperationalEvent } from './agency/types'
 import type { LngLat, MapPreview, RealtimeSnapshot, RouteMetric, ScheduledTrip, StopMetric } from './domain'
 import { arrivalMinutes } from './app/scheduledTrips'
+import { unknownRouteColor } from './map/vehicleMarkers'
 import { scopedRouteServiceKey } from './routeServices'
 import { formatScheduleClock, formatServiceTime, type ScheduledVehicle } from './scheduledVehicles'
 
@@ -40,6 +41,7 @@ export type ServiceVehicle = {
   routeFeatureId?: string
   routeId: string
   routeShortName: string
+  routeType?: number
   routeColor: string
   tripId: string
   nextStopFeatureId?: string
@@ -47,6 +49,8 @@ export type ServiceVehicle = {
   delaySeverity?: string
   gapSeverity?: string
   indicatorLabel?: string
+  /** Not reporting now, so it may no longer be here. */
+  stale?: boolean
   crowded?: boolean
   card: ServiceVehicleCard
 }
@@ -338,12 +342,14 @@ function realtimeVehicles(snapshot: RealtimeSnapshot | null, preview: MapPreview
       routeFeatureId: exactPattern?.id,
       routeId,
       routeShortName,
-      routeColor: route?.color ?? '#6af3ee',
+      routeType: route?.routeType,
+      routeColor: route?.color ?? unknownRouteColor,
       tripId,
       bunchingLinks: [...links.values()],
       delaySeverity: delay?.severity,
       gapSeverity: gap?.severity,
       crowded: fresh && occupancy.crowded,
+      stale: !fresh,
       indicatorLabel: [gap && gap.severity !== 'info' ? gap.type === 'bunching' ? '↔' : '↔ !' : '', delay && delay.severity !== 'info' ? '!' : ''].filter(Boolean).join(' '),
       nextStopFeatureId: stop?.id,
       card: {
@@ -388,6 +394,7 @@ function scheduledServiceVehicles(vehicles: ScheduledVehicle[], preview: MapPrev
       routeFeatureId: route?.id ?? vehicle.routeFeatureId,
       routeId: vehicle.routeId,
       routeShortName: vehicle.routeShortName,
+      routeType: route?.routeType,
       routeColor: vehicle.routeColor,
       tripId: vehicle.tripId,
       nextStopFeatureId: stopFor(index, vehicle.nextStopId)?.id,

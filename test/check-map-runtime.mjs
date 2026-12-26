@@ -42,7 +42,7 @@ import { checkCityFirstRender } from '../../test/fixtures/city-first-render.tsx'
 window.checkCityFirstRender = checkCityFirstRender;
 import 'maplibre-gl/dist/maplibre-gl.css';
 import { setMapSourceData, setStreetMapSourceData } from '../../src/app/mapSourceUpdates.ts';
-import { ensureVehicleDirectionSprite, vehicleHeadingLayer, vehicleMarkerLayer } from '../../src/app/mapDirections.ts';
+import { ensureVehicleMarkers, setVehicleGround } from '../../src/map/vehicleMarkers.ts';
 import { baseCanvasColor, ensureLocalBasemapLayers, syncBasemap, removeLocalBasemap, installLocalBasemap } from '../../src/map/basemaps.ts';
 import { applyLayerVisibility, ensureLayers } from '../../src/map/layers.ts';
 import { routingLineFeatures } from '../../src/map/journeyFeatures.ts';
@@ -63,17 +63,27 @@ window.checkMap = async () => {
   await waitForRender();
   console.log('Map fixture: initial GeoJSON rendered');
   if (!map.queryRenderedFeatures({layers:['fixture']}).length) throw Error('GeoJSON worker did not render the fixture');
-  ensureVehicleDirectionSprite(map);
   map.addSource('vigo-service-vehicles',{type:'geojson',data:{type:'FeatureCollection',features:[
-    {type:'Feature',properties:{hasBearing:true,bearing:90,selectedRoute:false,routeColor:'#ffc72c'},geometry:{type:'Point',coordinates:[0,0]}},
-    {type:'Feature',properties:{hasBearing:false,bearing:0,selectedRoute:false,routeColor:'#da291c'},geometry:{type:'Point',coordinates:[0,0.0005]}}
+    {type:'Feature',properties:{hasBearing:true,bearing:90,mode:'bus',selectedRoute:false,routeColor:'#ffc72c',luminance:0.63},geometry:{type:'Point',coordinates:[0,0]}},
+    {type:'Feature',properties:{hasBearing:false,bearing:0,mode:'rail',selectedRoute:false,routeColor:'#0a0a0a',luminance:0.003},geometry:{type:'Point',coordinates:[0,0.0005]}},
+    {type:'Feature',properties:{pair:true,gapSeverity:'warning'},geometry:{type:'LineString',coordinates:[[0,0],[0,0.0005]]}}
   ]}});
-  map.addLayer(vehicleMarkerLayer);
-  map.addLayer(vehicleHeadingLayer);
+  map.on('styleimagemissing', event => { throw Error('Vehicle glyph missing: ' + event.id) });
+  setVehicleGround(map,'#0a111d');
+  ensureVehicleMarkers(map);
   await waitForRender();
   console.log('Map fixture: vehicle markers rendered');
   if (map.queryRenderedFeatures({layers:['vigo-vehicle-headings']}).length !== 1) throw Error('Network vehicles need a heading only when the bearing is known');
-  if (map.queryRenderedFeatures({layers:['vigo-vehicles']}).length !== 2) throw Error('Colored discs must remain visible with and without a heading');
+  if (map.queryRenderedFeatures({layers:['vigo-vehicle-fronts']}).length !== 1) throw Error('A vehicle without a heading needs its front view');
+  if (map.queryRenderedFeatures({layers:['vigo-vehicles']}).length !== 2) throw Error('Every vehicle, and no line between vehicles, needs a disc');
+  const edge = () => JSON.stringify(map.getPaintProperty('vigo-vehicles','circle-stroke-color'));
+  if (!edge().includes('#d5dde6')) throw Error('A dark map needs a light edge around dark route colors');
+  setVehicleGround(map,'#eceef1');
+  if (!edge().includes('#02060a')) throw Error('A light map needs a dark edge around light route colors');
+  map.jumpTo({zoom:10});
+  await waitForRender();
+  if (map.queryRenderedFeatures({layers:['vigo-vehicle-headings','vigo-vehicle-fronts']}).length) throw Error('Zoomed out, vehicles are plain dots');
+  map.jumpTo({zoom:16});
   map.setBearing(90);
   await waitForRender();
   console.log('Map fixture: map rotation rendered');
@@ -103,7 +113,7 @@ window.checkMap = async () => {
   await new Promise(resolve=>setTimeout(resolve,50));
   if (window.attributionExecuted) throw Error('Attribution markup executed script');
   map.removeLayer('fixture'); map.removeSource('fixture');
-  map.removeLayer('vigo-vehicle-headings'); map.removeLayer('vigo-vehicles'); map.removeSource('vigo-service-vehicles');
+  for (const id of ['vigo-vehicle-headings','vigo-vehicle-fronts','vigo-vehicles']) map.removeLayer(id); map.removeSource('vigo-service-vehicles');
   map.addLayer({id:'vigo-offline-bg',type:'background',paint:{'background-color':baseCanvasColor('offline','light')}});
   map.setBearing(0);
   map.jumpTo({center:[0,0],zoom:14.3});

@@ -120,9 +120,9 @@ export function reachBandImage(
   if (!analysis?.surface.areas || view === 'comparison' || typeof document === 'undefined') return null
   const bands = reachDisplayedBands(analysis, cutoffMinutes)
   const features = analysis.surface.areas[view].features
-  // Nearer bands are more opaque, so time reads as a glow fading from the origin.
+  // Every band is as strong as the next, so each one matches its legend colour.
   const layers = bands.map((band, index) => ({
-    color: reachBandColor(bands, index).replace(/^rgb\((.*)\)$/u, `rgba($1, ${(bands.length > 1 ? 0.86 - 0.6 * index / (bands.length - 1) : 0.62).toFixed(3)})`),
+    color: reachBandColor(bands, index),
     polygons: areaPolygons(features.find((feature) => Number(feature.properties?.cutoffMinutes) === band)?.geometry),
   })).filter((layer) => layer.polygons.length)
   if (!layers.length) return null
@@ -145,25 +145,20 @@ export function reachBandImage(
   const context = canvas.getContext('2d')
   if (!context) return null
   for (const layer of [...layers].reverse()) {
-    const path = new Path2D()
+    context.fillStyle = layer.color
+    context.beginPath()
     for (const polygon of layer.polygons) {
       for (const ring of polygon) {
         ring.forEach(([lng, lat], index) => {
           const x = (mercatorX(lng) - west) * scale
           const y = (mercatorY(lat) - north) * scale
-          if (index) path.lineTo(x, y)
-          else path.moveTo(x, y)
+          if (index) context.lineTo(x, y)
+          else context.moveTo(x, y)
         })
-        path.closePath()
+        context.closePath()
       }
     }
-    // Clear the farther band first: translucent bands must not stack.
-    context.globalCompositeOperation = 'destination-out'
-    context.fillStyle = '#000'
-    context.fill(path, 'evenodd')
-    context.globalCompositeOperation = 'source-over'
-    context.fillStyle = layer.color
-    context.fill(path, 'evenodd')
+    context.fill('evenodd')
   }
   const left = west * 360 - 180
   const right = east * 360 - 180

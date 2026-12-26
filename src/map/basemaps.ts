@@ -4,6 +4,7 @@ export { installLocalBasemap, removeLocalBasemap } from './localBasemapSource'
 import { type ExpressionSpecification, type LayerSpecification, type Map as MapLibreMap, type StyleSpecification } from 'maplibre-gl'
 import type { Appearance, Basemap } from '../domain'
 import { darkBasemapLayer, darkMapLand, darkMapWater } from './darkBasemap'
+import { setVehicleGround } from './vehicleMarkers'
 
 export function baseCanvasColor(basemap: Basemap, appearance: Appearance) {
   if (basemap === 'dark') return darkMapLand
@@ -202,6 +203,9 @@ export function syncBasemap(map: MapLibreMap, basemap: Basemap, appearance: Appe
   if (map.getLayer('vigo-offline-bg')) {
     map.setPaintProperty('vigo-offline-bg', 'background-color', baseCanvasColor(basemap, appearance))
   }
+  // The online maps other than the dark one are light in either appearance.
+  const online = !['none', 'offline', 'dark'].includes(basemap)
+  setVehicleGround(map, baseCanvasColor(basemap, online ? 'light' : appearance))
 
   const state = onlineBasemapState(map)
   if (state.basemap !== basemap) clearOnlineBasemap(map, state)

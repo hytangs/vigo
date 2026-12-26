@@ -1,5 +1,6 @@
 import { BikeRoutingSettings } from './BikeRoutingSettings'
 import { reachExtent } from '../app/reachExtent'
+import type { ReachTravelMode } from '../state/analyze'
 import type { RoutingBikeOptions } from '../routingModel'
 import { useId, useState, type CSSProperties } from 'react'
 import type { RoutingTimePreference } from '../routingModel'
@@ -44,7 +45,7 @@ const reachBudgetPresets = [15, 30, 45, 60, 90, 120]
 
 export function ReachSettings({ travelMode = 'transit', bike = {profile:'balanced',speedKph:18}, onBikeChange, timePreference = 'depart', cutoffMinutes, maxWalkKm, walkSpeedKph, maxTransfers, surfaceSampling, hasScenarioChanges,
   onCutoffChange, onMaxWalkKmChange, onWalkSpeedChange, onMaxTransfersChange, onSurfaceSamplingChange }: {
-  travelMode?: 'transit' | 'drive' | 'bike'
+  travelMode?: ReachTravelMode
   bike?: RoutingBikeOptions; onBikeChange?: (value: RoutingBikeOptions) => void
   timePreference?: RoutingTimePreference
   cutoffMinutes: number; maxWalkKm: number; walkSpeedKph: number; maxTransfers?: number
@@ -60,6 +61,7 @@ export function ReachSettings({ travelMode = 'transit', bike = {profile:'balance
     return `about ${cellMeters < 1000 ? `${Math.round(cellMeters / 10) * 10} m` : `${(cellMeters / 1000).toFixed(1)} km`} apart within ${Math.round(radiusKm)} km`
   }
   return <section className="reach-settings-list" aria-label="Travel limits">
+    {travelMode === 'walk' ? <small>Walks along streets and paths as far as the time budget allows, without transit.</small> : null}
     {travelMode === 'drive' ? <small>Road-speed estimates, without live traffic. Routes {arriveBy ? 'from' : 'to'} grid points {gridText('drive')} of the {arriveBy ? 'destination' : 'origin'}, as far as the time budget can drive.</small> : null}
     {travelMode === 'bike' ? <><BikeRoutingSettings value={bike} onChange={onBikeChange} arrive={arriveBy} /><small>Routes {arriveBy ? 'from' : 'to'} grid points {gridText('bike')}, as far as the time budget can cycle. Times include cycling, pushing and endpoint walks.</small></> : null}
     <div className="reach-time-budget">
@@ -97,6 +99,7 @@ export function ReachSettings({ travelMode = 'transit', bike = {profile:'balance
         </label> : null}
       </div>
     </details> : null}
+    {travelMode === 'walk' ? <AnalysisNumberField label="Walking speed" value={walkSpeedKph} min={1} max={8} unit="km/h" onChange={value => { if (value !== undefined) onWalkSpeedChange(value) }} /> : null}
     {travelMode === 'bike' ? <><AnalysisNumberField label="Endpoint walk limit" value={maxWalkKm} min={0.2} max={5} unit="km" onChange={value => { if (value !== undefined) onMaxWalkKmChange(value) }} /><AnalysisNumberField label="Endpoint walking speed" value={walkSpeedKph} min={1} max={8} unit="km/h" onChange={value => { if (value !== undefined) onWalkSpeedChange(value) }} /></> : null}
   </section>
 }

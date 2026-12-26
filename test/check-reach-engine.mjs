@@ -292,6 +292,22 @@ try {
     assert.equal(precise.result.request.maxTransfers, 0)
     assert.equal(precise.result.summary.transitStopsByCutoff[0].cutoffMinutes, cutoff)
   }
+  // Walking alone goes as far as the longest cutoff allows; a set limit holds.
+  const walking = { ...boundaryRequest, mode: 'walk', walkSpeedKph: 4.8, cutoffsMinutes: [15, 30], rasterSize: 48,
+    includePreliminary: false, includeStreetEdges: false }
+  delete walking.maxWalkKm
+  const walkReach = (await endpoint('reach', walking)).result
+  assert.equal(walkReach.request.maxWalkKm, 2.45, 'A walking Reach must not stop at the transit walk limit')
+  assert.equal(walkReach.surface.reachability.mode, 'total-elapsed-walk')
+  assert.equal(walkReach.summary.transitStatus.status, 'walk_only')
+  assert.equal((await endpoint('reach', { ...walking, maxWalkKm: 0.4 })).result.request.maxWalkKm, 0.4)
+  assert.equal(validateReachRequest({ mode: 'transit', origin: selectedOrigin, serviceDate: '2026-07-20' }).maxWalkKm, 1.2)
+  // The reported area is the shaded land; cells stay the street samples.
+  const walkArea = walkReach.surface.areaMetrics.baseline
+  for (const entry of walkArea.byCutoff) {
+    assert(entry.reachablePixels > 0)
+    assert(entry.areaKm2 >= entry.reachablePixels * walkArea.pixelAreaKm2 - 1e-9, JSON.stringify(entry))
+  }
   const editedReplacement = { ...replacement, timeModel: 'infer-road', segmentDistancesKm: [1, 1],
     addedStopDwellMinutes: 0.35, stops: [
       { id: 'O', stopId: 'O', baselineStopIndex: 0, coordinate: [8, 47], editStatus: 'baseline' },

@@ -47,7 +47,7 @@ export function reachScenarioDifference(result: ReachResult, cutoffMinutes: numb
   return metricDifference(reachResultMetrics(result, 'baseline', cutoffMinutes), reachResultMetrics(result, 'scenario', cutoffMinutes))
 }
 
-/** Compare sampled area and stops. Cell counts can use different grids. */
+/** Compare area and stops. Cell counts can use different grids. */
 export function reachResultDifference(reference: ReachResult, result: ReachResult, cutoffMinutes: number) {
   if (!reachResultsComparable(reference, result, cutoffMinutes)) return null
   const baseline = reachResultMetrics(reference, 'baseline', cutoffMinutes)

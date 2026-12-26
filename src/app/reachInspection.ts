@@ -35,7 +35,7 @@ function sampleRaster(raster: Pick<ReachResult['surface']['raster'], 'bounds' | 
 export type ReachInspectionSource = { id: string; label: string; result: ReachResult; feedId?: string }
 
 export function reachInspectionSources(result: ReachResult | null): ReachInspectionSource[] {
-  return result ? [{ id: result.request.baselineIdentity, label: result.request.mode === 'drive' ? 'Driving' : result.request.mode === 'bike' ? 'Bicycle' : 'Scheduled service', result }] : []
+  return result ? [{ id: result.request.baselineIdentity, label: { transit: 'Scheduled service', walk: 'Walking', drive: 'Driving', bike: 'Bicycle' }[result.request.mode ?? 'transit'], result }] : []
 }
 
 export function reachHasServiceChanges(result: ReachResult) {
@@ -58,6 +58,8 @@ export function reachPointRouteRequest(source: ReachInspectionSource, point: Rou
     serviceDate: request.serviceDate, serviceDay: request.serviceDay,
     maxWalkKm: request.maxWalkKm, maxTransfers: request.maxTransfers,
     ...(request.mode === 'bike' ? {maxStreetKm:750,walkSpeedKph:request.walkSpeedKph} : {}),
+    // A point past the budget still says how far past it lies.
+    ...(request.mode === 'walk' ? {maxStreetKm:50,walkSpeedKph:request.walkSpeedKph} : {}),
     allowServiceDateFallback: false, objective: 'earliest_arrival', departureWindowMinutes: 0,
     // Inspect destinations under the map's walking limit, including direct walks.
     allowLongWalk: false, requireTransitRide: false,

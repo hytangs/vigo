@@ -2,7 +2,7 @@ import { emptyCollection } from './featureGeometry'
 import { busRoute, contextRouteLayerId, networkTileLayerId } from './networkTileSource'
 
 import { type CanvasSource, type ExpressionSpecification, type FilterSpecification, type Map as MapLibreMap } from 'maplibre-gl'
-import { ensureVehicleDirectionSprite, vehicleHeadingLayer, vehicleMarkerLayer } from '../app/mapDirections'
+import { ensureVehicleMarkers, unknownRouteColor, vehicleHitLayerIds } from './vehicleMarkers'
 import type { LayerState, NetworkLens } from '../domain'
 
 /** A value for the selected line, a bus, or any other line. */
@@ -39,7 +39,7 @@ const scenarioLayerIds = ['vigo-scenario-routes']
 
 const accessLayerIds = ['vigo-access-outer', 'vigo-access-middle', 'vigo-access-inner']
 
-const vehicleLayerIds = ['vigo-vehicle-pairs', 'vigo-vehicle-indicator-label', 'vigo-vehicle-halo', 'vigo-vehicles', 'vigo-vehicle-headings', 'vigo-vehicle-labels']
+const vehicleLayerIds = ['vigo-vehicle-pairs', 'vigo-vehicle-indicator-label', 'vigo-vehicle-halo', ...vehicleHitLayerIds, 'vigo-vehicle-labels']
 
 const routingLayerIds = ['vigo-routing-walk-casing', 'vigo-routing-walk', 'vigo-routing-drive-casing', 'vigo-routing-drive', 'vigo-routing-bike-casing', 'vigo-routing-bike', 'vigo-routing-ride-casing', 'vigo-routing-ride', 'vigo-routing-labels', 'vigo-routing-pin-halo', 'vigo-routing-pins']
 
@@ -85,7 +85,7 @@ export function setReachBandImage(map: MapLibreMap, image: { canvas: HTMLCanvasE
     id: 'vigo-reach-bands',
     type: 'raster',
     source: 'vigo-reach-bands',
-    paint: { 'raster-opacity': 0.82, 'raster-fade-duration': 0 },
+    paint: { 'raster-opacity': 0.5, 'raster-fade-duration': 0 },
   }, map.getLayer('vigo-scenario-area') ? 'vigo-scenario-area' : undefined)
 }
 
@@ -98,7 +98,6 @@ export function setVisibility(map: MapLibreMap, layerIds: string[], visible: boo
 }
 
 export function ensureLayers(map: MapLibreMap) {
-  ensureVehicleDirectionSprite(map)
   if (!map.getSource('vigo-routes')) {
     map.addSource('vigo-routes', { type: 'geojson', data: emptyCollection })
   }
@@ -681,7 +680,7 @@ export function ensureLayers(map: MapLibreMap) {
       source: 'vigo-service-vehicles',
       filter: ['==', ['get', 'selectedRoute'], true],
       paint: {
-        'circle-color': ['coalesce', ['get', 'routeColor'], '#6af3ee'] as ExpressionSpecification,
+        'circle-color': ['coalesce', ['get', 'routeColor'], unknownRouteColor] as ExpressionSpecification,
         'circle-radius': ['interpolate', ['linear'], ['zoom'], 8, 4.7, 13, 9.8],
         'circle-opacity': [
           'interpolate', ['linear'], ['zoom'],
@@ -749,8 +748,7 @@ export function ensureLayers(map: MapLibreMap) {
     filter: ['==', ['get', 'pair'], true],
     paint: { 'line-color': ['case', ['==', ['get', 'gapSeverity'], 'critical'], '#dc2626', '#d97706'], 'line-width': 1.5, 'line-dasharray': [2, 3], 'line-opacity': .75 },
   })
-  if (!map.getLayer(vehicleMarkerLayer.id)) map.addLayer(vehicleMarkerLayer)
-  if (!map.getLayer(vehicleHeadingLayer.id)) map.addLayer(vehicleHeadingLayer)
+  ensureVehicleMarkers(map)
 
   if (!map.getLayer('vigo-vehicle-indicator-label')) map.addLayer({
     id: 'vigo-vehicle-indicator-label', type: 'symbol', source: 'vigo-service-vehicles', minzoom: 12,
@@ -764,30 +762,22 @@ export function ensureLayers(map: MapLibreMap) {
       id: 'vigo-vehicle-labels',
       type: 'symbol',
       source: 'vigo-service-vehicles',
-      filter: ['==', ['get', 'selectedRoute'], true],
+      minzoom: 12.8,
+      // The route is already chosen, so each vehicle goes by its own number.
+      // A place in the timetable has none, only the route's name to repeat.
+      filter: ['all', ['==', ['get', 'selectedRoute'], true], ['!=', ['get', 'label'], ['get', 'routeShortName']]],
       layout: {
-        'text-field': ['coalesce', ['get', 'routeShortName'], ['get', 'routeId'], ['get', 'label']],
-        'text-size': ['interpolate', ['linear'], ['zoom'], 13.2, 7.2, 15.5, 9.6],
-        'text-offset': [0, 1.16],
+        'text-field': ['get', 'label'],
+        'text-size': 11,
+        'text-offset': [0, 1.1],
         'text-anchor': 'top',
         'text-allow-overlap': false,
         'text-padding': 5,
       },
       paint: {
         'text-color': '#ffffff',
-        'text-opacity': [
-          'interpolate',
-          ['linear'],
-          ['zoom'],
-          12.4,
-          0,
-          14.4,
-          ['case', ['==', ['get', 'selectedRoute'], true], 0.62, 0],
-          15.8,
-          ['case', ['==', ['get', 'selectedRoute'], true], 0.7, 0],
-        ] as ExpressionSpecification,
-        'text-halo-color': '#03070b',
-        'text-halo-width': 1.2,
+        'text-halo-color': '#111827',
+        'text-halo-width': 2,
       },
     })
   }

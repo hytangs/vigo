@@ -78,7 +78,7 @@ try {
 
   // Arrive-by: values are minutes before the deadline a traveler must leave.
   const arriving = { ...result, request: { mode: 'transit', timePreference: 'arrive', departMinutes: 510 } }
-  assert.match(cards(arriving), /sampled area to leave ≤ 45 min before/)
+  assert.match(cards(arriving), /area to leave ≤ 45 min before/)
   assert.match(cards(arriving), /stops to board ≤ 45 min before/)
   assert.doesNotMatch(cards(arriving), /reached by 45 min/)
   const arrivingZero = { ...zeroAtCutoff, request: arriving.request }

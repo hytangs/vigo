@@ -505,7 +505,9 @@ export type ScenarioRaster = {
 
 export type ScenarioAreaMetric = {
   cutoffMinutes: number
+  /** Street-sampled cells; their size follows the grid, so they compare only on one grid. */
   reachablePixels: number
+  /** The area the map shades, the land beside reached streets included. */
   areaKm2: number
 }
 
@@ -550,7 +552,7 @@ export type ScenarioStreetEdgeSource =
   | ScenarioStreetEdgeReference
 
 export type ScenarioReachMethod = {
-  mode: 'total-elapsed-walk-transit-walk' | 'total-elapsed-drive' | 'total-elapsed-bike'
+  mode: 'total-elapsed-walk-transit-walk' | 'total-elapsed-walk' | 'total-elapsed-drive' | 'total-elapsed-bike'
   cutoffMinutes: number
   baselineTerminalWalkKm: number
   scenarioTerminalWalkKm: number

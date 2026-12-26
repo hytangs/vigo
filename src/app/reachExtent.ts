@@ -20,15 +20,20 @@ const grid = { drive: { cellMeters: 600, maximumSize: 128 }, bike: { cellMeters:
 // (capabilities.mjs `supportedReachRasterSizes`).
 const rasterSizes = [48, 64, 96, 128]
 
+/** The half-width that holds every point a time budget reaches at a speed. */
+export function reachRadiusKm(cutoffMinutes: number, speedKph: number) {
+  // 50 m outward, so rounding to 0.1 km never cuts a reachable point.
+  const reachKm = cutoffMinutes / 60 * speedKph + 0.05
+  return Math.min(maximumReachRadiusKm, Math.max(1, Math.ceil(reachKm * 10) / 10))
+}
+
 /**
  * The square a drive or bicycle Reach evaluates around its place. It holds
  * every point the largest time band can reach, so the surface ends where
  * travel does rather than at the square's edge.
  */
 export function reachExtent(mode: 'drive' | 'bike', cutoffMinutes: number, bike: RoutingBikeOptions) {
-  // 50 m outward, so rounding to 0.1 km never cuts a reachable point.
-  const reachKm = cutoffMinutes / 60 * topSpeedKph(mode, bike) + 0.05
-  const radiusKm = Math.min(maximumReachRadiusKm, Math.max(1, Math.ceil(reachKm * 10) / 10))
+  const radiusKm = reachRadiusKm(cutoffMinutes, topSpeedKph(mode, bike))
   const { cellMeters, maximumSize } = grid[mode]
   // The smallest accepted grid that keeps cells at their size, up to the limit.
   const cells = Math.min(maximumSize, Math.ceil(radiusKm * 2000 / cellMeters))
