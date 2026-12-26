@@ -127,6 +127,7 @@ fn option_kind(command: &str, name: &str) -> Option<Kind> {
             "prepare-date",
             "help",
         ],
+        "_repack-street-store" => &["street-store", "help"],
         "_prepare-transfers" => &["routing-store", "street-store", "progress", "help"],
         "_remove-stop-transfers" => &["routing-store", "progress", "help"],
         "_refresh-topology" => &["store", "progress", "help"],

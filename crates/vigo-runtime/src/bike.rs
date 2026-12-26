@@ -342,14 +342,20 @@ impl BikeKernel {
                 r.get::<_, u32>(0)
             })?
         };
+        let node = |id: i64| ids.get(&id).copied().ok_or("Missing bicycle edge node");
         // Size each node's run of edges first, so the arrays are allocated once.
-        for table in std::iter::once("bike_edges")
-            .chain((!edge_ids.is_empty()).then_some("bike_timed_edges"))
-        {
-            let mut edges = db.prepare(&format!("SELECT from_node FROM {table}"))?;
+        vigo_format::bicycle::departures(
+            &db,
+            |from, count| -> Result<_, Box<dyn std::error::Error>> {
+                let edges = &mut offsets[node(from)? as usize + 1];
+                *edges = edges.checked_add(count).ok_or("Too many bicycle edges")?;
+                Ok(())
+            },
+        )?;
+        if !edge_ids.is_empty() {
+            let mut edges = db.prepare("SELECT from_node FROM bike_timed_edges")?;
             for from in edges.query_map([], |r| r.get::<_, i64>(0))? {
-                let from = *ids.get(&from?).ok_or("Missing bicycle edge source")?;
-                offsets[from as usize + 1] += 1;
+                offsets[node(from?)? as usize + 1] += 1;
             }
         }
         for i in 1..offsets.len() {
@@ -376,62 +382,58 @@ impl BikeKernel {
             return Err("Unsupported bicycle traffic-stress version".into());
         }
         let stress_prepared = stress_version.is_some();
-        let stress = if stress_prepared { "stress" } else { "0" };
-        // Sorting every edge would spill to temporary files. Rowid scans give
-        // the same order within a node.
-        let mut sources = vec![format!(
-            "SELECT from_node,to_node,distance_cm,way_id,attributes,0,{stress} FROM bike_edges ORDER BY rowid"
-        )];
-        if !edge_ids.is_empty() {
-            sources.push(format!(
-                "SELECT from_node,to_node,distance_cm,way_id,attributes,window_id,{stress} FROM bike_timed_edges ORDER BY rowid"
-            ));
-        }
         let mut next = offsets.clone();
-        for sql in &sources {
-            for row in db.prepare(sql)?.query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, u32>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, u32>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, u8>(6)?,
-                ))
-            })? {
-                let (from, to, distance, way, mut attr, window, stress) = row?;
-                let (&from, &to) = (
-                    ids.get(&from).ok_or("Missing bicycle edge source")?,
-                    ids.get(&to).ok_or("Missing bicycle edge target")?,
+        let mut add = |edge: vigo_format::bicycle::Edge<u32>,
+                       window|
+         -> Result<_, Box<dyn std::error::Error>> {
+            let (from, stress, mut attr) = (edge.from as usize, edge.stress, edge.attributes);
+            if edge.distance == 0 || attr >> 23 != 0 || ((attr >> 8) & 63) > 60 {
+                return Err("Invalid bicycle edge attributes".into());
+            }
+            if stress_prepared {
+                if stress & !15 != 0 || !(1..=4).contains(&(stress & 7)) {
+                    return Err("Invalid bicycle traffic-stress attributes".into());
+                }
+                // Optional prepared data uses spare runtime bits in the existing
+                // edge word. No stress array or per-profile graph is retained.
+                attr |= u32::from(stress) << STRESS_SHIFT;
+            }
+            let slot = next[from] as usize;
+            if slot >= offsets[from + 1] as usize {
+                return Err("Inconsistent bicycle edge count".into());
+            }
+            next[from] += 1;
+            if window != 0 {
+                edge_windows.insert(
+                    u32::try_from(slot)?,
+                    *edge_ids.get(&window).ok_or("Unknown bicycle edge window")?,
                 );
-                if distance == 0 || attr >> 23 != 0 || ((attr >> 8) & 63) > 60 {
-                    return Err("Invalid bicycle edge attributes".into());
-                }
-                if stress_prepared {
-                    if stress & !15 != 0 || !(1..=4).contains(&(stress & 7)) {
-                        return Err("Invalid bicycle traffic-stress attributes".into());
-                    }
-                    // Optional prepared data uses spare runtime bits in the existing
-                    // edge word. No stress array or per-profile graph is retained.
-                    attr |= u32::from(stress) << STRESS_SHIFT;
-                }
-                let slot = next[from as usize] as usize;
-                if slot >= offsets[from as usize + 1] as usize {
-                    return Err("Inconsistent bicycle edge count".into());
-                }
-                next[from as usize] += 1;
-                if window != 0 {
-                    edge_windows.insert(
-                        u32::try_from(slot)?,
-                        *edge_ids.get(&window).ok_or("Unknown bicycle edge window")?,
-                    );
-                    attr |= TIMED_EDGE;
-                }
-                targets[slot] = to;
-                distances[slot] = distance;
-                attributes[slot] = attr;
-                ways[slot] = way;
+                attr |= TIMED_EDGE;
+            }
+            targets[slot] = edge.to;
+            distances[slot] = edge.distance;
+            attributes[slot] = attr;
+            ways[slot] = edge.way;
+            Ok(())
+        };
+        vigo_format::bicycle::edges(&db, |id| Ok(node(id)?), |edge| add(edge, 0))?;
+        if !edge_ids.is_empty() {
+            let stress = if stress_prepared { "stress" } else { "0" };
+            // Rowid scans keep the order within a node without a sort.
+            let mut edges = db.prepare(&format!(
+                "SELECT from_node,to_node,distance_cm,way_id,attributes,{stress},window_id FROM bike_timed_edges ORDER BY rowid"
+            ))?;
+            let mut rows = edges.query([])?;
+            while let Some(r) = rows.next()? {
+                let edge = vigo_format::bicycle::Edge {
+                    from: node(r.get(0)?)?,
+                    to: node(r.get(1)?)?,
+                    distance: r.get(2)?,
+                    way: r.get(3)?,
+                    attributes: r.get(4)?,
+                    stress: r.get(5)?,
+                };
+                add(edge, r.get::<_, i64>(6)?)?;
             }
         }
 

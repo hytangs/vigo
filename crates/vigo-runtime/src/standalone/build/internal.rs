@@ -14,6 +14,7 @@ pub(crate) fn run(command: &str, arguments: &Arguments) -> Result<Option<Js>> {
         "_build-static-topology" => static_topology(arguments)?,
         "_compact-gtfs-store" => raw::compact_gtfs(&required(arguments, "store", command)?)?,
         "_repack-gtfs-store" => repack(arguments)?,
+        "_repack-street-store" => repack_streets(&required(arguments, "street-store", command)?)?,
         "_stop-access-roles" => {
             raw::ensure_stop_access_roles(&required(arguments, "store", command)?)?
         }
@@ -324,6 +325,24 @@ fn repack(arguments: &Arguments) -> Result<Js> {
         .with("beforeBytes", before as f64)
         .with("afterBytes", std::fs::metadata(&store)?.len() as f64)
         .with("derivedArtifacts", topology))
+}
+
+/// Keep the bicycle tables of a sealed street store compactly. It edits the
+/// file in place: pass a copy.
+fn repack_streets(street: &std::path::Path) -> Result<Js> {
+    let before = std::fs::metadata(street)?.len();
+    let mut db = rusqlite::Connection::open(street)?;
+    let transaction = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let changed = vigo_format::bicycle::compact(&transaction)?;
+    transaction.commit()?;
+    if changed {
+        db.execute_batch("ANALYZE; VACUUM;")?;
+    }
+    drop(db);
+    Ok(Js::object()
+        .with("changed", changed)
+        .with("beforeBytes", before as f64)
+        .with("afterBytes", std::fs::metadata(street)?.len() as f64))
 }
 
 /// The static topology sidecar of a routing store.

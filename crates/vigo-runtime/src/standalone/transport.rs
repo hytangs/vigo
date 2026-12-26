@@ -103,6 +103,7 @@ pub fn main() -> i32 {
             "_build-static-topology",
             "_compact-gtfs-store",
             "_repack-gtfs-store",
+            "_repack-street-store",
             "_stop-access-roles",
             "_prepare-transfers",
             "_remove-stop-transfers",

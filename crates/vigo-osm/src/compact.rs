@@ -371,6 +371,8 @@ pub fn compact_runtime_store(
       DROP TABLE IF EXISTS nodes;
     ",
         )?;
+        // After the walking links are written; the rows stay readable as they were.
+        vigo_format::bicycle::compact(&db)?;
         let mut set = db.prepare(
             "
       INSERT INTO metadata(key,value) VALUES(?,?)
