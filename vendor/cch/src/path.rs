@@ -27,17 +27,11 @@ enum Dir {
 }
 
 /// Find the up-arc id from `tail` to `head`, or `None` if no such arc exists.
-/// Keep the short adjacency case linear; high-degree separator nodes use
-/// their sorted heads to avoid scanning the whole range during unpacking.
 fn find_up_arc(cch: &CchView, tail: u32, head: u32) -> Option<u32> {
     let from = cch.up_first_out[tail as usize];
     let to = cch.up_first_out[tail as usize + 1];
     let heads = &cch.up_head[from as usize..to as usize];
-    let offset = if heads.len() <= 16 {
-        heads.iter().position(|&value| value == head)
-    } else {
-        heads.binary_search(&head).ok()
-    };
+    let offset = heads.binary_search(&head).ok();
     offset.map(|index| from + index as u32)
 }
 
@@ -118,15 +112,14 @@ fn witness(
     None
 }
 
-/// Recursively unpack CCH arc (`x` → `y`) with id `xy`, emitting the ORIGINAL
-/// dense node ids of the path's interior + head into `out` in source→target
-/// order. `order[v]` maps a rank-space (CCH) node id back to its dense id.
-// The 8-argument signature keeps the shortcut-unpacking state explicit.
-#[allow(clippy::too_many_arguments)]
+/// Recursively unpack CCH arc (`x` → `y`) with id `xy`, emitting the
+/// rank-space ids of the path's nodes into `out` in source→target order: the
+/// one it leaves from, then its interior. [`NodeNames::name_path`] turns them
+/// into original ids.
+#[allow(clippy::too_many_arguments)] // keeps the shortcut-unpacking state explicit
 fn unpack_arc(
     cch: &CchView,
     metric: &MetricView,
-    order: &[u32],
     dir: Dir,
     x: u32,
     y: u32,
@@ -135,23 +128,25 @@ fn unpack_arc(
 ) {
     if let Some(halves) = witness(cch, metric, dir, x, y, xy) {
         for (half, lower, upper, arc) in halves {
-            unpack_arc(cch, metric, order, half, lower, upper, arc, out);
+            unpack_arc(cch, metric, half, lower, upper, arc, out);
         }
         return;
     }
     // No witness: this is an original arc. Emit the head/tail per direction.
     match dir {
-        Dir::Fwd => out.push(order[x as usize]),
-        Dir::Bwd => out.push(order[y as usize]),
+        Dir::Fwd => out.push(x),
+        Dir::Bwd => out.push(y),
     }
 }
 
-/// The nodes one arc unpacks into: the first and last it emits, how many it
-/// emits, and the cost of every consecutive pair among them.
+/// The nodes one arc unpacks into: the first and last it emits, the one it
+/// leads to, how many it emits, and the cost of every consecutive pair among
+/// them. All in original ids.
 #[derive(Clone, Copy)]
 struct Run<C> {
     first: u32,
     last: u32,
+    end: u32,
     nodes: usize,
     cost: C,
 }
@@ -177,13 +172,12 @@ impl<C: Copy> PathFold<C> {
     }
 
     /// The run arc (`x` → `y`) with id `xy` unpacks into, as [`unpack_arc`]
-    /// emits it, priced by `pair` for each consecutive node pair.
-    #[allow(clippy::too_many_arguments)]
+    /// emits it, priced by `pair` for each consecutive node pair. `first` is
+    /// the original id of the node it leaves from.
     fn arc<E>(
         &mut self,
-        cch: &CchView,
-        metric: &MetricView,
-        order: &[u32],
+        (cch, metric, names): (&CchView, &MetricView, &NodeNames),
+        first: u32,
         (dir, x, y, xy): Half,
         pair: &mut impl FnMut(u32, u32) -> Result<C, E>,
     ) -> Result<Run<C>, E> {
@@ -191,22 +185,24 @@ impl<C: Copy> PathFold<C> {
         if let Some(run) = self.runs.get(&key) {
             return Ok(*run);
         }
-        let run = if let Some([first, second]) = witness(cch, metric, dir, x, y, xy) {
-            let first = self.arc(cch, metric, order, first, pair)?;
-            let second = self.arc(cch, metric, order, second, pair)?;
+        let run = if let Some([one, two]) = witness(cch, metric, dir, x, y, xy) {
+            let first = self.arc((cch, metric, names), first, one, pair)?;
+            let second = self.arc((cch, metric, names), first.end, two, pair)?;
             let link = pair(first.last, second.first)?;
             Run {
                 first: first.first,
                 last: second.last,
+                end: second.end,
                 nodes: first.nodes + second.nodes,
                 cost: (self.join)((self.join)(first.cost, link), second.cost),
             }
         } else {
-            let node = match dir {
-                Dir::Fwd => order[x as usize],
-                Dir::Bwd => order[y as usize],
+            let head = match dir {
+                Dir::Fwd => y,
+                Dir::Bwd => x,
             };
-            Run { first: node, last: node, nodes: 1, cost: self.zero }
+            let end = names.after(cch, first, head);
+            Run { first, last: first, end, nodes: 1, cost: self.zero }
         };
         self.runs.insert(key, run);
         Ok(run)
@@ -235,9 +231,8 @@ impl<C: Copy> PathFold<C> {
 
 /// Reusable, buffer-recycling node-path query against a single CCH.
 ///
-/// [`node_path`] allocates dense scratch and rebuilds the inverse-rank order
-/// on every call. `PathQuery` computes that order once and allocates search
-/// pages only when reached by a query,
+/// [`node_path`] allocates dense scratch and a table of node ids on every
+/// call. `PathQuery` allocates search pages only when a query reaches them,
 /// then answers each [`PathQuery::path`] reusing the buffers with a cheap
 /// *touched-only* reset — restoring just the entries the previous query
 /// dirtied, never the whole `node_count`-sized arrays.
@@ -275,32 +270,28 @@ impl<'a> PathQuery<'a> {
         }
     }
 
-    /// Reuse the validated order of an earlier query on this same structure,
-    /// so a query recreated after its scratch was released starts at once.
-    /// Panics if `order` was validated for a different structure.
+    /// Reuse the names of an earlier query on this same structure, so a query
+    /// recreated after its scratch was released starts at once. Panics if
+    /// `names` belong to a different structure.
     #[must_use]
-    pub fn with_order(cch: &'a CchView<'a>, order: &ValidatedOrder) -> Self {
-        assert!(order.validates(cch), "ValidatedOrder belongs to another CchView");
+    pub fn with_names(cch: &'a CchView<'a>, names: &NodeNames) -> Self {
+        assert!(names.validates(cch), "NodeNames belong to another CchView");
         Self {
             cch,
-            state: PathQueryState::with_order(order.order.clone()),
+            state: PathQueryState::with_names(names.clone(), cch),
         }
     }
 
-    /// This structure's validated inverse-rank order, for a later query.
+    /// This structure's node names, for a later query.
     #[must_use]
-    pub fn order(&self) -> ValidatedOrder {
-        ValidatedOrder {
-            order: self.state.order.clone(),
-            up_head: (self.cch.up_head.as_ptr() as usize, self.cch.up_head.len()),
-        }
+    pub fn names(&self) -> NodeNames {
+        self.state.names.clone()
     }
 
     /// Retained buffer capacity, excluding the borrowed graph and allocator overhead.
     #[must_use]
     pub fn byte_length(&self) -> usize {
-        let s = &self.state;
-        s.scratch_bytes() + s.order.len() * std::mem::size_of::<u32>()
+        self.state.scratch_bytes() + self.state.names.byte_length()
     }
 
     /// Return the shortest path, recycling the previous query's buffers.
@@ -391,7 +382,7 @@ impl<'a> PathQuery<'a> {
     }
 
     /// Row-major `sources × targets` distances, [`INF_WEIGHT`] when
-    /// unreachable, reusing this query's validated order and paged scratch:
+    /// unreachable, reusing this query's paged scratch:
     /// no node-sized buffer is filled or checked per call.
     #[must_use]
     pub fn distance_matrix(
@@ -405,19 +396,102 @@ impl<'a> PathQuery<'a> {
     }
 }
 
-/// An inverse-rank order whose structure's `up_head` was checked against its
-/// node count, bound to that exact `up_head` memory.
+/// The streets a structure was built from, in original ids.
+pub trait Streets: Send + Sync {
+    /// Every node one arc of the original graph leads to from `node`.
+    fn heads(&self, node: u32) -> &[u32];
+}
+
+/// The original id of every rank-space node, built when first needed.
+pub(crate) type NameTable = std::sync::Arc<std::sync::OnceLock<Box<[u32]>>>;
+
+/// Turns rank-space path nodes back into original ids, for one structure
+/// whose `up_head` was checked against its node count.
+///
+/// With the original [`Streets`] at hand, each node is found among the few
+/// that the node before it leads to. Otherwise, or if the streets do not hold
+/// an arc of the path, a table of every node's id is built once.
 #[derive(Clone)]
-pub struct ValidatedOrder {
-    order: std::sync::Arc<[u32]>,
+pub struct NodeNames {
+    table: NameTable,
+    streets: Option<std::sync::Arc<dyn Streets>>,
+    nodes: usize,
     up_head: (usize, usize),
 }
 
-impl ValidatedOrder {
+impl NodeNames {
+    /// The caller has checked every head of `cch` against its node count.
+    /// `table` belongs to this structure: whichever user needs it first
+    /// fills it.
+    pub(crate) fn new(cch: &CchView<'_>, table: NameTable) -> Self {
+        Self {
+            table,
+            streets: None,
+            nodes: cch.node_count() as usize,
+            up_head: (cch.up_head.as_ptr() as usize, cch.up_head.len()),
+        }
+    }
+
+    /// The same names, found along `streets` instead of in a table.
+    #[must_use]
+    pub fn along(mut self, streets: std::sync::Arc<dyn Streets>) -> Self {
+        self.streets = Some(streets);
+        self
+    }
+
+    /// Bytes of the table, if one was needed.
+    #[must_use]
+    pub fn byte_length(&self) -> usize {
+        self.table.get().map_or(0, |t| t.len() * std::mem::size_of::<u32>())
+    }
+
     fn validates(&self, cch: &CchView<'_>) -> bool {
-        self.order.len() == cch.node_count() as usize
+        self.nodes == cch.node_count() as usize
             && self.up_head == (cch.up_head.as_ptr() as usize, cch.up_head.len())
     }
+
+    /// The original id of the rank-space `node`.
+    fn name(&self, cch: &CchView<'_>, node: u32) -> u32 {
+        self.table.get_or_init(|| inverse(cch.rank))[node as usize]
+    }
+
+    /// The original id of the rank-space `node` one original arc after
+    /// `previous`, itself an original id.
+    #[inline]
+    fn after(&self, cch: &CchView<'_>, previous: u32, node: u32) -> u32 {
+        self.streets
+            .as_ref()
+            .and_then(|streets| {
+                let heads = streets.heads(previous);
+                heads.iter().copied().find(|&head| cch.rank.get(head as usize) == Some(&node))
+            })
+            .unwrap_or_else(|| self.name(cch, node))
+    }
+
+    /// Rewrites a rank-space path in original ids. `source` is one of the
+    /// original ids it may start from.
+    fn name_path(&self, cch: &CchView<'_>, path: &mut [u32], sources: impl IntoIterator<Item = u32>) {
+        let Some((first, rest)) = path.split_first_mut() else {
+            return;
+        };
+        let known = sources.into_iter().find(|&source| cch.rank[source as usize] == *first);
+        *first = known.unwrap_or_else(|| self.name(cch, *first));
+        let mut previous = *first;
+        for node in rest {
+            *node = self.after(cch, previous, *node);
+            previous = *node;
+        }
+    }
+}
+
+/// `inverse[rank[v]] = v`.
+#[allow(clippy::cast_possible_truncation)] // v < node_count ≤ u32::MAX by CCH invariant
+fn inverse(rank: &[u32]) -> Box<[u32]> {
+    let mut names = vec![0; rank.len()].into_boxed_slice();
+    for (v, &r) in rank.iter().enumerate() {
+        names[r as usize] = v as u32;
+    }
+    names
 }
 
 /// Own an in-memory structure and its reusable path buffers without borrowing
@@ -482,9 +556,8 @@ impl OwnedPathQuery {
 }
 
 struct PathQueryState {
-    /// Inverse rank: `order[rank[v]] = v`. Computed once in [`Self::new`] and
-    /// never mutated thereafter (invariant; not part of the page reset).
-    order: std::sync::Arc<[u32]>,
+    /// Names path nodes; not part of the page reset.
+    names: NodeNames,
     /// Distances XOR-encoded with INF_WEIGHT: zero means unreachable.
     /// Zero-filled allocation avoids touching every graph page on a cold query.
     fwd_dist: PagedVec<u32>,
@@ -539,10 +612,9 @@ impl PathQueryState {
         }
     }
 
-    /// Allocate the sparse page tables and the inverse-rank order once.
+    /// Allocate the sparse page tables once.
     /// Panics if the CCH contains an invalid up-arc head or rank.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)] // v < node_count ≤ u32::MAX by CCH invariant
     fn new(cch: &CchView<'_>) -> Self {
         let n = cch.node_count() as usize;
         // Reject malformed structures before the first query.
@@ -552,18 +624,13 @@ impl PathQueryState {
                 .fold(true, |valid, &h| valid & ((h as usize) < n)),
             "malformed CchView: up_head contains a node id >= node_count"
         );
-        // order = inverse(rank): order[rank[v]] = v. Computed once.
-        let mut order = vec![0u32; n];
-        for v in 0..n {
-            order[cch.rank[v] as usize] = v as u32; // v < node_count ≤ u32::MAX
-        }
-        Self::with_order(order.into())
+        Self::with_names(NodeNames::new(cch, NameTable::default()), cch)
     }
 
-    fn with_order(order: std::sync::Arc<[u32]>) -> Self {
-        let n = order.len();
+    fn with_names(names: NodeNames, cch: &CchView<'_>) -> Self {
+        let n = cch.node_count() as usize;
         Self {
-            order,
+            names,
             fwd_dist: PagedVec::new(n, 0),
             fwd_pred: PagedVec::new(n, 0),
             bwd_dist: PagedVec::new(n, 0),
@@ -718,7 +785,7 @@ impl PathQueryState {
     fn prepare_source(&mut self, cch: &CchView<'_>, metric: &MetricView, source: u32, limit: u32) {
         self.trim_scratch();
         self.prepared_limit = limit;
-        // Preserve the immutable order but release pages from earlier origins.
+        // Release pages from earlier origins.
         self.fwd_dist.recycle(0);
         self.fwd_pred.recycle(INVALID_ID);
 
@@ -757,11 +824,17 @@ impl PathQueryState {
                     let to = up_first_out[x as usize + 1] as usize;
                     let heads = &up_head[from..to];
                     let weights = &forward[from..to];
+                    // Only labels above the floor enter the sweep. Reject
+                    // longer arcs before touching a sparse destination page.
+                    let remaining = label - floor;
                     for (&yv, &w) in heads.iter().zip(weights) {
+                        if w >= remaining {
+                            continue;
+                        }
                         let y = yv as usize;
-                        let cand = label.saturating_sub(w);
+                        let cand = label - w;
                         let slot = &mut fwd_dist[y];
-                        if cand > (*slot).max(floor) {
+                        if cand > *slot {
                             *slot = cand;
                             fwd_pred[y] = x;
                             highest = highest.max(yv);
@@ -834,11 +907,15 @@ impl PathQueryState {
                     let to = up_first_out[x as usize + 1] as usize;
                     let heads = &up_head[from..to];
                     let weights = &backward[from..to];
+                    let remaining = label - floor;
                     for (&yv, &w) in heads.iter().zip(weights) {
+                        if w >= remaining {
+                            continue;
+                        }
                         let y = yv as usize;
-                        let cand = label.saturating_sub(w);
+                        let cand = label - w;
                         let slot = &mut bwd_dist[y];
-                        if cand > (*slot).max(floor) {
+                        if cand > *slot {
                             *slot = cand;
                             bwd_pred[y] = x;
                             highest = highest.max(yv);
@@ -900,40 +977,44 @@ impl PathQueryState {
             return Some(vec![source]);
         }
         let meeting = self.meet_prepared(cch, metric, target, limit)?;
-        Some(self.unpack_meeting(cch, metric, meeting))
+        Some(self.unpack_meeting(cch, metric, meeting, [source]))
     }
 
-    /// The node path through `meeting`: the forward labels lead back to a
-    /// source, the backward labels on to a target.
-    fn unpack_meeting(&mut self, cch: &CchView<'_>, metric: &MetricView, meeting: u32) -> Vec<u32> {
+    /// The node path through `meeting`, in original ids: the forward labels
+    /// lead back to one of `sources`, the backward labels on to a target.
+    fn unpack_meeting(
+        &mut self,
+        cch: &CchView<'_>,
+        metric: &MetricView,
+        meeting: u32,
+        sources: impl IntoIterator<Item = u32>,
+    ) -> Vec<u32> {
         // Forward half: chain source → meeting via fwd_pred (rank space).
         // up_path = [meeting, pred(meeting), ..., s]; unpack from top down so we
         // emit interior heads in source→target order.
         self.forward_chain(meeting);
         let mut out: Vec<u32> = Vec::new();
-        let order = &self.order;
         // up_path is [meeting, ..., s]; iterate i from high (near s) down to 1.
         for i in (1..self.up_path.len()).rev() {
             let tail = self.up_path[i]; // closer to s
             let head = self.up_path[i - 1]; // closer to meeting
             let arc = find_up_arc(cch, tail, head).expect("forward up-arc on elim path");
-            unpack_arc(cch, metric, order, Dir::Fwd, tail, head, arc, &mut out);
+            unpack_arc(cch, metric, Dir::Fwd, tail, head, arc, &mut out);
         }
 
         // Backward half: meeting → target via bwd_pred. Each step y = pred(x) is
-        // an up-arc y→x in rank space; unpack it backward (emits head = order[x]).
-        {
-            let mut x = meeting;
-            let mut y = self.bwd_pred[x as usize];
-            while y != INVALID_ID {
-                let arc = find_up_arc(cch, y, x).expect("backward up-arc on elim path");
-                unpack_arc(cch, metric, order, Dir::Bwd, y, x, arc, &mut out);
-                x = y;
-                y = self.bwd_pred[y as usize];
-            }
-            // x is now the last node on the backward chain (== t in rank space).
-            out.push(order[x as usize]);
+        // an up-arc y→x in rank space; unpack it backward (emits its head, x).
+        let mut x = meeting;
+        let mut y = self.bwd_pred[x as usize];
+        while y != INVALID_ID {
+            let arc = find_up_arc(cch, y, x).expect("backward up-arc on elim path");
+            unpack_arc(cch, metric, Dir::Bwd, y, x, arc, &mut out);
+            x = y;
+            y = self.bwd_pred[y as usize];
         }
+        // x is now the last node on the backward chain (== t in rank space).
+        out.push(x);
+        self.names.name_path(cch, &mut out, sources);
         out
     }
 
@@ -1061,7 +1142,7 @@ impl PathQueryState {
         if meeting == INVALID_ID || best > limit {
             return None;
         }
-        Some((best, self.unpack_meeting(cch, metric, meeting)))
+        Some((best, self.unpack_meeting(cch, metric, meeting, sources.iter().map(|s| s.0))))
     }
 
     /// The cost and node count of the path [`Self::path_from_prepared_source`]
@@ -1081,25 +1162,27 @@ impl PathQueryState {
             return Ok(None);
         };
         self.forward_chain(meeting);
-        let order = &self.order;
+        let graph = (cch, metric, &self.names);
         let mut path = (fold.zero, 0, None);
+        let mut next = source;
         for i in (1..self.up_path.len()).rev() {
             let (tail, head) = (self.up_path[i], self.up_path[i - 1]);
             let arc = find_up_arc(cch, tail, head).expect("forward up-arc on elim path");
-            let run = fold.arc(cch, metric, order, (Dir::Fwd, tail, head, arc), pair)?;
+            let run = fold.arc(graph, next, (Dir::Fwd, tail, head, arc), pair)?;
             fold.append(&mut path, run, pair)?;
+            next = run.end;
         }
         let mut x = meeting;
         let mut y = self.bwd_pred[x as usize];
         while y != INVALID_ID {
             let arc = find_up_arc(cch, y, x).expect("backward up-arc on elim path");
-            let run = fold.arc(cch, metric, order, (Dir::Bwd, y, x, arc), pair)?;
+            let run = fold.arc(graph, next, (Dir::Bwd, y, x, arc), pair)?;
             fold.append(&mut path, run, pair)?;
+            next = run.end;
             x = y;
             y = self.bwd_pred[y as usize];
         }
-        let target = order[x as usize];
-        let last = Run { first: target, last: target, nodes: 1, cost: fold.zero };
+        let last = Run { first: next, last: next, end: next, nodes: 1, cost: fold.zero };
         fold.append(&mut path, last, pair)?;
         Ok(Some((path.0, path.1)))
     }
@@ -1136,8 +1219,8 @@ impl PathQueryState {
 /// shortcut unpacking. Produces results byte-identical to the C++
 /// `get_node_path` (verified by `mmap_unpack_matches_cpp_reference_over_200_pairs`).
 ///
-/// This is a one-shot query: it allocates its scratch buffers and rebuilds the
-/// inverse-rank `order` per call. For repeated queries against the same CCH use
+/// This is a one-shot query: it allocates its scratch buffers and builds a
+/// table of every node's original id per call. For repeated queries against the same CCH use
 /// [`PathQuery`], which amortizes both away across calls — clearly faster than
 /// the C++ oracle for repeated path queries. `node_path` is kept standalone
 /// (rather than delegating to `PathQuery::new(..).path(..)`) because the
@@ -1168,12 +1251,6 @@ pub fn node_path(cch: &CchView, metric: &MetricView, source: u32, target: u32) -
     let elim = cch.elimination_tree_parent;
     let forward = metric.forward;
     let backward = metric.backward;
-
-    // order = inverse(rank): order[rank[v]] = v.
-    let mut order = vec![0u32; n];
-    for v in 0..n {
-        order[cch.rank[v] as usize] = v as u32; // v < node_count ≤ u32::MAX
-    }
 
     let s = cch.rank[source as usize];
     let t = cch.rank[target as usize];
@@ -1282,24 +1359,28 @@ pub fn node_path(cch: &CchView, metric: &MetricView, source: u32, target: u32) -
         let tail = up_path[i]; // closer to s
         let head = up_path[i - 1]; // closer to meeting
         let arc = find_up_arc(cch, tail, head).expect("forward up-arc on elim path");
-        unpack_arc(cch, metric, &order, Dir::Fwd, tail, head, arc, &mut out);
+        unpack_arc(cch, metric, Dir::Fwd, tail, head, arc, &mut out);
     }
 
     // Backward half: meeting → target via bwd_pred. Each step y = pred(x) is
-    // an up-arc y→x in rank space; unpack it backward (emits head = order[x]).
+    // an up-arc y→x in rank space; unpack it backward (emits its head, x).
     {
         let mut x = meeting;
         let mut y = bwd_pred[x as usize];
         while y != INVALID_ID {
             let arc = find_up_arc(cch, y, x).expect("backward up-arc on elim path");
-            unpack_arc(cch, metric, &order, Dir::Bwd, y, x, arc, &mut out);
+            unpack_arc(cch, metric, Dir::Bwd, y, x, arc, &mut out);
             x = y;
             y = bwd_pred[y as usize];
         }
         // x is now the last node on the backward chain (== t in rank space).
-        out.push(order[x as usize]);
+        out.push(x);
     }
 
+    let table = inverse(cch.rank);
+    for node in &mut out {
+        *node = table[*node as usize];
+    }
     Some(out)
 }
 
@@ -1310,6 +1391,74 @@ pub fn node_path(cch: &CchView, metric: &MetricView, source: u32, target: u32) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Rows(crate::graph::Graph);
+    impl Streets for Rows {
+        fn heads(&self, node: u32) -> &[u32] {
+            let at = |n: usize| self.0.first_out[n] as usize;
+            &self.0.head[at(node as usize)..at(node as usize + 1)]
+        }
+    }
+
+    #[test]
+    fn names_found_along_streets_match_the_table() {
+        let mut seed = 0x9e37_79b9_u32;
+        let mut next = |bound: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % bound
+        };
+        for _ in 0..60 {
+            let n = 2 + next(40);
+            let mut graph = crate::graph::Graph { first_out: vec![0], head: vec![], weight: vec![] };
+            for tail in 0..n {
+                for _ in 0..next(4) {
+                    let head = next(n);
+                    if head != tail {
+                        graph.head.push(head);
+                        graph.weight.push(1 + next(4));
+                    }
+                }
+                graph.first_out.push(u32::try_from(graph.head.len()).unwrap());
+            }
+            let mut order: Vec<u32> = (0..n).collect();
+            for i in (1..order.len()).rev() {
+                order.swap(i, next(u32::try_from(i).unwrap() + 1) as usize);
+            }
+            let hierarchy = crate::Cch::build(&graph, &order);
+            let metric = hierarchy.customize(&graph.weight);
+            let (view, weights) = (hierarchy.view(), metric.view());
+            let mut table = PathQuery::new(&view);
+            let rows = |graph| NodeNames::new(&view, NameTable::default()).along(std::sync::Arc::new(Rows(graph)));
+            let names = rows(graph.clone());
+            let mut along = PathQuery::with_names(&view, &names);
+            // Streets that miss every arc still give the same paths.
+            let empty = crate::graph::Graph { first_out: vec![0; n as usize + 1], head: vec![], weight: vec![] };
+            let mut lost = PathQuery::with_names(&view, &rows(empty));
+            let targets: Vec<u32> = (0..n).collect();
+            for source in 0..n {
+                let expected = table.paths_from(&weights, source, &targets);
+                assert_eq!(along.paths_from(&weights, source, &targets), expected);
+                assert_eq!(lost.paths_from(&weights, source, &targets), expected);
+                let sources = [(source, 1), (next(n), next(3))];
+                let target = [(next(n), 0), (next(n), 2)];
+                table.prepare_targets(&weights, &target, 50);
+                along.prepare_targets(&weights, &target, 50);
+                assert_eq!(
+                    along.path_to_prepared_targets(&weights, &sources, 50),
+                    table.path_to_prepared_targets(&weights, &sources, 50)
+                );
+                let pair = |a: u32, b: u32| Ok::<_, ()>(u64::from(a) * 1_000_003 + u64::from(b));
+                let (mut one, mut two) = (PathFold::new(0, |a, b| a + b), PathFold::new(0, |a, b| a + b));
+                assert_eq!(
+                    along.fold_paths_from(&weights, source, &targets, &mut one, pair),
+                    table.fold_paths_from(&weights, source, &targets, &mut two, pair)
+                );
+            }
+            assert_eq!(names.byte_length(), 0, "the streets named every node");
+        }
+    }
 
     #[test]
     fn encoded_labels_keep_the_last_finite_distance_and_exclude_infinity() {
@@ -1548,6 +1697,32 @@ mod tests {
                 "reused PathQuery disagrees with one-shot node_path for ({s} -> {t})"
             );
         }
+    }
+
+    #[test]
+    fn bounded_sweeps_skip_remote_pages_and_keep_the_inclusive_limit() {
+        // Only the third arc reaches the distant page. It is one unit
+        // beyond the first budget, in both directions of the search.
+        let mut first_out = vec![3; 1026];
+        first_out[0] = 0;
+        let graph = crate::graph::Graph {
+            first_out,
+            head: vec![1, 2, 1024],
+            weight: vec![0, 4, 5],
+        };
+        let order = (0..1025).collect::<Vec<_>>();
+        let hierarchy = crate::Cch::build(&graph, &order);
+        let metric = hierarchy.customize(&graph.weight);
+        let (view, weights) = (hierarchy.view(), metric.view());
+        let mut query = PathQuery::new(&view);
+        assert_eq!(
+            query.paths_from_with_limit(&weights, 0, &[1, 2, 1024], 4),
+            [Some(vec![0, 1]), Some(vec![0, 2]), None]
+        );
+        let bounded = query.state.fwd_dist.byte_length();
+        assert_eq!(query.paths_from_with_limit(&weights, 0, &[1024], 5), [Some(vec![0, 1024])]);
+        assert!(query.state.fwd_dist.byte_length() > bounded);
+        assert_eq!(query.paths_from_with_limit(&weights, 0, &[1, 2], 0), [Some(vec![0, 1]), None]);
     }
 
     #[test]

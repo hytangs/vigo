@@ -10,7 +10,7 @@ use super::policy::{
 };
 use super::{BUILD_SQLITE_PAGE_SIZE, Progress, build_sqlite_cache_kib, path_text, report, resolve};
 use crate::{Error, Result};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -76,8 +76,8 @@ pub fn inspect_static_topology_sidecar(store: &Path, sidecar: Option<&Path>) -> 
     if !sidecar.exists() {
         return Ok(not_ready("sidecar_absent"));
     }
-    let source = Connection::open_with_flags(store, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let target = Connection::open_with_flags(&sidecar, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let source = vigo_format::open_reader(store)?;
+    let target = vigo_format::open_reader(&sidecar)?;
     let source_metadata = metadata_record(&source)?;
     let fingerprint = static_topology_source_fingerprint(&source_metadata);
     let source_storage = storage_identity(store);
@@ -171,11 +171,12 @@ fn populate(
         station_sibling_count: 0.0,
     };
     let mut next_progress = 1_000_000.0;
+    let calls = vigo_format::departures::all_calls(source)?;
     {
-        let mut statement = source.prepare(
-            "SELECT from_stop_id, to_stop_id, MIN(arrival - departure) AS min_duration, COUNT(*) AS connection_count
-    FROM connections WHERE from_stop_id != to_stop_id AND arrival >= departure GROUP BY from_stop_id, to_stop_id",
-        )?;
+        let mut statement = source.prepare(&format!(
+            "SELECT from_stop_id, to_stop_id, MIN(arrival - departure) AS min_duration, SUM(trips) AS connection_count
+    FROM {calls} WHERE from_stop_id != to_stop_id AND arrival >= departure GROUP BY from_stop_id, to_stop_id"
+        ))?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             let from: String = row.get(0)?;
@@ -206,30 +207,30 @@ fn populate(
         "Validating interpolated stop-time gaps",
     );
     {
-        let mut statement = source.prepare(
-            "SELECT previous_to_stop_id, from_stop_id, departure - previous_arrival AS duration
+        let mut statement = source.prepare(&format!(
+            "SELECT previous_to_stop_id, from_stop_id, departure - previous_arrival AS duration, trips
     FROM (
-      SELECT from_stop_id, departure, stop_sequence, route_id, service_id,
+      SELECT from_stop_id, departure, stop_sequence, route_id, service_id, trips,
         LAG(to_stop_id) OVER trip_order AS previous_to_stop_id,
         LAG(arrival) OVER trip_order AS previous_arrival,
         LAG(stop_sequence) OVER trip_order AS previous_sequence,
         LAG(route_id) OVER trip_order AS previous_route_id,
         LAG(service_id) OVER trip_order AS previous_service_id
-      FROM connections
+      FROM {calls}
       WINDOW trip_order AS (PARTITION BY trip_id ORDER BY stop_sequence)
     )
     WHERE previous_to_stop_id != from_stop_id
       AND stop_sequence - previous_sequence > 1
       AND route_id = previous_route_id AND service_id = previous_service_id
-      AND departure >= previous_arrival",
-        )?;
+      AND departure >= previous_arrival"
+        ))?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             let from: String = row.get(0)?;
             let to: String = row.get(1)?;
             let duration: f64 = row.get(2)?;
             upsert(&from, &to, duration)?;
-            counts.bridge_count += 1.0;
+            counts.bridge_count += row.get::<_, f64>(3)?;
         }
     }
     report(
@@ -364,7 +365,7 @@ pub fn build_static_topology_sidecar(
     super::remove_file(&temp);
     let started = Instant::now();
     let outcome = (|| -> Result<Js> {
-        let source = Connection::open_with_flags(&store, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let source = vigo_format::open_reader(&store)?;
         let target = Connection::open(&temp)?;
         let mmap = environment_bytes("VIGO_READONLY_SQLITE_MMAP_BYTES", 0.0)
             .clamp(0.0, 2.0 * 1024.0 * 1024.0 * 1024.0);

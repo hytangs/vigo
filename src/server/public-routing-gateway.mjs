@@ -39,7 +39,7 @@ export function publicRouteInput(body, { readiness = false, bounds = [-72.5, 41,
   if (!['transit', 'walk', 'bike', 'drive'].includes(mode)) throw reject('Unknown travel mode.')
   if (body.scenario || body.feedIds || body.wheelchair) throw reject('This public instance supports the baseline City only.')
   const result = { feedId: '__project__', mode, objective: 'earliest_arrival', allowServiceDateFallback: false }
-  for (const key of ['departNow', 'requireTransitRide', 'autoExpandWalking', 'allowStreetTransfers', 'includeEarliestTransit', 'sharedLegs', 'includeRankedAlternatives']) {
+  for (const key of ['departNow', 'requireTransitRide', 'autoExpandWalking', 'allowStreetTransfers', 'includeEarliestTransit', 'sharedLegs']) {
     if (body[key] !== undefined) {
       if (typeof body[key] !== 'boolean') throw reject(`Invalid ${key}.`)
       result[key] = body[key]

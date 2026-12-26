@@ -6,15 +6,16 @@ import os from 'node:os'
 import { createHash } from 'node:crypto'
 import { parseArgs } from 'node:util'
 import { classifyResponse, classifyTransportError, withDeadline } from './lib/benchmark-response.mjs'
+import { buildIdentity } from './lib/build-identity.mjs'
 
 const { values } = parseArgs({ options: {
   url: { type: 'string' }, requests: { type: 'string' }, output: { type: 'string' },
   rounds: { type: 'string', default: '20' }, concurrency: { type: 'string', default: '1' },
   warmup: { type: 'string', default: '1' }, timeout: { type: 'string', default: '120000' },
-  city: { type: 'string' }, help: { type: 'boolean' },
+  city: { type: 'string' }, engine: { type: 'string' }, help: { type: 'boolean' },
 } })
 if (values.help) {
-  console.log('node scripts/benchmark-service.mjs --url http://127.0.0.1:8080 --requests queries.ndjson --output results.json [--rounds 20 --concurrency 1 --warmup 1 --timeout 120000 --city ./city]\nRequests are NDJSON objects with kind: route, matrix, or reach. VIGO_API_TOKEN supplies optional authentication. Output files must not already exist.')
+  console.log('node scripts/benchmark-service.mjs --url http://127.0.0.1:8080 --requests queries.ndjson --output results.json [--rounds 20 --concurrency 1 --warmup 1 --timeout 120000 --city ./city --engine ./vigo]\nRequests are NDJSON objects with kind: route, matrix, or reach. VIGO_API_TOKEN supplies optional authentication. Output files must not already exist.')
   process.exit(0)
 }
 if (!values.url || !values.requests || !values.output) throw Error('--url, --requests and --output are required; use --help')
@@ -91,6 +92,7 @@ try {
   if (report.health.unavailable === 404) report.health = await info('/health')
   report.readiness = await info('/readyz')
   report.capabilities = await info('/v1/capabilities')
+  if (values.engine) report.engine = buildIdentity(values.engine)
   if (values.city) report.storage = await storage(values.city)
   report.warmup = await replay(warmup)
   const started = performance.now()

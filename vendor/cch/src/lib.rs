@@ -85,8 +85,8 @@ pub mod structure;
 mod writer;
 
 pub use bundle::{CchBundle, CchView, MetricBundle, MetricView};
-pub use customize::{Customizer, Levels, Metric};
+pub use customize::{Customizer, Levels, Metric, RANKS_PER_TASK};
 pub use order::{degree_order, inertial_order};
-pub use path::{OwnedPathQuery, PathFold, PathQuery, ValidatedOrder, node_path};
+pub use path::{NodeNames, OwnedPathQuery, PathFold, PathQuery, Streets, node_path};
 pub use query::{distance_matrix, distances_to_targets};
 pub use structure::Cch;

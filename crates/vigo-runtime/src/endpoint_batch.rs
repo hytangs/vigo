@@ -9,8 +9,7 @@ impl CoordinateKernel {
         coordinates: &[[f64; 2]],
         input: EndpointRoleInput,
     ) -> napi::Result<Vec<EndpointRoleResult>> {
-        if coordinates.len() < 32
-            || input.disable_cache != Some(true)
+        if input.disable_cache != Some(true)
             || input.maximum_walk_m > CCH_MAXIMUM_QUERY_DISTANCE_M
             || self.street_cch.is_none()
         {
@@ -157,9 +156,9 @@ impl CoordinateKernel {
         let [query_a, query_b] = &mut extra_queries;
         let [members_a, members_b] = &mut extra_members;
         let [reduction_a, reduction_b] = &mut extra_reductions;
-        let (left, right) = coordinates.split_at(coordinates.len() / 2);
-        let (a, b) = left.split_at(left.len() / 2);
-        let (c, d) = right.split_at(right.len() / 2);
+        let (left, right) = coordinates.split_at(coordinates.len().div_ceil(2));
+        let (a, b) = left.split_at(left.len().div_ceil(2));
+        let (c, d) = right.split_at(right.len().div_ceil(2));
         let ((a, b), (c, d)) = join_endpoint_access(
             || {
                 join_endpoint_access(
@@ -192,11 +191,12 @@ impl CoordinateKernel {
                 )
             },
         );
-        let (mut results, _) = a?;
-        results.extend(b?.0);
-        results.extend(c?.0);
-        let (remaining, last) = d?;
-        results.extend(remaining);
+        let (mut results, mut last) = a?;
+        for part in [b, c, d] {
+            let (more, latest) = part?;
+            results.extend(more);
+            last = latest.or(last);
+        }
         for result in &mut results {
             self.query_token = self.query_token.wrapping_add(1).max(1);
             result.query_token = self.query_token;

@@ -7,7 +7,7 @@ use crate::places::{self, Place};
 use crate::store::{IdMap, IdSet, NodeLookup, elapsed_ms, iso_now};
 use crate::tags::Tags;
 use crate::{Error, Progress, Result};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 use vigo_format::js::Js;
 
@@ -217,7 +217,7 @@ pub fn backfill_place_names(
     let started = std::time::Instant::now();
     let original = file_identity(street_path)?;
     let fingerprint = {
-        let db = Connection::open_with_flags(street_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let db = vigo_format::open_reader(street_path)?;
         let fingerprint = source_fingerprint(&db)?;
         if let Some(complete) = completed_index(&db, &fingerprint)? {
             return Ok(finish(complete, false, started));

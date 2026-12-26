@@ -1,7 +1,7 @@
 //! Cold timetable indexing. Preserve source insertion order for equal-cost
 //! transfers, so moving preparation across Node-API does not change witnesses.
 use crate::types::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimetablePreparationInput {
@@ -238,20 +238,6 @@ fn transfer_index(input: &TimetablePreparationView<'_>) -> Result<TransferIndex>
         from != u32::MAX && restricted[from as usize] && forbidden.contains(&(from, to))
     };
     let mut adjacency: Vec<Vec<(u32, f64)>> = vec![Vec::new(); stops];
-    // A stop typically has just a few neighbours. Find those directly in
-    // insertion order. Index only the overflow of a large interchange.
-    let mut overflow = HashMap::new();
-    let mut position = |row: &[(u32, f64)], from: u32, to: u32| {
-        const DIRECT: usize = 12;
-        if let Some(i) = row.iter().take(DIRECT).position(|&(id, _)| id == to) {
-            return Some(i);
-        }
-        if row.len() >= DIRECT {
-            let i = *overflow.entry((from, to)).or_insert(row.len());
-            return (i < row.len()).then_some(i);
-        }
-        None
-    };
     let mut source_edges = 0_u64;
     let mut excluded_edges = 0_u64;
     let mut excluded_members = 0_u64;
@@ -270,12 +256,27 @@ fn transfer_index(input: &TimetablePreparationView<'_>) -> Result<TransferIndex>
         }
         let raw = input.transfer_seconds[index];
         let duration = if raw.is_finite() { raw.max(0.0) } else { 0.0 };
-        let row = &mut adjacency[from as usize];
-        if let Some(i) = position(row, from, to) {
-            row[i].1 = row[i].1.min(duration);
-        } else {
-            row.push((to, duration));
+        adjacency[from as usize].push((to, duration));
+    }
+    // A stop named again keeps its first place and its shortest time.
+    // `places` holds it, with the row it was last seen in.
+    let mut places = vec![(0, 0); stops];
+    let mut read = 0_usize;
+    for row in &mut adjacency {
+        read += 1;
+        let mut kept = 0;
+        for i in 0..row.len() {
+            let (to, duration) = row[i];
+            let (seen, place) = &mut places[to as usize];
+            if *seen == read {
+                row[*place].1 = row[*place].1.min(duration);
+            } else {
+                (*seen, *place) = (read, kept);
+                row[kept] = (to, duration);
+                kept += 1;
+            }
         }
+        row.truncate(kept);
     }
     for offsets in input.station_offset.windows(2) {
         let mut seen = HashSet::new();
@@ -291,9 +292,13 @@ fn transfer_index(input: &TimetablePreparationView<'_>) -> Result<TransferIndex>
             }
         }
         for &from in &members {
+            let row = &mut adjacency[from as usize];
+            read += 1;
+            for &(to, _) in &*row {
+                places[to as usize].0 = read;
+            }
             for &to in &members {
-                let row = &mut adjacency[from as usize];
-                if from == to || blocked(from, to) || position(row, from, to).is_some() {
+                if from == to || blocked(from, to) || places[to as usize].0 == read {
                     continue;
                 }
                 row.push((
@@ -352,6 +357,7 @@ pub fn departure_index(
         || times.len() > u32::MAX as usize
         || from.iter().any(|&s| s as usize >= stops)
         || board.iter().any(|&v| v > 1)
+        || times.iter().any(|&time| time > super::EXIT_TIME_MASK)
     {
         return Err(invalid("invalid departure arrays"));
     }
@@ -368,25 +374,12 @@ pub fn departure_index(
     let mut cursor = departure_offset[..stops].to_vec();
     // Distributing segments in global (time, index) order leaves every stop's
     // run sorted the same way, without sorting each stop.
-    if times.iter().all(|&time| time <= super::EXIT_TIME_MASK) {
-        for index in super::construction::departure_order(times) {
-            let i = index as usize;
-            if board[i] == 1 {
-                departure_order[cursor[from[i] as usize] as usize] = index;
-                cursor[from[i] as usize] += 1;
-            }
+    for index in super::construction::departure_order(times) {
+        let i = index as usize;
+        if board[i] == 1 {
+            departure_order[cursor[from[i] as usize] as usize] = index;
+            cursor[from[i] as usize] += 1;
         }
-        return Ok((departure_offset, departure_order));
-    }
-    for (index, (&from, &board)) in from.iter().zip(board.iter()).enumerate() {
-        if board == 1 {
-            departure_order[cursor[from as usize] as usize] = index as u32;
-            cursor[from as usize] += 1;
-        }
-    }
-    for stop in 0..stops {
-        departure_order[departure_offset[stop] as usize..departure_offset[stop + 1] as usize]
-            .sort_unstable_by_key(|&index| (times[index as usize], index));
     }
     Ok((departure_offset, departure_order))
 }

@@ -43,8 +43,11 @@ function fill(element, value) {
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(element, String(value))
   flushSync(() => element.dispatchEvent(new Event('input', { bubbles: true })))
 }
+const fieldLabel = name => [...document.querySelectorAll('label.reach-setting-row')].find(label => label.querySelector('span')?.textContent === name)
 function field(name) {
-  return [...document.querySelectorAll('label.reach-setting-row')].find(label => label.querySelector('span')?.textContent === name).querySelector('input')
+  const label = fieldLabel(name)
+  if (!label) throw Error('Missing field: ' + name)
+  return label.querySelector('input')
 }
 window.checkAnalysisRequest = async () => {
   await until(() => document.querySelector('.city-card-open'))
@@ -144,5 +147,16 @@ window.checkAnalysisRequest = async () => {
     assert(request.rasterSize === 48 && request.surfaceSampling === 'cell-center' && !request.monteCarlo, 'Bike Reach must use its own grid and omit hidden transit simulation')
     assert(Boolean(request.destination) === (direction === 'Arrive by'), 'Bike isochrones must preserve their travel direction')
   }
-  return { networkRemix: true, exactLimits: true, noHiddenWindow: true, automaticLimit: true, arriveBy: true, monteCarlo: true, bike: true, requests: requests.length }
+  flushSync(() => document.querySelector('.reach-travel-mode [aria-label="Walk"]').click())
+  assert(!fieldLabel('First walk limit') && !document.querySelector('[aria-label="Cycling speed"]'), 'Walking has no walk limit or bicycle settings')
+  fill(field('Walking speed'), 5.2)
+  timeChoice('Leave at')
+  const walkCount = requests.length
+  flushSync(() => document.querySelector('.reach-run').click())
+  await until(() => requests.length === walkCount + 1 && !document.querySelector('.reach-run').textContent.includes('Cancel'))
+  const walk = requests.at(-1)
+  assert(walk.mode === 'walk' && walk.walkSpeedKph === 5.2 && !('maxWalkKm' in walk) && !walk.bike && !walk.monteCarlo, 'A walking Reach walks its whole budget at the chosen speed')
+  assert(walk.rasterSize === 384 && walk.surfaceSampling === 'street', 'A walking Reach samples streets on the full grid')
+  assert(walk.radiusKm >= Math.max(...walk.cutoffsMinutes) / 60 * 5.2, 'The walking square must hold the longest walk')
+  return { networkRemix: true, exactLimits: true, walk: true, noHiddenWindow: true, automaticLimit: true, arriveBy: true, monteCarlo: true, bike: true, requests: requests.length }
 }

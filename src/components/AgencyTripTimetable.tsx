@@ -62,22 +62,25 @@ export function AgencyTripTimetable({ projectId, routeId, initialTripId = '', in
   const currentCall = data?.trip?.calls.find(call => call.progress === 'At stop' || call.progress === 'Next stop')
   const passedCount = data?.trip?.calls.filter(call => call.progress === 'Passed').length ?? 0
   const visibleCalls = data?.trip?.calls.filter(call => showPassed || call.progress !== 'Passed') ?? []
+  // A trip nobody reports on has nothing to say beyond its timetable.
+  const reported = Boolean(data?.trip && (data.trip.status !== 'Scheduled only' || currentCall
+    || data.trip.calls.some(call => call[kind].current !== null || call.lastPrediction?.[kind])))
   return <section className="agency-trip-timetable" aria-label="Trip timetable">
     <div className="agency-trip-controls"><label>Service date<input type="date" value={date || data?.trip?.serviceDate || ''} onChange={event => { setDate(event.target.value); setSelection('') }} /></label>
+      <label>Times<select value={kind} onChange={event => setKind(event.target.value as typeof kind)}><option value="departure">Departures</option><option value="arrival">Arrivals</option></select></label>
       <label>Trip<select value={selection || data?.trip?.id || ''} onChange={event => setSelection(event.target.value)} disabled={!data?.trips.length}>
         {!data?.trips.length ? <option value="">No trips</option> : data.trips.map(trip => <option key={trip.id} value={trip.id}>{trip.added ? 'Added service · ' : ''}{clock(trip.departure)} → {trip.destination} · {trip.id.split('\u001f').at(-1)}</option>)}
-      </select></label>
-      <label>Times<select value={kind} onChange={event => setKind(event.target.value as typeof kind)}><option value="departure">Departures</option><option value="arrival">Arrivals</option></select></label></div>
+      </select></label></div>
     {error ? <p role="alert">{error}</p> : !data ? <p role="status">Loading timetable…</p> : !data.trip ? <p>No scheduled or reported added trips for this service date.</p> : <>
       <h2>{data.trip.added ? 'Reported stops to' : 'To'} {data.trip.destination}</h2>{data.trip.added ? <p className="agency-caption">Added service · only reported stops are shown. No scheduled times or delay comparison.</p> : null}<p>{data.trip.status} · {data.trip.serviceDate} · {data.timezone}</p>
-      <div className="agency-trip-position">{currentCall ? <><span>{currentCall.progress === 'At stop' ? 'At stop' : 'Next stop'}</span><strong>{currentCall.stop.name}</strong></> : <span>Current vehicle position unavailable</span>}</div>
+      {reported ? <div className="agency-trip-position">{currentCall ? <><span>{currentCall.progress === 'At stop' ? 'At stop' : 'Next stop'}</span><strong>{currentCall.stop.name}</strong></> : <span>Current vehicle position unavailable</span>}</div> : null}
       {passedCount > 0 ? <button type="button" className="agency-text-button agency-trip-passed-toggle" aria-expanded={showPassed} onClick={() => setShowPassed(value => !value)}>{showPassed ? 'Hide' : 'Show'} {passedCount} passed {passedCount === 1 ? 'stop' : 'stops'}</button> : null}
-      <div className="agency-trip-table-scroll"><table aria-label={`Scheduled and predicted ${kind} times`}><thead><tr><th scope="col">Stop</th><th scope="col">Scheduled</th><th scope="col">Predicted</th></tr></thead><tbody>{visibleCalls.map(call => {
+      <div className="agency-trip-table-scroll"><table aria-label={`${reported ? 'Scheduled and predicted' : 'Scheduled'} ${kind} times`}><thead><tr><th scope="col">Stop</th><th scope="col">Scheduled</th>{reported ? <th scope="col">Predicted</th> : null}</tr></thead><tbody>{visibleCalls.map(call => {
         const event = call[kind]
         const last = event.current === null ? call.lastPrediction?.[kind] : undefined
         const value = event.current ?? last?.time ?? null
         const current = call === currentCall
-        return <tr key={call.index} className={current ? 'is-current-stop' : call.progress === 'Passed' ? 'is-passed-stop' : undefined} aria-current={current ? 'step' : undefined}><th scope="row"><span className="agency-trip-stop">{call.stop.name}</span>{call.status ? <small>{call.status}</small> : current ? <small>{call.progress}</small> : null}</th><td>{clock(event.scheduled)}</td><td>{clock(value)}{last ? <small>Last prediction{last.observedAt ? ` · updated ${clock(last.observedAt)}` : ''}</small> : null}{value !== null && event.scheduled !== null ? <small>{vehicleDelayLabel(value - event.scheduled)}</small> : null}</td></tr>
+        return <tr key={call.index} className={current ? 'is-current-stop' : call.progress === 'Passed' ? 'is-passed-stop' : undefined} aria-current={current ? 'step' : undefined}><th scope="row"><span className="agency-trip-stop">{call.stop.name}</span>{call.status ? <small>{call.status}</small> : current ? <small>{call.progress}</small> : null}</th><td>{clock(event.scheduled)}</td>{reported ? <td>{clock(value)}{last ? <small>Last prediction{last.observedAt ? ` · updated ${clock(last.observedAt)}` : ''}</small> : null}{value !== null && event.scheduled !== null ? <small>{vehicleDelayLabel(value - event.scheduled)}</small> : null}</td> : null}</tr>
       })}</tbody></table></div>
     </>}
   </section>

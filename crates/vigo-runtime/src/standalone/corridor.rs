@@ -355,15 +355,46 @@ pub(super) fn alight_before_return(
     }
 }
 
+/// Returns how many seconds later a start could be and still simplify the
+/// same journey alike. It must catch the vehicle the search boarded, and the
+/// last pass if that takes a longer walk. The other changes follow the first
+/// boarding, and never make it earlier.
 pub(super) fn simplify(
     t: &Timetable,
     input: &TimetableMatrixQueryInput,
     journey: &mut TimetableMatrixJourney,
-) -> Result<()> {
+) -> Result<f64> {
+    let found = catch_seconds(journey);
     board_last_pass(&t.kernel, &t.links, input, journey)?;
+    let last_pass = catch_seconds(journey);
     alight_before_return(&t.kernel, &t.links, journey);
     super::shared_legs::depart_later(t, journey)?;
-    Ok(())
+    Ok(found.min(last_pass))
+}
+
+/// How many seconds later a journey could start and still make its first
+/// boarding. A start that only just makes it counts as too late, so rounding
+/// never decides. Infinite without a ride.
+fn catch_seconds(journey: &TimetableMatrixJourney) -> f64 {
+    const MARGIN_SECONDS: f64 = 1e-4;
+    let Some(first) = journey.legs.iter().position(|leg| leg.trip.is_some()) else {
+        return f64::INFINITY;
+    };
+    let ready = first
+        .checked_sub(1)
+        .map_or(journey.departure, |i| journey.legs[i].arrival);
+    (journey.legs[first].departure - ready - MARGIN_SECONDS).max(0.)
+}
+
+/// The same vehicles from a start `seconds` later.
+fn started_later(journey: &TimetableMatrixJourney, seconds: f64) -> TimetableMatrixJourney {
+    let mut later = journey.clone();
+    later.departure += seconds;
+    for leg in later.legs.iter_mut().take_while(|leg| leg.trip.is_none()) {
+        leg.departure += seconds;
+        leg.arrival += seconds;
+    }
+    later
 }
 
 /// Whether `journey` stays aboard through a turnaround and returns to its own
@@ -450,11 +481,44 @@ pub(super) fn settle(
     input: &TimetableMatrixQueryInput,
     journeys: &mut Vec<TimetableMatrixJourney>,
 ) -> Result<()> {
+    settle_while_caught(t, input, journeys, &mut 0.)
+}
+
+/// `settle`, lowering `catch` to how many seconds later a start could be and
+/// still settle the same journeys alike.
+pub(super) fn settle_while_caught(
+    t: &Timetable,
+    input: &TimetableMatrixQueryInput,
+    journeys: &mut Vec<TimetableMatrixJourney>,
+    catch: &mut f64,
+) -> Result<()> {
     for journey in journeys.iter_mut() {
-        simplify(t, input, journey)?;
+        *catch = catch.min(simplify(t, input, journey)?);
     }
-    journeys.retain(|journey| !detours(&t.kernel, &t.links, input, journey));
+    drop_detours(&t.kernel, &t.links, input, journeys, catch);
     Ok(())
+}
+
+/// A later start reaches no stop sooner, so waiting never makes a detour. It
+/// can end one, when the walk that proved it no longer catches the vehicle,
+/// and the journey is then a real choice again: `catch` falls to zero unless
+/// every dropped detour is still one at that start.
+fn drop_detours(
+    kernel: &TimetableKernel,
+    links: &Links,
+    input: &TimetableMatrixQueryInput,
+    journeys: &mut Vec<TimetableMatrixJourney>,
+    catch: &mut f64,
+) {
+    journeys.retain(|journey| {
+        if !detours(kernel, links, input, journey) {
+            return true;
+        }
+        if *catch > 0. && !detours(kernel, links, input, &started_later(journey, *catch)) {
+            *catch = 0.;
+        }
+        false
+    });
 }
 
 #[cfg(test)]
@@ -681,6 +745,67 @@ mod tests {
         board_last_pass(&kernel, &links, &input(0, 4), &mut journey).unwrap();
         assert_eq!(journey.legs[1].board_sequence, Some(0.));
         assert!(!detours(&kernel, &links, &input(0, 4), &journey));
+    }
+
+    #[test]
+    fn a_journey_can_start_later_until_its_first_vehicle_leaves() {
+        let leg = |kind: &str, departure, arrival| TimetableMatrixLeg {
+            in_seat_seconds: None,
+            kind: kind.into(),
+            from_stop: None,
+            to_stop: None,
+            trip: (kind == "ride").then_some(0),
+            board_sequence: None,
+            alight_sequence: None,
+            departure,
+            arrival,
+        };
+        let journey = |legs: Vec<TimetableMatrixLeg>| TimetableMatrixJourney {
+            departure: 1000.,
+            arrival: 2000.,
+            boardings: 1,
+            walking_seconds: 0.,
+            ride_seconds: 0.,
+            waiting_seconds: 0.,
+            legs,
+        };
+        let whole = |j| catch_seconds(&j).floor();
+        let access = [leg("walk", 1000., 1090.), leg("walk", 1090., 1100.)];
+        let ride = |departure| leg("ride", departure, 1900.);
+        let walked = |departure| {
+            let [a, b] = access.clone();
+            journey(vec![a, b, ride(departure), ride(1950.)])
+        };
+        assert_eq!(whole(walked(1220.5)), 120.);
+        // Exactly two minutes later the vehicle is only just made.
+        assert_eq!(whole(walked(1220.)), 119.);
+        assert_eq!(whole(walked(1100.)), 0.);
+        assert_eq!(whole(journey(vec![ride(1061.)])), 60.);
+        assert_eq!(whole(journey(access.to_vec())), f64::INFINITY);
+    }
+
+    #[test]
+    fn a_later_start_must_still_reach_the_last_pass() {
+        // The origin also reaches stop 3 on foot, 45 seconds away. The vehicle
+        // leaves stop 0 at 10 and stop 3, after its turnaround, at 50.
+        let (kernel, links) = block([0, 1, 2, 3, 4], &[]);
+        let mut query = input(0, 4);
+        query.origin_stops = vec![0, 3];
+        query.origin_walk_seconds = vec![0., 45.];
+        query.origin_offsets = vec![0, 2];
+        let mut journey = ride(0, 4, 0., 10.);
+        assert_eq!(catch_seconds(&journey).floor(), 9.);
+        board_last_pass(&kernel, &links, &query, &mut journey).unwrap();
+        assert_eq!(journey.legs[1].from_stop, Some(3));
+        assert_eq!(catch_seconds(&journey).floor(), 4.);
+        // Riding round from stop 0 is a detour only while that walk is in time.
+        for (later, catch) in [(4., 4.), (9., 0.)] {
+            let mut journeys = vec![ride(0, 4, 0., 10.)];
+            let mut bound = later;
+            drop_detours(&kernel, &links, &query, &mut journeys, &mut bound);
+            assert!(journeys.is_empty());
+            assert_eq!(bound, catch);
+        }
     }
 
     fn connecting_journey() -> TimetableMatrixJourney {

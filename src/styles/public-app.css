@@ -65,7 +65,7 @@
   .public-app .pathfinder-query[data-has-results="true"] .pathfinder-body { order: 2; }
   .public-app .pathfinder-route-card { padding: 8px 10px; gap: 4px; }
   .public-app .pathfinder-results { gap: 6px; }
-  .public-app .pathfinder-choice-sort button { min-height: 36px; padding: 4px 8px; }
+  .public-app .pathfinder-choice-sort button { min-height: 36px; padding: 4px; }
   .public-app .routing-detail-head { padding: 6px 12px; gap: 4px 8px; }
   .public-app .routing-detail-head > .pathfinder-leg-strip { display: none; }
   .public-app .routing-detail-scroll { padding: 8px 12px 12px; gap: 6px; }

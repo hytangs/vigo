@@ -1,6 +1,6 @@
 # VIGO engine reference
 
-VIGO 1.0.6 · the `vigo` executable · request schema `vigo.standalone.query.v1` · City format `vigo.city.v1`
+VIGO 1.1.0 · the `vigo` executable · request schema `vigo.standalone.query.v1` · City format `vigo.city.v1`
 
 The engine is one native executable. It builds a City from GTFS and OpenStreetMap, opens it read-only and answers Route, Matrix and Reach from the command line, a resident NDJSON stream, or an HTTP service. The City compiler, the routing kernels, the City loader, the HTTP server and SQLite are compiled in; nothing else is needed to build or to query: no Node, Python, browser or network connection.
 
@@ -397,7 +397,9 @@ Transit via requests require a boarding on every segment. They reject `maxTransf
 
 ### Journey windows
 
-`windowMinutes` (0–240, default 0) repeats the search every `windowStepMinutes` (1–60, default 1) from the requested time: depart-at moves to later departures, arrive-by to earlier deadlines. Up to five distinct, nondominated journeys are kept, ordered by arrival (depart-at) or departure (arrive-by), then boardings and walking. The first is in `journey`; the rest are in `alternatives`. `alternativeSearch` records `minutes`, `stepMinutes`, `searches` and `direction`.
+`windowMinutes` (0–240, default 0) repeats the search every `windowStepMinutes` (1–60, default 1) from the requested time: depart-at moves to later departures, arrive-by to earlier deadlines. Up to five distinct, nondominated journeys are kept, ordered by arrival (depart-at) or departure (arrive-by), then boardings and walking. The first is in `journey`; the rest are in `alternatives`. `alternativeSearch` records `minutes`, `stepMinutes`, `searches`, `reusedSamples` and `direction`.
+
+A sampled time is not searched again while an earlier search still answers it: every journey found for a depart-at time can still be caught, or the arrive-by journey still meets the deadline. `searches` counts the times searched and `reusedSamples` the times answered that way.
 
 A window samples whole minutes; it is not a continuous profile of every departure. Via points take precedence and remove window sampling from their segments.
 
@@ -423,7 +425,37 @@ A window samples whole minutes; it is not a continuous profile of every departur
 | `expandedWalkKm` | 0.2–5, above `maxWalkKm`: also search with this walking budget and add choices that walk farther but arrive at least one minute earlier than every ordinary choice. They carry `expandedWalkingLimitKm` |
 | `includeEarliestTransit` | Add `earliestTransit`: the first boarding and arrival of the earliest transit choice, even when walking wins |
 
-With via points, each segment starts at the exact clock the previous one reaches its point. Arrive-by accepts `windowChoices` only without a window.
+With via points, each segment starts at the exact clock the previous one reaches its point. Arrive-by accepts `"supported"` only without a window.
+
+### Journeys worth choosing between
+
+`windowChoices: "tradeoffs"` finds every journey in the window that no other beats, for later departures (depart-at) and earlier deadlines (arrive-by) alike. A journey is left out when another leaves as late, arrives as soon, takes as few vehicles and as little walking, and is better in one of them, in whole minutes. Less than a minute's walk makes no difference. Leaving after the window earns nothing more, nor does arriving before it.
+
+One search covers the whole window: no minute is sampled, and `alternativeSearch.coverage` is `complete`. A request with more ways to compare than two million, or than fit in the memory left on Linux, falls back to sampled minutes: `coverage` is then `sampled_with_catch_reuse`, `sampledBecause` is `too_many_ways_to_compare`, and `arrivalSlackMinutes` is 15 whatever `alternativeSlackMinutes` asked for. Journeys that repeat the same lines and stops at other times are one choice, listed with all its departures. At most ten choices are listed. When there are more, the best by each measure stay, then those that differ most from the ones already listed.
+
+| Field | Meaning |
+| --- | --- |
+| `windowChoices` | `"tradeoffs"` |
+| `windowMinutes` | 1–240, required |
+| `alternativeSlackMinutes` | 0–120, default 15: how much later a journey may arrive than another that leaves as late. For a deadline, how much earlier it may leave than another that arrives as soon |
+| `maxTransfers` | Without it, a journey takes at most one ride more than the best ones at either end of the window: the quickest to arrive, or for a deadline the last to leave |
+| `expandedWalkKm` | Also admit journeys with this walking budget. One that needs it stays only where none within `maxWalkKm` is as good, and carries `expandedWalkingLimitKm` |
+| `includeEarliestTransit`, `sharedLegs`, `requireTransitRide` | As in other windows |
+
+Each journey departs at the last moment that still catches it within the window. A direct walk is listed when it fits `maxWalkKm` or is the quickest way, and hides rides that save neither time nor walking. Do not combine these choices with `alternatives`, `windowStepMinutes` or via points.
+
+```json query=route
+{
+  "origin": {"stopId": "A"},
+  "destination": {"stopId": "B"},
+  "serviceDate": "2026-07-15",
+  "time": "07:50",
+  "windowMinutes": 20,
+  "windowChoices": "tradeoffs",
+  "maxWalkKm": 0.2,
+  "requireTransitRide": true
+}
+```
 
 The compiler, `vigo-build`, offers a different window: `departureWindowMinutes` (or `--departure-window`), a centered depart-at profile of ±0–30 minutes. It rejects the engine's window fields.
 
@@ -1103,7 +1135,7 @@ Walk legs keep their access cost. When it includes a station connection, `access
 
 Direct Walk Results have one street leg; Drive Results have a drive leg with walk legs where a point lies off its road. Both report `distanceMeters`, clocks and `transfers: 0`, and omit transit totals. A transit request with `requireTransitRide: false` can return `mode: "walk"`: display the returned mode.
 
-Via routes have ordered `segments` and a total duration, without a flattened `legs` array or aggregate totals. Window routes have the selected journey at the top level and up to five choices in `choices`; `window.searches` counts sampled times, not choices.
+Via routes have ordered `segments` and a total duration, without a flattened `legs` array or aggregate totals. Window routes have the selected journey at the top level and up to five choices in `choices`; `window.searches` and `window.reusedSamples` count sampled times, not choices.
 
 Reversing the fixture route to B → A gives exactly:
 
@@ -1422,7 +1454,7 @@ Server flags set the main limits; see [Server flags](#server-flags). Beyond them
 - Uploads and queued requests share a 64 MiB admission budget, and pending responses a 128 MiB budget. A worker result counts against the response budget while it is read, not after it is buffered, so a large result never exceeds it. Exhaustion returns 503, before `100 Continue` for uploads.
 - Headers are limited to 16 KiB and 64 entries. A worker result is limited to 64 MiB; split large matrices or rasters.
 - Writing a response has a 10-second deadline. A worker may take up to 60 seconds to open the City.
-- Waiting routes and matrices of up to 1,024 cells get up to 32 turns or 250 ms per worker before the oldest waiting analytical request, so a batch of Reach jobs cannot starve point queries. The running query always finishes first.
+- Of the waiting requests, the one that has waited longest for its size runs next: its wait divided by the time it is expected to take, which the service learns from requests like it. A point route passes a waiting Reach or a detailed Matrix. The oldest request lets others pass for at most 250 ms or 32 requests, so quick ones cannot starve it. The running query always finishes first; run more workers if quick requests must not wait for one.
 - `GET /healthz`, `/readyz`, `/v1/capabilities`, `/v1/realtime`, `/v1/traffic` and `DELETE /v1/requests/{id}` may use four connections beyond `--max-connections`, so a service saturated by data requests still reports its health and accepts cancellations.
 - A client that closes its connection while its query waits or runs cancels the query, as `DELETE /v1/requests/{id}` does. A client that half-closes its sending side counts as gone.
 
@@ -1573,7 +1605,7 @@ Opening a City and answering the first transit query for a date prepares that da
 
 The first timetable a process prepares from a City's routing store also keeps that store's connections compacted in memory, with each trip's block: trips share their stop patterns and time profiles, so this costs a small fraction of the stored rows. That first read covers every trip, not one date's, so it takes somewhat longer than reading one date would. Preparing another date, a longer horizon, a realtime view or the block continuations of another service calendar then reads these instead of SQLite. They stay while the store file is unchanged and count in `cityCacheHeapBytes`.
 
-Each City retains up to eight inactive scheduled timetables, so switching back to a date or transfer policy reuses its arrays. The default budget is 128 MiB, or 1/32 of a smaller detected memory; without `VIGO_TIMETABLE_CACHE_BYTES`, a single City's budget grows to twice the size of a view it retires, up to 1/16 of memory, so a large City keeps its other service day. Setting the variable fixes the budget; `0` disables retention. Least recently used entries are evicted, and oversized entries are not kept. The two latest realtime views are also kept. Calendar rules load once per City, and equal timetable columns are shared across retained dates. In a collection, a member can borrow unused collection budget without evicting another member's dates.
+Each City retains up to eight inactive scheduled timetables, so switching back to a date or transfer policy reuses its arrays. The default budget is 128 MiB, or 1/32 of a smaller detected memory; without `VIGO_TIMETABLE_CACHE_BYTES`, a single City's budget grows to twice the size of a view it retires while as much memory is still free, so a large City keeps its other service day. A service with several workers divides both among them. Setting the variable fixes the budget; `0` disables retention. Least recently used entries are evicted, and oversized entries are not kept. The two latest realtime views are also kept. Calendar rules load once per City, and equal timetable columns are shared across retained dates. In a collection, a member can borrow unused collection budget without evicting another member's dates.
 
 ### Collections
 
@@ -1583,7 +1615,7 @@ Members share immutable street arrays and hierarchies by path, and equal timetab
 
 Opening validates every array of the street graph, its hierarchy and the access profile, then serves them from fresh read-only mappings. The process keeps resident only the pages its queries touch; the rest stay in the reclaimable file cache. Endpoint and shape caches have byte budgets shared by all resident members. Street search scratch is allocated only where a query writes; path scratch above 32 MiB and hierarchy workspaces above 64 MiB are dropped after each query. On Linux with glibc, freed pages are returned after timetable preparation, Matrix and Reach, and after `VIGO_IDLE_RELEASE_MS` of idleness. Caches hold prepared data and paths, never answers: every query is computed.
 
-The HTTP supervisor forwards the worker's JSON bytes without rebuilding them. `Server-Timing`'s `serialize` entry measures the supervisor; forwarded results report zero, and serialization in the worker counts in the end-to-end time.
+The HTTP supervisor forwards the worker's JSON bytes without rebuilding them. `Server-Timing`'s `serialize` entry measures the supervisor; forwarded results report zero, and serialization in the worker counts in the end-to-end time. `queue` is the wait for a worker, `install` the time that worker then took to install a newer live snapshot, and `compute` the query itself.
 
 ### Memory ledger
 

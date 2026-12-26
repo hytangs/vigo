@@ -1,8 +1,8 @@
-import { reachPlace, scenarioReachedAreaKm2, scenarioReachablePixels, type ReachResult, type ScenarioSurface } from '../reach'
+import { reachesTransitStops, reachPlace, scenarioReachedAreaKm2, scenarioReachablePixels, type ReachResult, type ScenarioSurface } from '../reach'
 
 /** A missing exact cutoff is unknown, even if a longer window reached stops. */
 export function reachTransitStops(result: ReachResult, surface: ScenarioSurface, cutoffMinutes: number): number | null {
-  if (result.diagnostics.preliminary || result.request.monteCarlo || (result.request.mode ?? 'transit') !== 'transit') return null
+  if (result.diagnostics.preliminary || !reachesTransitStops(result)) return null
   const entries = surface === 'baseline' ? result.summary.transitStopsByCutoff
     : result.summary.scenarioTransitStopsByCutoff ?? result.summary.transitStopsByCutoff
   const count = entries?.find(entry => entry.cutoffMinutes === cutoffMinutes)?.stops
@@ -47,7 +47,7 @@ export function reachScenarioDifference(result: ReachResult, cutoffMinutes: numb
   return metricDifference(reachResultMetrics(result, 'baseline', cutoffMinutes), reachResultMetrics(result, 'scenario', cutoffMinutes))
 }
 
-/** Compare sampled area and stops. Cell counts can use different grids. */
+/** Compare area and stops. Cell counts can use different grids. */
 export function reachResultDifference(reference: ReachResult, result: ReachResult, cutoffMinutes: number) {
   if (!reachResultsComparable(reference, result, cutoffMinutes)) return null
   const baseline = reachResultMetrics(reference, 'baseline', cutoffMinutes)

@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import JSZip from 'jszip'
 import { DatabaseSync } from 'node:sqlite'
+import { originalDepartures } from './helpers/original-departures.mjs'
 import {
   buildNationalGtfsStore,
   buildNationalStaticTopologySidecar,
@@ -60,7 +61,7 @@ async function buildFixture() {
 async function mutatedCopy(name, sql) {
   const copyPath = path.join(folder, `${name}.sqlite`)
   await fs.copyFile(storePath, copyPath)
-  const db = new DatabaseSync(copyPath)
+  const db = originalDepartures(new DatabaseSync(copyPath))
   db.exec(sql)
   db.close()
   return copyPath
@@ -92,8 +93,8 @@ try {
     status: 'admitted',
     schemaVersion: 'vigo.routing.store.v4',
     requiredTableCount: 15,
-    requiredIndexCount: 13,
-    departureIndexState: 'ready',
+    requiredIndexCount: 12,
+    departureIndexState: 'deferred',
     metadataRows: prepared.storeAdmission.metadataRows,
     admissionMs: prepared.storeAdmission.admissionMs,
     integrityScan: 'not_run_on_open',
@@ -158,11 +159,20 @@ try {
     assert.deepEqual(await fs.readFile(oldPath), original, 'Rejected old stores must remain byte-identical.')
   }
 
-  const compactedPath = await mutatedCopy('compacted', 'SELECT 1;')
+  // Imports of earlier versions carry an index that nothing reads any more.
+  const compactedPath = await mutatedCopy('compacted', `
+    CREATE INDEX connections_from_departure_cover
+      ON connections(from_stop_id, departure, service_id, trip_id, stop_sequence, arrival, to_stop_id);
+    UPDATE metadata SET value='"ready"' WHERE key='departureIndexState';
+  `)
+  assert.equal(prepareNationalGtfsStore(compactedPath).storeAdmission.requiredIndexCount, 13)
+  disposeNationalGtfsStore(compactedPath)
   await fs.copyFile(`${storePath}.static-topology.sqlite`, `${compactedPath}.static-topology.sqlite`)
   const expiredSnapshots = ['active-service-kernel.old.bin', 'native-access-profile.old.bin']
   for (const suffix of expiredSnapshots) await fs.writeFile(`${compactedPath}.${suffix}`, 'expired')
   compactNationalGtfsRuntimeStore(compactedPath)
+  assert.equal(prepareNationalGtfsStore(compactedPath).storeAdmission.departureIndexState, 'deferred')
+  disposeNationalGtfsStore(compactedPath)
   for (const suffix of ['static-topology.sqlite', ...expiredSnapshots]) {
     await assert.rejects(fs.stat(`${compactedPath}.${suffix}`), { code: 'ENOENT' })
   }

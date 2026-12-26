@@ -66,16 +66,6 @@
   opacity: 0.42;
 }
 
-.topbar-mark-button:hover,
-.topbar-project-action:hover {
-  background: var(--ink-4);
-}
-
-.topbar-project-action,
-.page-projects .topbar-project-action {
-  box-shadow: none;
-}
-
 /* Responsive application shell */
 
 @media (max-width: 860px) {
@@ -89,11 +79,6 @@
   .project-empty .empty-workbench {
     padding: 10px;
   }
-}
-
-.topbar-mark-button,
-.topbar-project-action {
-  border-radius: 7px;
 }
 
 .surface-panel,
@@ -174,7 +159,6 @@
 }
 
 .button:disabled,
-.topbar-project-action:disabled,
 .icon-button:disabled {
   cursor: not-allowed;
   opacity: 0.46;
@@ -189,10 +173,6 @@
 
 .topbar-actions {
   gap: 5px;
-}
-
-.surface-exit-action {
-  white-space: nowrap;
 }
 
 .runtime-alert {
@@ -323,10 +303,6 @@
 
 .page-projects .topbar-brand {
   display: flex;
-}
-
-.page-projects .topbar-project-action {
-  display: inline-flex;
 }
 
 /* Loading is intentionally local to the affected surface; navigation stays live. */
@@ -464,22 +440,6 @@
 }
 
 @media (max-width: 900px) {
-  .topbar-project-action.surface-exit-action {
-    width: 32px;
-    min-width: 32px;
-    display: inline-flex;
-    justify-content: center;
-    padding: 0;
-  }
-
-  .surface-exit-action span {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip: rect(0 0 0 0);
-    white-space: nowrap;
-  }
 
   .app-shell.page-project .topbar {
     min-height: 52px;
@@ -509,10 +469,6 @@
     padding: 6px 7px;
   }
 
-  .topbar-project-action:not(.surface-exit-action) {
-    display: none;
-  }
-
   .topbar-brand,
   .topbar-mark-button {
     width: 36px;
@@ -520,14 +476,6 @@
 
   .topbar-actions {
     min-width: 30px;
-  }
-
-  .topbar-project-action.surface-exit-action {
-    width: 32px;
-    min-width: 32px;
-    display: inline-flex;
-    justify-content: center;
-    padding: 0;
   }
 
   .page-projects .topbar-brand {

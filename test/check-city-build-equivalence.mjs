@@ -8,6 +8,7 @@ import path from 'node:path'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { DatabaseSync } from 'node:sqlite'
 import JSZip from 'jszip'
+import { originalDepartures } from './helpers/original-departures.mjs'
 import { writeCliFixtureInputs } from './helpers/cli-fixture-inputs.mjs'
 import { standaloneBinary } from './helpers/standalone-runtime.mjs'
 
@@ -105,7 +106,7 @@ try {
 
   const topologySource = path.join(root, 'topology-source.sqlite')
   await fs.copyFile(raw, topologySource)
-  const topologyDb = new DatabaseSync(topologySource)
+  const topologyDb = originalDepartures(new DatabaseSync(topologySource))
   topologyDb.exec('DELETE FROM connections; DELETE FROM transfers; DELETE FROM transfer_provenance; UPDATE stops SET parent_station=NULL;')
   const topologyConnections = [
     [100, 110, 'g', 'R1', 'WKD', null, 'A', 'X', 1],

@@ -66,12 +66,49 @@ impl DeadlineBounds {
     }
 }
 
+/// A reverse scan and what followed from it, for a search that asks the same
+/// again.
+pub(super) struct KeptScan {
+    input: TimetableArriveByQueryInput,
+    transfer_buffer_seconds: u32,
+    found: TimetableArriveByQueryResult,
+    /// Until the witness is known.
+    bounds: Option<DeadlineBounds>,
+    witness: Option<TimetableQueryResult>,
+}
+
+impl KeptScan {
+    fn answers(&self, input: &TimetableArriveByQueryInput, transfer_buffer_seconds: u32) -> bool {
+        let of = |q: &TimetableArriveByQueryInput| {
+            (
+                q.earliest,
+                q.deadline,
+                q.allow_pre_ride_transfers,
+                q.allow_post_ride_transfers,
+                q.maximum_boardings,
+            )
+        };
+        self.transfer_buffer_seconds == transfer_buffer_seconds
+            && of(&self.input) == of(input)
+            && self.input.origin_stops == input.origin_stops
+            && self.input.origin_walk_seconds == input.origin_walk_seconds
+            && self.input.destination_stops == input.destination_stops
+            && self.input.destination_walk_seconds == input.destination_walk_seconds
+    }
+}
+
 impl TimetableKernel {
     pub fn route_arrive_by_csa(
         &mut self,
         input: TimetableArriveByQueryInput,
     ) -> Result<TimetableArriveByQueryResult> {
-        self.arrive_by_scan(input, None)
+        if input.maximum_boardings.is_none() {
+            return self.arrive_by_scan(input, None);
+        }
+        let scan = self.reverse_scan(&input)?;
+        let found = scan.found.clone();
+        self.keep(scan);
+        Ok(found)
     }
 
     /// Establish the latest departure and a feasible boarding bound for
@@ -81,19 +118,23 @@ impl TimetableKernel {
         &mut self,
         input: TimetableArriveByQueryInput,
     ) -> Result<(TimetableArriveByQueryResult, Option<TimetableQueryResult>)> {
-        // For fractional clocks the reverse subtraction and forward addition
-        // can round differently at an integer stop time. Keep the unrestricted
-        // pass if a forward-feasible exit could miss its reverse deadline.
-        let restrict = input.maximum_boardings.is_none()
-            && input
-                .destination_walk_seconds
-                .iter()
-                .all(|&walk| (input.deadline - walk).floor() + 1. + walk > input.deadline);
-        let mut bounds = restrict.then(|| DeadlineBounds::new(self.stop_count, self.run_count));
-        let bound = self.arrive_by_scan(input.clone(), bounds.as_mut())?;
-        let Some(departure) = bound.latest_departure else {
-            return Ok((bound, None));
-        };
+        let mut scan = self.reverse_scan(&input)?;
+        if scan.witness.is_none()
+            && let Some(departure) = scan.found.latest_departure
+        {
+            scan.witness = Some(self.witness(input, departure, scan.bounds.take())?);
+        }
+        let answer = (scan.found.clone(), scan.witness.clone());
+        self.keep(scan);
+        Ok(answer)
+    }
+
+    fn witness(
+        &mut self,
+        input: TimetableArriveByQueryInput,
+        departure: f64,
+        bounds: Option<DeadlineBounds>,
+    ) -> Result<TimetableQueryResult> {
         let query = TimetableQueryInput {
             origin_stops: input.origin_stops,
             origin_walk_seconds: input.origin_walk_seconds,
@@ -108,8 +149,52 @@ impl TimetableKernel {
             maximum_boardings: input.maximum_boardings,
         };
         // The deadline rounds, not this scan, reconstruct the selected journey.
-        let witness = self.route_scalar_csa_impl::<false>(&query, bounds.as_ref())?;
-        Ok((bound, Some(witness)))
+        let goal = bounds
+            .as_ref()
+            .map_or(depart::ScalarGoal::Point, depart::ScalarGoal::Deadline);
+        self.route_scalar_csa_impl::<false>(&query, goal)
+    }
+
+    /// Whether a journey arrives in time. The search for it is then spared the
+    /// scan that told.
+    pub fn may_arrive_by(&mut self, input: &TimetableArriveByQueryInput) -> Result<bool> {
+        let scan = self.reverse_scan(input)?;
+        let may = !scan.found.supported || scan.found.latest_departure.is_some();
+        self.keep(scan);
+        Ok(may)
+    }
+
+    /// The preferred walk and the longer one take turns.
+    fn keep(&mut self, scan: KeptScan) {
+        self.query.kept_scans.rotate_right(1);
+        self.query.kept_scans[0] = Some(scan);
+    }
+
+    fn reverse_scan(&mut self, input: &TimetableArriveByQueryInput) -> Result<KeptScan> {
+        let transfer_buffer_seconds = self.minimum_transfer_buffer_seconds;
+        let mut kept = self.query.kept_scans.iter_mut();
+        if let Some(scan) =
+            kept.find_map(|scan| scan.take_if(|scan| scan.answers(input, transfer_buffer_seconds)))
+        {
+            return Ok(scan);
+        }
+        // For fractional clocks the reverse subtraction and forward addition
+        // can round differently at an integer stop time. Keep the unrestricted
+        // pass if a forward-feasible exit could miss its reverse deadline.
+        let restrict = input.maximum_boardings.is_none()
+            && input
+                .destination_walk_seconds
+                .iter()
+                .all(|&walk| (input.deadline - walk).floor() + 1. + walk > input.deadline);
+        let mut bounds = restrict.then(|| DeadlineBounds::new(self.stop_count, self.run_count));
+        let found = self.arrive_by_scan(input.clone(), bounds.as_mut())?;
+        Ok(KeptScan {
+            input: input.clone(),
+            transfer_buffer_seconds,
+            bounds: bounds.filter(|_| found.latest_departure.is_some()),
+            found,
+            witness: None,
+        })
     }
 
     fn arrive_by_scan(
@@ -144,6 +229,28 @@ impl TimetableKernel {
 
         if let Some(cap) = input.maximum_boardings {
             boarding_layers(Some(cap))?;
+            let walks =
+                input.allow_pre_ride_transfers || input.allow_post_ride_transfers.unwrap_or(true);
+            if let Some(lines) = self.lines_for(walks, cap) {
+                let (latest, scanned) = latest::latest_departure(lines, self, &input, cap as usize);
+                let latest = latest.map(|(departure, _)| departure);
+                let elapsed = started.elapsed().as_nanos() as f64;
+                return Ok(TimetableArriveByQueryResult {
+                    supported: true,
+                    status: if latest.is_some() { "ready" } else { "blocked" }.to_owned(),
+                    reason: None,
+                    latest_departure: latest,
+                    candidate_count: u32::from(latest.is_some()),
+                    verified_candidates: u32::from(latest.is_some()),
+                    query_ns: elapsed,
+                    engine_query_ns: elapsed,
+                    scanned_departures: scanned,
+                    relaxed_stops: 0,
+                    expanded_trip_runs: 0,
+                    dominated_trip_boardings: 0,
+                    explicit_transfer_checks: 0,
+                });
+            }
             // The unrestricted latest departure is an upper bound for every
             // capped journey. Accept it only with a forward witness that fits
             // the cap and deadline. Otherwise the layered search below remains
@@ -256,19 +363,11 @@ impl TimetableKernel {
         let Self {
             stop_count: _,
             run_count: _,
-            departure_seconds: _,
-            arrival_seconds: _,
-            from_stop: _,
-            to_stop: _,
-            sequence: _,
-            segment_trip: _,
-            segment_run: _,
-            continuity_break: _,
-            can_board: _,
-            can_alight: _,
+            calls: _,
+            lines: _,
             trip_start: _,
-            departure_offset: _,
-            departure_events: _,
+            departure_offset,
+            departure_events,
             transfer_offset,
             transfer_edges,
             forbidden_same_stop,
@@ -279,7 +378,6 @@ impl TimetableKernel {
             scan_time_offsets,
             scan_time_needs_closure,
             scan_arrivals,
-            scan_segments: _,
             run_start: _,
             run_end: _,
             reverse_transfer_offset,
@@ -294,6 +392,7 @@ impl TimetableKernel {
                     profile_workspace: _,
                     journey_workspace: _,
                     terminals: _,
+                    kept_scans: _,
                 },
         } = self;
         let forbidden_same_stop = forbidden_same_stop.as_ref();
@@ -380,7 +479,18 @@ impl TimetableKernel {
             }
         }
         let mut latest_departure = None;
-        let first_boarding = input.earliest + minimum_origin_offset;
+        // Nothing before the first ride to leave an origin can matter.
+        let first_boarding = if input.allow_pre_ride_transfers {
+            input.earliest + minimum_origin_offset
+        } else {
+            earliest_boardable_departure(
+                departure_offset,
+                departure_events,
+                &input.origin_stops,
+                &input.origin_walk_seconds,
+                input.earliest,
+            )
+        };
         let first_time = scan_time_lower_bound(scan_times, first_boarding);
         if input.allow_post_ride_transfers == Some(false) {
             latest_destination_deadline = latest_direct_exit(
@@ -413,21 +523,23 @@ impl TimetableKernel {
             }
             let start = scan_time_offsets[time_index] as usize;
             let end = scan_time_offsets[time_index + 1] as usize;
+            let events = scan_events[start..end].iter();
+            let events = events.zip(&scan_arrivals[start..end]).enumerate();
             loop {
                 // In descending event order a newly opened run only helps
                 // earlier events. Revisit this bucket only when a changed
                 // stop deadline can admit an exit at this very timestamp.
                 let mut instant = false;
                 stats.scanned_departures += (end - start) as u32;
-                for connection in (start..end).rev() {
-                    let event = scan_events[connection];
+                for (k, (event, arrival)) in events.clone().rev() {
+                    let connection = start + k;
                     let flags = event.flags();
                     let stop = event.source_stop();
                     let run = event.run();
                     if bounds.through[run] < connection as i32 {
-                        let arrival = scan_arrivals[connection];
                         let direct = flags & SCAN_CAN_ALIGHT != 0
-                            && f64::from(arrival.arrival) <= bounds.exit[arrival.to as usize];
+                            && departure + f64::from(arrival.duration())
+                                <= bounds.exit[arrival.to()];
                         if !direct {
                             if flags & SCAN_BRIDGE_EXIT != 0
                                 && departure <= bounds.exit[stop]

@@ -292,11 +292,11 @@ class VigoPythonTest(unittest.TestCase):
 
     def test_runtime_accepts_compatible_release_versions(self) -> None:
         source = self.cli.read_text()
-        for version in ("0.5.0", "1.0.0-rc.3", "1.0.0", "1.0.1+build.2"):
+        for version in ("0.5.0", "1.0.0-rc.3", "1.0.0", "1.0.1+build.2", "1.1.0"):
             with self.subTest(version=version):
                 self.cli.write_text(source.replace('"0.5.0"', f'"{version}"'))
                 self.assertEqual(vigo.resolve_runtime(self.command).product_version, version)
-        for version in ("1.1.0", "2.0.0", "1.0.0garbage", "1.0.0-"):
+        for version in ("1.2.0", "2.0.0", "1.0.0garbage", "1.0.0-"):
             with self.subTest(version=version):
                 self.cli.write_text(source.replace('"0.5.0"', f'"{version}"'))
                 with self.assertRaises(vigo.VigoError):
@@ -571,7 +571,7 @@ class VigoPythonTest(unittest.TestCase):
             here = pathlib.Path(__file__).resolve().parent
             if sys.argv[1:] == ["capabilities"]:
                 print(json.dumps({{"schemaVersion": "vigo.standalone.capabilities.v1",
-                                  "runtime":"rust", "version":"1.0.6", "standalone":True, "cityFormat":"vigo.city.v1",
+                                  "runtime":"rust", "version":"1.1.0", "standalone":True, "cityFormat":"vigo.city.v1",
                                   "output":{{"analysisSchema":"vigo.analysis.v1","streamFormats":["analysis"],"requestServiceDate":True}},
                                   "build":{{}}, "route":{{}}, "matrix":{{}}, "reach":{{}}, "flex":{{}}, "monteCarlo":{{}},
                                   "commands": json.loads((here / "commands.json").read_text())}}))
@@ -638,12 +638,12 @@ class VigoPythonTest(unittest.TestCase):
     def test_rejects_invalid_native_handshake(self) -> None:
         from vigo.runtime import _native_capabilities
         base = {
-            "runtime": "rust", "version": "1.0.6", "standalone": True, "cityFormat": "vigo.city.v1",
+            "runtime": "rust", "version": "1.1.0", "standalone": True, "cityFormat": "vigo.city.v1",
             "output": {"streamFormats": ["analysis"], "analysisSchema": "vigo.analysis.v1", "requestServiceDate": True},
             "commands": ["build", "info", "route", "matrix", "reach", "stream", "capabilities"],
             "build": {}, "route": {}, "matrix": {}, "reach": {}, "flex": {}, "monteCarlo": {},
         }
-        self.assertEqual(_native_capabilities(base)["productVersion"], "1.0.6")
+        self.assertEqual(_native_capabilities(base)["productVersion"], "1.1.0")
         for bad in ({"runtime": "node"}, {"output": {}}, {"output": {**base["output"], "streamFormats": None}},
                     {"modes": None}, {"flex": {"commands": None}}, {"route": None}, {"commands": [{}]}):
             with self.subTest(bad=bad), self.assertRaises(vigo.VigoError):

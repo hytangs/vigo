@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.0 — 2026-12-25
+
+VIGO Python 1.1.0 bundles Engine 1.1.0 and keeps the same Python API. Builds
+write compact Cities, which take a fraction of the space for their timetables,
+and the first query on a City does less work. Existing Cities open unchanged.
+VIGO Python 1.1 works with Engine 1.0 and 1.1; VIGO Python 1.0 accepts only
+Engine 1.0.
+
 ## 1.0.6 — 2026-12-21
 
 VIGO Python 1.0.6 bundles Engine 1.0.6 with fixes for endpoint-access builds

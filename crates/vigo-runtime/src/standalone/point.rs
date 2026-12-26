@@ -123,6 +123,85 @@ pub(super) fn alternatives(
     Ok((journeys, None))
 }
 
+/// Journeys, and whether each takes a longer walk than usual.
+type Tradeoffs = Vec<(TimetableMatrixJourney, bool)>;
+
+/// How many labels a window search can keep in the memory that is left, if
+/// the system tells.
+fn labels_that_fit() -> Option<usize> {
+    let fit = || Some(crate::resources::memory_share()? / TimetableTradeoffQuery::LABEL_BYTES);
+    let labels = fit()?;
+    // What earlier requests left behind counts as used too.
+    if labels < TimetableTradeoffQuery::MAXIMUM_LABELS && super::release_memory_due() {
+        return fit();
+    }
+    Some(labels)
+}
+
+/// The journeys worth choosing between in a window and the earliest that one
+/// worth taking could leave.
+/// `usual` counts the leading stops of `input` within the usual walk.
+pub(super) fn tradeoffs(
+    kernel: &mut TimetableKernel,
+    input: &TimetableMatrixQueryInput,
+    usual: [usize; 2],
+    window: TradeoffWindow,
+    slack: f64,
+) -> Result<Option<(Tradeoffs, f64)>> {
+    let result = kernel.window_tradeoffs(&TimetableTradeoffQuery {
+        origin_stops: input.origin_stops.clone(),
+        origin_walk_seconds: input.origin_walk_seconds.clone(),
+        destination_stops: input.destination_stops.clone(),
+        destination_walk_seconds: input.destination_walk_seconds.clone(),
+        usual_origins: usual[0],
+        usual_destinations: usual[1],
+        window,
+        slack,
+        maximum_boardings: input.maximum_boardings,
+        allow_pre_ride_transfers: input.allow_pre_ride_transfers[0],
+        allow_post_ride_transfers: input
+            .allow_post_ride_transfers
+            .as_ref()
+            .is_none_or(|allowed| allowed[0]),
+        maximum_labels: labels_that_fit(),
+        stop: Some(crate::deadline::expired),
+    })?;
+    if !result.complete {
+        super::within_deadline()?;
+        return Ok(None);
+    }
+    let journeys = result
+        .journeys
+        .into_iter()
+        .map(|found| {
+            let journey = reconstruct(kernel, input, found.departure, found.journey.into())?;
+            Ok((journey, found.farther))
+        })
+        .collect::<Result<_>>()?;
+    Ok(Some((journeys, result.earliest)))
+}
+
+/// Whether an arrive-by search would find a journey. That search is then
+/// spared the scan that told.
+pub(super) fn may_arrive(
+    kernel: &mut TimetableKernel,
+    input: &TimetableMatrixQueryInput,
+) -> Result<bool> {
+    Ok(kernel.may_arrive_by(&TimetableArriveByQueryInput {
+        origin_stops: input.origin_stops.clone(),
+        origin_walk_seconds: input.origin_walk_seconds.clone(),
+        origin_candidate_indices: (0..input.origin_stops.len() as u32).collect(),
+        destination_stops: input.destination_stops.clone(),
+        destination_walk_seconds: input.destination_walk_seconds.clone(),
+        destination_candidate_indices: (0..input.destination_stops.len() as u32).collect(),
+        earliest: input.departure,
+        deadline: input.horizon,
+        allow_pre_ride_transfers: input.allow_pre_ride_transfers[0],
+        allow_post_ride_transfers: input.allow_post_ride_transfers.as_ref().map(|a| a[0]),
+        maximum_boardings: input.maximum_boardings,
+    })?)
+}
+
 /// One departure-window sample, searched as fixed-departure Route certifies
 /// a journey: a scalar connection scan proves the earliest arrival, then the
 /// exact bounded Pareto rounds certify boarding and walking ties. The rounds
@@ -138,7 +217,7 @@ pub(super) fn window_sample(
     collect: &mut bool,
     retain_scalar: Option<&mut Option<TimetableQueryResult>>,
 ) -> Result<Option<(TimetableMatrixJourney, Vec<TimetableMatrixJourney>)>> {
-    let scalar = kernel.route_scalar_csa(TimetableQueryInput {
+    let endpoints = TimetableQueryInput {
         origin_stops: input.origin_stops.clone(),
         origin_walk_seconds: input.origin_walk_seconds.clone(),
         origin_candidate_indices: (0..input.origin_stops.len() as u32).collect(),
@@ -150,7 +229,18 @@ pub(super) fn window_sample(
         allow_pre_ride_transfers: input.allow_pre_ride_transfers[0],
         allow_post_ride_transfers: input.allow_post_ride_transfers.as_ref().map(|a| a[0]),
         maximum_boardings: input.maximum_boardings,
-    })?;
+    };
+    if *collect
+        && retain_scalar.is_none()
+        && let Some(result) =
+            kernel.grouped_window_sample(&endpoints, WINDOW_ARRIVAL_SLACK_SECONDS)?
+    {
+        if result.status == "blocked" {
+            return Ok(None);
+        }
+        return finish_sample(kernel, input, result, None);
+    }
+    let scalar = kernel.route_scalar_for_frontier_csa(&endpoints)?;
     if let Some(slot) = retain_scalar {
         *slot = Some(scalar.clone());
     }
@@ -167,16 +257,16 @@ pub(super) fn window_sample(
     let destination = scalar.best_destination_index.unwrap_or_default();
     let witness = reconstruct(kernel, input, input.departure, scalar.into())?;
     let query = TimetableParetoQueryInput {
-        origin_stops: input.origin_stops.clone(),
-        origin_walk_seconds: input.origin_walk_seconds.clone(),
-        origin_candidate_indices: (0..input.origin_stops.len() as u32).collect(),
-        destination_stops: input.destination_stops.clone(),
-        destination_walk_seconds: input.destination_walk_seconds.clone(),
-        destination_candidate_indices: (0..input.destination_stops.len() as u32).collect(),
-        departure: input.departure,
-        horizon: input.horizon,
-        allow_pre_ride_transfers: input.allow_pre_ride_transfers[0],
-        allow_post_ride_transfers: input.allow_post_ride_transfers.as_ref().map(|a| a[0]),
+        origin_stops: endpoints.origin_stops,
+        origin_walk_seconds: endpoints.origin_walk_seconds,
+        origin_candidate_indices: endpoints.origin_candidate_indices,
+        destination_stops: endpoints.destination_stops,
+        destination_walk_seconds: endpoints.destination_walk_seconds,
+        destination_candidate_indices: endpoints.destination_candidate_indices,
+        departure: endpoints.departure,
+        horizon: endpoints.horizon,
+        allow_pre_ride_transfers: endpoints.allow_pre_ride_transfers,
+        allow_post_ride_transfers: endpoints.allow_post_ride_transfers,
         earliest_arrival: witness.arrival,
         boarding_upper_bound: witness.boardings,
         candidate_destination_index: destination,
@@ -217,6 +307,15 @@ pub(super) fn window_sample(
         )
         .into());
     }
+    finish_sample(kernel, input, r, Some(witness))
+}
+
+fn finish_sample(
+    kernel: &TimetableKernel,
+    input: &TimetableMatrixQueryInput,
+    mut r: TimetableParetoQueryResult,
+    witness: Option<TimetableMatrixJourney>,
+) -> Result<Option<(TimetableMatrixJourney, Vec<TimetableMatrixJourney>)>> {
     let frontier = r
         .alternatives
         .take()
@@ -227,7 +326,7 @@ pub(super) fn window_sample(
     let best = if r.improved_candidate {
         reconstruct(kernel, input, input.departure, r.into())?
     } else {
-        witness
+        witness.ok_or("Missing primary timetable witness")?
     };
     Ok(Some((best, frontier)))
 }
@@ -367,7 +466,7 @@ pub(super) fn route_with_scalar(
         output.explicit_transfer_checks += f64::from(r.explicit_transfer_checks);
         r.into()
     } else {
-        let r = kernel.route_scalar_csa(TimetableQueryInput {
+        let r = kernel.route_within_limit_csa(&TimetableQueryInput {
             origin_stops: input.origin_stops.clone(),
             origin_walk_seconds: input.origin_walk_seconds.clone(),
             origin_candidate_indices: (0..input.origin_stops.len() as u32).collect(),

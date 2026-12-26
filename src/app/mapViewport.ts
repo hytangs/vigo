@@ -20,7 +20,7 @@ export function previewStopBounds(preview: Pick<MapPreview, 'stops'>): MapViewpo
   // large city's initial camera away from its service area.
   longitude.sort((left, right) => left - right)
   latitude.sort((left, right) => left - right)
-  const trim = longitude.length >= 500 ? Math.floor(longitude.length * 0.02) : 0
+  const trim = Math.floor(longitude.length * 0.02)
   return [
     [longitude[trim], latitude[trim]],
     [longitude[longitude.length - trim - 1], latitude[latitude.length - trim - 1]],
@@ -51,19 +51,23 @@ export function mapFitPadding(width: number, height: number): MapFitPadding {
  * `data-map-occluder` against the map container so the camera frames content
  * in the visible remainder. Overlays that would leave less than 40% of the
  * width (narrow windows) are ignored: there the panel stacks above the map.
+ * A bar along the top edge says so with `data-map-occluder="top"`.
  */
 export function mapOcclusion(container: Element): MapFitPadding {
   const area = container.getBoundingClientRect()
   const occlusion = { top: 0, right: 0, bottom: 0, left: 0 }
+  let top = 0
   if (!area.width || !area.height) return occlusion
   for (const element of container.ownerDocument.querySelectorAll('[data-map-occluder]')) {
     const box = element.getBoundingClientRect()
     if (!box.width || !box.height || box.right <= area.left || box.left >= area.right
       || box.bottom <= area.top || box.top >= area.bottom) continue
-    if (box.left - area.left <= area.right - box.right) occlusion.left = Math.max(occlusion.left, box.right - area.left)
+    if (element.getAttribute('data-map-occluder') === 'top') top = Math.max(top, box.bottom - area.top)
+    else if (box.left - area.left <= area.right - box.right) occlusion.left = Math.max(occlusion.left, box.right - area.left)
     else occlusion.right = Math.max(occlusion.right, area.right - box.left)
   }
-  return occlusion.left + occlusion.right > area.width * 0.6 ? { top: 0, right: 0, bottom: 0, left: 0 } : occlusion
+  occlusion.top = top <= area.height * 0.3 ? top : 0
+  return occlusion.left + occlusion.right > area.width * 0.6 ? { ...occlusion, right: 0, left: 0 } : occlusion
 }
 
 export function occludedMapFitPadding(width: number, height: number, occlusion: MapFitPadding): MapFitPadding {

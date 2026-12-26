@@ -134,7 +134,8 @@ export type AlternativeRanking = "pareto" | "ranked";
  */
 export interface AlternativeSearch {
   arrivalSlackMinutes: number;
-  /** `requested_time` for requested alternatives, `sampled` for a window. */
+  /** `requested_time` for requested alternatives. For a window, `complete` */
+  /** when one search weighed all of it, or how its minutes were sampled. */
   coverage: string;
   /** Window sampling direction. */
   direction?: string;
@@ -145,6 +146,9 @@ export interface AlternativeSearch {
   reason?: string;
   /** Window samples answered by a previously certified search. */
   reusedSamples?: number;
+  /** Why a window meant for one search was sampled: */
+  /** `too_many_ways_to_compare`. */
+  sampledBecause?: string;
   searches?: number;
   /** `complete` or `unavailable`. */
   status?: string;

@@ -65,8 +65,10 @@ export function ServiceStateControl({
     const task = state.pendingPreparations[`${projectId}:vehicle-schedules`]
     return mode === 'schedule' && !vehicleCount && task?.status === 'running' ? task.work : undefined
   })
-  const readout = mode === 'live' ? diagnostics.title
-    : scheduleWork ? `Loading · ${workLabel(scheduleWork)}` : `Estimated · ${diagnostics.title}`
+  // A count is an estimate from the timetable, never a report.
+  const [headline, basis] = mode === 'live' ? ['', diagnostics.title]
+    : scheduleWork ? ['Loading timetable', workLabel(scheduleWork)]
+      : [diagnostics.title, vehicleCount ? 'Estimated from timetable' : 'Timetable']
   const [clockInput, setClockInput] = useState(formatServiceTime(scheduleTimeMinutes))
   useEffect(() => setClockInput(formatServiceTime(scheduleTimeMinutes)), [scheduleTimeMinutes])
   const commitClock = () => {
@@ -98,7 +100,8 @@ export function ServiceStateControl({
       <div className={classNames('service-state-readout', `tone-${diagnostics.tone}`)} title={scheduleWork ? `Loading route schedules for ${scheduleServiceDate}` : diagnostics.detail} aria-busy={Boolean(scheduleWork)}>
         {mode === 'live' ? <Radio size={15} aria-hidden="true" /> : null}
         {mode === 'live' ? <strong>{formatNumber(vehicleCount)} vehicles</strong> : <input className="service-clock-input" aria-label="Scheduled time (HH:MM)" value={clockInput} onChange={event => setClockInput(event.currentTarget.value)} onFocus={() => { if (playbackRunning) onTogglePlayback() }} onBlur={commitClock} onKeyDown={event => { if (event.key === 'Enter') { commitClock(); event.currentTarget.blur() } }} />}
-        <small>{readout}{mode === 'schedule' && onNow ? <> · <button type="button" className="service-now-button" onClick={onNow}>Now</button></> : null}</small>
+        {mode === 'schedule' && onNow ? <button type="button" className="service-now-button" onClick={onNow}>Now</button> : null}
+        <small>{headline ? <b>{headline}</b> : null}{basis}</small>
       </div>
       {mode === 'schedule' ? (
         <>

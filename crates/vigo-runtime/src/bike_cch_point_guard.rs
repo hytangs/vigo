@@ -8,24 +8,14 @@ use std::sync::Arc;
 // sweep only through its ordered (state, initial cost) seeds.
 #[derive(Clone, Copy)]
 enum Sweep {
-    StartTime,
     StartPrice,
     EndPrice,
-    GatePrice,
-    EndMeters,
-    ChargedEnd(usize),
-    ChargedGate(usize),
 }
 impl Sweep {
     fn slot(self) -> usize {
         match self {
-            Self::StartTime => 0,
-            Self::StartPrice => 1,
-            Self::EndPrice => 2,
-            Self::GatePrice => 3,
-            Self::EndMeters => 4,
-            Self::ChargedEnd(index) => 5 + 2 * index,
-            Self::ChargedGate(index) => 6 + 2 * index,
+            Self::StartPrice => 0,
+            Self::EndPrice => 1,
         }
     }
 }
@@ -48,7 +38,7 @@ impl CachedSweep {
 
 #[derive(Default)]
 pub(super) struct PointBounds {
-    slots: [Option<CachedSweep>; 5 + 2 * METER_CHARGES.len()],
+    slots: [Option<CachedSweep>; 2],
     pub(super) bytes: usize,
 }
 
@@ -484,39 +474,31 @@ impl Point<'_> {
         for i in 1..ends.offsets.len() {
             ends.offsets[i] += ends.offsets[i - 1];
         }
-        let mut forward_time = Vec::new();
-        let mut forward_price = Vec::new();
-        let mut backward_time = Vec::new();
-        let mut backward_price = Vec::new();
-        for &(i, state, wait) in &terminals.sources {
-            let a = self.start.candidate(&g, i);
-            let (seconds, price) = k.metric(a.edge, opt);
-            forward_time.push((state, a.walk_seconds + a.drive_meters * seconds + wait));
-            forward_price.push((state, a.walk_seconds + a.drive_meters * price + rate * wait));
-        }
-        for &(i, state) in &terminals.ends {
-            let b = self.end.candidate(&g, i);
-            let (seconds, price) = k.metric(b.edge, opt);
-            backward_time.push((state, b.walk_seconds + b.drive_meters * seconds));
-            backward_price.push((state, b.walk_seconds + b.drive_meters * price));
-        }
-        let (time, price, remaining) = if self.reversed {
-            (&backward_time, &backward_price, &forward_price)
+        let forward_price = terminals
+            .sources
+            .iter()
+            .map(|&(i, state, wait)| {
+                let a = self.start.candidate(&g, i);
+                let price = k.metric(a.edge, opt).1;
+                (state, a.walk_seconds + a.drive_meters * price + rate * wait)
+            })
+            .collect::<Vec<_>>();
+        let backward_price = terminals
+            .ends
+            .iter()
+            .map(|&(i, state)| {
+                let b = self.end.candidate(&g, i);
+                let price = k.metric(b.edge, opt).1;
+                (state, b.walk_seconds + b.drive_meters * price)
+            })
+            .collect::<Vec<_>>();
+        let (price, remaining) = if self.reversed {
+            (&backward_price, &forward_price)
         } else {
-            (&forward_time, &forward_price, &backward_price)
+            (&forward_price, &backward_price)
         };
         let prepared = self.prepared;
-        let physical = prepared.physical(k, opt);
         let preferred = prepared.optimistic(k, opt);
-        let lower_start = || {
-            prepared.point_costs(
-                Sweep::StartTime,
-                self.reversed,
-                time,
-                physical.directions(self.reversed),
-                1.,
-            )
-        };
         let lower_start_price = || {
             prepared.point_costs(
                 Sweep::StartPrice,
@@ -535,17 +517,9 @@ impl Point<'_> {
                 rate,
             )
         };
-        // Only large graphs repay the cost of waking the endpoint pool.
         // Each task owns one final column, with no extra workspace per task.
-        let (lower_remaining, (lower_start, lower_start_price)) = if h.graph.node_count() >= 65_536
-        {
-            crate::join_endpoint_access(lower_remaining, || {
-                crate::join_endpoint_access(lower_start, lower_start_price)
-            })
-        } else {
-            (lower_remaining(), (lower_start(), lower_start_price()))
-        };
-        let mut states: Vec<_> = remaining.iter().map(|&(state, _)| state).collect();
+        let (lower_remaining, lower_start_price) =
+            crate::join_endpoint_access(lower_remaining, lower_start_price);
         let mut steady: Vec<_> = moves.dynamic.iter().map(|&dynamic| !dynamic).collect();
         let reverse = std::cell::OnceCell::new();
         let base = temporal::Query {
@@ -556,7 +530,6 @@ impl Point<'_> {
             starts: fixed,
             ends: &ends,
             target_nodes: &nodes,
-            target_states: &[],
             options: opt,
             clock: self.clock,
             rate,
@@ -565,12 +538,14 @@ impl Point<'_> {
             distance_limit: self.meters,
             maximum_speed: opt.maximum_speed_mps(self.walk_speed),
             permissions: &permission,
-            lower_start: &lower_start,
+            lower_start: if prepared.maximum_price_rate == 1. {
+                temporal::StartTime::Seconds(&lower_start_price)
+            } else {
+                temporal::StartTime::FromPrice(prepared.maximum_price_rate)
+            },
             lower_start_price: &lower_start_price,
             lower_remaining: &lower_remaining,
-            lower_remaining_meters: &[],
-            lower_through_gates: &[],
-            priced: &[],
+            nearby: None,
             steady: &[],
             reversed: self.reversed,
             continuation: self.continuation,
@@ -603,7 +578,7 @@ impl Point<'_> {
                 } else {
                     (*from, target)
                 };
-                let earliest = lower_start[h.graph.rank[u as usize] as usize];
+                let earliest = base.earliest_entry(h.graph.rank[u as usize] as usize);
                 let finish = lower_remaining[h.graph.rank[v as usize] as usize];
                 let latest = (cap / rate - price * meters / rate - finish)
                     .min(horizon - seconds * meters)
@@ -618,7 +593,6 @@ impl Point<'_> {
                 if fixed == Some(target) {
                     steady[i] = true;
                 } else if possible.contains(&target) {
-                    states.push(u);
                     gates.push(temporal::Gate {
                         input: i as u32,
                         from: u,
@@ -628,119 +602,25 @@ impl Point<'_> {
                 }
             }
         }
-        let lower_remaining_meters: Arc<Vec<f64>>;
-        let priced: Vec<temporal::Priced>;
-        let lower_through_gates: Arc<Vec<f64>>;
         let mut query = temporal::Query {
-            target_states: &states,
             steady: &steady,
             cap,
             horizon,
             ..base
         };
-        let mut witness = None;
-        if query.searches_movements() {
-            // An ending's clock matters only through dated gates and dated
-            // terminal roads. Seeds cost the least ending from a gate's entry,
-            // or from a dated terminal's node, plus `per_meter` for each metre.
-            let dated_roads: HashSet<u32> = moves.timed.iter().map(|&(_, road, _)| road).collect();
-            let dated_terminals: Vec<u32> = (0..variable.candidates.len())
-                .filter(|&i| dated_roads.contains(&variable.candidate(&g, i).edge))
-                .flat_map(|i| moves.states.variants(variable.candidates[i].node))
-                .collect();
-            let dated = |per_meter: f64, remaining: &dyn Fn(usize) -> f64| {
-                let mut seeds: Vec<_> = gates
-                    .iter()
-                    .map(|gate| {
-                        let road = moves.roads[gate.input as usize];
-                        let meters = k.distances[road as usize] as f64 / 100.;
-                        let exit = if self.reversed {
-                            gate.original_from
-                        } else {
-                            moves.input.head[gate.input as usize]
-                        };
-                        let rank = h.graph.rank[exit as usize] as usize;
-                        (
-                            gate.from,
-                            (k.metric(road, opt).1 + per_meter) * meters + remaining(rank),
-                        )
-                    })
-                    .collect();
-                seeds.extend(dated_terminals.iter().map(|&state| (state, 0.)));
-                seeds
-            };
-            let seeds = dated(0., &|rank| rate * lower_remaining[rank]);
-            let reached = !seeds.is_empty();
-            lower_through_gates = if reached {
-                prepared.point_costs(
-                    Sweep::GatePrice,
-                    !self.reversed,
-                    &seeds,
-                    preferred.directions(h, !self.reversed),
-                    1.,
-                )
-            } else {
-                Arc::new(vec![f64::INFINITY; h.graph.node_count()])
-            };
-            query.lower_through_gates = &lower_through_gates;
-            // Avoid building the distance metrics for the entire graph
-            // when a short exact search can already certify the optimum.
-            if query.constrained() && self.prepared.meter_priced.get().is_none() {
-                witness = query.point_within(&gates, &lower_remaining, &mut masks)?;
-            }
-            (lower_remaining_meters, priced) = if witness.is_none() && query.constrained() {
-                let meters = prepared.point_costs(
-                    Sweep::EndMeters,
-                    !self.reversed,
-                    &query.terminal_seeds(0., 1.),
-                    self.prepared.meters(k, opt).directions(!self.reversed),
-                    1.,
-                );
-                let priced = self
-                    .prepared
-                    .meter_priced(k, opt)
-                    .iter()
-                    .enumerate()
-                    .map(|(index, (per_meter, bounds))| {
-                        let directions = bounds.directions(!self.reversed);
-                        let remaining = prepared.point_costs(
-                            Sweep::ChargedEnd(index),
-                            !self.reversed,
-                            &query.terminal_seeds(1., *per_meter),
-                            directions,
-                            1.,
-                        );
-                        let through_gates = if reached {
-                            let seeds = dated(*per_meter, &|rank| remaining[rank]);
-                            prepared.point_costs(
-                                Sweep::ChargedGate(index),
-                                !self.reversed,
-                                &seeds,
-                                directions,
-                                1.,
-                            )
-                        } else {
-                            Arc::default()
-                        };
-                        // The bounds are rounded down; the charge they take
-                        // back for each unused metre is rounded up.
-                        temporal::Priced {
-                            per_meter: per_meter * (1. + 1e-9),
-                            remaining,
-                            through_gates,
-                        }
-                    })
-                    .collect();
-                (meters, priced)
-            } else {
-                (Arc::default(), Vec::new())
-            };
-            query.lower_remaining_meters = &lower_remaining_meters;
-            query.priced = &priced;
+        // An ending's clock matters only through dated gates and dated
+        // terminal roads.
+        let dated_roads: HashSet<u32> = moves.timed.iter().map(|&(_, road, _)| road).collect();
+        let dated_terminals: Vec<u32> = (0..variable.candidates.len())
+            .filter(|&i| dated_roads.contains(&variable.candidate(&g, i).edge))
+            .flat_map(|i| moves.states.variants(variable.candidates[i].node))
+            .collect();
+        let nearby;
+        if query.constrained() || !gates.is_empty() || !dated_terminals.is_empty() {
+            nearby = query.nearby(&gates, &dated_terminals, &mut masks)?;
+            query.nearby = Some(&nearby);
         }
-        if witness.is_none() {
-            witness = query.point(&gates, &lower_remaining, &mut masks)?;
-        }
+        let witness = query.point(&gates, &lower_remaining, &mut masks)?;
         if let Some(witness) = witness {
             let result = materialize(&witness, self.reversed)?
                 .ok_or("Bicycle hierarchy point witness could not be verified")?;
@@ -942,6 +822,46 @@ fn endpoint_inputs(
 #[cfg(test)]
 mod bound_cache_tests {
     use super::*;
+
+    #[test]
+    fn timed_point_routes_need_no_citywide_elapsed_metric() {
+        const ROAD: u32 = (30 << 8) | (15 << 14) | (2 << 3);
+        let nodes = [[0., 0.], [0.001, 0.], [0.002, 0.], [0.001, 0.001]];
+        let mut k = crate::bike::tests::fixture(
+            &nodes,
+            &[
+                (0, 1, 10000, 10, ROAD),
+                (1, 2, 10000, 20, ROAD),
+                (0, 3, 10000, 30, ROAD),
+                (3, 2, 20000, 30, ROAD),
+            ],
+            &[],
+        );
+        let gate = k.ways.iter().position(|&way| way == 20).unwrap();
+        k.windows.schedules = vec![vec![(481, 483)]];
+        k.attributes[gate] |= TIMED_EDGE;
+        k.edge_windows.insert(gate as u32, 1);
+        let clock =
+            |seconds| Some(BikeClock::service("2026-11-02", "America/New_York", seconds).unwrap());
+        for profile in [Profile::Balanced, Profile::Fast, Profile::Quiet] {
+            let opt = BikeOptions {
+                profile,
+                ..Default::default()
+            };
+            let (prepared, _) = k.hierarchy(opt).unwrap();
+            // The distance limit excludes the detour. Wait for the gate
+            // on departure and traverse the same road just before closing.
+            let forward = k
+                .route_at(nodes[0], nodes[2], opt, 0., 4.8, 250., clock(28800.))
+                .unwrap();
+            let reverse = k
+                .route_arrive_at(nodes[0], nodes[2], opt, 0., 4.8, 250., clock(28960.))
+                .unwrap();
+            assert_eq!((forward.status, reverse.status), ("ready", "ready"));
+            assert!(forward.legs.iter().any(|l| l.wait_before_seconds > 0.));
+            assert!(prepared.physical.get().is_none());
+        }
+    }
 
     #[test]
     fn private_access_extends_only_the_requested_components_and_clock() {

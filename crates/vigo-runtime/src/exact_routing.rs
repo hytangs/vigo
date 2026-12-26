@@ -153,6 +153,25 @@ struct PersistedDriveCch {
     traffic_metric: Option<cch::Metric>,
     traffic_active: bool,
     source: String,
+    /// The roads `structure` was built from, which name its paths' nodes.
+    roads: Option<std::sync::Arc<dyn cch::Streets>>,
+}
+
+/// A mapped drive graph's edges. Owned ones would be held twice, so their
+/// paths use the structure's own table of names.
+#[cfg(not(feature = "node"))]
+struct MappedRoads {
+    offsets: U32Column,
+    targets: U32Column,
+}
+
+#[cfg(not(feature = "node"))]
+impl cch::Streets for MappedRoads {
+    #[inline]
+    fn heads(&self, node: u32) -> &[u32] {
+        let (from, to) = (self.offsets[node as usize], self.offsets[node as usize + 1]);
+        &self.targets[from as usize..to as usize]
+    }
 }
 
 impl PersistedDriveCch {
@@ -174,7 +193,11 @@ impl PersistedDriveCch {
             as *const cch::CchView<'static>;
         // SAFETY: view_pointer addresses the Box retained by this object.
         let static_view = unsafe { &*view_pointer };
-        self.path_query = Some(cch::PathQuery::new(static_view));
+        let mut names = self.structure.names();
+        if let Some(roads) = &self.roads {
+            names = names.along(roads.clone());
+        }
+        self.path_query = Some(cch::PathQuery::with_names(static_view, &names));
     }
 
     fn path(&mut self, objective: Objective<'_>, source: u32, target: u32) -> Option<Vec<u32>> {
@@ -549,6 +572,7 @@ fn open_drive_cch(
         traffic_metric: None,
         traffic_active: false,
         source: source.to_owned(),
+        roads: None,
     })))
 }
 
@@ -1567,7 +1591,8 @@ impl DriveKernel {
                 ));
             }
         };
-        let cch = initialize_drive_cch(
+        #[cfg_attr(feature = "node", allow(unused_mut))]
+        let mut cch = initialize_drive_cch(
             node_count,
             &input.node_lats,
             &input.node_lons,
@@ -1579,6 +1604,13 @@ impl DriveKernel {
             input.cch_time_metric_path,
             input.cch_distance_metric_path,
         )?;
+        #[cfg(not(feature = "node"))]
+        if let DriveCch::Persisted(cch) = &mut cch
+            && let (Some(offsets), Some(targets)) =
+                (edge_offsets.mapped_again(), edge_targets.mapped_again())
+        {
+            cch.roads = Some(std::sync::Arc::new(MappedRoads { offsets, targets }));
+        }
         // Static routing does not need a second copy of every edge weight.
         let traffic_edge_time_units = Vec::new();
         Ok(Self {

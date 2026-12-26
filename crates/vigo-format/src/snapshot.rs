@@ -21,12 +21,27 @@ impl Snapshot {
     // Parse large metadata directly into its native projection; unknown fields
     // are validated as JSON and skipped instead of retained as Value trees.
     pub fn open_with_metadata<T: serde::de::DeserializeOwned>(path: &Path) -> Result<(Self, T)> {
+        Self::open_projected(path, Self::metadata)
+    }
+
+    /// Decode an entire portable directory into its header and typed metadata.
+    pub fn metadata<T: serde::de::DeserializeOwned>(text: &str) -> Result<(Value, T)> {
         #[derive(serde::Deserialize)]
         struct Envelope<T> {
             metadata: T,
             #[serde(flatten)]
             header: serde_json::Map<String, Value>,
         }
+        let parsed: Envelope<T> = serde_json::from_str(text)?;
+        Ok((Value::Object(parsed.header), parsed.metadata))
+    }
+
+    /// Supply a typed projection while retaining the common size, encoding,
+    /// checksum, alignment and array range checks.
+    pub fn open_projected<T>(
+        path: &Path,
+        parse: impl FnOnce(&str) -> Result<(Value, T)>,
+    ) -> Result<(Self, T)> {
         let file = File::open(path)?;
         // Prepared City artifacts are immutable for the process lifetime.
         let bytes = unsafe { Mmap::map(&file)? };
@@ -35,14 +50,14 @@ impl Snapshot {
         // Validate UTF-8 once, rather than at every string in the directory.
         let text = std::str::from_utf8(&header)
             .map_err(|_| FormatError::invalid("Invalid routing metadata encoding"))?;
-        let parsed: Envelope<T> = serde_json::from_str(text)?;
+        let (header, metadata) = parse(text)?;
         let image = Self {
-            header: Value::Object(parsed.header),
+            header,
             bytes,
             base,
         };
         image.validate_portable_arrays()?;
-        Ok((image, parsed.metadata))
+        Ok((image, metadata))
     }
     /// Restore a previously decoded directory for the same immutable file.
     /// The caller binds it to the source generation. Recheck all mapped ranges.

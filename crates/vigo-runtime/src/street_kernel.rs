@@ -24,6 +24,7 @@ impl CoordinateKernel {
             mapped += index.structure.mmap_bytes().len() + index.metric.mmap_bytes().len();
             workspace += index.forward_query.byte_length()
                 + index.reverse_query.byte_length()
+                + index.sweep.byte_length()
                 + index
                     .path_query
                     .as_ref()
@@ -139,14 +140,16 @@ impl CoordinateKernel {
         let origin_member_workspace = CchMemberWorkspace::new();
         let destination_member_workspace = CchMemberWorkspace::new();
         let workspace_bytes = forward_query.byte_length() + reverse_query.byte_length();
+        let streets = Arc::new(street_snapshot::SnapshotStreets::new(&self.snapshot)?);
         self.street_cch = Some(StreetCchIndex {
             path_query: None,
             path_view: None,
-            path_order: None,
             structure,
             metric,
+            streets,
             forward_query,
             reverse_query,
+            sweep: street_sweep::StreetSweep::new(),
             origin_member_workspace,
             destination_member_workspace,
             origin_buckets: None,
@@ -204,13 +207,17 @@ impl CoordinateKernel {
                 target.path_query = source.path_query.take();
                 target.path_view = source.path_view.take();
             }
-            if !source.forward_query.distances.is_empty() {
+            if !source.forward_query.labels.is_empty() {
                 target.forward_query =
                     std::mem::replace(&mut source.forward_query, DynamicCchQuery::new(0));
             }
-            if !source.reverse_query.distances.is_empty() {
+            if !source.reverse_query.labels.is_empty() {
                 target.reverse_query =
                     std::mem::replace(&mut source.reverse_query, DynamicCchQuery::new(0));
+            }
+            if !source.sweep.is_empty() {
+                target.sweep =
+                    std::mem::replace(&mut source.sweep, street_sweep::StreetSweep::new());
             }
             for (target, source) in [
                 (
@@ -256,6 +263,7 @@ impl CoordinateKernel {
             index.path_view = None;
             index.forward_query = DynamicCchQuery::new(0);
             index.reverse_query = DynamicCchQuery::new(0);
+            index.sweep = street_sweep::StreetSweep::new();
             index.origin_member_workspace = CchMemberWorkspace::new();
             index.destination_member_workspace = CchMemberWorkspace::new();
         }

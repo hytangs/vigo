@@ -114,6 +114,21 @@ pub(crate) fn configure_build_database(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Close a finished build database with its pages full. Rows inserted one by
+/// one leave about an eighth of every page empty; a copy fills them. The copy
+/// needs as much room again for a moment. Without it the database stays as it
+/// is, which is just as complete.
+pub(crate) fn pack_build_database(db: Connection, path: &Path) -> Result<()> {
+    let packed = PathBuf::from(format!("{}.packed", path_text(path)));
+    remove_file(&packed);
+    let copied = db.execute("VACUUM INTO ?", [path_text(&packed)]);
+    drop(db);
+    if copied.is_err() || std::fs::rename(&packed, path).is_err() {
+        remove_file(&packed);
+    }
+    Ok(())
+}
+
 /// A value bound the way node:sqlite binds JavaScript values: numbers are
 /// doubles, strings text, null NULL; `undefined` cannot be bound.
 #[derive(Clone, Debug)]
@@ -238,4 +253,41 @@ pub(crate) use vigo_format::js::iso_now;
 /// `count.toLocaleString()` for progress details.
 pub(crate) fn grouped(count: u64) -> String {
     vigo_format::js::grouped(count as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_store_that_cannot_be_packed_is_kept_as_it_is() {
+        let directory = std::env::temp_dir().join(format!("vigo-pack-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        for blocked in [false, true] {
+            let path = directory.join(format!("{blocked}.sqlite"));
+            let packed = PathBuf::from(format!("{}.packed", path_text(&path)));
+            let db = Connection::open(&path).unwrap();
+            configure_build_database(&db).unwrap();
+            db.execute_batch(
+                "CREATE TABLE t(a PRIMARY KEY,b) WITHOUT ROWID;
+                 WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<9999)
+                 INSERT INTO t SELECT printf('%05d',i*7919%10000),i FROM n;",
+            )
+            .unwrap();
+            if blocked {
+                // As a full disk does, this stops the copy.
+                std::fs::create_dir_all(packed.join("in the way")).unwrap();
+            }
+            pack_build_database(db, &path).unwrap();
+            assert_eq!(packed.exists(), blocked);
+            let db = Connection::open(&path).unwrap();
+            let rows: (i64, i64) = db
+                .query_row("SELECT count(*),sum(b) FROM t", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            assert_eq!(rows, (10_000, 49_995_000));
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
 }

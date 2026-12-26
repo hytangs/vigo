@@ -1,12 +1,13 @@
-// Overview geometry represents the longest stop sequence, not the first trip ID.
-// A lexically early depot run or short turn must not hide the rest of a line.
-pub(super) const REPRESENTATIVE_TRIP: &str = r#"SELECT trip.trip_id, trip.direction_id, shape.shape_id
-      FROM trips AS trip INDEXED BY trips_route
+pub(super) const TRIP: &str = r#"SELECT trip.trip_id, trip.direction_id, shape.shape_id
+      FROM trips AS trip
       LEFT JOIN trip_shapes AS shape ON shape.trip_id=trip.trip_id
-      WHERE trip.route_id=?
-      ORDER BY (SELECT COUNT(*) FROM connections WHERE trip_id=trip.trip_id) DESC,
-        CASE WHEN shape.shape_id IS NULL OR shape.shape_id='' THEN 1 ELSE 0 END, trip.trip_id
-      LIMIT 1"#;
+      WHERE trip.trip_id=?"#;
+
+pub(super) const FIRST_CALL: &str = "SELECT departure, stop_sequence FROM connections
+      WHERE trip_id=? ORDER BY stop_sequence LIMIT 1";
+pub(super) const LAST_CALL: &str = "SELECT arrival, stop_sequence FROM connections
+      WHERE trip_id=? ORDER BY stop_sequence DESC LIMIT 1";
+pub(super) const CALL_COUNT: &str = "SELECT COUNT(*) FROM connections WHERE trip_id=?";
 
 pub(super) const CANDIDATE_TRIPS: &str = r#"SELECT trip.trip_id, trip.direction_id, shape.shape_id
       FROM trips AS trip INDEXED BY trips_route
@@ -37,46 +38,6 @@ pub(super) const SHAPE_POINTS: &str = r#"SELECT lon, lat
       FROM shape_points
       WHERE shape_id=?
       ORDER BY sequence"#;
-
-// Reuse each trip's endpoint clocks across aggregates instead of repeating the
-// correlated connection lookups for every MIN/MAX/SUM expression.
-pub(super) const SERVICE_STATS: &str = r#"WITH trip_bounds AS MATERIALIZED (
-        SELECT trip.service_id,
-          (
-            SELECT connection.departure
-            FROM connections AS connection
-            WHERE connection.trip_id=trip.trip_id
-            ORDER BY connection.stop_sequence
-            LIMIT 1
-          ) AS first_departure,
-          (
-            SELECT connection.arrival
-            FROM connections AS connection
-            WHERE connection.trip_id=trip.trip_id
-            ORDER BY connection.stop_sequence DESC
-            LIMIT 1
-          ) AS last_arrival
-        FROM trips AS trip INDEXED BY trips_route
-        WHERE trip.route_id=?
-      ),
-      service_bounds AS (
-        SELECT service_id,
-          MIN(first_departure) AS first_departure,
-          MAX(first_departure) AS last_departure,
-          MAX(last_arrival) AS last_arrival,
-          SUM(CASE WHEN last_arrival>=first_departure THEN last_arrival-first_departure ELSE 0 END) AS runtime_seconds,
-          COUNT(*) AS trip_count
-        FROM trip_bounds
-        WHERE first_departure IS NOT NULL AND last_arrival IS NOT NULL
-        GROUP BY service_id
-      )
-      SELECT MIN(first_departure) AS first_departure,
-        MAX(last_arrival) AS last_arrival,
-        SUM(runtime_seconds) AS runtime_seconds,
-        SUM(trip_count) AS trip_count,
-        SUM(CASE WHEN trip_count>1 THEN last_departure-first_departure ELSE 0 END) AS headway_span_seconds,
-        SUM(CASE WHEN trip_count>1 THEN trip_count-1 ELSE 0 END) AS headway_gap_count
-      FROM service_bounds"#;
 
 pub(super) const SERVICES_LEGACY: &str = r#"WITH route_trip_counts AS (
         SELECT route_id, COUNT(*) AS trip_count

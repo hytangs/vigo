@@ -496,9 +496,11 @@ function unionBounds(...values) {
   ]
 }
 
-function areaMetrics(values, width, height, bounds, cutoffsMinutes) {
+/** Sampled cells within each cutoff, and the area the map shades for it. */
+function areaMetrics(values, shaded, width, height, bounds, cutoffsMinutes) {
   const [west, south, east, north] = bounds
   const counts = nativeReachCounts(values, cutoffsMinutes)
+  const shadedCounts = shaded === values ? counts : nativeReachCounts(shaded, cutoffsMinutes)
   const latitudeKm = 111.32
   const longitudeKm = Math.max(12, 111.32 * Math.cos(((south + north) / 2) * Math.PI / 180))
   const pixelAreaKm2 = Math.max(0, (east - west) * longitudeKm * (north - south) * latitudeKm)
@@ -510,7 +512,7 @@ function areaMetrics(values, width, height, bounds, cutoffsMinutes) {
     pixelAreaKm2,
     byCutoff: cutoffsMinutes.map((cutoffMinutes, i) => {
       const reachablePixels = counts[i]
-      return { cutoffMinutes, reachablePixels, areaKm2: reachablePixels * pixelAreaKm2 }
+      return { cutoffMinutes, reachablePixels, areaKm2: shadedCounts[i] * pixelAreaKm2 }
     }),
   }
 }
@@ -539,33 +541,58 @@ export function rasterAreas(values, width, height, bounds, cutoffsMinutes, surfa
 // Baseline outlines repeat with the cached baseline range they come from.
 const baselineBoundaryMemo = new WeakMap()
 
+// A Reach ends at four hours, so a time in hundredths of a minute leaves the
+// high bit free. It is set on a cell shaded from the street beside it.
+const mapTimeScale = 100
+const offStreetBit = 0x8000
+const longestMapTime = 0x7ffe
+
+/**
+ * Every shaded cell's time, so a map can be redrawn at any earlier time. Times
+ * round up: whole hundredths hold every quarter minute, so a cell is within one
+ * here exactly when it is in the surface.
+ */
+function encodeMapTimes(streets, shaded) {
+  const codes = new Uint16Array(shaded.length).fill(rasterNoData)
+  for (let index = 0; index < shaded.length; index += 1) {
+    if (!Number.isFinite(shaded[index])) continue
+    codes[index] = Math.min(longestMapTime, Math.ceil(shaded[index] * mapTimeScale)) | (Number.isFinite(streets[index]) ? 0 : offStreetBit)
+  }
+  return Buffer.from(codes.buffer).toString('base64')
+}
+
 function displayBoundarySurfaces(baseline, scenario, request, readWater, baselineSource) {
-  const blockEstimates = {}
+  const mapTimes = {}
+  const shaded = {}
   const memoKey = JSON.stringify([request.cutoffsMinutes, request.walkSpeedKph, request.surfaceSampling, request.rasterSize])
   const memo = baselineSource && typeof baselineSource === 'object' ? baselineBoundaryMemo.get(baselineSource) : null
   const build = (raster, surface) => {
     const size = request.rasterSize
     // Street sampling leaves the land between reached streets empty; shade it
-    // from the fastest nearby street. Payloads keep the `blockEstimates` name.
-    const estimates = request.surfaceSampling === 'street' && readWater
+    // from the fastest nearby street.
+    const offStreet = request.surfaceSampling === 'street' && readWater
+    const estimates = offStreet
       ? nativeOffStreetEstimates(raster.areaValues, size, size, raster.areaBounds, readWater(raster.areaBounds), request.walkSpeedKph)
-      : new Float64Array(raster.areaValues.length).fill(Infinity)
-    blockEstimates[surface] = { width: size, height: size, bounds: raster.areaBounds,
-      values: encodeRaster(estimates), scale: rasterScale, nodata: rasterNoData }
-    const displayValues = new Float64Array(raster.areaValues.length)
-    for (let index = 0; index < displayValues.length; index++) displayValues[index] = Math.min(raster.areaValues[index], estimates[index])
+      : null
+    const displayValues = estimates
+      ? raster.areaValues.map((value, index) => Math.min(value, estimates[index]))
+      : raster.areaValues
+    mapTimes[surface] = { width: size, height: size, bounds: raster.areaBounds, scale: mapTimeScale, nodata: rasterNoData,
+      offStreetBit, values: encodeMapTimes(raster.areaValues, displayValues) }
+    shaded[surface] = areaMetrics(raster.areaValues, displayValues, size, size, raster.areaBounds, request.cutoffsMinutes)
     return nativeRasterAreas(displayValues, size, size, raster.areaBounds, request.cutoffsMinutes, surface)
   }
   const retained = memo?.get(memoKey)
   let baselineAreas
   if (retained) {
     baselineAreas = retained.areas
-    blockEstimates.baseline = retained.blocks
+    mapTimes.baseline = retained.times
+    shaded.baseline = retained.metrics
   } else {
     baselineAreas = build(baseline, 'baseline')
     if (baselineSource && typeof baselineSource === 'object') {
       const entries = memo ?? new Map()
-      entries.set(memoKey, { areas: baselineAreas, blocks: blockEstimates.baseline })
+      entries.set(memoKey, { areas: baselineAreas, times: mapTimes.baseline, metrics: shaded.baseline })
       if (entries.size > 4) entries.delete(entries.keys().next().value)
       baselineBoundaryMemo.set(baselineSource, entries)
     }
@@ -577,9 +604,11 @@ function displayBoundarySurfaces(baseline, scenario, request, readWater, baselin
         properties: { ...feature.properties, surface: 'scenario', id: `scenario-area-${feature.properties.cutoffMinutes}` },
       })))
     : build(scenario, 'scenario')
-  blockEstimates.scenario ??= blockEstimates.baseline
+  mapTimes.scenario ??= mapTimes.baseline
+  shaded.scenario ??= shaded.baseline
   return {
-    blockEstimates,
+    mapTimes,
+    areaMetrics: shaded,
     areas: { baseline: baselineAreas, scenario: scenarioAreas },
     contours: {
       baseline: boundaryContoursFromAreas(baselineAreas),
@@ -633,7 +662,7 @@ function scenarioRequestRecord(request) {
 
 function scenarioReachRecord(request, cutoffMinutes, baselineMinutes, scenarioMinutes) {
   return {
-    mode: request.mode === 'drive' ? 'total-elapsed-drive' : request.mode === 'bike' ? 'total-elapsed-bike' : 'total-elapsed-walk-transit-walk',
+    mode: { walk: 'total-elapsed-walk', drive: 'total-elapsed-drive', bike: 'total-elapsed-bike' }[request.mode] ?? 'total-elapsed-walk-transit-walk',
     cutoffMinutes,
     baselineTerminalWalkKm: request.mode === 'drive' ? 0 : request.maxWalkKm,
     scenarioTerminalWalkKm: request.mode === 'drive' ? 0 : request.maxWalkKm,
@@ -798,13 +827,16 @@ function scenarioLimitations(request, hasScenarioChanges) {
   const limitations = [
     {
       code: 'interpolated_display_boundary',
-      detail: 'Map boundaries interpolate street times. Land within 100 m of a reached street is shaded with that street’s time plus a straight walk, excluding known water. Missing or truncated water coverage disables this shading. These are not verified interior paths or parcel boundaries. Area totals still count street-sampled cells; destination clicks run a separate journey query.',
+      detail: 'Map boundaries interpolate street times. Land within 100 m of a reached street is shaded with that street’s time plus a straight walk, excluding known water. Missing or truncated water coverage disables this shading. These are not verified interior paths or parcel boundaries. Area totals measure this shaded land and cell counts the street-sampled cells; destination clicks run a separate journey query.',
     },
     {
       code: request.surfaceSampling === 'cell-center' ? 'coordinate_cell_centers' : 'street_network_cell_sampling',
       detail: request.surfaceSampling === 'cell-center' ? 'Each raster value routes to the coordinate at that cell center on the requested fixed grid.' : 'Surface cells use arrival times interpolated along reachable directed OSM edges; cells outside those edges remain no-data, so no straight-line travel is invented across network gaps.',
     },
-    request.timePreference === 'arrive' ? {
+    request.mode === 'walk' ? {
+      code: 'total_elapsed_time_cutoff',
+      detail: `Walking alone on the directed OSM network, up to ${request.maxWalkKm} km; no transit is used and no geographic envelope is applied.`,
+    } : request.timePreference === 'arrive' ? {
       code: 'total_elapsed_time_cutoff',
       detail: `First walking, waiting, transit, transfers, and the walk to the destination share one elapsed-time cutoff before the arrival deadline. The first walk uses only the remaining time and is capped at ${request.maxWalkKm} km on the directed OSM network; no geographic envelope is applied.`,
     } : {
@@ -850,6 +882,17 @@ function requireStreetEdgeBundle(edges, label) {
     throw new Error(`Reach received an invalid ${label} street-edge bundle.`)
   }
   return edges
+}
+
+/** Stops within every quarter minute up to the longest cutoff: entry `i` counts those within `i / 4` minutes. */
+function transitStopCountsByQuarterMinute(stops, maximumCutoff) {
+  const counts = new Array(Math.floor(maximumCutoff * 4) + 1).fill(0)
+  for (const stop of stops) {
+    const quarter = Math.ceil(Number(stop?.durationMinutes) * 4)
+    if (quarter >= 0 && quarter < counts.length) counts[quarter] += 1
+  }
+  for (let index = 1; index < counts.length; index += 1) counts[index] += counts[index - 1]
+  return counts
 }
 
 function transitStopCountsByCutoff(stops, cutoffsMinutes) {
@@ -898,8 +941,12 @@ export function validateReachRequest(value) {
     if (mode !== 'transit' || timePreference !== 'depart' || value.includeStreetEdges === true) throw badRequest('Monte Carlo requires depart-at transit with area display.')
     if (scenario.flexZones.length) throw badRequest('Monte Carlo does not yet support Flex zones.')
   }
-  const baselineMaxWalkKm = boundedNumber(value.maxWalkKm ?? 1.2, 'maxWalkKm', 0.2, 5)
   const baselineWalkSpeedKph = boundedNumber(value.walkSpeedKph ?? 4.8, 'walkSpeedKph', 1, 8)
+  // Walking alone goes as far as its longest cutoff allows unless the request
+  // sets a limit, as in the engine; transit limits each walk to and from stops.
+  const baselineMaxWalkKm = mode === 'walk' && value.maxWalkKm === undefined
+    ? round(cutoffsMinutes.at(-1) / 60 * baselineWalkSpeedKph + 0.05, 3)
+    : boundedNumber(value.maxWalkKm ?? 1.2, 'maxWalkKm', 0.2, 5)
   const serviceDate = compactText(value.serviceDate, '', 16)
   if (!serviceDate) throw badRequest('serviceDate is required for Reach.')
   let serviceDay
@@ -1040,10 +1087,10 @@ export function compactReachResult(result) {
         geometry: { ...feature.geometry, coordinates: roundedCoordinates(feature.geometry.coordinates) },
       })),
     }]))
-  const blockEstimates = surface.blockEstimates
-    && surface.blockEstimates.scenario === surface.blockEstimates.baseline
-    ? { baseline: surface.blockEstimates.baseline }
-    : surface.blockEstimates
+  const mapTimes = surface.mapTimes
+    && surface.mapTimes.scenario === surface.mapTimes.baseline
+    ? { baseline: surface.mapTimes.baseline }
+    : surface.mapTimes
   const { contours: _contours, ...rest } = surface
   return {
     ...result,
@@ -1051,7 +1098,7 @@ export function compactReachResult(result) {
       ...rest,
       raster: shared ? { ...surface.raster, scenario: undefined } : surface.raster,
       ...(surface.areas ? { areas } : {}),
-      ...(blockEstimates ? { blockEstimates } : {}),
+      ...(mapTimes ? { mapTimes } : {}),
       compact: { contours: 'from-areas', scenario: shared ? 'baseline' : 'own' },
     },
   }
@@ -1271,17 +1318,11 @@ export async function computeReachResult(
   const maximumCutoff = request.cutoffsMinutes.at(-1)
   const baselineTerminalWalkMinutes = request.maxWalkKm / request.walkSpeedKph * 60
   const scenarioTerminalWalkMinutes = baselineTerminalWalkMinutes
-  const { cutoffsMinutes, rasterSize } = request
+  const { cutoffsMinutes } = request
   const { counts: changeCountsByCutoff, stats: changeStatsByCutoff } = hasScenarioChanges
     ? nativeReachComparison(baselineRaster.values, scenarioRaster.values, cutoffsMinutes)
     : { counts: cutoffsMinutes.map(cutoffMinutes => ({ cutoffMinutes, improvedPixels: 0, worsenedPixels: 0 })), stats: null }
   const improvedPixels = changeCountsByCutoff.at(-1).improvedPixels
-  const measure = raster => areaMetrics(raster.areaValues, rasterSize, rasterSize, raster.areaBounds, cutoffsMinutes)
-  const baselineAreaMetrics = measure(baselineRaster)
-  const scenarioAreaMetrics = hasScenarioChanges ? measure(scenarioRaster) : baselineAreaMetrics
-  const baselineReachablePixels = baselineAreaMetrics.byCutoff.at(-1).reachablePixels
-  const scenarioReachablePixels = scenarioAreaMetrics.byCutoff.at(-1).reachablePixels
-
   phase('metricsMs')
   const encodedBaseline = encodeRaster(baselineRaster.values)
   const encodedScenario = hasScenarioChanges
@@ -1298,6 +1339,8 @@ export async function computeReachResult(
   phase('encodeMs')
   const timedBoundaries = displayBoundarySurfaces(baselineRaster, scenarioRaster, request, readDisplayWater, reachResult)
   phase('boundariesMs')
+  const [baselineReachablePixels, scenarioReachablePixels] = ['baseline', 'scenario']
+    .map(surface => timedBoundaries.areaMetrics[surface].byCutoff.at(-1).reachablePixels)
   const result = {
     schemaVersion: 'vigo.result.reach.v1',
     request: scenarioRequestRecord(request),
@@ -1314,6 +1357,10 @@ export async function computeReachResult(
       transitStopSeeds: baselineTransitSeeds.length,
       transitStopsByCutoff: request.monteCarlo ? [] : transitStopCountsByCutoff(transitStops, request.cutoffsMinutes),
       scenarioTransitStopsByCutoff: request.monteCarlo ? [] : transitStopCountsByCutoff(scenarioTransitStops, request.cutoffsMinutes),
+      ...(request.monteCarlo || request.mode !== 'transit' ? {} : {
+        transitStopsByQuarterMinute: transitStopCountsByQuarterMinute(transitStops, maximumCutoff),
+        ...(scenarioTransitStops === transitStops ? {} : { scenarioTransitStopsByQuarterMinute: transitStopCountsByQuarterMinute(scenarioTransitStops, maximumCutoff) }),
+      }),
       transitStatus: reachResult.diagnostics?.transit ?? null,
       scenarioTransitStatus: scenarioReachRange?.diagnostics?.transit
         ?? reachResult.diagnostics?.transit
@@ -1337,10 +1384,6 @@ export async function computeReachResult(
         scenario: encodedScenario,
       },
       displayBounds: unionBounds(baselineRaster.areaBounds, scenarioRaster.areaBounds) ?? bounds,
-      areaMetrics: {
-        baseline: baselineAreaMetrics,
-        scenario: scenarioAreaMetrics,
-      },
       ...(packedEdges ? { edges: packedEdges } : {}),
       ...timedBoundaries,
     },

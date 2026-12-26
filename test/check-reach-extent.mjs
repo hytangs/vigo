@@ -7,7 +7,7 @@ import { supportedReachRasterSizes } from '../src/capabilities.mjs'
 
 const source = new URL('../src/app/reachExtent.ts', import.meta.url)
 const code = (await transformWithOxc(await readFile(source, 'utf8'), source.pathname, { target: 'es2022' })).code
-const { reachExtent, maximumReachRadiusKm } = await import(`data:text/javascript,${encodeURIComponent(code)}`)
+const { reachExtent, reachRadiusKm, maximumReachRadiusKm } = await import(`data:text/javascript,${encodeURIComponent(code)}`)
 
 const bike = speedKph => ({ profile: 'balanced', speedKph })
 for (const minutes of [5, 15, 30, 45, 60, 78.75, 120, 240]) {
@@ -36,5 +36,9 @@ for (let minutes = 1; minutes <= 240; minutes += 0.25) {
 assert.deepEqual(reachExtent('drive', 30, bike(18)), { radiusKm: 70.1, rasterSize: 128, cellMeters: 1095 })
 assert.equal(reachExtent('drive', 240, bike(18)).radiusKm, maximumReachRadiusKm)
 assert.equal(reachExtent('bike', 1, bike(5)).radiusKm, 1)
+// Walking squares hold the longest walk the budget allows.
+for (const minutes of [5, 15, 45, 120, 240]) for (const speedKph of [1, 4.8, 8]) {
+  assert(reachRadiusKm(minutes, speedKph) >= Math.min(maximumReachRadiusKm, minutes / 60 * speedKph), JSON.stringify({ minutes, speedKph }))
+}
 
-console.log('Reach extent passed: drive and bicycle squares hold every point the budget reaches, with bounded grids.')
+console.log('Reach extent passed: walking, drive and bicycle squares hold every point the budget reaches, with bounded grids.')

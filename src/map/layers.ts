@@ -1,13 +1,34 @@
+import { ensureReachedStreets, reachedStreetsLayerId } from './reachedStreets'
 import { emptyCollection } from './featureGeometry'
-import { contextRouteLayerId, networkTileLayerId } from './networkTileSource'
+import { busRoute, contextRouteLayerId, networkTileLayerId } from './networkTileSource'
 
 import { type CanvasSource, type ExpressionSpecification, type FilterSpecification, type Map as MapLibreMap } from 'maplibre-gl'
-import { ensureVehicleDirectionSprite, vehicleHeadingLayer, vehicleMarkerLayer } from '../app/mapDirections'
+import { ensureVehicleMarkers, vehicleMarkerLayerIds } from './vehicleMarkers'
 import type { LayerState, NetworkLens } from '../domain'
+
+/** A value for the selected line, a bus, or any other line. */
+const byRoute = (selected: number, bus: number, other: number) => (
+  ['case', ['==', ['get', 'selectedPattern'], true], selected, busRoute, bus, other] as ExpressionSpecification
+)
+const routeOrder = ['+', ['to-number', ['get', 'tripCount'], 0], ['case', busRoute, 0, 1e7]] as ExpressionSpecification
+
+/**
+ * A published line color, lightened on the dark map until it can be seen.
+ * Agencies choose colors for white paper; navy and purple vanish on black.
+ */
+export function lineColorOnMap(dark: boolean): ExpressionSpecification {
+  const color: ExpressionSpecification = ['to-color', ['get', 'color'], '#8b95a4']
+  if (!dark) return color
+  const channel = (index: number) => ['at', index, ['var', 'line']]
+  const lifted = (index: number) => ['+', channel(index), ['*', ['var', 'lift'], ['-', 255, channel(index)]]]
+  return ['let', 'line', ['to-rgba', color],
+    ['let', 'luma', ['/', ['+', ['*', 0.299, channel(0)], ['*', 0.587, channel(1)], ['*', 0.114, channel(2)]], 255],
+      ['let', 'lift', ['max', 0, ['/', ['-', 0.44, ['var', 'luma']], ['max', 0.01, ['-', 1, ['var', 'luma']]]]],
+        ['rgb', lifted(0), lifted(1), lifted(2)]]]] as unknown as ExpressionSpecification
+}
 
 const routeLayerIds = ['vigo-route-casing', 'vigo-routes', 'vigo-selected-route']
 
-const segmentLayerIds = ['vigo-segments-casing', 'vigo-segments', 'vigo-selected-segments']
 
 export const stopLayerIds = ['vigo-overview-stops', 'vigo-network-stops', 'vigo-stops', 'vigo-selected-stop']
 
@@ -19,7 +40,7 @@ const scenarioLayerIds = ['vigo-scenario-routes']
 
 const accessLayerIds = ['vigo-access-outer', 'vigo-access-middle', 'vigo-access-inner']
 
-const vehicleLayerIds = ['vigo-vehicle-pairs', 'vigo-vehicle-indicator-label', 'vigo-vehicle-halo', 'vigo-vehicles', 'vigo-vehicle-headings', 'vigo-vehicle-labels']
+const vehicleLayerIds = ['vigo-vehicle-pairs', ...vehicleMarkerLayerIds]
 
 const routingLayerIds = ['vigo-routing-walk-casing', 'vigo-routing-walk', 'vigo-routing-drive-casing', 'vigo-routing-drive', 'vigo-routing-bike-casing', 'vigo-routing-bike', 'vigo-routing-ride-casing', 'vigo-routing-ride', 'vigo-routing-labels', 'vigo-routing-pin-halo', 'vigo-routing-pins']
 
@@ -27,7 +48,7 @@ export const reachResultLayerIds = [
   'vigo-reach-bands',
   'vigo-scenario-area',
   'vigo-scenario-contours',
-  'vigo-scenario-access-edges',
+  reachedStreetsLayerId,
   'vigo-reach-route',
   'vigo-scenario-context-fill',
   'vigo-scenario-context-outline',
@@ -65,7 +86,7 @@ export function setReachBandImage(map: MapLibreMap, image: { canvas: HTMLCanvasE
     id: 'vigo-reach-bands',
     type: 'raster',
     source: 'vigo-reach-bands',
-    paint: { 'raster-opacity': 0.82, 'raster-fade-duration': 0 },
+    paint: { 'raster-opacity': 0.5, 'raster-fade-duration': 0 },
   }, map.getLayer('vigo-scenario-area') ? 'vigo-scenario-area' : undefined)
 }
 
@@ -78,12 +99,8 @@ export function setVisibility(map: MapLibreMap, layerIds: string[], visible: boo
 }
 
 export function ensureLayers(map: MapLibreMap) {
-  ensureVehicleDirectionSprite(map)
   if (!map.getSource('vigo-routes')) {
     map.addSource('vigo-routes', { type: 'geojson', data: emptyCollection })
-  }
-  if (!map.getSource('vigo-segments')) {
-    map.addSource('vigo-segments', { type: 'geojson', data: emptyCollection })
   }
   if (!map.getSource('vigo-stops')) {
     map.addSource('vigo-stops', { type: 'geojson', data: emptyCollection })
@@ -102,9 +119,6 @@ export function ensureLayers(map: MapLibreMap) {
   }
   if (!map.getSource('vigo-scenario-area')) {
     map.addSource('vigo-scenario-area', { type: 'geojson', data: emptyCollection })
-  }
-  if (!map.getSource('vigo-scenario-access-edges')) {
-    map.addSource('vigo-scenario-access-edges', { type: 'geojson', data: emptyCollection })
   }
   if (!map.getSource('vigo-scenario-contours')) {
     map.addSource('vigo-scenario-contours', { type: 'geojson', data: emptyCollection })
@@ -131,19 +145,7 @@ export function ensureLayers(map: MapLibreMap) {
       },
     })
   }
-  if (!map.getLayer('vigo-scenario-access-edges')) {
-    map.addLayer({
-      id: 'vigo-scenario-access-edges',
-      type: 'line',
-      source: 'vigo-scenario-access-edges',
-      paint: {
-        'line-color': ['get', 'color'] as ExpressionSpecification,
-        'line-width': ['interpolate', ['linear'], ['zoom'], 8, 0.75, 12, 1.45, 16, 2.8] as ExpressionSpecification,
-        'line-opacity': 0.9,
-      },
-      layout: { 'line-cap': 'round', 'line-join': 'round' },
-    })
-  }
+  ensureReachedStreets(map)
   if (!map.getLayer('vigo-scenario-contours')) {
     map.addLayer({
       id: 'vigo-scenario-contours',
@@ -369,7 +371,7 @@ export function ensureLayers(map: MapLibreMap) {
         'line-opacity': 0.2,
         'line-dasharray': [1.4, 1.2],
       },
-      layout: { 'line-cap': 'round', 'line-join': 'round', 'line-sort-key': ['get', 'tripCount'] as ExpressionSpecification },
+      layout: { 'line-cap': 'round', 'line-join': 'round', 'line-sort-key': routeOrder },
     })
   }
 
@@ -384,16 +386,13 @@ export function ensureLayers(map: MapLibreMap) {
           'interpolate',
           ['linear'],
           ['zoom'],
-          5,
-          ['case', ['==', ['get', 'selectedPattern'], true], 2.5, 0.58],
-          10,
-          ['case', ['==', ['get', 'selectedPattern'], true], 4.6, 1.28],
-          14,
-          ['case', ['==', ['get', 'selectedPattern'], true], 8.4, 3.05],
+          5, byRoute(2.5, 0.58, 1.4),
+          10, byRoute(4.6, 1.5, 3.4),
+          14, byRoute(8.4, 3.05, 5.8),
         ] as ExpressionSpecification,
         'line-opacity': ['case', ['==', ['get', 'selectedPattern'], true], 0.72, 0.24] as ExpressionSpecification,
       },
-      layout: { 'line-cap': 'round', 'line-join': 'round', 'line-sort-key': ['get', 'tripCount'] as ExpressionSpecification },
+      layout: { 'line-cap': 'round', 'line-join': 'round', 'line-sort-key': routeOrder },
     })
   }
 
@@ -408,12 +407,9 @@ export function ensureLayers(map: MapLibreMap) {
           'interpolate',
           ['linear'],
           ['zoom'],
-          5,
-          ['case', ['==', ['get', 'selectedPattern'], true], 1.5, 0.42],
-          10,
-          ['case', ['==', ['get', 'selectedPattern'], true], 3.4, 1.02],
-          14,
-          ['case', ['==', ['get', 'selectedPattern'], true], 6.6, 2.35],
+          5, byRoute(1.5, 0.42, 0.9),
+          10, byRoute(3.4, 1.02, 2.2),
+          14, byRoute(6.6, 2.35, 4.2),
         ] as ExpressionSpecification,
         'line-opacity': [
           'interpolate',
@@ -429,7 +425,7 @@ export function ensureLayers(map: MapLibreMap) {
         'line-blur': ['interpolate', ['linear'], ['zoom'], 5, 0.08, 12, 0.02] as ExpressionSpecification,
         'line-dasharray': ['case', ['==', ['get', 'geometrySource'], 'shape'], ['literal', [1, 0]], ['literal', [2, 1.4]]] as ExpressionSpecification,
       },
-      layout: { 'line-cap': 'round', 'line-join': 'round', 'line-sort-key': ['get', 'tripCount'] as ExpressionSpecification },
+      layout: { 'line-cap': 'round', 'line-join': 'round', 'line-sort-key': routeOrder },
     })
   }
 
@@ -444,20 +440,6 @@ export function ensureLayers(map: MapLibreMap) {
         'line-width': ['interpolate', ['linear'], ['zoom'], 5, 2.2, 10, 4.2, 14, 7.4],
         'line-opacity': 0.96,
         'line-dasharray': ['case', ['==', ['get', 'geometrySource'], 'shape'], ['literal', [1, 0]], ['literal', [2, 1.4]]] as ExpressionSpecification,
-      },
-      layout: { 'line-cap': 'round', 'line-join': 'round' },
-    })
-  }
-
-  if (!map.getLayer('vigo-segments-casing')) {
-    map.addLayer({
-      id: 'vigo-segments-casing',
-      type: 'line',
-      source: 'vigo-segments',
-      paint: {
-        'line-color': '#02060a',
-        'line-width': ['interpolate', ['linear'], ['get', 'tripCount'], 0, 2.2, 650, 6.6],
-        'line-opacity': 0.76,
       },
       layout: { 'line-cap': 'round', 'line-join': 'round' },
     })
@@ -603,47 +585,6 @@ export function ensureLayers(map: MapLibreMap) {
     })
   }
 
-  if (!map.getLayer('vigo-segments')) {
-    map.addLayer({
-      id: 'vigo-segments',
-      type: 'line',
-      source: 'vigo-segments',
-      paint: {
-        'line-color': [
-          'interpolate',
-          ['linear'],
-          ['coalesce', ['get', 'speedKph'], 0],
-          0,
-          '#ff735c',
-          15,
-          '#ffd166',
-          28,
-          '#35d0a1',
-          45,
-          '#6da8ff',
-        ],
-        'line-width': ['interpolate', ['linear'], ['get', 'tripCount'], 0, 1.4, 650, 4.8],
-        'line-opacity': 0.9,
-      },
-      layout: { 'line-cap': 'round', 'line-join': 'round' },
-    })
-  }
-
-  if (!map.getLayer('vigo-selected-segments')) {
-    map.addLayer({
-      id: 'vigo-selected-segments',
-      type: 'line',
-      source: 'vigo-segments',
-      filter: ['==', ['get', 'patternId'], '__none__'],
-      paint: {
-        'line-color': '#ffffff',
-        'line-width': ['interpolate', ['linear'], ['get', 'tripCount'], 0, 2.8, 650, 7.2],
-        'line-opacity': 0.74,
-      },
-      layout: { 'line-cap': 'round', 'line-join': 'round' },
-    })
-  }
-
   if (!map.getLayer('vigo-overview-stops')) {
     map.addLayer({
       id: 'vigo-overview-stops',
@@ -652,11 +593,9 @@ export function ensureLayers(map: MapLibreMap) {
       maxzoom: 10.5,
       paint: {
         'circle-color': '#8fa3bd',
-        'circle-radius': ['interpolate', ['linear'], ['zoom'], 2, 0.8, 6, 1.35, 10.4, 2.1],
-        'circle-opacity': ['interpolate', ['linear'], ['zoom'], 2, 0.34, 6, 0.58, 10.4, 0.16],
-        'circle-stroke-color': '#dff5ff',
-        'circle-stroke-width': ['interpolate', ['linear'], ['zoom'], 2, 0, 7, 0.25],
-        'circle-stroke-opacity': 0.46,
+        // Fine points: at City zoom full dots merge and hide the lines.
+        'circle-radius': ['interpolate', ['linear'], ['zoom'], 2, 0.6, 10.5, 0.9],
+        'circle-opacity': ['interpolate', ['linear'], ['zoom'], 2, 0.34, 10.5, 0.4],
       },
     })
   }
@@ -670,10 +609,10 @@ export function ensureLayers(map: MapLibreMap) {
       minzoom: 10.5,
       paint: {
         'circle-color': '#dbe8f4',
-        'circle-radius': ['interpolate', ['linear'], ['zoom'], 10.5, 1.5, 14, 4, 17, 6],
-        'circle-opacity': ['interpolate', ['linear'], ['zoom'], 10.5, 0.45, 14, 0.95],
+        'circle-radius': ['interpolate', ['linear'], ['zoom'], 10.5, 0.9, 12.5, 1.7, 14, 3.6, 17, 6],
+        'circle-opacity': ['interpolate', ['linear'], ['zoom'], 10.5, 0.4, 12.5, 0.7, 14, 0.95],
         'circle-stroke-color': '#071017',
-        'circle-stroke-width': ['interpolate', ['linear'], ['zoom'], 10.5, 0.5, 14, 1.5],
+        'circle-stroke-width': ['interpolate', ['linear'], ['zoom'], 12, 0, 14, 1.4],
       },
     })
   }
@@ -717,25 +656,6 @@ export function ensureLayers(map: MapLibreMap) {
       id: 'vigo-selected-stop', type: 'circle', source: 'vigo-stops',
       filter: ['==', ['get', 'selectedStop'], true],
       paint: { 'circle-radius': 7, 'circle-color': '#cde67c', 'circle-stroke-color': '#08101b', 'circle-stroke-width': 3 },
-    })
-  }
-
-  if (!map.getLayer('vigo-vehicle-halo')) {
-    map.addLayer({
-      id: 'vigo-vehicle-halo',
-      type: 'circle',
-      source: 'vigo-service-vehicles',
-      filter: ['==', ['get', 'selectedRoute'], true],
-      paint: {
-        'circle-color': ['coalesce', ['get', 'routeColor'], '#6af3ee'] as ExpressionSpecification,
-        'circle-radius': ['interpolate', ['linear'], ['zoom'], 8, 4.7, 13, 9.8],
-        'circle-opacity': [
-          'interpolate', ['linear'], ['zoom'],
-          8, ['case', ['==', ['get', 'source'], 'live'], 0.08, 0.035],
-          12, ['case', ['==', ['get', 'source'], 'live'], 0.17, 0.08],
-        ] as ExpressionSpecification,
-        'circle-blur': 0.5,
-      },
     })
   }
 
@@ -795,48 +715,7 @@ export function ensureLayers(map: MapLibreMap) {
     filter: ['==', ['get', 'pair'], true],
     paint: { 'line-color': ['case', ['==', ['get', 'gapSeverity'], 'critical'], '#dc2626', '#d97706'], 'line-width': 1.5, 'line-dasharray': [2, 3], 'line-opacity': .75 },
   })
-  if (!map.getLayer(vehicleMarkerLayer.id)) map.addLayer(vehicleMarkerLayer)
-  if (!map.getLayer(vehicleHeadingLayer.id)) map.addLayer(vehicleHeadingLayer)
-
-  if (!map.getLayer('vigo-vehicle-indicator-label')) map.addLayer({
-    id: 'vigo-vehicle-indicator-label', type: 'symbol', source: 'vigo-service-vehicles', minzoom: 12,
-    filter: ['!=', ['get', 'indicatorLabel'], ''],
-    layout: { 'text-field': ['get', 'indicatorLabel'], 'text-size': 11, 'text-offset': [0, -1.8], 'text-anchor': 'bottom', 'text-allow-overlap': false },
-    paint: { 'text-color': '#ffffff', 'text-halo-color': '#111827', 'text-halo-width': 2 },
-  })
-
-  if (!map.getLayer('vigo-vehicle-labels')) {
-    map.addLayer({
-      id: 'vigo-vehicle-labels',
-      type: 'symbol',
-      source: 'vigo-service-vehicles',
-      filter: ['==', ['get', 'selectedRoute'], true],
-      layout: {
-        'text-field': ['coalesce', ['get', 'routeShortName'], ['get', 'routeId'], ['get', 'label']],
-        'text-size': ['interpolate', ['linear'], ['zoom'], 13.2, 7.2, 15.5, 9.6],
-        'text-offset': [0, 1.16],
-        'text-anchor': 'top',
-        'text-allow-overlap': false,
-        'text-padding': 5,
-      },
-      paint: {
-        'text-color': '#ffffff',
-        'text-opacity': [
-          'interpolate',
-          ['linear'],
-          ['zoom'],
-          12.4,
-          0,
-          14.4,
-          ['case', ['==', ['get', 'selectedRoute'], true], 0.62, 0],
-          15.8,
-          ['case', ['==', ['get', 'selectedRoute'], true], 0.7, 0],
-        ] as ExpressionSpecification,
-        'text-halo-color': '#03070b',
-        'text-halo-width': 1.2,
-      },
-    })
-  }
+  ensureVehicleMarkers(map)
 
   for (const [id, radius, opacity] of [
     ['vigo-access-outer', 1600, 0.12],
@@ -877,7 +756,6 @@ export function applyLayerVisibility(
   setVisibility(map, [contextRouteLayerId], options.contextVisible ?? false)
   setVisibility(map, routeLayerIds, layers.routes)
   setVisibility(map, twins(routeLayerIds), tiled && layers.routes)
-  setVisibility(map, segmentLayerIds, layers.segments)
   setVisibility(map, stopLayerIds, layers.stops)
   setVisibility(map, twins(stopLayerIds), tiled && layers.stops)
   setVisibility(map, transferLayerIds, layers.transfers)
@@ -895,7 +773,7 @@ export function applyLayerVisibility(
 
 }
 
-function routeLensColor(networkLens: NetworkLens): ExpressionSpecification {
+function routeLensColor(networkLens: NetworkLens, dark: boolean): ExpressionSpecification {
   if (networkLens === 'shape') {
     return [
       'match',
@@ -951,7 +829,7 @@ function routeLensColor(networkLens: NetworkLens): ExpressionSpecification {
     ] as ExpressionSpecification
   }
 
-  return ['get', 'color'] as ExpressionSpecification
+  return lineColorOnMap(dark)
 }
 
 function routeLensOpacity(networkLens: NetworkLens): ExpressionSpecification {
@@ -992,17 +870,14 @@ function routeLensOpacity(networkLens: NetworkLens): ExpressionSpecification {
     'interpolate',
     ['linear'],
     ['zoom'],
-    5,
-    ['case', ['==', ['get', 'selectedPattern'], true], 0.98, networkLens === 'transfer' ? 0.3 : 0.4],
-    10,
-    ['case', ['==', ['get', 'selectedPattern'], true], 0.98, networkLens === 'transfer' ? 0.42 : 0.58],
-    14,
-    ['case', ['==', ['get', 'selectedPattern'], true], 0.98, networkLens === 'transfer' ? 0.56 : 0.74],
+    5, networkLens === 'transfer' ? byRoute(0.98, 0.3, 0.3) : byRoute(0.98, 0.4, 0.9),
+    10, networkLens === 'transfer' ? byRoute(0.98, 0.42, 0.42) : byRoute(0.98, 0.62, 0.95),
+    14, networkLens === 'transfer' ? byRoute(0.98, 0.56, 0.56) : byRoute(0.98, 0.74, 0.95),
   ] as ExpressionSpecification
 }
 
-export function applyNetworkLensPaint(map: MapLibreMap, networkLens: NetworkLens) {
-  const lineColor = routeLensColor(networkLens)
+export function applyNetworkLensPaint(map: MapLibreMap, networkLens: NetworkLens, dark: boolean) {
+  const lineColor = routeLensColor(networkLens, dark)
   const lineOpacity = routeLensOpacity(networkLens)
   const transferOpacity = networkLens === 'transfer' ? 0.78 : networkLens === 'risk' ? 0.28 : 0.46
   const stopOpacity = ['interpolate', ['linear'], ['zoom'], 9, 0.5, 12, 0.85, 14, 1]

@@ -101,6 +101,9 @@ impl Cache {
             digest.update(b".columns.v2");
             digest.update(key);
         }
+        if matches!(slot, Slot::Edges) {
+            digest.update(b".nodes.v2");
+        }
         digest.finalize().into()
     }
     pub(crate) fn load<T: DeserializeOwned>(&self, slot: Slot) -> Option<T> {

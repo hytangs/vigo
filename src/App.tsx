@@ -2,6 +2,7 @@ import { lazy, Suspense } from 'react'
 import { RouteSurface } from './components/studio/RouteSurface'
 import { ProjectDialog, RoutingDetail, RuntimeAlert, SetupDialog, StudioTopbar } from './components/studio/StudioShell'
 import { VigoSidebar } from './components/studio/StudioSidebar'
+import { WindowControls } from './components/studio/WindowControls'
 
 import './App.css'
 import { publicRouting } from './app/publicRouting'
@@ -56,6 +57,7 @@ export default function App() {
   return (
     <main className={classNames('app-shell', publicRouting && 'public-app', layout.publicPanelExpanded && 'public-panel-expanded', `appearance-${layout.appearance}`, `accent-${layout.accent}`, `page-${page}`, layout.projectEmpty && 'project-empty', hasStage && 'has-stage', page === 'project' && tool === 'data' && 'view-data', tool === 'agency' && 'view-agency', layout.agencyMapOpen && 'agency-map-open', layout.routingDetailOpen && 'routing-detail-open')}>
       <StudioTopbar />
+      {publicRouting ? null : <WindowControls />}
       <RuntimeAlert />
 
       <div className="shell-body">

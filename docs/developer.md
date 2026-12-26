@@ -1,4 +1,4 @@
-# VIGO 1.0.6 developer guide
+# VIGO 1.1.0 developer guide
 
 The developer chapters of the [VIGO guide](guide.html): how VIGO is built, how to measure it, and how to check that it routes correctly. Edit a chapter, then run `npm run docs:build`.
 
@@ -742,7 +742,7 @@ Pickup and drop-off permissions are compiled per connection: a forbidden boardin
 | Duplicate stop names | Yes | Identity is `stop_id`, not name. | Supported. |
 | Parent stations and platforms | Yes | Explicit parent transfer rules expand to child service platforms; selected stations expand to service members. Without an explicit rule, service members share a modeled 120-second connection, reported as `parent_station_fallback` with schematic geometry. | Supported for `location_type` 0/1; fallback time is not a measured station pathway. |
 | Deeper `location_type` hierarchy | Prepared | Station membership includes descendants. Boarding areas connect to their parent platform for boarding/alighting; a platform cannot create an unproved shortcut between its areas. | Pathway-based access supported; unlocated boarding areas cannot be selected directly. |
-| `pathways.txt` direction and traversal time | Yes | Creates directed transfer edges; explicit traversal times take precedence. Stairs with a stair count and fare/exit gates receive labeled estimated costs when time is omitted. Bidirectional rows create the reverse edge. Parallel pathways use the lowest available traversal cost; unpriced paths without enough data remain excluded. | Supported within the prepared pathway graph. |
+| `pathways.txt` direction and traversal time | Yes | Creates directed transfer edges. Positive whole seconds take precedence. Build rejects fractional seconds. A zero time triggers a warning and follows the missing-time rules. VIGO estimates costs for stairs with a stair count and for fare and exit gates. Bidirectional rows add a reverse edge except at exit gates, which always keep the declared direction. Parallel pathways use the lowest available traversal cost; unpriced paths without enough data remain excluded. | Supported within the prepared pathway graph. |
 | Pathway wheelchair/slope/width attributes | Profile dependent | Applied during `build --wheelchair`; ordinary Cities inventory them without filtering. | See [Wheelchair routing](guide.md#wheelchair-routing). |
 | Transfer type 0 | Yes | Directed recommended transfer using declared/default duration. | Supported within transfer model. |
 | Transfer type 1 timed transfer | Yes | A stop-level rule with no minimum time. The guarantee, holding a vehicle for a late connection, is not represented. | Supported without the guarantee; limitation `timed_transfer_guarantee`. |
@@ -782,11 +782,11 @@ physical trip on a path keeps only its place there and, where its stop
 sequences skip numbers, those numbers; its times and stops are the path's. Limits
 (512 trips per path, 200,000 paths, and four times the original segment count
 with a 100,000-segment floor) fail explicitly rather than truncate results.
-Path retention is also capped at one million trip references. Before copying
-columns, an estimate including spare vector capacity, physical trip places, path
-storage and name tables must fit one eighth of detected memory capacity, up to
-512 MiB (512 MiB where the capacity is unknown).
-This bounds estimated additional allocations; it is not a process RSS guarantee.
+Path retention is also capped at one million trip references. Before writing
+the joined columns, their size and that of the name tables and physical trip
+places must fit the memory still free under the container's or machine's limit,
+counting file cache the system can take back. Where the system does not report
+it (macOS, Windows), this check is skipped.
 
 A public transit leg following an in-seat continuation has
 `continuation: { "type": "stay_aboard", "durationSeconds": 300 }`, for example.
@@ -843,7 +843,7 @@ Nonblocking `routingLimitations` keep the City routable in `supported_scheduled_
 | `scoped_transfer_rules` | Route- or trip-scoped transfer rules, kept but not applied |
 | `timed_transfer_guarantee` | `transfer_type=1` rows; the guarantee to hold a vehicle is not represented |
 | `in_seat_transfer_rules`, `block_interlining` | Continuations VIGO cannot represent exactly |
-| `pathway_accessibility`, `unpriced_pathways`, `station_entrances`, `station_level_hierarchy` | Station data the walking graph cannot fully use |
+| `pathway_accessibility`, `zero_pathway_traversal_time`, `bidirectional_exit_gate`, `unpriced_pathways`, `station_entrances`, `station_level_hierarchy` | Station data the walking graph cannot fully use |
 | `wheelchair_accessibility`, `bicycle_accessibility` | Trip and stop accessibility attributes outside the active profile |
 | `feature_inventory_incomplete` | The import could not inventory every feature |
 
@@ -871,12 +871,12 @@ Use a retained NDJSON request file containing public Route, Matrix, and Reach re
 node scripts/benchmark-service.mjs \
   --url http://127.0.0.1:8080 \
   --requests queries.ndjson --output results.json \
-  --rounds 20 --concurrency 4 --warmup 1 --city ./city
+  --rounds 20 --concurrency 4 --warmup 1 --city ./city --engine ./vigo
 ```
 
 Set `VIGO_API_TOKEN` if the service requires authentication. The benchmark does not write the token to its report and refuses to overwrite an existing result. It calls the service's `/v1/route`, `/v1/matrix`, and `/v1/reach` endpoints.
 
-The report retains every measured call, warmup calls, request-file hash, runtime capabilities, client platform, and optional unique-file City storage. Latency includes queueing, HTTP, response transfer, and JSON parsing. Quantiles use nearest rank. Successful results, valid no-journey results, HTTP failures, overload, service unavailability, timeouts, invalid responses, and transport failures are reported separately. Errors during warmup also fail the run.
+The report retains every measured call, warmup calls, request-file hash, runtime capabilities, client platform, and optional unique-file City storage. With `--engine`, it also records the hash of the engine you started and this checkout's commit and whether files differ from it, since builds between releases share a version number. Latency includes queueing, HTTP, response transfer, and JSON parsing. Quantiles use nearest rank. Successful results, valid no-journey results, HTTP failures, overload, service unavailability, timeouts, invalid responses, and transport failures are reported separately. Errors during warmup also fail the run.
 
 For a cold-start measurement, start a fresh service and use `--warmup 0 --rounds 1`. Measure readiness separately from the first query. For sustained use, retain the same workload and increase rounds; report how much the workload repeats and whether caches are enabled. Compare equivalent inputs, constraints, output detail, hardware limits, and runtime builds.
 

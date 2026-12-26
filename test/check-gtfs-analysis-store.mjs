@@ -5,9 +5,10 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { NationalRouteWorkerPool } from '../src/server/runtime/route-worker-pool.mjs'
 import { importTestModules } from './helpers/import-test-modules.mjs'
-import { readGtfsNetworkOverviewAsync, readGtfsRouteAnalysis } from '../src/server/gtfs-analysis-store.mjs'
+import { readGtfsNetworkOverviewAsync, readGtfsRouteAnalyses, readGtfsRouteAnalysis } from '../src/server/gtfs-analysis-store.mjs'
 
-const [{ scheduledVehiclesAtTime, scheduledVehicleDiagnostics }] = await importTestModules('scheduledVehicles.ts')
+const [{ scheduledVehicleDiagnostics, ...vehicles }, { openRouteAnalysis }] = await importTestModules('scheduledVehicles.ts', 'app/scheduledTrips.ts')
+const readDay = (storePath, serviceDate) => openRouteAnalysis(readGtfsRouteAnalyses(storePath, ['R1A'], { serviceDate, compact: true })[0], serviceDate)
 
 const temporaryDirectory = await fs.mkdtemp(path.join(os.tmpdir(), 'vigo-gtfs-analysis-'))
 const storePath = path.join(temporaryDirectory, 'analysis.sqlite')
@@ -147,16 +148,18 @@ try {
   assert(datedAnalysis)
   const analysisPool = new NationalRouteWorkerPool(1, new URL('../src/server/national-route-worker.mjs', import.meta.url))
   try {
-    assert.deepEqual(await analysisPool.dispatch(storePath, 'gtfs-route-analysis', { routeId: 'R1A', serviceDate: '2026-09-04' }), datedAnalysis, 'Background analysis retains every pattern, stop, geometry and scheduled departure.')
-    const pendingAnalysis = analysisPool.dispatch(storePath, 'gtfs-route-analysis', { routeId: 'R1A', serviceDate: '2026-09-04' })
+    assert.deepEqual(await analysisPool.dispatch(storePath, 'gtfs-route-analysis', { routeIds: ['R1A'], serviceDate: '2026-09-04' }), datedAnalysis, 'Background analysis retains every pattern, stop, geometry and scheduled departure.')
+    const pendingAnalysis = analysisPool.dispatch(storePath, 'gtfs-route-analysis', { routeIds: ['R1A'], serviceDate: '2026-09-04' })
     await analysisPool.retire(storePath, { idleOnly: true })
     assert.deepEqual(await pendingAnalysis, datedAnalysis, 'Preparation cleanup must not cancel an active analysis.')
-    assert.equal(await analysisPool.dispatch(storePath, 'gtfs-route-analysis', { routeId: 'missing' }), null)
+    assert.equal(await analysisPool.dispatch(storePath, 'gtfs-route-analysis', { routeIds: ['missing'] }), null)
+    const { json } = await analysisPool.dispatch(storePath, 'gtfs-route-analysis', { routeIds: ['missing', 'R1A'], serviceDate: '2026-09-04', compact: true })
+    assert.deepEqual(JSON.parse(json), JSON.parse(JSON.stringify(readGtfsRouteAnalyses(storePath, ['missing', 'R1A'], { serviceDate: '2026-09-04', compact: true }))), 'A day of many routes arrives as text, null for a route the store lacks.')
     await analysisPool.retire(storePath, { idleOnly: true })
     assert.equal(analysisPool.snapshot().workerCount, 0, 'An idle preparation/analysis worker can be released.')
     const cancelled = new AbortController()
     cancelled.abort()
-    await assert.rejects(analysisPool.dispatch(storePath, 'gtfs-route-analysis', { routeId: 'R1A' }, cancelled.signal), /abort|cancel/i)
+    await assert.rejects(analysisPool.dispatch(storePath, 'gtfs-route-analysis', { routeIds: ['R1A'] }, cancelled.signal), /abort|cancel/i)
   } finally { await analysisPool.closeAll() }
   assert.equal(datedAnalysis.routes[0].analysisServiceDate, '2026-09-04')
   assert.equal(datedAnalysis.routes[0].scheduledTrips.length, 2, 'Playback must load only trips active on the selected date.')
@@ -193,18 +196,18 @@ try {
     INSERT INTO calendar_dates VALUES('SAT', 20260907, 1);
   `)
   calendarDb.close()
-  const sunday = readGtfsRouteAnalysis(storePath, 'R1A', { serviceDate: '2026-09-06' })
+  const sunday = readDay(storePath, '2026-09-06')
   assert.deepEqual(sunday.routes.flatMap((route) => route.scheduledTrips.map((trip) => trip.tripId)), ['SUNDAY-TRAM'])
-  assert.deepEqual(scheduledVehiclesAtTime(sunday, 877, '2026-09-06').map((vehicle) => vehicle.tripId), ['SUNDAY-TRAM'],
+  assert.deepEqual(vehicles.scheduledVehiclesAtTime(sunday, 877, '2026-09-06').map((vehicle) => vehicle.tripId), ['SUNDAY-TRAM'],
     'The Sunday 14:37 frame must show the trip selected by the GTFS date exception.')
-  assert.equal(scheduledVehiclesAtTime(sunday, 877, '2026-09-07').length, 0)
+  assert.equal(vehicles.scheduledVehiclesAtTime(sunday, 877, '2026-09-07').length, 0)
   assert.equal(scheduledVehicleDiagnostics(sunday, [], 877, '2026-09-07').title, 'Timetable not loaded')
-  const holiday = readGtfsRouteAnalysis(storePath, 'R1A', { serviceDate: '2026-09-07' })
+  const holiday = readDay(storePath, '2026-09-07')
   assert.deepEqual(holiday.routes.flatMap((route) => route.scheduledTrips.map((trip) => trip.tripId)), ['T2-SA-1', 'T2-SA-2'])
-  assert.deepEqual(scheduledVehiclesAtTime(holiday, 380, '2026-09-07').map((vehicle) => vehicle.tripId), ['T2-SA-1'],
+  assert.deepEqual(vehicles.scheduledVehiclesAtTime(holiday, 380, '2026-09-07').map((vehicle) => vehicle.tripId), ['T2-SA-1'],
     'A Monday with Saturday service must honor calendar_dates, not the calendar weekday.')
-  const noService = readGtfsRouteAnalysis(storePath, 'R1A', { serviceDate: '2026-09-13' })
-  assert.equal(scheduledVehiclesAtTime(noService, 877, '2026-09-13').length, 0)
+  const noService = readDay(storePath, '2026-09-13')
+  assert.equal(vehicles.scheduledVehiclesAtTime(noService, 877, '2026-09-13').length, 0)
   assert.equal(scheduledVehicleDiagnostics(noService, [], 877, '2026-09-13').title, 'No service on this date')
 
   const roundingDb = new DatabaseSync(storePath)

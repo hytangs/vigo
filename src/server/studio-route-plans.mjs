@@ -69,15 +69,9 @@ export function nativeRouteRequest(body, context = {}) {
       ...(body.sharedLegs === true && !waypoints.length ? { sharedLegs: true } : {}),
       ...(body.includeEarliestTransit === true && !waypoints.length ? { includeEarliestTransit: true } : {}),
     })
-    if (arrive && window > 0) {
-      // Earlier arrivals: the latest departure for each earlier deadline.
-      request.windowMinutes = window
-    } else if (window > 0 || waypoints.length) {
-      Object.assign(request, { ...(window > 0 ? { windowMinutes: window } : {}), windowChoices: 'supported' })
-      if (body.includeRankedAlternatives === true) {
-        Object.assign(request, { alternatives: 9, alternativeRanking: 'ranked', alternativeSlackMinutes: 15 })
-      }
-    }
+    // Later departures or earlier arrivals: every journey worth choosing.
+    if (window > 0) Object.assign(request, { windowMinutes: window, windowChoices: 'tradeoffs' })
+    else if (waypoints.length) request.windowChoices = 'supported'
     if (body.autoExpandWalking === true && !context.wheelchair && !waypoints.length
       && Number(body.maxWalkKm ?? 1.2) < expandedWalkKm) {
       request.expandedWalkKm = expandedWalkKm
@@ -659,7 +653,8 @@ const rideCount = plan => plan.legs.filter(leg => leg.type === 'ride').length
 /**
  * Earlier arrivals in Studio's journey order (latest departure, then fewer
  * boardings, then less walking), labelled by what each is best at. Journeys
- * that would leave before the requested day stay with the exact search.
+ * that would leave before the requested day stay with the exact search. The
+ * latest departure within the usual walk leads.
  */
 function arrivalWindowChoices(plans, trace, body) {
   const ready = plans.filter(plan => plan.status === 'ready')
@@ -668,7 +663,8 @@ function arrivalWindowChoices(plans, trace, body) {
     || rideCount(left) - rideCount(right) || left.walkMinutes - right.walkMinutes || left.durationMinutes - right.durationMinutes)
   if (!ordered.length) return plans
   const best = score => ordered.reduce((winner, plan) => score(plan) < score(winner) ? plan : winner, ordered[0])
-  const labels = new Map([[ordered[0], 'Latest departure']])
+  const lead = ordered.find(plan => !plan.diagnostics?.expandedWalkingLimitKm) ?? ordered[0]
+  const labels = new Map([[lead, 'Latest departure']])
   for (const [label, score] of [['Shortest journey', plan => plan.durationMinutes],
     ['Fewest transfers', plan => plan.travelMode === 'walk' ? -1 : plan.transfers], ['Least walking', plan => plan.walkMinutes]]) {
     const plan = best(score)
@@ -678,10 +674,10 @@ function arrivalWindowChoices(plans, trace, body) {
     windowMinutes: trace.window.minutes, stepMinutes: trace.window.stepMinutes ?? 1,
     searches: trace.window.searches ?? null, coverage: trace.window.coverage ?? 'sampled' }
   let alternate = 0
-  return ordered.map((plan, index) => ({
+  return ordered.map(plan => ({
     ...plan,
-    recommended: index === 0,
-    choiceLabel: plan.travelMode === 'walk' ? index === 0 ? 'Walk instead' : 'Walk only'
+    recommended: plan === lead,
+    choiceLabel: plan.travelMode === 'walk' ? plan === lead ? 'Walk instead' : 'Walk only'
       : labels.get(plan) ?? (++alternate === 1 ? 'Earlier option' : `Earlier option ${alternate}`),
     diagnostics: { ...plan.diagnostics, arrivalWindow },
   }))
@@ -691,7 +687,7 @@ export function studioRouteResponse(trace, body, context = {}) {
   const raws = Array.isArray(trace.choices) && trace.choices.length ? trace.choices : [trace]
   const studio = raws.map(raw => studioPlan(raw, trace, body, context)).filter(Boolean)
   const choices = earlierArrivals(trace) ? arrivalWindowChoices(studio, trace, body) : studio
-  const selected = earlierArrivals(trace) ? choices[0] : choices[Number(trace.selectedChoice ?? 0)] ?? choices[0]
+  const selected = (earlierArrivals(trace) ? choices.find(plan => plan.recommended) : choices[Number(trace.selectedChoice ?? 0)]) ?? choices[0]
   return {
     choices,
     selectedPlanId: selected?.id,

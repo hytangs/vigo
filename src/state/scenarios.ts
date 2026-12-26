@@ -1,5 +1,5 @@
 import { createStore, memoizeLast } from '../app/store'
-import { caseFeedSelection, type CityDataGroups } from '../app/cityDataGroups'
+import { caseFeedSelection, currentFeedIds, type CityDataGroups } from '../app/cityDataGroups'
 import { initialScenarioLibrary } from '../app/scenarioLibrary'
 import type { ScenarioLibraryState } from '../app/useScenarioLibrary'
 import type { RouteMetric, VigoProject } from '../domain'
@@ -50,6 +50,12 @@ export const activeScenarioChange = () => activeScenarioChangeOf(activeScenario(
 const activeCaseFeedsOf = memoizeLast(caseFeedSelection)
 /** The timetables the active scenario runs on. */
 export const activeCaseFeeds = () => activeCaseFeedsOf(cityGroupsValue(), scenarioValues().activeCaseId, selectedProject())
+
+/** Give the active scenario's group the timetables the City has now, in place of removed ones. */
+export function adoptCurrentTimetables() {
+  const { group } = activeCaseFeeds()
+  if (group) cityGrouping().saveGroup(group.id, group.name, currentFeedIds(group, selectedProject()))
+}
 
 export const findScenarioRoute = (routes: RouteMetric[], routeId: string | undefined) => routeId
   ? routes.find((candidate) => candidate.id === routeId || candidate.patternId === routeId)

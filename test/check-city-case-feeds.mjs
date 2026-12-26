@@ -84,7 +84,7 @@ try {
   for (const feedIds of [['bus', 'rail'], ['bus']]) {
     const ranked = await api.requestJson(`/api/projects/${projectId}/national-route`, {
       method: 'POST', body: { ...query, feedIds, destination: point('C'), allowLongWalk: false,
-        routingDataMode: 'scheduled', departureWindowMinutes: 10, includeRankedAlternatives: true },
+        routingDataMode: 'scheduled', departureWindowMinutes: 10 },
     })
     assert.equal(ranked.status, 200, JSON.stringify(ranked.body))
     for (const plan of ranked.body.choices) {

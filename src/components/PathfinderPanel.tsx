@@ -107,7 +107,7 @@ export function PathfinderRouteList({
   alternativesLoading: boolean
   onSelect: (id: string) => void
 }) {
-  const [sort, setSort] = useState<'arrival' | 'transfers' | 'walking'>('arrival')
+  const [sort, setSort] = useState<'arrival' | 'transfers' | 'walking' | 'duration'>('arrival')
   const readyPlans = plans
     .filter((plan) => plan.status === 'ready')
     .sort((left, right) => (
@@ -128,7 +128,8 @@ export function PathfinderRouteList({
   const exportPlans = groups.flat()
   const displayedPlans = groups.map(group => group[0]).sort((left, right) => {
     const difference = sort === 'transfers' ? boardings(left) - boardings(right)
-      : sort === 'walking' ? left.walkMinutes - right.walkMinutes : 0
+      : sort === 'walking' ? left.walkMinutes - right.walkMinutes
+        : sort === 'duration' ? routingPlanJourneyMinutes(left) - routingPlanJourneyMinutes(right) : 0
     return difference || readyPlans.indexOf(left) - readyPlans.indexOf(right)
   })
 
@@ -158,7 +159,7 @@ export function PathfinderRouteList({
       {readyPlans.some(plan => plan.diagnostics.expandedWalkingLimitKm) ? <p className="pathfinder-walking-policy">“More walking” options allow up to 2.4 km at each end.</p> : null}
       {readyPlans.length > 1 ? (
         <div className="studio-tabs pathfinder-choice-sort" role="group" aria-label="Sort journeys">
-          {([['arrival', readyPlans[0].timePreference === 'arrive' ? 'Leave later' : 'Earliest'], ['transfers', 'Fewer transfers'], ['walking', 'Less walking']] as const).map(([value, label]) => (
+          {([['arrival', readyPlans[0].timePreference === 'arrive' ? 'Leave later' : 'Earliest'], ['transfers', 'Fewer transfers'], ['walking', 'Less walking'], ['duration', 'Shortest']] as const).map(([value, label]) => (
             <button key={value} type="button" aria-pressed={sort === value} onClick={() => setSort(value)}>{label}</button>
           ))}
         </div>

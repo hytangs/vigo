@@ -5,6 +5,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { buildIdentity } from './lib/build-identity.mjs'
 const require = createRequire(import.meta.url)
 const baseline = process.argv[2]
 if (!baseline)
@@ -175,6 +176,7 @@ if (typeof kernels[0].normalizeTrafficJson === 'function') {
     version: i ? 'current' : 'baseline', samplesMs: samples, medianMs: percentile(samples, 0.5),
   }))
 }
+report.build = buildIdentity(baseline, current)
 const json = JSON.stringify(report, null, 2) + '\n'
 if (process.argv[3]) fs.writeFileSync(process.argv[3], json)
 console.log(json)

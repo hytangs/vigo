@@ -1472,7 +1472,7 @@ impl BikeWriter {
             AND coalesce((SELECT walk FROM bike_junction_stress WHERE node_id=to_node),1)=1 THEN stress & 8 ELSE 0 END)"
             ))?;
         }
-        db.execute_batch("DROP TABLE bike_junction_stress; CREATE INDEX bike_edges_from ON bike_edges(from_node);")?;
+        db.execute_batch("DROP TABLE bike_junction_stress;")?;
         let node_count: i64 =
             db.query_row("SELECT count(*) AS n FROM bike_nodes", [], |row| row.get(0))?;
         let mut fields: Vec<(String, Js)> = vec![

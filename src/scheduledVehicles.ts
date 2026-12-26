@@ -1,5 +1,6 @@
 import type { LngLat, MapPreview, RouteMetric, ScheduledTrip } from './domain'
 import { coordinateDistanceKm, toDegrees, toRadians } from './app/geometry'
+import { arrivalMinutes, departureMinutes } from './app/scheduledTrips'
 
 export type ScheduledVehicle = {
   id: string
@@ -136,31 +137,23 @@ function hasTrustworthyVehiclePath(route: RouteMetric) {
   return trustworthy
 }
 
-function stopArrivalMinutes(stop: NonNullable<RouteMetric['scheduledTrips']>[number]['stopTimes'][number]) {
-  return stop.arrivalMinutes ?? stop.departureMinutes ?? null
-}
-
-function stopDepartureMinutes(stop: NonNullable<RouteMetric['scheduledTrips']>[number]['stopTimes'][number]) {
-  return stop.departureMinutes ?? stop.arrivalMinutes ?? null
-}
-
 function hasProjectableStopTimes(trip: ScheduledTrip) {
   const cached = validTripCache.get(trip)
   if (cached !== undefined) return cached
   const valid = Number.isFinite(trip.firstDepartureMinutes)
     && Number.isFinite(trip.lastArrivalMinutes)
     && trip.lastArrivalMinutes >= trip.firstDepartureMinutes
-    && trip.stopTimes.length >= 2
-    && trip.stopTimes.every((stop, index) => {
-      const arrival = stopArrivalMinutes(stop)
-      const departure = stopDepartureMinutes(stop)
-      const previous = trip.stopTimes[index - 1]
+    && trip.stops.length >= 2
+    && trip.stops.every((stop, index) => {
+      const arrival = arrivalMinutes(trip, index)
+      const departure = departureMinutes(trip, index)
+      const previous = trip.stops[index - 1]
       return arrival !== null && departure !== null
         && Number.isFinite(arrival) && Number.isFinite(departure)
         && departure >= arrival
         && Number.isFinite(stop.progress) && stop.progress >= 0 && stop.progress <= 1
         && (!previous || (stop.progress >= previous.progress
-          && arrival >= (stopDepartureMinutes(previous) ?? Number.POSITIVE_INFINITY)))
+          && arrival >= (departureMinutes(trip, index - 1) ?? Number.POSITIVE_INFINITY)))
     })
   validTripCache.set(trip, valid)
   return valid
@@ -183,38 +176,37 @@ function projectScheduledVehicle(
   if (route.routeId && trip.routeId !== route.routeId) return null
   if (trip.directionId !== undefined && route.directionId !== undefined && trip.directionId !== route.directionId) return null
 
-  const stopTimes = trip.stopTimes
+  const { stops } = trip
   let progress: number | null = null
   let nextStopId: string | undefined
   let nextStopArrivalMinutes: number | undefined
   let currentStopId: string | undefined
   let currentStopDepartureMinutes: number | undefined
   let state: ScheduledVehicle['state'] = 'moving'
-  const destinationStop = stopTimes.at(-1)
+  const destinationStop = stops.at(-1)
   const destinationStopId = destinationStop?.stopId
 
-  for (let index = 0; index < stopTimes.length; index += 1) {
-    const stopTime = stopTimes[index]
-    const arrival = stopArrivalMinutes(stopTime)
-    const departure = stopDepartureMinutes(stopTime)
+  for (let index = 0; index < stops.length; index += 1) {
+    const arrival = arrivalMinutes(trip, index)
+    const departure = departureMinutes(trip, index)
     if (arrival !== null && departure !== null && serviceTime >= arrival && serviceTime <= departure) {
-      progress = stopTime.progress
-      currentStopId = stopTime.stopId
+      progress = stops[index].progress
+      currentStopId = stops[index].stopId
       currentStopDepartureMinutes = departure
-      state = index === stopTimes.length - 1 ? 'arrived' : 'dwelling'
-      const upcomingStop = stopTimes[Math.min(index + 1, stopTimes.length - 1)]
-      nextStopId = upcomingStop?.stopId
-      nextStopArrivalMinutes = upcomingStop ? stopArrivalMinutes(upcomingStop) ?? undefined : undefined
+      state = index === stops.length - 1 ? 'arrived' : 'dwelling'
+      const upcoming = Math.min(index + 1, stops.length - 1)
+      nextStopId = stops[upcoming].stopId
+      nextStopArrivalMinutes = arrivalMinutes(trip, upcoming) ?? undefined
       break
     }
   }
 
   if (progress === null) {
-    for (let index = 0; index < stopTimes.length - 1; index += 1) {
-      const from = stopTimes[index]
-      const to = stopTimes[index + 1]
-      const departure = stopDepartureMinutes(from)
-      const arrival = stopArrivalMinutes(to)
+    for (let index = 0; index < stops.length - 1; index += 1) {
+      const from = stops[index]
+      const to = stops[index + 1]
+      const departure = departureMinutes(trip, index)
+      const arrival = arrivalMinutes(trip, index + 1)
       if (departure === null || arrival === null) continue
       if (serviceTime < departure || serviceTime > arrival) continue
       const segmentRatio = arrival > departure ? (serviceTime - departure) / (arrival - departure) : 0
@@ -250,8 +242,8 @@ function projectScheduledVehicle(
     bearing: position.bearing,
     elapsedMinutes: Math.max(0, serviceTime - trip.firstDepartureMinutes),
     runtimeMinutes: Math.max(0, trip.lastArrivalMinutes - trip.firstDepartureMinutes),
-    progress: destinationStop && destinationStop.progress > stopTimes[0].progress
-      ? Math.max(0, Math.min(1, (progress - stopTimes[0].progress) / (destinationStop.progress - stopTimes[0].progress)))
+    progress: destinationStop && destinationStop.progress > stops[0].progress
+      ? Math.max(0, Math.min(1, (progress - stops[0].progress) / (destinationStop.progress - stops[0].progress)))
       : 0,
     scheduleTimeMinutes: clockMinutes,
   }

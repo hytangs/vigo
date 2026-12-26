@@ -18,8 +18,12 @@ pub(crate) mod fares;
 mod network_overview;
 #[cfg(any(feature = "node", test))]
 mod network_tiles;
+#[cfg(any(feature = "node", test))]
+mod route_patterns;
 #[cfg(feature = "node")]
 pub use network_overview::node::{NetworkOverviewTask, network_overview};
+#[cfg(feature = "node")]
+pub use route_patterns::node::route_patterns;
 #[cfg(any(feature = "node", feature = "standalone", test))]
 mod reach_boundaries;
 #[cfg(feature = "node")]
@@ -52,8 +56,8 @@ use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque, binary_heap::PeekMut};
 use std::fs::{self, File};
 use std::hash::Hasher;
 use std::io::{BufWriter, Write};
@@ -115,10 +119,14 @@ pub use network_tiles::node::{
 #[cfg(feature = "node")]
 pub use route_alternatives::route_alternative_request;
 mod resources;
+#[cfg(feature = "standalone")]
+pub use resources::preparing;
 mod shared_streets;
 mod snapshot_validation;
 mod street_kernel;
 mod street_snapshot;
+#[cfg_attr(not(feature = "standalone"), allow(dead_code))]
+mod street_sweep;
 use street_kernel::open_street_cch_bundles;
 mod timetable;
 #[cfg(feature = "node")]
@@ -178,6 +186,17 @@ fn retain_native_thread_code() {
     napi::bindgen_prelude::retain_current_module_for_unload_safety();
 }
 
+/// SQLite counts its memory under one lock that every connection takes for each
+/// allocation. Nothing reads the count. This runs once, before SQLite does.
+#[cfg(all(feature = "node", not(test)))]
+#[napi_derive::module_init]
+fn leave_sqlite_memory_uncounted() {
+    use rusqlite::ffi;
+    unsafe {
+        ffi::sqlite3_config(ffi::SQLITE_CONFIG_MEMSTATUS, 0 as std::ffi::c_int);
+    }
+}
+
 // Point queries have two directed access roles; large matrices can project
 // four independent coordinate groups. Surface references also use this pool
 // for at most two bounded compression jobs. A private bounded pool avoids both
@@ -228,22 +247,13 @@ mod endpoint_thread_tests {
     }
 }
 
-#[cfg(unix)]
-fn prefetch_street_snapshot(snapshot_path: String) {
-    // macOS may satisfy MADV_WILLNEED synchronously. Run the hint on a
-    // detached mapping so native construction returns immediately while the
-    // filesystem cache is populated in parallel with GTFS/profile setup.
-    let _ = std::thread::Builder::new()
-        .name("vigo-street-prefetch".to_owned())
-        .spawn(move || {
-            let Ok(file) = File::open(snapshot_path) else {
-                return;
-            };
-            let Ok(mmap) = (unsafe { Mmap::map(&file) }) else {
-                return;
-            };
-            let _ = mmap.advise(Advice::WillNeed);
-        });
+/// Asks for a whole mapped file before a pass that reads all of it. On a cold
+/// file cache, faulting it in page by page is many times slower.
+fn read_ahead(mmap: &Mmap) {
+    #[cfg(unix)]
+    let _ = mmap.advise(Advice::WillNeed);
+    #[cfg(not(unix))]
+    let _ = mmap;
 }
 
 fn join_endpoint_access<Left, Right, LeftResult, RightResult>(
@@ -418,15 +428,7 @@ impl TileWorkspace {
             .last()
             .map(|range| range.local_start + (range.global_end - range.global_start) as usize)
             .unwrap_or(0);
-        if self.distances.len() < self.local_len {
-            self.distances.resize(self.local_len, 0.0);
-            self.origin_snap_distances.resize(self.local_len, 0.0);
-            self.generations.resize(self.local_len, 0);
-            self.predecessors.resize(self.local_len, NO_PREDECESSOR);
-            self.predecessor_first_nodes
-                .resize(self.local_len, NO_PREDECESSOR);
-            self.target_generations.resize(self.local_len, 0);
-        }
+        self.reserve_local_len(self.local_len);
         self.generation = self.generation.wrapping_add(1);
         if self.generation == 0 {
             self.generations.fill(0);
@@ -442,17 +444,27 @@ impl TileWorkspace {
         Ok(self.generation)
     }
 
+    /// Makes room for a window of `local_len` nodes before its search begins.
+    /// An entry counts only under the generation written beside it, so a wider
+    /// window starts from new zeroed arrays. Nothing is copied, and pages that
+    /// no search reaches stay untouched.
     fn reserve_local_len(&mut self, local_len: usize) {
+        fn renew<T: Clone + Default>(values: &mut Vec<T>, len: usize) {
+            // Release the old array first, so the two never coexist.
+            *values = Vec::new();
+            *values = vec![T::default(); len];
+        }
         if self.distances.len() >= local_len {
             return;
         }
-        self.distances.resize(local_len, 0.0);
-        self.origin_snap_distances.resize(local_len, 0.0);
-        self.generations.resize(local_len, 0);
-        self.predecessors.resize(local_len, NO_PREDECESSOR);
-        self.predecessor_first_nodes
-            .resize(local_len, NO_PREDECESSOR);
-        self.target_generations.resize(local_len, 0);
+        // Slightly wider windows then keep fitting.
+        let len = local_len + local_len / 8;
+        renew(&mut self.distances, len);
+        renew(&mut self.origin_snap_distances, len);
+        renew(&mut self.generations, len);
+        renew(&mut self.predecessors, len);
+        renew(&mut self.predecessor_first_nodes, len);
+        renew(&mut self.target_generations, len);
     }
 
     #[inline(always)]
@@ -550,23 +562,29 @@ impl TileWorkspace {
     }
 }
 
+/// A distance and the source it is from, as one number: a smaller one is
+/// nearer, or as near and from the lower source.
+#[inline(always)]
+fn cch_label(distance: u32, source: u32) -> u64 {
+    u64::from(distance.min(cch::INF_WEIGHT)) << 32 | u64::from(source)
+}
+const UNLABELLED: u64 = u64::MAX;
+
 struct DynamicCchQuery {
-    // Zero means untouched; finite distances are stored as distance + 1.
-    // This keeps construction backed by lazy zero pages without adding a
-    // second random generation-array read to every hot CCH relaxation.
-    distances: cch::paged::PagedVec<u32>,
-    distance_sources: cch::paged::PagedVec<u32>,
+    // One `cch_label` for each node, so a relaxation reads and writes a single
+    // place instead of a distance here and its source in another array.
+    labels: cch::paged::PagedVec<u64>,
     source_generations: cch::paged::PagedVec<u32>,
     target_generations: cch::paged::PagedVec<u32>,
     generation: u32,
     forward_nodes: Vec<u32>,
+    cursors: BinaryHeap<Reverse<u32>>,
     target_nodes: Vec<u32>,
     target_ends: Vec<u32>,
     stack: Vec<u32>,
     output: Vec<u32>,
-    bucket_distances: Vec<u32>,
-    bucket_sources: Vec<u32>,
-    bucket_generations: Vec<u32>,
+    /// The `cch_label` of each target, unlabelled between queries.
+    bucket_labels: Vec<u64>,
     bucket_touched: Vec<u32>,
     bucket_output_targets: Vec<u32>,
     bucket_output_distances: Vec<u32>,
@@ -576,19 +594,17 @@ struct DynamicCchQuery {
 impl DynamicCchQuery {
     fn new(node_count: usize) -> Self {
         Self {
-            distances: cch::paged::PagedVec::new(node_count, 0),
-            distance_sources: cch::paged::PagedVec::new(node_count, 0),
+            labels: cch::paged::PagedVec::new(node_count, UNLABELLED),
             source_generations: cch::paged::PagedVec::new(node_count, 0),
             target_generations: cch::paged::PagedVec::new(node_count, 0),
             generation: 0,
             forward_nodes: Vec::new(),
+            cursors: BinaryHeap::new(),
             target_nodes: Vec::new(),
             target_ends: Vec::new(),
             stack: Vec::new(),
             output: Vec::new(),
-            bucket_distances: Vec::new(),
-            bucket_sources: Vec::new(),
-            bucket_generations: Vec::new(),
+            bucket_labels: Vec::new(),
             bucket_touched: Vec::new(),
             bucket_output_targets: Vec::new(),
             bucket_output_distances: Vec::new(),
@@ -599,26 +615,27 @@ impl DynamicCchQuery {
     fn begin(&mut self, node_count: usize) -> u32 {
         // In a scenario collection only the active caller needs these arrays.
         // Admission and idle scenarios keep an empty workspace.
-        if self.distances.len() != node_count || self.byte_length() > 64 * 1024 * 1024 {
+        if self.labels.len() != node_count || self.byte_length() > 64 * 1024 * 1024 {
             *self = Self::new(node_count);
         }
-        self.distances.recycle(0);
-        self.distance_sources.recycle(0);
+        self.labels.recycle(UNLABELLED);
         self.source_generations.recycle(0);
         self.target_generations.recycle(0);
         self.generation = self.generation.wrapping_add(1);
         if self.generation == 0 {
             self.source_generations.fill(0);
             self.target_generations.fill(0);
-            self.bucket_generations.fill(0);
             self.generation = 1;
         }
         self.forward_nodes.clear();
+        self.cursors.clear();
         self.target_nodes.clear();
         self.target_ends.clear();
         self.stack.clear();
         self.output.clear();
-        self.bucket_touched.clear();
+        for target in self.bucket_touched.drain(..) {
+            self.bucket_labels[target as usize] = UNLABELLED;
+        }
         self.bucket_output_targets.clear();
         self.bucket_output_distances.clear();
         self.bucket_output_sources.clear();
@@ -626,47 +643,18 @@ impl DynamicCchQuery {
     }
 
     #[inline(always)]
-    fn offer_distance(&mut self, node: u32, distance: u32, _generation: u32) {
-        let node_index = node as usize;
-        let encoded_distance = distance.min(cch::INF_WEIGHT).saturating_add(1);
-        let slot = &mut self.distances[node_index];
-        if *slot == 0 {
-            *slot = encoded_distance;
-            return;
+    fn offer(&mut self, node: u32, distance: u32, source: u32) {
+        let label = cch_label(distance, source);
+        let slot = &mut self.labels[node as usize];
+        if label < *slot {
+            *slot = label;
         }
-        if encoded_distance >= *slot {
-            return;
-        }
-        *slot = encoded_distance;
     }
 
     #[inline(always)]
-    fn offer_distance_from(&mut self, node: u32, distance: u32, source: u32, _generation: u32) {
-        let node_index = node as usize;
-        let encoded_distance = distance.min(cch::INF_WEIGHT).saturating_add(1);
-        let slot = &mut self.distances[node_index];
-        if *slot == 0 {
-            *slot = encoded_distance;
-            self.distance_sources[node_index] = source;
-            return;
-        }
-        if encoded_distance > *slot
-            || (encoded_distance == *slot && source >= self.distance_sources[node_index])
-        {
-            return;
-        }
-        *slot = encoded_distance;
-        self.distance_sources[node_index] = source;
-    }
-
-    #[inline(always)]
-    fn distance(&self, node: u32, _generation: u32) -> u32 {
-        let encoded_distance = self.distances[node as usize];
-        if encoded_distance == 0 {
-            cch::INF_WEIGHT
-        } else {
-            encoded_distance - 1
-        }
+    fn distance(&self, node: u32) -> u32 {
+        // No label is as far as no distance.
+        ((self.labels[node as usize] >> 32) as u32).min(cch::INF_WEIGHT)
     }
 
     fn distances(
@@ -684,7 +672,7 @@ impl DynamicCchQuery {
         let elimination_tree_parent = cch.elimination_tree_parent;
         for &(source, initial_distance) in sources {
             let ranked_source = cch.rank[source as usize];
-            self.offer_distance(ranked_source, initial_distance, generation);
+            self.offer(ranked_source, initial_distance, 0);
             let mut node = ranked_source;
             while node != u32::MAX {
                 if self.source_generations[node as usize] != generation {
@@ -700,18 +688,17 @@ impl DynamicCchQuery {
         self.forward_nodes.sort_unstable();
         for offset in 0..self.forward_nodes.len() {
             let node = self.forward_nodes[offset];
-            let distance = self.distance(node, generation);
+            let distance = self.distance(node);
             if distance == cch::INF_WEIGHT {
                 continue;
             }
             let start = cch.up_first_out[node as usize] as usize;
             let end = cch.up_first_out[node as usize + 1] as usize;
-            for edge in start..end {
-                let next = cch.up_head[edge];
-                let candidate = distance
-                    .saturating_add(metric.forward[edge])
-                    .min(cch::INF_WEIGHT);
-                self.offer_distance(next, candidate, generation);
+            for (&next, &weight) in cch.up_head[start..end]
+                .iter()
+                .zip(&metric.forward[start..end])
+            {
+                self.offer(next, distance.saturating_add(weight), 0);
             }
         }
 
@@ -743,23 +730,19 @@ impl DynamicCchQuery {
         while let Some(node) = self.stack.pop() {
             let start = cch.up_first_out[node as usize] as usize;
             let end = cch.up_first_out[node as usize + 1] as usize;
-            let mut best = self.distance(node, generation);
-            for edge in start..end {
-                let next_distance = self.distance(cch.up_head[edge], generation);
-                if next_distance == cch::INF_WEIGHT {
-                    continue;
-                }
-                best = best.min(
-                    next_distance
-                        .saturating_add(metric.backward[edge])
-                        .min(cch::INF_WEIGHT),
-                );
+            let mut best = self.distance(node);
+            for (&next, &weight) in cch.up_head[start..end]
+                .iter()
+                .zip(&metric.backward[start..end])
+            {
+                // Unreached is as far as distances go.
+                best = best.min(self.distance(next).saturating_add(weight));
             }
-            self.offer_distance(node, best, generation);
+            self.offer(node, best, 0);
         }
         self.output.reserve(self.target_nodes.len());
         for &target in &self.target_nodes {
-            self.output.push(self.distance(target, generation));
+            self.output.push(self.distance(target));
         }
         &self.output
     }
@@ -777,7 +760,7 @@ impl DynamicCchQuery {
         maximum_distance: u32,
         target_count: usize,
     ) -> (&[u32], &[u32], &[u32]) {
-        let generation = self.begin(cch.node_count() as usize);
+        self.begin(cch.node_count() as usize);
         if sources.is_empty() || target_count == 0 {
             return (
                 &self.bucket_output_targets,
@@ -785,101 +768,60 @@ impl DynamicCchQuery {
                 &self.bucket_output_sources,
             );
         }
-        if self.bucket_distances.len() != target_count {
-            self.bucket_distances = vec![cch::INF_WEIGHT; target_count];
-            self.bucket_sources = vec![u32::MAX; target_count];
-            self.bucket_generations = vec![0; target_count];
-            self.bucket_touched.clear();
+        if self.bucket_labels.len() != target_count {
+            self.bucket_labels = vec![UNLABELLED; target_count];
         }
         // Labels start at the sources and move only along up arcs, which
         // point to elimination-tree ancestors, so every label lies on an
-        // accepted source's ancestor chain. The chains are swept in ascending
-        // rank, a topological order, and the sweep ends once no label lies
-        // at or above the next node: the rest of every chain is unreached.
-        // A few sources merge their chains lazily from one cursor each;
-        // many sources collect and sort the chain union instead.
+        // accepted source's ancestor chain. One cursor climbs each chain, the
+        // lowest first: a topological order. Cursors that meet go on as one.
+        // The sweep ends once no label lies at or above the next node: the
+        // rest of every chain is unreached.
         let elimination_tree_parent = cch.elimination_tree_parent;
-        let lazy = sources.len() <= 8;
+        // Distances end where unreachable begins, with or without a limit.
+        let reach = maximum_distance.min(cch::INF_WEIGHT - 1);
         let mut highest = 0;
         for &(source, initial_distance) in sources {
-            if initial_distance > maximum_distance {
+            if initial_distance > reach {
                 continue;
             }
             let ranked_source = cch.rank[source as usize];
-            self.offer_distance_from(ranked_source, initial_distance, source, generation);
+            self.offer(ranked_source, initial_distance, source);
             highest = highest.max(ranked_source);
-            if lazy {
-                if !self.forward_nodes.contains(&ranked_source) {
-                    self.forward_nodes.push(ranked_source);
-                }
-                continue;
-            }
-            let mut node = ranked_source;
-            while node != u32::MAX {
-                if self.source_generations[node as usize] != generation {
-                    self.source_generations[node as usize] = generation;
-                    self.forward_nodes.push(node);
-                } else {
-                    break;
-                }
-                node = elimination_tree_parent[node as usize];
-            }
-        }
-        if !lazy {
-            self.forward_nodes.sort_unstable();
+            self.cursors.push(Reverse(ranked_source));
         }
         let bucket_entries = buckets.entries();
-        let mut offset = 0;
-        loop {
-            let node = if lazy {
-                let Some(&node) = self.forward_nodes.iter().min() else {
-                    break;
-                };
-                if node > highest {
-                    break;
+        while let Some(&Reverse(node)) = self.cursors.peek() {
+            if node > highest {
+                break;
+            }
+            // One cursor goes on from here, whatever number of them met.
+            let parent = elimination_tree_parent[node as usize];
+            let mut climbs = parent != u32::MAX;
+            while let Some(mut cursor) = self.cursors.peek_mut().filter(|cursor| cursor.0 == node) {
+                if std::mem::take(&mut climbs) {
+                    cursor.0 = parent;
+                } else {
+                    PeekMut::pop(cursor);
                 }
-                self.forward_nodes.retain(|&cursor| cursor != node);
-                let parent = elimination_tree_parent[node as usize];
-                if parent != u32::MAX && !self.forward_nodes.contains(&parent) {
-                    self.forward_nodes.push(parent);
-                }
-                node
-            } else {
-                match self.forward_nodes.get(offset) {
-                    Some(&node) if node <= highest => {
-                        offset += 1;
-                        node
-                    }
-                    _ => break,
-                }
-            };
-            let distance = self.distance(node, generation);
-            if distance == cch::INF_WEIGHT || distance > maximum_distance {
+            }
+            let label = self.labels[node as usize];
+            let (distance, source) = ((label >> 32) as u32, label as u32);
+            if distance > reach {
                 continue;
             }
             let edge_start = cch.up_first_out[node as usize] as usize;
             let edge_end = cch.up_first_out[node as usize + 1] as usize;
-            let source = self.distance_sources[node as usize];
-            if maximum_distance < cch::INF_WEIGHT {
-                // A feasible edge cannot exceed the remaining budget. Test
-                // before addition: no saturation or infinity clamp is needed
-                // for the overwhelmingly common finite walking envelope.
-                let remaining = maximum_distance - distance;
-                for (offset, &weight) in forward_weights[edge_start..edge_end].iter().enumerate() {
-                    if weight <= remaining {
-                        let head = cch.up_head[edge_start + offset];
-                        highest = highest.max(head);
-                        self.offer_distance_from(head, distance + weight, source, generation);
-                    }
-                }
-            } else {
-                for (offset, &weight) in forward_weights[edge_start..edge_end].iter().enumerate() {
-                    let candidate = distance.saturating_add(weight).min(cch::INF_WEIGHT);
-                    if candidate <= maximum_distance {
-                        let head = cch.up_head[edge_start + offset];
-                        highest = highest.max(head);
-                        self.offer_distance_from(head, candidate, source, generation);
-                    }
+            // An edge within reach cannot exceed what is left of it, so the
+            // sum needs no clamp.
+            let remaining = reach - distance;
+            for (&weight, &head) in forward_weights[edge_start..edge_end]
+                .iter()
+                .zip(&cch.up_head[edge_start..edge_end])
+            {
+                if weight <= remaining {
+                    highest = highest.max(head);
+                    self.offer(head, distance + weight, source);
                 }
             }
             let (bucket_start, bucket_end) = buckets.range(node as usize);
@@ -889,18 +831,14 @@ impl DynamicCchQuery {
                     // Each node bucket is sorted by target-side distance.
                     break;
                 }
-                let target = entry.target_index as usize;
-                if self.bucket_generations[target] == generation
-                    && candidate >= self.bucket_distances[target]
-                {
+                let best = &mut self.bucket_labels[entry.target_index as usize];
+                if *best == UNLABELLED {
+                    self.bucket_touched.push(entry.target_index);
+                } else if candidate >= (*best >> 32) as u32 {
+                    // As near as another node reached first: that one stays.
                     continue;
                 }
-                if self.bucket_generations[target] != generation {
-                    self.bucket_generations[target] = generation;
-                    self.bucket_touched.push(entry.target_index);
-                }
-                self.bucket_distances[target] = candidate;
-                self.bucket_sources[target] = self.distance_sources[node as usize];
+                *best = cch_label(candidate, source);
             }
         }
         self.bucket_output_targets
@@ -910,11 +848,10 @@ impl DynamicCchQuery {
         self.bucket_output_sources
             .reserve(self.bucket_touched.len());
         for &target in &self.bucket_touched {
+            let label = self.bucket_labels[target as usize];
             self.bucket_output_targets.push(target);
-            self.bucket_output_distances
-                .push(self.bucket_distances[target as usize]);
-            self.bucket_output_sources
-                .push(self.bucket_sources[target as usize]);
+            self.bucket_output_distances.push((label >> 32) as u32);
+            self.bucket_output_sources.push(label as u32);
         }
         (
             &self.bucket_output_targets,
@@ -924,18 +861,16 @@ impl DynamicCchQuery {
     }
 
     fn byte_length(&self) -> usize {
-        self.distances.byte_length()
-            + self.distance_sources.byte_length()
+        self.labels.byte_length()
             + self.source_generations.byte_length()
             + self.target_generations.byte_length()
             + self.forward_nodes.capacity() * size_of::<u32>()
+            + self.cursors.capacity() * size_of::<u32>()
             + self.target_nodes.capacity() * size_of::<u32>()
             + self.target_ends.capacity() * size_of::<u32>()
             + self.stack.capacity() * size_of::<u32>()
             + self.output.capacity() * size_of::<u32>()
-            + self.bucket_distances.capacity() * size_of::<u32>()
-            + self.bucket_sources.capacity() * size_of::<u32>()
-            + self.bucket_generations.capacity() * size_of::<u32>()
+            + self.bucket_labels.capacity() * size_of::<u64>()
             + self.bucket_touched.capacity() * size_of::<u32>()
             + self.bucket_output_targets.capacity() * size_of::<u32>()
             + self.bucket_output_distances.capacity() * size_of::<u32>()
@@ -1306,13 +1241,13 @@ struct StreetCchIndex {
     // routing request.
     path_query: Option<cch::PathQuery<'static>>,
     path_view: Option<Box<cch::bundle::CchView<'static>>>,
-    /// The structure's validated inverse-rank order. Unlike the query's search
-    /// scratch it survives an idle release, so recreating the query is free.
-    path_order: Option<cch::ValidatedOrder>,
     structure: Arc<cch::CchBundle>,
     metric: Arc<cch::MetricBundle>,
+    /// The streets `structure` was built from, which name its paths' nodes.
+    streets: Arc<street_snapshot::SnapshotStreets>,
     forward_query: DynamicCchQuery,
     reverse_query: DynamicCchQuery,
+    sweep: street_sweep::StreetSweep,
     origin_member_workspace: CchMemberWorkspace,
     destination_member_workspace: CchMemberWorkspace,
     origin_buckets: Option<CchTargetBuckets>,
@@ -1321,6 +1256,10 @@ struct StreetCchIndex {
 }
 
 impl StreetCchIndex {
+    fn names(&self) -> cch::NodeNames {
+        self.structure.names().along(self.streets.clone())
+    }
+
     fn fingerprint(&self) -> u64 {
         fn mix_slice(mut fingerprint: u64, values: &[u32]) -> u64 {
             fingerprint ^= values.len() as u64;
@@ -1380,16 +1319,11 @@ impl StreetCchIndex {
         // SAFETY: `view_pointer` points into the Box stored in `path_view`, so
         // it remains stable until after `path_query` is dropped (see above).
         let static_view = unsafe { &*view_pointer };
-        let query = match &self.path_order {
-            Some(order) => cch::PathQuery::with_order(static_view, order),
-            None => cch::PathQuery::new(static_view),
-        };
-        self.path_order = Some(query.order());
-        self.path_query = Some(query);
+        self.path_query = Some(cch::PathQuery::with_names(static_view, &self.names()));
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 struct AccessProfile {
     key: String,
     anchor_lons: Vec<f64>,
@@ -1412,9 +1346,9 @@ struct AccessProfile {
     destination_station_member_offsets: Vec<u32>,
     destination_station_members: Vec<u32>,
     linked_access_offsets: Vec<u32>,
-    linked_access: Vec<LinkedAccess>,
+    linked_access: LinkedRows,
     reverse_linked_access_offsets: Vec<u32>,
-    reverse_linked_access: Vec<LinkedAccess>,
+    reverse_linked_access: LinkedRows,
     walking_speed_kph: f64,
     access_padding_factor: f64,
     access_overhead_seconds: f64,
@@ -1426,13 +1360,13 @@ struct AccessProfile {
     targets: Vec<Target>,
     // Derived after preparing/loading a profile; never changes persisted stop snaps.
     #[serde(skip)]
-    public_components: HashSet<i32>,
+    public_components: vigo_format::IdSet<i32>,
 }
 
 impl AccessProfile {
     fn index_public_components(&mut self, snapshot: &Snapshot) -> napi::Result<()> {
         let components = snapshot.i32_array("componentByNode")?;
-        self.public_components = HashSet::new();
+        self.public_components = Default::default();
         for &node in &self.target_nodes {
             self.public_components.insert(components[node as usize]);
         }
@@ -1464,9 +1398,9 @@ impl AccessProfile {
             + self.destination_station_member_offsets.capacity() * size_of::<u32>()
             + self.destination_station_members.capacity() * size_of::<u32>()
             + self.linked_access_offsets.capacity() * size_of::<u32>()
-            + self.linked_access.capacity() * size_of::<LinkedAccess>()
+            + self.linked_access.byte_length()
             + self.reverse_linked_access_offsets.capacity() * size_of::<u32>()
-            + self.reverse_linked_access.capacity() * size_of::<LinkedAccess>()
+            + self.reverse_linked_access.byte_length()
             + self.grid_keys.capacity() * size_of::<u64>()
             + self.grid_offsets.capacity() * size_of::<u32>()
             + self.grid_anchors.capacity() * size_of::<u32>()
@@ -1559,7 +1493,11 @@ impl AccessProfile {
         &members[start..end]
     }
 
-    fn linked_from_stop(&self, stop: u32, origin_role: bool) -> &[LinkedAccess] {
+    fn linked_from_stop(
+        &self,
+        stop: u32,
+        origin_role: bool,
+    ) -> impl Iterator<Item = LinkedAccess> + '_ {
         let (offsets, links) = if origin_role {
             (&self.linked_access_offsets, &self.linked_access)
         } else {
@@ -1569,14 +1507,197 @@ impl AccessProfile {
             )
         };
         let stop = stop as usize;
-        if stop + 1 >= offsets.len() {
-            return &[];
+        let range = if stop + 1 >= offsets.len() {
+            0..0
+        } else {
+            offsets[stop] as usize..offsets[stop + 1] as usize
+        };
+        range.map(|row| links.get(row))
+    }
+
+    /// The profile encoded in `file[at..end]`, as `Serialize` writes its
+    /// fields in order: fixed-width little-endian numbers, each list after its
+    /// length. None if the bytes are not exactly one profile.
+    fn decode(file: &Arc<Mmap>, at: usize, end: usize) -> Option<Self> {
+        let mut encoded = EncodedProfile { file, at, end };
+        let profile = Self {
+            key: String::from_utf8(encoded.list(|[byte]: [u8; 1]| byte)?).ok()?,
+            anchor_lons: encoded.list(f64::from_le_bytes)?,
+            anchor_lats: encoded.list(f64::from_le_bytes)?,
+            anchor_member_offsets: encoded.list(u32::from_le_bytes)?,
+            anchor_member_indices: encoded.list(u32::from_le_bytes)?,
+            anchor_snaps: {
+                let count = encoded.count(size_of::<u64>())?;
+                let place = |(node, distance_m)| Snap { node, distance_m };
+                (0..count)
+                    .map(|_| encoded.list(|bytes| place(key_and_distance(bytes))))
+                    .collect::<Option<_>>()?
+            },
+            member_anchor_offsets: encoded.list(u32::from_le_bytes)?,
+            member_anchor_indices: encoded.list(u32::from_le_bytes)?,
+            member_lons: encoded.list(f64::from_le_bytes)?,
+            member_lats: encoded.list(f64::from_le_bytes)?,
+            member_origin_eligible: encoded.list(|[byte]| byte)?,
+            member_destination_eligible: encoded.list(|[byte]| byte)?,
+            member_stop_keys: encoded.list(u32::from_le_bytes)?,
+            member_station_keys: encoded.list(u32::from_le_bytes)?,
+            stop_lons: encoded.list(f64::from_le_bytes)?,
+            stop_lats: encoded.list(f64::from_le_bytes)?,
+            origin_station_member_offsets: encoded.list(u32::from_le_bytes)?,
+            origin_station_members: encoded.list(u32::from_le_bytes)?,
+            destination_station_member_offsets: encoded.list(u32::from_le_bytes)?,
+            destination_station_members: encoded.list(u32::from_le_bytes)?,
+            linked_access_offsets: encoded.list(u32::from_le_bytes)?,
+            linked_access: encoded.links()?,
+            reverse_linked_access_offsets: encoded.list(u32::from_le_bytes)?,
+            reverse_linked_access: encoded.links()?,
+            walking_speed_kph: encoded.take().map(f64::from_le_bytes)?,
+            access_padding_factor: encoded.take().map(f64::from_le_bytes)?,
+            access_overhead_seconds: encoded.take().map(f64::from_le_bytes)?,
+            grid_keys: encoded.list(u64::from_le_bytes)?,
+            grid_offsets: encoded.list(u32::from_le_bytes)?,
+            grid_anchors: encoded.list(u32::from_le_bytes)?,
+            target_nodes: encoded.list(u32::from_le_bytes)?,
+            target_offsets: encoded.list(u32::from_le_bytes)?,
+            targets: encoded.list(|bytes| {
+                let (member, snap_distance_m) = key_and_distance(bytes);
+                Target {
+                    member,
+                    snap_distance_m,
+                }
+            })?,
+            public_components: Default::default(),
+        };
+        (encoded.at == end).then_some(profile)
+    }
+
+    /// Read the links of a decoded profile from another mapping of its file.
+    fn serve_links_from(&mut self, serving: &Arc<Mmap>) {
+        for rows in [&mut self.linked_access, &mut self.reverse_linked_access] {
+            if let LinkedRows::Mapped { file, .. } = rows {
+                *file = Arc::clone(serving);
+            }
         }
-        &links[offsets[stop] as usize..offsets[stop + 1] as usize]
     }
 }
 
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+/// What is left of an encoded access profile.
+struct EncodedProfile<'a> {
+    file: &'a Arc<Mmap>,
+    at: usize,
+    end: usize,
+}
+impl EncodedProfile<'_> {
+    fn bytes(&mut self, len: usize) -> Option<&[u8]> {
+        let start = self.at;
+        self.at = start.checked_add(len).filter(|&next| next <= self.end)?;
+        self.file.get(start..self.at)
+    }
+    fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
+        self.bytes(N)?.try_into().ok()
+    }
+    /// The length of the next list, whose items take `width` bytes or more.
+    fn count(&mut self, width: usize) -> Option<usize> {
+        let count = usize::try_from(u64::from_le_bytes(self.take()?)).ok()?;
+        (count <= (self.end - self.at) / width).then_some(count)
+    }
+    fn list<const N: usize, T>(&mut self, item: impl Fn([u8; N]) -> T) -> Option<Vec<T>> {
+        let count = self.count(N)?;
+        let (items, _) = self.bytes(count * N)?.as_chunks::<N>();
+        Some(items.iter().map(|&bytes| item(bytes)).collect())
+    }
+    /// Links stay in the file.
+    fn links(&mut self) -> Option<LinkedRows> {
+        let len = self.count(LINKED_ROW_BYTES)?;
+        let start = self.at;
+        let (rows, _) = self
+            .bytes(len * LINKED_ROW_BYTES)?
+            .as_chunks::<LINKED_ROW_BYTES>();
+        if rows.iter().any(|row| row[LINKED_ROW_BYTES - 1] > 1) {
+            return None;
+        }
+        Some(LinkedRows::Mapped {
+            file: Arc::clone(self.file),
+            start,
+            len,
+        })
+    }
+}
+fn key_and_distance(bytes: [u8; 12]) -> (u32, f64) {
+    let [a, b, c, d, distance @ ..] = bytes;
+    (
+        u32::from_le_bytes([a, b, c, d]),
+        f64::from_le_bytes(distance),
+    )
+}
+
+/// A link as the persisted profile encodes it: its four keys, the distance
+/// and one byte for the flag, without padding.
+const LINKED_ROW_BYTES: usize = 4 * size_of::<u32>() + size_of::<f64>() + 1;
+
+/// The links of an access profile. A regional City has hundreds of thousands,
+/// of which a query reads those of the stops around it, so a loaded profile
+/// reads them from its file.
+enum LinkedRows {
+    Owned(Vec<LinkedAccess>),
+    Mapped {
+        file: Arc<Mmap>,
+        start: usize,
+        len: usize,
+    },
+}
+
+impl LinkedRows {
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned(rows) => rows.len(),
+            Self::Mapped { len, .. } => *len,
+        }
+    }
+
+    fn get(&self, row: usize) -> LinkedAccess {
+        match self {
+            Self::Owned(rows) => rows[row],
+            Self::Mapped { file, start, len } => {
+                assert!(row < *len);
+                let at = start + row * LINKED_ROW_BYTES;
+                let row: &[u8; LINKED_ROW_BYTES] =
+                    file[at..at + LINKED_ROW_BYTES].try_into().unwrap();
+                let key = |i: usize| u32::from_le_bytes(row[i * 4..i * 4 + 4].try_into().unwrap());
+                LinkedAccess {
+                    from_stop_key: key(0),
+                    to_stop_key: key(1),
+                    target_station_key: key(2),
+                    duration_seconds: key(3),
+                    path_distance_m: f64::from_le_bytes(row[16..24].try_into().unwrap()),
+                    street_path_verified: row[24] != 0,
+                }
+            }
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = LinkedAccess> + '_ {
+        (0..self.len()).map(|row| self.get(row))
+    }
+
+    fn byte_length(&self) -> usize {
+        match self {
+            Self::Owned(rows) => rows.capacity() * size_of::<LinkedAccess>(),
+            Self::Mapped { .. } => 0,
+        }
+    }
+}
+
+impl Serialize for LinkedRows {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.iter())
+    }
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
 struct LinkedAccess {
     from_stop_key: u32,
     to_stop_key: u32,
@@ -1823,7 +1944,7 @@ impl AccessProfile {
             || self
                 .linked_access
                 .iter()
-                .chain(&self.reverse_linked_access)
+                .chain(self.reverse_linked_access.iter())
                 .any(|link| {
                     link.from_stop_key as usize >= stop_count
                         || link.to_stop_key as usize >= stop_count
@@ -2264,7 +2385,7 @@ fn reduce_access_frontier(
             if source_key == NO_PROFILE_KEY {
                 continue;
             }
-            for &link in profile.linked_from_stop(source_key, origin_role) {
+            for link in profile.linked_from_stop(source_key, origin_role) {
                 if link.target_station_key == source_station_key {
                     continue;
                 }
@@ -3065,8 +3186,6 @@ impl CoordinateKernel {
     pub fn new(snapshot_path: String) -> napi::Result<Self> {
         let _ = LazyLock::force(&ENDPOINT_ACCESS_POOL);
         let snapshot = shared_streets::snapshot(&snapshot_path)?;
-        #[cfg(unix)]
-        prefetch_street_snapshot(snapshot_path);
         Ok(Self::from_shared_snapshot(snapshot))
     }
 
@@ -3450,9 +3569,9 @@ impl CoordinateKernel {
             destination_station_member_offsets,
             destination_station_members,
             linked_access_offsets,
-            linked_access,
+            linked_access: LinkedRows::Owned(linked_access),
             reverse_linked_access_offsets,
-            reverse_linked_access,
+            reverse_linked_access: LinkedRows::Owned(reverse_linked_access),
             walking_speed_kph,
             access_padding_factor,
             access_overhead_seconds,
@@ -3462,7 +3581,7 @@ impl CoordinateKernel {
             target_nodes,
             target_offsets,
             targets,
-            public_components: HashSet::new(),
+            public_components: Default::default(),
         });
         self.path_memo.clear();
         self.stop_path_memo.clear();
@@ -3525,6 +3644,7 @@ impl CoordinateKernel {
                 "Persisted native access profile has an unsupported schema.",
             ));
         }
+        read_ahead(&mmap);
         let flags = snapshot_u32(&mmap, 12).ok_or_else(|| {
             Error::from_reason("Persisted native access profile header is truncated.")
         })?;
@@ -3559,24 +3679,25 @@ impl CoordinateKernel {
         .ok_or_else(|| {
             Error::from_reason("Persisted native access profile layout is inconsistent.")
         })?;
-        // Fixed-width little-endian encoding preserves the published profile bytes.
-        let encoded = &mmap[layout.profile_start..layout.profile_end];
-        let (profile, consumed): (AccessProfile, usize) = bincode::serde::decode_from_slice(
-            encoded,
-            bincode::config::legacy()
-                .with_limit::<{ MAXIMUM_ACCESS_PROFILE_SNAPSHOT_BYTES as usize }>(),
-        )
-        .map_err(|error| {
-            Error::from_reason(format!("Unable to decode native access profile: {error}"))
-        })?;
-        if consumed != encoded.len() {
-            return Err(Error::from_reason(
-                "Persisted native access profile has trailing bytes.",
-            ));
-        }
+        let mmap = Arc::new(mmap);
+        let mut profile = AccessProfile::decode(&mmap, layout.profile_start, layout.profile_end)
+            .ok_or_else(|| Error::from_reason("Unable to decode native access profile."))?;
         profile
             .validate(&self.snapshot, &expected_profile_key)
             .map_err(Error::from_reason)?;
+        // Decoding and validation read the whole file through one mapping. Serve
+        // from a fresh one, so the process keeps resident only the pages its
+        // searches touch.
+        let serving = Arc::new(unsafe { Mmap::map(&file) }.map_err(|error| {
+            Error::from_reason(format!(
+                "Unable to memory-map native access profile: {error}"
+            ))
+        })?);
+        if serving.len() != mmap.len() {
+            return Err(Error::from_reason(
+                "Persisted native access profile changed while opening.",
+            ));
+        }
         match self.street_cch.as_mut() {
             Some(index) => {
                 if flags != 1 || index.fingerprint() != cch_fingerprint {
@@ -3610,46 +3731,17 @@ impl CoordinateKernel {
                     .map_err(Error::from_reason)?;
                     Ok((origin, destination))
                 };
-                let length = mmap.len();
-                let (origin, destination) = buckets(Arc::new(mmap))?;
+                let (origin, destination) = buckets(mmap)?;
                 let target_count = profile.target_nodes.len();
                 let validate = |b: &CchTargetBuckets| {
                     b.validate(node_count, target_count, expected_maximum_distance)
                 };
                 // Independent directions can validate concurrently. Both
                 // must pass before the serving mapping is installed.
-                if length >= 8 * 1024 * 1024
-                    && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
-                {
-                    std::thread::scope(|scope| {
-                        let worker = std::thread::Builder::new()
-                            .spawn_scoped(scope, || validate(&destination))
-                            .ok();
-                        let first = validate(&origin);
-                        let second = worker.map_or_else(
-                            || validate(&destination),
-                            |w| w.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
-                        );
-                        first.and(second)
-                    })
-                } else {
-                    validate(&origin).and_then(|()| validate(&destination))
-                }
-                .map_err(Error::from_reason)?;
-                // Decoding and validation read the whole file through that
-                // mapping. Serve the buckets from a fresh one, so the process
-                // keeps resident only the bucket pages its searches touch.
-                let serving = unsafe { Mmap::map(&file) }.map_err(|error| {
-                    Error::from_reason(format!(
-                        "Unable to memory-map native access profile: {error}"
-                    ))
-                })?;
-                if serving.len() != length {
-                    return Err(Error::from_reason(
-                        "Persisted native access profile changed while opening.",
-                    ));
-                }
-                let (origin, destination) = buckets(Arc::new(serving))?;
+                let (first, second) =
+                    join_endpoint_access(|| validate(&origin), || validate(&destination));
+                first.and(second).map_err(Error::from_reason)?;
+                let (origin, destination) = buckets(Arc::clone(&serving))?;
                 index.origin_buckets = Some(origin);
                 index.destination_buckets = Some(destination);
                 index.bucket_build_ns = 0.0;
@@ -3665,7 +3757,7 @@ impl CoordinateKernel {
                 ));
             }
         }
-        let mut profile = profile;
+        profile.serve_links_from(&serving);
         profile.index_public_components(&self.snapshot)?;
         self.profile = Some(profile);
         self.path_memo.clear();
@@ -5027,12 +5119,7 @@ impl CoordinateKernel {
         let Some(index) = self.street_cch.as_mut() else {
             return inputs.iter().map(|_| None).collect();
         };
-        index.prepare_path_query();
-        let order = index
-            .path_query
-            .as_ref()
-            .expect("street CCH path query was prepared")
-            .order();
+        let names = index.names();
         let view = index.structure.view();
         let metric = index.metric.view();
         let parts = StreetPathParts {
@@ -5043,13 +5130,13 @@ impl CoordinateKernel {
         fn search(
             parts: StreetPathParts<'_>,
             view: &cch::CchView<'_>,
-            order: &cch::ValidatedOrder,
+            names: &cch::NodeNames,
             metric: &cch::MetricView<'_>,
             inputs: &[StreetPathInput],
         ) -> Vec<Option<StreetPathResult>> {
             const PATHS_PER_TASK: usize = 16;
             if inputs.len() <= PATHS_PER_TASK {
-                let mut query = cch::PathQuery::with_order(view, order);
+                let mut query = cch::PathQuery::with_names(view, names);
                 return inputs
                     .iter()
                     .map(|input| street_route_path(parts, Some((&mut query, metric)), input).ok())
@@ -5057,13 +5144,13 @@ impl CoordinateKernel {
             }
             let (left, right) = inputs.split_at(inputs.len() / 2);
             let (mut left, right) = join_endpoint_access(
-                || search(parts, view, order, metric, left),
-                || search(parts, view, order, metric, right),
+                || search(parts, view, names, metric, left),
+                || search(parts, view, names, metric, right),
             );
             left.extend(right);
             left
         }
-        search(parts, &view, &order, &metric, inputs)
+        search(parts, &view, &names, &metric, inputs)
     }
 
     #[cfg_attr(feature = "node", napi)]
@@ -5248,19 +5335,15 @@ impl CoordinateKernel {
         };
         // Each source is independent. Keep one local street-search workspace per
         // batch and concatenate disjoint source ranges in their original order.
-        const BATCH_SIZE: usize = 128;
+        const MEMBERS_PER_TASK: usize = 128;
         let members = profile.member_lons.len();
-        let batches = if members <= BATCH_SIZE {
-            vec![batch(0..members, &mut self.origin_workspace)?]
-        } else {
-            (0..members.div_ceil(BATCH_SIZE))
-                .into_par_iter()
-                .map_init(TileWorkspace::new, |workspace, index| {
-                    let start = index * BATCH_SIZE;
-                    batch(start..members.min(start + BATCH_SIZE), workspace)
-                })
-                .collect::<napi::Result<Vec<_>>>()?
-        };
+        let batches = (0..members.div_ceil(MEMBERS_PER_TASK))
+            .into_par_iter()
+            .map_init(TileWorkspace::new, |workspace, index| {
+                let start = index * MEMBERS_PER_TASK;
+                batch(start..members.min(start + MEMBERS_PER_TASK), workspace)
+            })
+            .collect::<napi::Result<Vec<_>>>()?;
         let edge_count = batches.iter().map(|batch| batch.edges.len()).sum();
         let mut from_member_indices = Vec::with_capacity(edge_count);
         let mut to_member_indices = Vec::with_capacity(edge_count);
@@ -5308,6 +5391,7 @@ impl CoordinateKernel {
         let cch_resident_bytes = self.street_cch.as_ref().map_or(0, |index| {
             index.forward_query.byte_length()
                 + index.reverse_query.byte_length()
+                + index.sweep.byte_length()
                 + index
                     .path_query
                     .as_ref()
@@ -5978,7 +6062,7 @@ fn street_attachment_in_components(
     workspace: &mut SnapWorkspace,
     longitude: f64,
     latitude: f64,
-    components: Option<&HashSet<i32>>,
+    components: Option<&vigo_format::IdSet<i32>>,
 ) -> napi::Result<(Vec<Snap>, Option<ReciprocalEdgeSnap>)> {
     if !longitude.is_finite() || !latitude.is_finite() {
         return Err(Error::from_reason(
@@ -5988,7 +6072,7 @@ fn street_attachment_in_components(
     let layout = street_attach::StreetLayout::of(snapshot, reciprocal_edge_flags)?;
     Ok(street_attach::attach(
         &layout,
-        |add| snapshot.for_each_long_edge(longitude, latitude, add),
+        |add| snapshot.for_each_long_edge_node(longitude, latitude, add),
         workspace,
         longitude,
         latitude,
@@ -7093,6 +7177,7 @@ fn directed_node_path_distance_m(snapshot: &Snapshot, nodes: &[u32]) -> napi::Re
 struct CchCoordinateTargets {
     #[cfg_attr(feature = "node", allow(dead_code))]
     attachments: Vec<Option<edge_attachment::EdgeAttachment>>,
+    #[cfg_attr(feature = "node", allow(dead_code))]
     coordinates: Vec<(f64, f64)>,
     nodes: Vec<u32>,
     snap_units: Vec<u32>,
@@ -7191,76 +7276,51 @@ fn cch_coordinate_targets_from_snap_sets(
     }
 }
 
-fn cch_distances_to_coordinate_targets(
+/// Visits the street distance from each source, given as nodes with their own
+/// distances, to each target; infinite beyond the limit.
+fn cch_coordinate_distances(
     index: &mut StreetCchIndex,
-    sources: &[(u32, u32)],
+    sources: &[Vec<(u32, u32)>],
     targets: &CchCoordinateTargets,
     maximum_distance_m: f64,
-    buckets: Option<&CchTargetBuckets>,
     reverse: bool,
-) -> Vec<f64> {
-    let maximum_distance_units = cch_distance_units(maximum_distance_m);
+    mut visit: impl FnMut(usize, usize, f64) -> napi::Result<()>,
+) -> napi::Result<()> {
+    let limit = cch_distance_units(maximum_distance_m);
     let StreetCchIndex {
         structure,
         metric,
-        forward_query,
-        reverse_query,
+        sweep,
         ..
     } = index;
+    let view = structure.view();
     let metric = metric.view();
-    let metric = if reverse {
-        cch::bundle::MetricView {
-            forward: metric.backward,
-            backward: metric.forward,
-        }
+    let (climb, descent) = if reverse {
+        (metric.backward, metric.forward)
     } else {
-        metric
+        (metric.forward, metric.backward)
     };
-    let query = if reverse {
-        reverse_query
-    } else {
-        forward_query
-    };
-    let mut bucket_distances;
-    let raw = if let Some(buckets) = buckets {
-        let (indices, distances, _) = query.range_targets(
-            &structure.view(),
-            metric.forward,
-            buckets,
-            sources,
-            maximum_distance_units,
-            targets.nodes.len(),
-        );
-        bucket_distances = vec![cch::INF_WEIGHT; targets.nodes.len()];
-        for (&target, &distance) in indices.iter().zip(distances) {
-            bucket_distances[target as usize] = distance;
-        }
-        &bucket_distances
-    } else {
-        query.distances(&structure.view(), &metric, sources, &targets.nodes)
-    };
-    let mut distances_m = vec![f64::INFINITY; targets.coordinates.len()];
-    for (target, distance_m) in distances_m.iter_mut().enumerate() {
-        let mut best = cch::INF_WEIGHT;
-        let start = targets.offsets[target];
-        let end = targets.offsets[target + 1];
-        for (&graph_distance, &snap_units) in
-            raw[start..end].iter().zip(&targets.snap_units[start..end])
-        {
-            if graph_distance == cch::INF_WEIGHT {
-                continue;
+    let mut toward = sweep.toward(&view, climb, descent, &targets.nodes);
+    for (pass, sources) in sources.chunks(street_sweep::LANES).enumerate() {
+        let mut distances = toward.pass(sources, limit).zip(&targets.snap_units);
+        for (target, snaps) in targets.offsets.windows(2).enumerate() {
+            let mut best = [cch::INF_WEIGHT; street_sweep::LANES];
+            for (row, &snap_units) in distances.by_ref().take(snaps[1] - snaps[0]) {
+                for (best, &distance) in best.iter_mut().zip(row) {
+                    *best = (*best).min(distance.saturating_add(snap_units));
+                }
             }
-            best = best.min(
-                graph_distance
-                    .saturating_add(snap_units)
-                    .min(cch::INF_WEIGHT),
-            );
-        }
-        if best <= maximum_distance_units {
-            *distance_m = best as f64 / CCH_DISTANCE_UNITS_PER_METER;
+            for (lane, &units) in best[..sources.len()].iter().enumerate() {
+                let distance_m = if units <= limit {
+                    f64::from(units) / CCH_DISTANCE_UNITS_PER_METER
+                } else {
+                    f64::INFINITY
+                };
+                visit(pass * street_sweep::LANES + lane, target, distance_m)?;
+            }
         }
     }
-    distances_m
+    Ok(())
 }
 
 #[cfg(feature = "standalone")]
@@ -7289,14 +7349,19 @@ fn run_cch_coordinate_distances(
         .map(|snap| (snap.node, cch_distance_units(snap.distance_m)))
         .filter(|(_, distance)| *distance <= maximum_distance_units)
         .collect::<Vec<_>>();
-    let mut distances_m = cch_distances_to_coordinate_targets(
+    let source_count = sources.len() as u32;
+    let mut distances_m = vec![f64::INFINITY; targets.coordinates.len()];
+    cch_coordinate_distances(
         index,
-        &sources,
+        &[sources],
         targets,
         maximum_distance_m,
-        None,
         false,
-    );
+        |_, target, distance| {
+            distances_m[target] = distance;
+            Ok(())
+        },
+    )?;
     for (target, &(longitude, latitude)) in targets.coordinates.iter().enumerate() {
         if let Some(direct) =
             edge_attachment::distance(snapshot, attachment, targets.attachments[target])?
@@ -7310,34 +7375,9 @@ fn run_cch_coordinate_distances(
     }
     Ok((
         distances_m,
-        sources.len() as u32,
+        source_count,
         started.elapsed().as_nanos() as f64,
     ))
-}
-
-fn coordinate_matrix_buckets(
-    index: &StreetCchIndex,
-    targets: &CchCoordinateTargets,
-    origin_count: usize,
-    maximum_distance_m: f64,
-    reverse: bool,
-) -> napi::Result<Option<CchTargetBuckets>> {
-    // Amortize target-side distances across matrix rows. Small queries use the
-    // resident elimination-tree workspace and avoid graph-sized bucket setup.
-    if origin_count < 32 || targets.nodes.len() < 8 {
-        return Ok(None);
-    }
-    build_cch_target_buckets(
-        &index.structure.view(),
-        if reverse {
-            index.metric.view().forward
-        } else {
-            index.metric.view().backward
-        },
-        &targets.nodes,
-        cch_distance_units(maximum_distance_m),
-    )
-    .map(Some)
 }
 
 #[cfg(feature = "standalone")]
@@ -7349,42 +7389,40 @@ fn run_cch_coordinate_distance_matrix(
 ) -> napi::Result<(Vec<f64>, u32, f64)> {
     let started = Instant::now();
     let target_count = targets.coordinates.len();
-    let buckets =
-        coordinate_matrix_buckets(index, targets, target_count, maximum_distance_m, false)?;
+    let sources = targets
+        .offsets
+        .windows(2)
+        .map(|snaps| {
+            (snaps[0]..snaps[1])
+                .map(|snap| (targets.nodes[snap], targets.snap_units[snap]))
+                .collect()
+        })
+        .collect::<Vec<_>>();
     let mut distances_m = vec![f64::INFINITY; target_count * target_count];
     let mut ready_pairs = 0_u32;
-    for source in 0..target_count {
-        let sources = (targets.offsets[source]..targets.offsets[source + 1])
-            .map(|snap_index| (targets.nodes[snap_index], targets.snap_units[snap_index]))
-            .collect::<Vec<_>>();
-        let row = cch_distances_to_coordinate_targets(
-            index,
-            &sources,
-            targets,
-            maximum_distance_m,
-            buckets.as_ref(),
-            false,
-        );
-        for (target, &row_distance) in row.iter().enumerate() {
-            let matrix_index = source * target_count + target;
-            if targets.coordinates[source] == targets.coordinates[target] {
-                distances_m[matrix_index] = 0.0;
-                ready_pairs = ready_pairs.saturating_add(1);
-                continue;
-            }
-            let row_distance = edge_attachment::distance(
-                snapshot,
-                targets.attachments[source],
-                targets.attachments[target],
-            )?
-            .filter(|d| *d <= maximum_distance_m)
-            .map_or(row_distance, |d| d.min(row_distance));
-            if row_distance.is_finite() {
-                distances_m[matrix_index] = row_distance;
-                ready_pairs = ready_pairs.saturating_add(1);
-            }
-        }
-    }
+    cch_coordinate_distances(
+        index,
+        &sources,
+        targets,
+        maximum_distance_m,
+        false,
+        |source, target, street_m| {
+            let distance = if targets.coordinates[source] == targets.coordinates[target] {
+                0.0
+            } else {
+                edge_attachment::distance(
+                    snapshot,
+                    targets.attachments[source],
+                    targets.attachments[target],
+                )?
+                .filter(|d| *d <= maximum_distance_m)
+                .map_or(street_m, |d| d.min(street_m))
+            };
+            distances_m[source * target_count + target] = distance;
+            ready_pairs += u32::from(distance.is_finite());
+            Ok(())
+        },
+    )?;
     Ok((
         distances_m,
         ready_pairs,
@@ -8073,6 +8111,126 @@ mod paged_scratch_tests;
 
 #[cfg(all(feature = "standalone", not(feature = "node")))]
 mod endpoint_batch;
+
+#[cfg(test)]
+mod linked_rows_tests {
+    use super::*;
+
+    fn link(from: u32, to: u32, seconds: u32) -> LinkedAccess {
+        LinkedAccess {
+            from_stop_key: from,
+            to_stop_key: to,
+            target_station_key: to + 1,
+            duration_seconds: seconds,
+            path_distance_m: f64::from(seconds) * 1.25,
+            street_path_verified: seconds % 2 == 1,
+        }
+    }
+
+    /// A profile whose lists all have different lengths, so a wrong offset
+    /// cannot land on the right count.
+    fn profile() -> AccessProfile {
+        AccessProfile {
+            key: "profile".to_owned(),
+            anchor_lons: vec![1.0],
+            anchor_lats: vec![2.0],
+            anchor_member_offsets: vec![0, 1],
+            anchor_member_indices: vec![0],
+            anchor_snaps: vec![vec![Snap {
+                node: 3,
+                distance_m: 4.0,
+            }]],
+            member_anchor_offsets: vec![0, 1],
+            member_anchor_indices: vec![0],
+            member_lons: vec![1.0],
+            member_lats: vec![2.0],
+            member_origin_eligible: vec![1],
+            member_destination_eligible: vec![1],
+            member_stop_keys: vec![0],
+            member_station_keys: vec![0],
+            stop_lons: vec![1.0; 3],
+            stop_lats: vec![2.0; 3],
+            origin_station_member_offsets: vec![0, 1, 1, 1],
+            origin_station_members: vec![0],
+            destination_station_member_offsets: vec![0, 1, 1, 1],
+            destination_station_members: vec![0],
+            linked_access_offsets: vec![0, 2, 2, 5],
+            linked_access: LinkedRows::Owned(vec![
+                link(0, 1, 61),
+                link(0, 2, 90),
+                link(2, 0, 7),
+                link(2, 1, 8),
+                link(2, 1, 9),
+            ]),
+            reverse_linked_access_offsets: vec![0, 1, 3, 3],
+            reverse_linked_access: LinkedRows::Owned(vec![
+                link(0, 2, 300),
+                link(1, 0, 301),
+                link(1, 2, 302),
+            ]),
+            walking_speed_kph: 5.0,
+            access_padding_factor: 1.0,
+            access_overhead_seconds: 0.0,
+            grid_keys: vec![1, 2],
+            grid_offsets: vec![0, 1, 2],
+            grid_anchors: vec![0, 0],
+            target_nodes: vec![3, 4, 5, 6],
+            target_offsets: vec![0, 1, 1, 1, 1],
+            targets: vec![Target {
+                member: 0,
+                snap_distance_m: 4.0,
+            }],
+            public_components: Default::default(),
+        }
+    }
+
+    fn links(profile: &AccessProfile) -> Vec<(u32, u32, u32, u32, u64, bool)> {
+        [true, false]
+            .into_iter()
+            .flat_map(|origin| (0..5).map(move |stop| (stop, origin)))
+            .flat_map(|(stop, origin)| profile.linked_from_stop(stop, origin))
+            .map(|link| {
+                (
+                    link.from_stop_key,
+                    link.to_stop_key,
+                    link.target_station_key,
+                    link.duration_seconds,
+                    link.path_distance_m.to_bits(),
+                    link.street_path_verified,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn links_read_from_the_file_equal_the_decoded_ones() {
+        let encode = |profile: &AccessProfile| {
+            bincode::serde::encode_to_vec(profile, bincode::config::legacy()).unwrap()
+        };
+        let encoded = encode(&profile());
+        let path = std::env::temp_dir().join(format!("vigo-linked-rows-{}", std::process::id()));
+        // The profile sits between a header and the street buckets.
+        fs::write(&path, [&[7; 80][..], &encoded, &[9; 16]].concat()).unwrap();
+        let file = Arc::new(unsafe { Mmap::map(&File::open(&path).unwrap()) }.unwrap());
+        fs::remove_file(&path).unwrap();
+
+        // Only the whole profile decodes.
+        let end = 80 + encoded.len();
+        for (at, end) in [(80, end - 1), (80, end + 1), (81, end), (80, 80)] {
+            assert!(AccessProfile::decode(&file, at, end).is_none());
+        }
+        let mut mapped = AccessProfile::decode(&file, 80, end).unwrap();
+        assert!(matches!(mapped.linked_access, LinkedRows::Mapped { .. }));
+        assert!(matches!(
+            mapped.reverse_linked_access,
+            LinkedRows::Mapped { .. }
+        ));
+        mapped.serve_links_from(&file);
+        assert_eq!(links(&mapped).len(), 8);
+        assert_eq!(links(&mapped), links(&profile()));
+        assert_eq!(encode(&mapped), encoded);
+    }
+}
 
 #[cfg(test)]
 mod tile_range_tests {

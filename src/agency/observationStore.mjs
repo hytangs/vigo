@@ -7,7 +7,11 @@ import path from 'node:path'
 export function createObservationStore(directory) {
   mkdirSync(directory, { recursive: true })
   const db = new DatabaseSync(path.join(directory, 'network.sqlite'))
-  try { db.exec('CREATE TABLE IF NOT EXISTS observation (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL)') }
+  try {
+    db.exec('CREATE TABLE IF NOT EXISTS observation (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL)')
+    // Early versions kept much more here; give that empty space back once.
+    if (db.prepare('PRAGMA freelist_count').get().freelist_count > db.prepare('PRAGMA page_count').get().page_count / 2) db.exec('VACUUM')
+  }
   catch (error) { db.close(); throw error }
   return {
     get() {

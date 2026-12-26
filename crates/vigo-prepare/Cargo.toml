@@ -9,5 +9,6 @@ publish.workspace = true
 
 [dependencies]
 serde.workspace = true
+vigo-format = { path = "../vigo-format" }
 vigo-route = { path = "../vigo-route" }
 rusqlite = { version = "0.44.0", features = ["bundled"] }

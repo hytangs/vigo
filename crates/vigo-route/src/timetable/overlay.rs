@@ -145,16 +145,8 @@ impl TimetableKernel {
         let Self {
             stop_count: _,
             run_count: _,
-            departure_seconds: _,
-            arrival_seconds: _,
-            from_stop: _,
-            to_stop: _,
-            sequence,
-            segment_trip,
-            segment_run: _,
-            continuity_break: _,
-            can_board: _,
-            can_alight: _,
+            calls,
+            lines: _,
             trip_start: _,
             departure_offset: _,
             departure_events: _,
@@ -168,8 +160,7 @@ impl TimetableKernel {
             scan_time_offsets,
             scan_time_needs_closure,
             scan_arrivals,
-            scan_segments,
-            run_start: _,
+            run_start,
             run_end: _,
             reverse_transfer_offset: _,
             reverse_transfer_edges: _,
@@ -183,10 +174,9 @@ impl TimetableKernel {
                     profile_workspace: _,
                     journey_workspace: _,
                     terminals: _,
+                    kept_scans: _,
                 },
         } = self;
-        let sequence = sequence.view();
-        let segment_trip = segment_trip.view();
         let forbidden_same_stop = forbidden_same_stop.as_ref();
         let maximum_layer = boarding_layers(input.maximum_boardings)?;
         let first_layer = usize::from(input.maximum_boardings.is_some());
@@ -332,11 +322,10 @@ impl TimetableKernel {
                     let start = scan_time_offsets[base_time_index] as usize;
                     let end = scan_time_offsets[base_time_index + 1] as usize;
                     for connection in start..end {
-                        let segment = scan_segments[connection] as usize;
+                        let source_run = scan_events[connection].run();
+                        let trip = calls.run_trip(source_run) as i32;
                         if !input.excluded_trips.is_empty()
-                            && many_workspace.excluded_trip_generation
-                                [segment_trip[segment] as usize]
-                                == epoch
+                            && many_workspace.excluded_trip_generation[trip as usize] == epoch
                         {
                             let layers = (maximum_layer + 1 - first_layer) as u32;
                             stats.scanned_departures =
@@ -406,8 +395,12 @@ impl TimetableKernel {
                                 continue;
                             }
                             let predecessor = many_workspace.run_boarding_state[run];
-                            let board_sequence = sequence[scan_segments[boarding] as usize] as f64;
-                            let trip = segment_trip[segment] as i32;
+                            let arrival = scan_arrivals[connection];
+                            let sequence = |place: u32| {
+                                let segment = (run_start[source_run] + place) as usize;
+                                f64::from(calls.at(segment).sequence)
+                            };
+                            let board_sequence = sequence(scan_arrivals[boarding].place());
                             if connection > boarding && flags & SCAN_BRIDGE_EXIT != 0 {
                                 let bridge_stop = output_offset + event.source_stop();
                                 let bridge_state = relax_many_record(
@@ -425,7 +418,7 @@ impl TimetableKernel {
                                     2,
                                     trip,
                                     board_sequence,
-                                    sequence[segment - 1] as f64 + 0.5,
+                                    sequence(arrival.place() - 1) + 0.5,
                                     0,
                                 );
                                 if bridge_state >= 0 {
@@ -447,19 +440,17 @@ impl TimetableKernel {
                                     );
                                 }
                             }
-                            let arrival = scan_arrivals[connection];
-                            if flags & SCAN_CAN_ALIGHT == 0
-                                || f64::from(arrival.arrival) > input.horizon
-                            {
+                            let reached = f64::from(connection_departure + arrival.duration());
+                            if flags & SCAN_CAN_ALIGHT == 0 || reached > input.horizon {
                                 continue;
                             }
-                            let alight_stop = output_offset + arrival.to as usize;
+                            let alight_stop = output_offset + arrival.to();
                             let alight_state = relax_many_record(
                                 many_workspace,
                                 epoch,
                                 &mut stats,
                                 alight_stop,
-                                f64::from(arrival.arrival),
+                                reached,
                                 true,
                                 true,
                                 true,
@@ -469,7 +460,7 @@ impl TimetableKernel {
                                 2,
                                 trip,
                                 board_sequence,
-                                sequence[segment] as f64,
+                                sequence(arrival.place()),
                                 0,
                             );
                             if alight_state >= 0 {
@@ -484,7 +475,7 @@ impl TimetableKernel {
                                     &supplemental_transfer_edges,
                                     &supplemental_identity_edges,
                                     alight_stop,
-                                    f64::from(arrival.arrival),
+                                    reached,
                                     true,
                                     input.horizon,
                                     alight_state,

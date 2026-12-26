@@ -94,17 +94,12 @@ impl CoordinateKernel {
                     .map(|rows| (destination, rows.to_vec())),
             );
         }
-        let Some(index) = self.street_cch.as_mut() else {
+        let Some(index) = self.street_cch.as_ref() else {
             return Err(Error::from_reason(
                 "Rust street matrix routing requires a loaded current CCH index.",
             ));
         };
-        index.prepare_path_query();
-        let order = index
-            .path_query
-            .as_ref()
-            .expect("street CCH path query was prepared")
-            .order();
+        let names = index.names();
         let view = index.structure.view();
         let metric = index.metric.view();
         let limit = cch_distance_units(input.maximum_distance_m);
@@ -117,7 +112,7 @@ impl CoordinateKernel {
         let snapshot = &*self.snapshot;
         let terminal_access = self.terminal_access.as_deref();
         let searched = map_on_endpoint_pool(&tasks, |(destination, rows)| {
-            let mut query = cch::PathQuery::with_order(&view, &order);
+            let mut query = cch::PathQuery::with_names(&view, &names);
             let destination_snaps = &destinations.snaps[*destination];
             let destination_point = point(&input.destination_coordinates, *destination);
             query.prepare_targets(&metric, &seeds(destination_snaps), limit);
@@ -351,27 +346,22 @@ impl CoordinateKernel {
                 "Rust street matrix routing requires a loaded current CCH index.",
             ));
         };
-        let buckets = coordinate_matrix_buckets(
+        let sources = source_snaps
+            .iter()
+            .map(|snaps| {
+                snaps
+                    .iter()
+                    .map(|snap| (snap.node, cch_distance_units(snap.distance_m)))
+                    .collect()
+            })
+            .collect::<Vec<_>>();
+        cch_coordinate_distances(
             index,
+            &sources,
             &targets,
-            source_snaps.len(),
             input.maximum_distance_m,
             reverse,
-        )?;
-        for (source, source_snap_set) in source_snaps.iter().enumerate() {
-            let sources = source_snap_set
-                .iter()
-                .map(|snap| (snap.node, cch_distance_units(snap.distance_m)))
-                .collect::<Vec<_>>();
-            let row = cch_distances_to_coordinate_targets(
-                index,
-                &sources,
-                &targets,
-                input.maximum_distance_m,
-                buckets.as_ref(),
-                reverse,
-            );
-            for (target, distance) in row.iter().copied().enumerate() {
+            |source, target, distance| {
                 let (origin, destination) = if reverse {
                     (target, source)
                 } else {
@@ -407,8 +397,9 @@ impl CoordinateKernel {
                     distances_m[matrix_index] = distance;
                     ready_pairs = ready_pairs.saturating_add(1);
                 }
-            }
-        }
+                Ok(())
+            },
+        )?;
 
         Ok((
             StreetMatrixResult {

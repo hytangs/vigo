@@ -1,5 +1,5 @@
 import { type CSSProperties, type FormEvent, memo, useEffect, useMemo } from 'react'
-import { ArrowRight, Bike, Car, Grid2x2, LoaderCircle, Radar, RotateCcw, TrainFront, Waypoints, X } from 'lucide-react'
+import { ArrowRight, Bike, Car, Footprints, Grid2x2, LoaderCircle, Radar, RotateCcw, TrainFront, Waypoints, X } from 'lucide-react'
 import type { ApiProgress } from '../app/api'
 import { countRender } from '../app/renderCounts'
 import { shallowEqual, useStore } from '../app/store'
@@ -21,11 +21,12 @@ import {
   runSurfaceAnalysis,
   setAnalysisOrigin,
   setScenarioView,
+  type ReachTravelMode,
 } from '../state/analyze'
 import { clock } from '../state/clock'
 import { useStudio, useStudioRecord } from '../state/hooks'
 import { selectScenario } from '../state/scenarioEditor'
-import { activeCaseFeeds, cityGrouping, scenarioLibrary } from '../state/scenarios'
+import { activeCaseFeeds, adoptCurrentTimetables, cityGrouping, scenarioLibrary } from '../state/scenarios'
 import { preview, routingScope, selectedProject, visiblePreparationTasks } from '../state/scope'
 import { preparationState, type PreparationTask } from '../app/preparation'
 import { classNames, formatNumber, type StopMetric } from '../domain'
@@ -56,6 +57,7 @@ import {
   type ScenarioRenderMode,
   type ScenarioView,
 } from '../reach'
+import { reachAt, reachBudget } from '../reachAt'
 
 function MonteCarloSettings() {
   const settings = useStore(analyze, state => ({ reachMonteCarlo: state.reachMonteCarlo,
@@ -90,10 +92,10 @@ type AnalyzePanelProps = {
   maxWalkKm: number
   maxTransfers?: number
   walkSpeedKph: number
-  travelMode?: 'transit' | 'drive' | 'bike'
+  travelMode?: ReachTravelMode
   bike?: RoutingBikeOptions
   onBikeChange?: (value: RoutingBikeOptions) => void
-  onTravelModeChange?: (value: 'transit' | 'drive' | 'bike') => void
+  onTravelModeChange?: (value: ReachTravelMode) => void
   surfaceSampling?: 'street' | 'cell-center'
   onSurfaceSamplingChange?: (value: 'street' | 'cell-center') => void
   cutoffMinutes: number
@@ -107,6 +109,8 @@ type AnalyzePanelProps = {
   loading: boolean
   progress: ApiProgress | null
   error: string
+  /** Offered when the scenario names a timetable the City no longer has. */
+  onUpdateTimetables?: () => void
   analysis: ReachResult | null
   routingStoreAvailable: boolean
   streetGraphAvailable: boolean
@@ -161,6 +165,7 @@ function ReachSurfaceLegend({
   const timing = analysis.request.mode === 'drive'
     ? arriveBy ? 'Driving time to the destination · road-speed estimates' : 'Driving time · road-speed estimates'
     : analysis.request.mode === 'bike' ? 'Bicycle travel time · includes pushing and endpoint walks'
+    : analysis.request.mode === 'walk' ? `Walking time${arriveBy ? ' to the destination' : ''} · ${analysis.request.walkSpeedKph ?? 4.8} km/h`
     : arriveBy ? `Leave this many minutes before ${serviceTimeLabel(analysis.request.departMinutes)} · first walk ≤ ${terminalWalkKm} km` : ''
   if (!difference && renderMode === 'area') {
     const surface = view === 'scenario' ? 'scenario' : 'baseline'
@@ -175,7 +180,7 @@ function ReachSurfaceLegend({
         </div>
         <ol className="reach-band-list">
           {bands.map((band, index) => (
-            <li key={band} style={{ '--reach-band': reachBandColor(bands, index), '--reach-band-share': `${areas[index] / largest * 100}%` } as CSSProperties}>
+            <li key={band} style={{ '--reach-band': reachBandColor(analysis, band), '--reach-band-share': `${areas[index] / largest * 100}%` } as CSSProperties}>
               <span className="reach-band-label">≤ {band} min{arriveBy ? ' before' : ''}</span>
               <span className="reach-band-bar" aria-hidden="true" />
               <b>{reachDecimal(areas[index], areas[index] < 10 ? 1 : 0)} km²</b>
@@ -204,7 +209,7 @@ function ReachSurfaceLegend({
         {difference ? (
           <><span>{reachDifferenceCapMinutes}+ min slower</span><span>same</span><span>{reachDifferenceCapMinutes}+ min faster</span></>
         ) : (
-          <><span>0 min</span><span>{Number((cutoffMinutes / 2).toFixed(2))} min</span><span>{cutoffMinutes} min</span></>
+          <><span>0 min</span><span>{Number((reachBudget(analysis) / 2).toFixed(2))} min</span><span>{reachBudget(analysis)} min</span></>
         )}
       </div>
     </div>
@@ -256,7 +261,7 @@ export function ReachMetricCards({
   const arriveBy = reachArrivesBy(analysis.request)
   return (
     <div role="group" className="reach-metric-grid" aria-label={`${surface === 'baseline' ? 'Baseline' : 'Scenario'} network reach metrics`}>
-      <ResultMetric value={`${reachDecimal(areaKm2, 2)} km²`} label={arriveBy ? `sampled area to leave ≤ ${cutoffMinutes} min before` : `sampled area reached by ${cutoffMinutes} min`} />
+      <ResultMetric value={`${reachDecimal(areaKm2, 2)} km²`} label={arriveBy ? `area to leave ≤ ${cutoffMinutes} min before` : `area reached by ${cutoffMinutes} min`} />
       {(analysis.request.mode ?? 'transit') === 'transit' && !analysis.request.monteCarlo ? <ResultMetric value={stops === null ? 'Unavailable' : formatNumber(stops)} label={arriveBy ? `stops to board ≤ ${cutoffMinutes} min before` : `stops reached by ${cutoffMinutes} min`} detail={stops === null ? 'Update Reach to compute this cutoff.' : undefined} /> : null}
     </div>
   )
@@ -274,7 +279,7 @@ export function ReachTransitStatusNotice({
   const status: ReachTransitStatus | null | undefined = surface === 'scenario'
     ? analysis.summary.scenarioTransitStatus ?? analysis.summary.transitStatus
     : analysis.summary.transitStatus
-  if (!status || analysis.request.mode === 'drive' || analysis.request.mode === 'bike') return null
+  if (!status || (analysis.request.mode ?? 'transit') !== 'transit') return null
   if (analysis.request.monteCarlo) return <p className="reach-method-note">P{analysis.request.monteCarlo.percentiles?.[0] ?? 50} travel times across the departure window. Unreachable schedules remain in the distribution.</p>
   const stops = transitStopsForSelectedCutoff(analysis, surface, cutoffMinutes)
   const fullWindow = analysis.summary.maximumCutoffMinutes
@@ -340,7 +345,8 @@ export function AnalyzePanelView({
   loading,
   progress,
   error,
-  analysis,
+  onUpdateTimetables,
+  analysis: answer,
   routingStoreAvailable,
   streetGraphAvailable,
   preparationTasks,
@@ -360,6 +366,8 @@ export function AnalyzePanelView({
   onRun,
   onCancel,
 }: AnalyzePanelProps) {
+  // The answer at the time shown: every figure below follows the time slider.
+  const analysis = reachAt(answer, cutoffMinutes)
   const activeCase = cases.find((entry) => entry.id === activeCaseId) ?? cases[0]
   const interventions = activeCase?.interventions ?? []
   const hasPolicyChanges = travelMode === 'transit' && interventions.length > 0
@@ -404,7 +412,7 @@ export function AnalyzePanelView({
       <header className="inspector-head is-compact reach-analysis-switch">
         <strong>Reach</strong>
         {onTravelModeChange ? <div className="studio-tabs reach-travel-mode" role="group" aria-label="Travel mode">
-          {([['transit', 'Transit & walk', TrainFront], ['drive', 'Drive', Car], ['bike', 'Bike', Bike]] as const).map(([value, label, Icon]) => (
+          {([['transit', 'Transit & walk', TrainFront], ['walk', 'Walk', Footprints], ['drive', 'Drive', Car], ['bike', 'Bike', Bike]] as const).map(([value, label, Icon]) => (
             <button key={value} type="button" aria-label={label} title={label} aria-pressed={travelMode === value} onClick={() => onTravelModeChange(value)}>
               <Icon size={18} aria-hidden="true" />
               <span>{value === 'transit' ? 'Transit' : label}</span>
@@ -462,7 +470,7 @@ export function AnalyzePanelView({
           </div>
         </div>
 
-        <ReachSettings bike={bike} onBikeChange={onBikeChange} travelMode={travelMode} timePreference={timePreference} cutoffMinutes={cutoffMinutes} maxWalkKm={maxWalkKm} walkSpeedKph={walkSpeedKph}
+        <ReachSettings bike={bike} onBikeChange={onBikeChange} travelMode={travelMode} timePreference={timePreference} cutoffMinutes={cutoffMinutes} analysis={answer} view={view} maxWalkKm={maxWalkKm} walkSpeedKph={walkSpeedKph}
           maxTransfers={maxTransfers} surfaceSampling={surfaceSampling} hasScenarioChanges={hasPolicyChanges}
           onCutoffChange={onCutoffChange} onMaxWalkKmChange={onMaxWalkKmChange} onWalkSpeedChange={onWalkSpeedChange}
           onMaxTransfersChange={onMaxTransfersChange} onSurfaceSamplingChange={onSurfaceSamplingChange} />
@@ -487,7 +495,7 @@ export function AnalyzePanelView({
           </button>
           {loading || !canRun ? (
             <small className="reach-run-hint">
-              {loading ? (travelMode === 'drive' ? 'Computing driving times across the map…' : travelMode === 'bike' ? 'Computing bicycle times across the map…' : 'Computing the complete reached-street surface…') : setupHint}
+              {loading ? (travelMode === 'drive' ? 'Computing driving times across the map…' : travelMode === 'bike' ? 'Computing bicycle times across the map…' : travelMode === 'walk' ? 'Computing walking times along every street…' : 'Computing the complete reached-street surface…') : setupHint}
             </small>
           ) : null}
           {loading ? (
@@ -495,7 +503,7 @@ export function AnalyzePanelView({
           ) : null}
         </div>
 
-        {error ? <p className="reach-inline-note is-error" role="alert">{error}</p> : null}
+        {error ? <p className="reach-inline-note is-error" role="alert">{error}{onUpdateTimetables ? <> <button type="button" className="kit-text-button" onClick={onUpdateTimetables}>Use current timetables</button></> : null}</p> : null}
       </form>
 
       {analysis ? (
@@ -506,7 +514,7 @@ export function AnalyzePanelView({
               <small>{analysis.request.serviceDate} · {reachArrivesBy(analysis.request) ? 'arrive by ' : ''}{serviceTimeLabel(analysis.request.departMinutes)}{analysis.request.monteCarlo ? `–${serviceTimeLabel(analysis.request.monteCarlo.endMinutes)} · P${analysis.request.monteCarlo.percentiles?.[0] ?? 50}` : ''}</small>
             </div>
             <div className="reach-results-tools">
-              {(analysis.request.mode ?? 'transit') === 'transit' ? <ReachRenderModePicker renderMode={renderMode} onRenderModeChange={onRenderModeChange} /> : null}
+              {!['drive', 'bike'].includes(analysis.request.mode ?? 'transit') ? <ReachRenderModePicker renderMode={renderMode} onRenderModeChange={onRenderModeChange} /> : null}
               <ResultExportActions label="Save Reach results" resultKey={analysisExportEntries}
                 disabled={loading || analysis.diagnostics.preliminary || cutoffMinutes > analysis.summary.maximumCutoffMinutes}
                 unavailable={reachGeometryAvailable(analysisExportEntries, cutoffMinutes) ? {} : { geojson: 'Update Reach to retain geometry for this cutoff' }}
@@ -619,6 +627,7 @@ export const AnalyzePanel = memo(function AnalyzePanel() {
       loading={settings.scenarioLoading}
       progress={settings.scenarioProgress}
       error={settings.scenarioError || library.draftStorageError || (groupsError || caseFeeds.error)}
+      onUpdateTimetables={caseFeeds.outdated && !settings.scenarioError && !library.draftStorageError && !groupsError ? adoptCurrentTimetables : undefined}
       analysis={settings.reachResult}
       routingStoreAvailable={data.routingStoreAvailable}
       streetGraphAvailable={data.streetGraphAvailable}

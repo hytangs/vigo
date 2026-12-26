@@ -1,6 +1,6 @@
 # API schema
 
-Generated for VIGO 1.0.6 from `crates/vigo-model`, the types that read every public request and write every public Result. Regenerate with `npm run docs:standalone`; the documentation check fails when this page is stale.
+Generated for VIGO 1.1.0 from `crates/vigo-model`, the types that read every public request and write every public Result. Regenerate with `npm run docs:standalone`; the documentation check fails when this page is stale.
 
 Use it to look up a field. The [engine reference](../guides/rust-standalone.md) explains how requests behave, and [public results](results.md) explains how to read answers. The same definitions are in the [OpenAPI document](../standalone-openapi.json). The engine also validates what a schema cannot express, such as combinations of fields, and accepts a few fields the typed model does not list yet; the engine reference documents every accepted field.
 
@@ -585,13 +585,14 @@ How alternatives were found: requested alternatives, or a journey window.
 | Field | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
 | `arrivalSlackMinutes` | number | Yes |  |  |
-| `coverage` | string | Yes |  | `requested_time` for requested alternatives, `sampled` for a window. |
+| `coverage` | string | Yes |  | `requested_time` for requested alternatives. For a window, `complete` when one search weighed all of it, or how its minutes were sampled. |
 | `direction` | string |  |  | Window sampling direction. |
 | `maximumJourneys` | integer | Yes |  | ≥ 0. Includes the primary journey. |
 | `minutes` | number |  |  |  |
 | `ranking` | string |  |  |  |
 | `reason` | string |  |  |  |
 | `reusedSamples` | integer |  |  | ≥ 0. Window samples answered by a previously certified search. |
+| `sampledBecause` | string |  |  | Why a window meant for one search was sampled: `too_many_ways_to_compare`. |
 | `searches` | integer |  |  | ≥ 0 |
 | `status` | string |  |  | `complete` or `unavailable`. |
 | `stepMinutes` | number |  |  |  |

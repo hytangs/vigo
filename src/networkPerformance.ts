@@ -7,10 +7,8 @@ export type NetworkPerformanceProfile = {
   score: number
   title: string
   detail: string
-  segmentPointBudget: number
   stopBudget: number
   transferStopBudget: number
-  segmentBudget: number
   routeListWindowSize: number
   stats: {
     routes: number
@@ -57,10 +55,8 @@ export function buildNetworkPerformanceProfile(preview: MapPreview, options: { p
   const precisionProfile = {
     mode: 'precision',
     title: 'Precision',
-    segmentPointBudget: 90,
     stopBudget: Number.POSITIVE_INFINITY,
     transferStopBudget: Number.POSITIVE_INFINITY,
-    segmentBudget: Number.POSITIVE_INFINITY,
     routeListWindowSize: 80,
   } as const
   let profile: Omit<NetworkPerformanceProfile, 'score' | 'stats'>
@@ -75,10 +71,8 @@ export function buildNetworkPerformanceProfile(preview: MapPreview, options: { p
       mode: 'atlas',
       title: 'Atlas',
       detail: 'Complete network mode: every public service remains visible with SQLite-prepared linework.',
-      segmentPointBudget: 28,
       stopBudget: Number.POSITIVE_INFINITY,
       transferStopBudget: Number.POSITIVE_INFINITY,
-      segmentBudget: 560,
       routeListWindowSize: 44,
     }
   } else if (stats.routes > 280 || stats.stops > 3_200 || stats.stopPairs > 9_000 || score > 1_300) {
@@ -86,10 +80,8 @@ export function buildNetworkPerformanceProfile(preview: MapPreview, options: { p
       mode: 'rapid',
       title: 'Rapid',
       detail: 'Dense feed mode: all services render with bounded points per line.',
-      segmentPointBudget: 54,
       stopBudget: Number.POSITIVE_INFINITY,
       transferStopBudget: Number.POSITIVE_INFINITY,
-      segmentBudget: 1_100,
       routeListWindowSize: 60,
     }
   } else {

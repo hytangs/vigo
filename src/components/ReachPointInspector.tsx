@@ -10,7 +10,7 @@ function minutes(value: number) {
 
 const coordinateLabel = /^-?\d+(\.\d+)?\s*,\s*-?\d+(\.\d+)?$/u
 
-export function ReachPointInspector({ inspection }: { inspection: ReturnType<typeof useReachInspection> }) {
+export function ReachPointInspector({ inspection, cutoffMinutes: cutoff }: { inspection: ReturnType<typeof useReachInspection>; cutoffMinutes: number }) {
   const { point, source, plan, loading, error } = inspection
   if (!point || !source) return null
   const result = source.result, request = result.request
@@ -31,7 +31,6 @@ export function ReachPointInspector({ inspection }: { inspection: ReturnType<typ
       <p className="reach-point-note">These are departure-window and schedule samples for the selected grid cell. They do not measure observed delays.</p>
     </div>
   </aside>
-  const cutoff = Math.max(...request.cutoffsMinutes)
   // Arrive-by explains a point by the journey from it, timed to the deadline.
   const arriveBy = request.timePreference === 'arrive'
   const arrival = plan?.status === 'ready' ? plan.arriveMinutes ?? plan.departMinutes + plan.durationMinutes : null

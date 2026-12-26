@@ -13,6 +13,7 @@ import {
   prepareNationalOsmNativeStore,
 } from '../src/server/national-osm-store.mjs'
 import { buildWalkSnapshot } from './helpers/street-snapshots.mjs'
+import { originalDepartures } from './helpers/original-departures.mjs'
 import { buildNativeStreetCchIndex } from '../src/server/native-routing-kernel.mjs'
 import { startInMemoryVigoApi } from './helpers/in-memory-vigo-api.mjs'
 import { finalizeCurrentStreetFixture } from './helpers/street-fixture.mjs'
@@ -793,7 +794,7 @@ try {
   }
 
   await fs.copyFile(storePath, cacheTruthStorePath)
-  const cacheTruthStore = new DatabaseSync(cacheTruthStorePath)
+  const cacheTruthStore = originalDepartures(new DatabaseSync(cacheTruthStorePath))
   cacheTruthStore.prepare('UPDATE connections SET departure=?, arrival=? WHERE trip_id=?').run(11 * 3600 + 50 * 60, 12 * 3600, 't2')
   cacheTruthStore.close()
   await buildNationalStaticTopologySidecar({
@@ -832,7 +833,7 @@ try {
     minimumFreeBytes: 128 * 1024 * 1024,
   })
 
-  const earlyShortcutStore = new DatabaseSync(transferShortcutStorePath)
+  const earlyShortcutStore = originalDepartures(new DatabaseSync(transferShortcutStorePath))
   earlyShortcutStore.prepare('INSERT INTO routes VALUES(?,?,?,?,?)').run('R-EARLY', 'EARLY', 'Early transfer trap', 3, 'cc00cc')
   earlyShortcutStore.prepare('INSERT INTO trips VALUES(?,?,?,?)').run('early-transfer-trap', 'R-EARLY', 'S', '0')
   earlyShortcutStore.prepare('INSERT INTO connections VALUES(?,?,?,?,?,?,?,?,?)')
@@ -845,7 +846,7 @@ try {
   })
 
   await fs.copyFile(transferShortcutStorePath, transferOnlyStorePath)
-  const transferOnlyStore = new DatabaseSync(transferOnlyStorePath)
+  const transferOnlyStore = originalDepartures(new DatabaseSync(transferOnlyStorePath))
   transferOnlyStore.exec('DELETE FROM connections; DELETE FROM trips;')
   transferOnlyStore.close()
   await buildNationalStaticTopologySidecar({
@@ -866,7 +867,7 @@ try {
   legacyAccessStore.close()
 
   await fs.copyFile(storePath, parentModeAccessStorePath)
-  const parentModeAccessStore = new DatabaseSync(parentModeAccessStorePath)
+  const parentModeAccessStore = originalDepartures(new DatabaseSync(parentModeAccessStorePath))
   parentModeAccessStore.prepare('INSERT INTO stops VALUES(?,?,?,?,?,?,?)').run('A_PARENT', 'Alpha station', 47, 8, null, 1, null)
   parentModeAccessStore.prepare('UPDATE stops SET parent_station=? WHERE stop_id=?').run('A_PARENT', 'A')
   parentModeAccessStore.prepare('UPDATE stops SET lon=? WHERE stop_id=?').run(8.002, 'A')
@@ -933,7 +934,7 @@ try {
   assert.equal(gapBuild.connectionCount, 2, 'Untimed intermediate stops must bridge adjacent timed anchors without disconnecting the trip.')
 
   await fs.copyFile(gapStorePath, legacyGapStorePath)
-  const legacyGapStore = new DatabaseSync(legacyGapStorePath)
+  const legacyGapStore = originalDepartures(new DatabaseSync(legacyGapStorePath))
   legacyGapStore.exec('DELETE FROM connections;')
   const insertLegacyGapConnection = legacyGapStore.prepare('INSERT INTO connections VALUES(?,?,?,?,?,?,?,?,?)')
   insertLegacyGapConnection.run(8 * 3600, 8 * 3600 + 10 * 60, 'gt', 'GR', 'GS', '0', 'G0', 'G1', 1)
@@ -942,7 +943,7 @@ try {
   await rebuildFixtureRoutingDerivedArtifacts(legacyGapStorePath)
 
   await fs.copyFile(gapStorePath, sectionGapStorePath)
-  const sectionGapStore = new DatabaseSync(sectionGapStorePath)
+  const sectionGapStore = originalDepartures(new DatabaseSync(sectionGapStorePath))
   sectionGapStore.exec('DELETE FROM connections; DELETE FROM trips;')
   sectionGapStore.prepare('INSERT INTO routes VALUES(?,?,?,?,?)').run('UR', 'U', 'Gap connector', 2, '336699')
   sectionGapStore.prepare('INSERT INTO trips VALUES(?,?,?,?)').run('gt', 'GR', 'GS', '0')
@@ -1122,7 +1123,7 @@ try {
   disposeNationalGtfsStore(matrixCycleStorePath)
 
   await fs.copyFile(storePath, matrixUpperBoundStorePath)
-  const matrixUpperBoundStore = new DatabaseSync(matrixUpperBoundStorePath)
+  const matrixUpperBoundStore = originalDepartures(new DatabaseSync(matrixUpperBoundStorePath))
   matrixUpperBoundStore.prepare('INSERT INTO routes VALUES(?,?,?,?,?)').run('R3', '3', 'Alpha Charlie direct', 2, '339966')
   matrixUpperBoundStore.prepare('INSERT INTO trips VALUES(?,?,?,?)').run('direct', 'R3', 'S', '0')
   matrixUpperBoundStore.prepare('INSERT INTO connections VALUES(?,?,?,?,?,?,?,?,?)')
@@ -1181,7 +1182,7 @@ try {
   await rebuildFixtureRoutingDerivedArtifacts(migratedStorePath)
 
   await fs.copyFile(migratedStorePath, transferSlackStorePath)
-  const transferSlackStore = new DatabaseSync(transferSlackStorePath)
+  const transferSlackStore = originalDepartures(new DatabaseSync(transferSlackStorePath))
   transferSlackStore.prepare("UPDATE connections SET departure=?, arrival=? WHERE route_id LIKE '%B'").run(498 * 60, 508 * 60)
   transferSlackStore.close()
   await rebuildFixtureRoutingDerivedArtifacts(transferSlackStorePath)

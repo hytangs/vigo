@@ -16,6 +16,7 @@ import {
   type ScenarioLibrary,
 } from './scenarioLibrary'
 import type { CityDataGrouping, CityDataGroups } from './cityDataGroups'
+import { emptyCityId } from './projectState'
 
 export type ScenarioSaveState = 'loading' | 'saved' | 'unsaved' | 'saving' | 'error' | 'unavailable'
 
@@ -94,6 +95,7 @@ export function useScenarioLibrary(project: VigoProject) {
   }, [project, projectId, stored.projectId])
 
   useEffect(() => {
+    if (projectId === emptyCityId) return
     const controller = new AbortController()
     const settled = leavingSaves.get(projectId) ?? Promise.resolve()
     settled.catch(() => {}).then(() => loadScenarioLibrary(projectId, controller.signal)).then(({ library, revision }) => {

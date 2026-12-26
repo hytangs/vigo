@@ -3,12 +3,11 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { AgencyContext, serviceEpoch, localDate, rawId } from '../src/agency/agencyContext.mjs'
+import { AgencyContext, serviceEpoch, localDate, rawId, scopeOf } from '../src/agency/agencyContext.mjs'
 
 import { deriveOperationalState } from '../src/agency/realtimeIntelligence.mjs'
 import { matchCall, tripCalls } from '../src/agency/routeOperations.mjs'
 import { stopBoard } from '../src/agency/stopBoard.mjs'
-import { scheduledServiceWindow } from '../src/agency/serviceWindow.mjs'
 import { WeightedLruCache } from '../src/server/weighted-lru-cache.mjs'
 import { createAgencyFixture, observationTime, realtimeFixture, tripUpdate } from './fixtures/agency.mjs'
 
@@ -21,19 +20,20 @@ try {
   db.exec("INSERT INTO calendar_dates VALUES('S',20260914,2)")
   db.close()
   context = new AgencyContext(file, 'City X')
-  const trip = context.tripById.get('T1'), statement = context.referenceDepartures
-  const reference = (date, from, to) => statement.all('A', from, to).filter(row => context.activeServices(date).has(row.service_id))
+  const trip = context.tripById.get('T1'), statement = context.db.prepare('SELECT trip_id, service_id, departure, stop_sequence FROM connections WHERE from_stop_id=? AND departure BETWEEN ? AND ? ORDER BY departure, trip_id')
+  const reference = (date, from, to) => statement.all('A', from, to).filter(row => context.activeServices(date).has(row.service_id)).map(row => ({ ...row }))
   for (let seconds = 0; seconds <= 180; seconds++) {
     const from = 43500 + seconds, to = 44700 + seconds
     assert.deepEqual(context.expectedDepartures(trip, 'A', '2026-09-13', from, to), reference('2026-09-13', from, to), 'Moving exact bounds must match an uncached SQL read, including inclusive endpoints.')
   }
   assert.deepEqual(context.expectedDepartures(trip, 'A', '2026-09-14', 43500, 44700), [], 'Calendar exceptions remain part of the cache identity.')
   assert.deepEqual(context.expectedDepartures({ ...trip, direction_id: '1' }, 'A', '2026-09-13', 43500, 44700), [], 'Directions cannot share filtered timetable rows.')
-  context.referenceCache = new WeightedLruCache({ maxEntries: 2 })
+  context.referenceCache = new WeightedLruCache({ maxEntries: 1 })
+  context.expectedDepartures({ ...trip, direction_id: '1' }, 'A', '2026-09-13', 43500, 44700)
   for (const [from, to] of [[43500, 44700], [43199, 43200], [46800, 46801], [43500, 44700]]) {
     assert.deepEqual(context.expectedDepartures(trip, 'A', '2026-09-13', from, to), reference('2026-09-13', from, to))
   }
-  assert.equal(context.referenceCache.size, 2)
+  assert.equal(context.referenceCache.size, 1)
   assert.ok(context.referenceCache.snapshot().evictions > 0, 'Eviction is exercised, not just configured.')
   context.tripCache = new WeightedLruCache({ maxEntries: 1 })
   const first = tripCalls(context, 'T1')
@@ -108,34 +108,33 @@ try {
   assert.ok(board.rows.some(row => row.tripId === 'T2' && row.status === 'live'))
   assert.equal(board.rows.find(row => row.tripId === 'T1').status, 'scheduled', 'A trip at another station still makes an unscoped identity ambiguous.')
 
-  // Retain the previous full-scan definition as an independent oracle for
-  // interval boundaries, active-calendar ordering and frequency exclusions.
+  // Around the last date of the calendar, the earlier trips still running are
+  // those a scan of the whole timetable finds.
   const spans = context.db.prepare('SELECT trip_id, MIN(departure) AS first, MAX(arrival) AS last FROM connections GROUP BY trip_id').all()
-  const originalWindow = (from, to) => {
-    const trips = [], excluded = new Set()
-    const noon = Date.parse(`${localDate(from, context.timezone)}T12:00:00Z`)
-    for (let offset = -Math.ceil(Math.max(...spans.map(row => row.last)) / 86400); ; offset++) {
-      const serviceDate = new Date(noon + offset * 86400000).toISOString().slice(0, 10)
-      if (serviceDate > localDate(to, context.timezone)) break
-      const epoch = serviceEpoch(serviceDate, context.timezone), active = context.activeServices(serviceDate)
-      for (const row of spans) {
-        const trip = context.tripById.get(row.trip_id)
-        if (!trip || !active.has(trip.service_id)) continue
-        const seconds = Math.max(0, Math.min(to, epoch + row.last) - Math.max(from, epoch + row.first))
-        if (!seconds) continue
-        if (context.frequencyTrips.has(trip.trip_id)) { excluded.add(trip.trip_id); continue }
-        trips.push({ key: JSON.stringify([trip.trip_id, serviceDate]), tripId: trip.trip_id, routeId: trip.route_id, directionId: trip.direction_id, serviceDate, seconds, startsAt: epoch + row.first, endsAt: epoch + row.last })
-      }
-    }
-    return { trips, excludedFrequencyTemplates: excluded.size }
+  const scanned = (now) => {
+    const today = localDate(now, context.timezone)
+    return [1, 2].some(day => {
+      const date = new Date(Date.parse(`${today}T12:00:00Z`) - day * 86400000).toISOString().slice(0, 10)
+      const epoch = serviceEpoch(date, context.timezone), active = context.activeServices(date)
+      return spans.some(({ trip_id, first, last }) => {
+        const trip = context.tripById.get(trip_id)
+        return trip && scopeOf(trip_id) === '' && active.has(trip.service_id) && !context.frequencyTrips.has(trip_id)
+          && Math.min(now + 1, epoch + last) - Math.max(now, epoch + first) > 0
+      })
+    })
   }
-  for (const [date, zone] of [['2026-09-13', 'Etc/UTC'], ['2026-09-14', 'Etc/UTC'], ['2026-09-13', 'Asia/Kathmandu'], ['2026-11-01', 'America/New_York']]) {
+  const seen = new Set()
+  for (const zone of ['Etc/UTC', 'Asia/Kathmandu', 'America/New_York']) {
     context.timezone = zone
-    const start = serviceEpoch(date, zone)
-    for (const [from, to] of [[0, 1800], [43500, 43900], [44040, 44400], [86300, 88000], [0, 86400], [43500, 43500]]) {
-      assert.deepEqual(scheduledServiceWindow(context, start + from, start + to), originalWindow(start + from, start + to))
+    context.earlierRuns.clear()
+    const start = serviceEpoch(context.coverage(serviceEpoch('2026-09-13', zone)).lastDate, zone) + 86400
+    for (const seconds of [0, 299, 300, 450, 599, 600, 601, 3600, 86400]) {
+      const { sources } = context.coverage(start + seconds), status = sources.find(source => source.scope === '').status
+      assert.equal(status, scanned(start + seconds) ? 'continuing_service' : 'outside_dates')
+      seen.add(status)
     }
   }
+  assert.equal(seen.size, 2, 'The night trip runs past the last date and ends')
 
 } finally { context?.close(); await fs.rm(scopedDirectory, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }) }
-console.log('Agency efficiency: exact window reuse, bounded eviction, timezone results, indexed matching, scoped timetable reads, calendar parity and advancing freshness passed.')
+console.log('Agency efficiency: continuing service, bounded eviction, timezone results, indexed matching, scoped timetable reads, calendar parity and advancing freshness passed.')

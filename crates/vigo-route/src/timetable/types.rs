@@ -90,7 +90,7 @@ pub struct TimetableArriveByQueryInput {
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct TimetableArriveByQueryResult {
     pub supported: bool,
     pub status: String,

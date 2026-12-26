@@ -8,6 +8,7 @@ use crate::{Error, Result};
 use rusqlite::{Connection, OptionalExtension};
 use std::path::Path;
 use std::time::Instant;
+use vigo_format::departures;
 use vigo_format::js::Js;
 
 pub fn create_schema(db: &Connection) -> Result<()> {
@@ -154,33 +155,18 @@ fn text_of(value: rusqlite::types::ValueRef) -> String {
 
 /// `rebuildStopAccessRoles(db)`: the number of stops that can board or alight.
 pub fn rebuild_stop_access_roles(db: &Connection) -> Result<i64> {
-    let has_permissions = exists(
-        db,
-        "SELECT 1 AS present FROM sqlite_master WHERE type='table' AND name='connection_permissions'",
-    )?;
-    let service_connections = if exists(
+    let mut calls = departures::all_calls(db)?;
+    if exists(
         db,
         "SELECT 1 FROM sqlite_master WHERE name='headway_connections'",
     )? {
-        "(SELECT * FROM connections UNION ALL SELECT * FROM headway_connections)"
-    } else {
-        "connections"
-    };
-    let permission_join = if has_permissions {
-        "LEFT JOIN connection_permissions AS permission ON permission.trip_id=connection.trip_id AND permission.stop_sequence=connection.stop_sequence"
-    } else {
-        ""
-    };
-    let board = if has_permissions {
-        "COALESCE(permission.can_board, 1)"
-    } else {
-        "1"
-    };
-    let alight = if has_permissions {
-        "COALESCE(permission.can_alight, 1)"
-    } else {
-        "1"
-    };
+        calls = format!(
+            "(SELECT from_stop_id,to_stop_id,can_board,can_alight FROM {calls}
+              UNION ALL SELECT c.from_stop_id,c.to_stop_id,p.can_board,p.can_alight
+              FROM headway_connections c LEFT JOIN connection_permissions p
+                ON p.trip_id=c.trip_id AND p.stop_sequence=c.stop_sequence)"
+        );
+    }
     db.execute_batch(&format!(
         "CREATE TABLE IF NOT EXISTS stop_access_roles(
       stop_id TEXT PRIMARY KEY,
@@ -189,9 +175,9 @@ pub fn rebuild_stop_access_roles(db: &Connection) -> Result<i64> {
     ) WITHOUT ROWID;
     DELETE FROM stop_access_roles;
     INSERT OR IGNORE INTO stop_access_roles(stop_id, can_board, can_alight)
-    SELECT connection.from_stop_id, 1, 0 FROM {service_connections} AS connection {permission_join} WHERE {board}=1;
+    SELECT from_stop_id, 1, 0 FROM {calls} WHERE COALESCE(can_board, 1)=1;
     INSERT INTO stop_access_roles(stop_id, can_board, can_alight)
-    SELECT connection.to_stop_id, 0, 1 FROM {service_connections} AS connection {permission_join} WHERE {alight}=1
+    SELECT to_stop_id, 0, 1 FROM {calls} WHERE COALESCE(can_alight, 1)=1
     ON CONFLICT(stop_id) DO UPDATE SET can_alight=1;"
     ))?;
     Ok(db.query_row(
@@ -201,12 +187,10 @@ pub fn rebuild_stop_access_roles(db: &Connection) -> Result<i64> {
     )?)
 }
 
-/// `createRoutingStoreIndexes(db, { forCity })`.
-pub fn create_indexes(db: &Connection, for_city: bool) -> Result<()> {
+/// `createRoutingStoreIndexes(db)`.
+pub fn create_indexes(db: &Connection) -> Result<()> {
+    db.execute_batch(&stop_modes(&departures::all_calls(db)?))?;
     db.execute_batch(ROUTING_STORE_INDEXES)?;
-    if !for_city {
-        db.execute_batch(RAW_SQL_DEPARTURE_INDEX)?;
-    }
     rebuild_stop_access_roles(db)?;
     db.execute_batch(ROUTE_SERVICE_CATALOG_SCHEMA)?;
     db.execute_batch(ROUTE_SERVICE_CATALOG_REFRESH)?;
@@ -222,8 +206,8 @@ fn upsert(db: &Connection, key: &str, value: &Js) -> Result<()> {
     Ok(())
 }
 
-/// `compactNationalGtfsRuntimeStore(storePath)`: drop the raw departure
-/// index, mark it deferred, VACUUM, and retire derived sidecars.
+/// `compactNationalGtfsRuntimeStore(storePath)`: drop the departure index of
+/// older imports, mark it deferred, VACUUM, and retire derived sidecars.
 pub fn compact_runtime_store(store: &Path) -> Result<Js> {
     let resolved = resolve(store);
     let already_deferred = admit_compiler_input(&resolved)?
@@ -277,6 +261,7 @@ pub fn compact_runtime_store(store: &Path) -> Result<Js> {
         };
         if suffix == "static-topology.sqlite"
             || suffix == "access-context.bin"
+            || suffix == "access-context.columns.bin"
             || kernel("active-service-kernel.")
             || kernel("native-access-profile.")
         {
@@ -327,9 +312,6 @@ pub fn ensure_stop_access_roles(store: &Path) -> Result<Js> {
             .with("schemaVersion", STOP_ACCESS_ROLE_INDEX_VERSION)
             .with("stopCount", retained)
             .with("buildMs", elapsed(started)));
-    }
-    if metadata.get("departureIndexState").and_then(Js::as_str) != Some("deferred") {
-        db.execute_batch(RAW_SQL_DEPARTURE_INDEX)?;
     }
     db.execute_batch("PRAGMA busy_timeout=5000; BEGIN IMMEDIATE;")?;
     let stop_count = match (|| -> Result<i64> {

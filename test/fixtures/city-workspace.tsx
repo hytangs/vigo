@@ -1,3 +1,4 @@
+import { citySignatureUrl } from '../../src/components/studio/presentation'
 import packageInfo from '../../package.json'
 import React, { useState } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -66,12 +67,12 @@ const select = value => flushSync(() => { const node = document.querySelector('#
 window.checkCities = async () => {
   const preview = document.createElement('div')
   const thumbnail = createRoot(preview)
-  const render = revision => flushSync(() => thumbnail.render(<NetworkSignature projectId="boston" revision={revision} />))
+  const render = revision => flushSync(() => thumbnail.render(<NetworkSignature url={citySignatureUrl('boston', revision, 1)} />))
   render('a')
   flushSync(() => preview.querySelector('img').dispatchEvent(new Event('error')))
   assert(preview.textContent.includes('Preview unavailable'), 'A failed thumbnail should explain the empty space')
   render('b')
-  assert(preview.querySelector('img')?.src.endsWith('v=2:b'), 'An updated network must retry its preview')
+  assert(preview.querySelector('img')?.src.endsWith(citySignatureUrl('boston', 'b', 1)), 'An updated network must retry its preview')
   flushSync(() => thumbnail.unmount())
 
   flushSync(() => window.fixture.setView('library-access'))

@@ -1,12 +1,13 @@
 import type { OperationalEvent } from '../agency/types'
 import { apiJson } from '../app/api'
-import { mergeGtfsRouteAnalysis, routeHasCompleteGtfsAnalysis, type GtfsRouteAnalysis } from '../app/gtfsAnalysis'
+import { mergeGtfsRouteAnalysis, routeHasCompleteGtfsAnalysis } from '../app/gtfsAnalysis'
 import { previewForSelectedRoute } from '../app/mapPresentation'
 import { rememberRoute } from '../app/navigationMemory'
 import { readyScheduleFeeds, scheduleFeedReady } from '../app/networkSchedule'
 import { findNetworkRoute, findNetworkStop, networkRouteId } from '../app/networkSelection'
 import { bundleFeedId } from '../app/projectState'
 import type { RealtimeInspectRequest } from '../app/realtime'
+import { openRouteAnalysis, type SentRouteAnalysis } from '../app/scheduledTrips'
 import { createStore, memoizeLast } from '../app/store'
 import type { TripTarget } from '../components/StopArrivalBoard'
 import type { MapScope } from '../components/studio/presentation'
@@ -118,12 +119,17 @@ export const focusedMapPreview = () => focusedMapPreviewOf(preview(), selectedRo
 /** Network shows the full scheduled day; other workspaces honor the status filter. */
 export const workbenchMapPreview = () => shell.get().activeRouteTool === 'agency' && network.get().vehicleMode === 'schedule' ? preview() : visiblePreview()
 
+const scheduleRequest = (entry: RouteMetric, activeFeedId: string) => ({
+  feedId: activeFeedId === bundleFeedId ? entityFeedScope(entry.id) : activeFeedId,
+  routeId: entry.routeId || entry.id,
+})
+const scheduleRequestId = ({ feedId, routeId }: { feedId: string; routeId: string }) => `${feedId}/${routeId}`
+
 const scheduleRequestsKeyOf = memoizeLast((routes: RouteMetric[], activeFeedId: string, readyFeeds: string) => JSON.stringify([...new Map(routes.map((entry) => {
-  const feedId = activeFeedId === bundleFeedId ? entityFeedScope(entry.id) : activeFeedId
-  const routeId = entry.routeId || entry.id
-  return [`${feedId}/${routeId}`, { feedId, routeId }] as const
+  const request = scheduleRequest(entry, activeFeedId)
+  return [scheduleRequestId(request), request] as const
 })).values()].filter(request => scheduleFeedReady(readyFeeds, request.feedId))
-  .sort((a, b) => `${a.feedId}/${a.routeId}`.localeCompare(`${b.feedId}/${b.routeId}`))))
+  .sort((a, b) => scheduleRequestId(a).localeCompare(scheduleRequestId(b)))))
 
 /**
  * Every route's feed and id in the scoped preview whose timetable store is
@@ -131,6 +137,14 @@ const scheduleRequestsKeyOf = memoizeLast((routes: RouteMetric[], activeFeedId: 
  * finish, which starts the load without a retry.
  */
 export const scheduleRequestsKey = () => scheduleRequestsKeyOf(preview().routes, city.get().activeFeedId, readyScheduleFeeds(selectedProject()))
+
+/** The routes of a full-day load that the scoped preview still lacks for its date. */
+export function missingScheduleRequests({ requests, serviceDate }: ScheduleLoadRequest) {
+  const current = preview()
+  const missing = new Set(current.routes.filter((entry) => !routeHasCompleteGtfsAnalysis(entry, current, serviceDate))
+    .map((entry) => scheduleRequestId(scheduleRequest(entry, city.get().activeFeedId))))
+  return requests.filter((request) => missing.has(scheduleRequestId(request)))
+}
 
 let routeAnalysisAbort: AbortController | null = null
 let routeAnalysisKey = ''
@@ -163,18 +177,20 @@ export async function loadGtfsRouteAnalysis(routeMetric: RouteMetric, selectedId
   routeAnalysisRequestId = requestId
   network.set({ routeAnalysisRouteId: selectedId, routeAnalysisError: '' })
   try {
-    const result = await apiJson<{ feedId: string; analysis: GtfsRouteAnalysis }>(
+    const result = await apiJson<{ feedId: string; analyses: [SentRouteAnalysis | null] }>(
       `/api/projects/${encodeURIComponent(projectId)}/gtfs-route-analysis`,
       {
         method: 'POST',
         signal: controller.signal,
-        body: JSON.stringify({ feedId, routeId, serviceDate }),
+        body: JSON.stringify({ feedId, routeIds: [routeId], serviceDate }),
       },
     )
     if (controller.signal.aborted || routeAnalysisRequestId !== requestId) return
+    if (!result.analyses[0]) throw new Error('No scheduled service patterns were found for this route.')
+    const analysis = openRouteAnalysis(result.analyses[0], serviceDate)
     updateProjects((current) => current.map((project) => (
       project.id === projectId
-        ? mergeGtfsRouteAnalysis(project, result.feedId, result.analysis)
+        ? mergeGtfsRouteAnalysis(project, result.feedId, analysis)
         : project
     )))
     network.set({ routeAnalysisRouteId: '', routeAnalysisError: '' })
@@ -195,7 +211,6 @@ export function rememberSelectedRoute(routeId: string) {
 
 const networkLayerDefaults = {
   routes: true,
-  segments: false,
   stops: true,
   transfers: false,
   coverage: false,

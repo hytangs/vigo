@@ -21,6 +21,7 @@ import { buildWalkSnapshot } from './helpers/street-snapshots.mjs'
 import { finalizeCurrentStreetFixture } from './helpers/street-fixture.mjs'
 import { normalizeRoutingPointIdentities } from '../src/server/routing-point-identity.mjs'
 import { startInMemoryVigoApi } from './helpers/in-memory-vigo-api.mjs'
+import { createSsrTestServer } from './helpers/ssr-test-server.mjs'
 import { readGtfsRouteAnalysis } from '../src/server/gtfs-analysis-store.mjs'
 import { nativePreliminaryRequest, nativeReachRangeRequest, studioReachRange } from '../src/server/studio-reach-ranges.mjs'
 import { validateReachRequest } from '../src/server/reach.mjs'
@@ -35,6 +36,7 @@ const storePath = path.join(metaRoot, 'routing', 'fixture.sqlite')
 const streetStorePath = path.join(metaRoot, 'osm', 'street-index.sqlite')
 const mergedStorePath = path.join(folder, 'merged.sqlite')
 let apiRuntime
+let studio
 
 async function createRoutingFixture() {
   const zip = new JSZip()
@@ -292,6 +294,62 @@ try {
     assert.equal(precise.result.request.maxTransfers, 0)
     assert.equal(precise.result.summary.transitStopsByCutoff[0].cutoffMinutes, cutoff)
   }
+  // Walking alone goes as far as the longest cutoff allows; a set limit holds.
+  const walking = { ...boundaryRequest, mode: 'walk', walkSpeedKph: 4.8, cutoffsMinutes: [15, 30], rasterSize: 48,
+    includePreliminary: false, includeStreetEdges: false }
+  delete walking.maxWalkKm
+  const walkReach = (await endpoint('reach', walking)).result
+  assert.equal(walkReach.request.maxWalkKm, 2.45, 'A walking Reach must not stop at the transit walk limit')
+  assert.equal(walkReach.surface.reachability.mode, 'total-elapsed-walk')
+  assert.equal(walkReach.summary.transitStatus.status, 'walk_only')
+  assert.equal((await endpoint('reach', { ...walking, maxWalkKm: 0.4 })).result.request.maxWalkKm, 0.4)
+  assert.equal(validateReachRequest({ mode: 'transit', origin: selectedOrigin, serviceDate: '2026-07-20' }).maxWalkKm, 1.2)
+  // The reported area is the shaded land; cells stay the street samples.
+  const walkArea = walkReach.surface.areaMetrics.baseline
+  for (const entry of walkArea.byCutoff) {
+    assert(entry.reachablePixels > 0)
+    assert(entry.areaKm2 >= entry.reachablePixels * walkArea.pixelAreaKm2 - 1e-9, JSON.stringify(entry))
+  }
+  // Studio reads any earlier quarter minute from an answer. It must equal the
+  // answer to a request for that time, for each side of a comparison.
+  studio = await createSsrTestServer({ configFile: false })
+  globalThis.window = { atob }
+  const { inflateReachResult } = await studio.ssrLoadModule('/src/reach.ts')
+  const { reachAt, reachAreaCurve, reachHolds } = await studio.ssrLoadModule('/src/reachAt.ts')
+  const express = { id: 'express', name: 'Express', operation: 'add', scheduleMode: 'frequency', bidirectional: false,
+    timeModel: 'preserve-scheduled', startMinutes: 420, endMinutes: 540, headwayMinutes: 5, segmentRuntimeMinutes: [3],
+    stops: [{ id: 'O', stopId: 'O', label: 'Origin', coordinate: [8, 47], source: 'stop' }, { id: 'X', stopId: 'X', label: 'Mixed X', coordinate: [8.015, 47], source: 'stop' }] }
+  const transitReach = { ...boundaryRequest, maxWalkKm: 0.6, rasterSize: 48, includePreliminary: false, includeStreetEdges: false }
+  for (const [name, asked] of Object.entries({ transit: transitReach, comparison: { ...transitReach, scenario: { id: 'express', name: 'Express', services: [express] } }, walk: walking })) {
+    const held = inflateReachResult((await endpoint('reach', { ...asked, cutoffsMinutes: [40] })).result)
+    for (const minutes of [2.25, 9, 17.5, 30]) {
+      const read = reachAt(held, minutes)
+      const direct = inflateReachResult((await endpoint('reach', { ...asked, cutoffsMinutes: [minutes, 40] })).result)
+      for (const surface of ['baseline', 'scenario']) {
+        const where = `${name} ${surface} at ${minutes} min`
+        const at = (metrics) => metrics[surface].byCutoff.find(entry => entry.cutoffMinutes === minutes)
+        const rings = ({ surface: { areas } }) => areas[surface].features.filter(feature => feature.properties.cutoffMinutes === minutes)
+          .flatMap(({ geometry: { type, coordinates } }) => type === 'Polygon' ? [coordinates.length] : coordinates.map(polygon => polygon.length)).sort()
+        assert.deepEqual(at(read.surface.areaMetrics), at(direct.surface.areaMetrics), where)
+        assert(rings(read).length > 0)
+        assert.deepEqual(rings(read), rings(direct), `${where}: polygons and their holes`)
+        const stops = surface === 'baseline' ? 'transitStopsByCutoff' : 'scenarioTransitStopsByCutoff'
+        if (name !== 'walk') assert.equal(read.summary[stops].at(-1).stops, direct.summary[stops][0].stops, `${where}: stops`)
+      }
+    }
+    if (name === 'comparison') assert(held.summary.improvedPixels > 0, 'The added line must change the map')
+    assert(reachHolds(held, 7.75) && !reachHolds(held, 7.8) && !reachHolds(held, 41), 'An answer holds every quarter minute it was asked for')
+    const curve = reachAreaCurve(held, 'baseline')
+    assert.equal(curve.length, 40)
+    assert(curve.every(({ areaKm2 }, index) => !index || areaKm2 >= curve[index - 1].areaKm2))
+    assert.equal(curve.at(-1).areaKm2, held.surface.areaMetrics.baseline.byCutoff[0].areaKm2)
+  }
+  // A percentile of sampled departures is a surface like any other, without stops.
+  const held = inflateReachResult(simulated.result)
+  const direct = inflateReachResult((await endpoint('reach', { ...boundaryRequest, cutoffsMinutes: [10, 20], rasterSize: 48,
+    includePreliminary: false, includeStreetEdges: false, monteCarlo: simulated.result.request.monteCarlo })).result)
+  assert.deepEqual(reachAt(held, 10).surface.areaMetrics.baseline.byCutoff.at(-1), direct.surface.areaMetrics.baseline.byCutoff[0])
+  assert.deepEqual(reachAt(held, 10).summary.transitStopsByCutoff, [])
   const editedReplacement = { ...replacement, timeModel: 'infer-road', segmentDistancesKm: [1, 1],
     addedStopDwellMinutes: 0.35, stops: [
       { id: 'O', stopId: 'O', baselineStopIndex: 0, coordinate: [8, 47], editStatus: 'baseline' },
@@ -370,6 +428,7 @@ try {
 
   console.log(JSON.stringify({ ok: true, scope: 'Reach request identity, Studio range adapters and the HTTP Reach boundary' }, null, 2))
 } finally {
+  await studio?.close()
   await apiRuntime?.stop()
   disposeNationalGtfsStore(storePath)
   disposeNationalGtfsStore(mergedStorePath)

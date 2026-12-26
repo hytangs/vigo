@@ -392,12 +392,6 @@
   }
 }
 
-/* macOS owns window chrome in the packaged app. Keep the web header focused on
-   City context. */
-[data-vigo-desktop="macos"] .topbar-mark-button {
-  display: none;
-}
-
 [data-vigo-desktop="macos"] .topbar-brand b {
   font-size: 0.86rem;
   font-weight: 680;

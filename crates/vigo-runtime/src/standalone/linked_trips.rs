@@ -6,6 +6,8 @@ use crate::realtime::TimetableNames;
 use rusqlite::Connection;
 use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
+use std::iter::repeat_n;
+use std::ops::Range;
 use std::sync::Arc;
 use vigo_format::{IdMap, ServiceTimetableResult};
 
@@ -311,9 +313,7 @@ impl CandidateCache {
         self.opening = std::thread::Builder::new()
             .name("vigo-live-links".into())
             .spawn(move || {
-                let db =
-                    Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                        .ok()?;
+                let db = vigo_format::open_reader(path).ok()?;
                 load_explicit(&db).ok().map(Arc::new)
             })
             .ok();
@@ -351,9 +351,7 @@ impl CandidateCache {
         std::thread::Builder::new()
             .name("vigo-first-links".into())
             .spawn(move || {
-                let db =
-                    Connection::open_with_flags(&store, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                        .ok()?;
+                let db = vigo_format::open_reader(&store).ok()?;
                 let _ = db.execute_batch("PRAGMA mmap_size=268435456;");
                 let (_, reused) = pending.candidates(&db, store.to_str()?, &services).ok()?;
                 if !reused && let Some(cache) = cache {
@@ -504,13 +502,13 @@ fn load_explicit(db: &Connection) -> Result<Explicit> {
     // The (trip_id, stop_sequence) key answers MAX with an endpoint lookup.
     // Joining every connection before grouping repeatedly scanned entire
     // trips just to find their terminal sequence.
-    let mut statement = db.prepare(
-        "SELECT l.from_trip_id,l.to_trip_id,
-          (SELECT MAX(stop_sequence) FROM connections WHERE trip_id=l.from_trip_id) AS terminal,
-          (SELECT MIN(stop_sequence) FROM connections WHERE trip_id=l.to_trip_id)
+    let [_, last] = vigo_format::departures::terminal_sequences(db, "l.from_trip_id")?;
+    let [first, _] = vigo_format::departures::terminal_sequences(db, "l.to_trip_id")?;
+    let mut statement = db.prepare(&format!(
+        "SELECT l.from_trip_id,l.to_trip_id,{last} AS terminal,{first}
           FROM trip_links l WHERE l.transfer_type=4 AND terminal IS NOT NULL
-          GROUP BY l.from_trip_id,l.to_trip_id ORDER BY l.from_trip_id,l.to_trip_id",
-    )?;
+          GROUP BY l.from_trip_id,l.to_trip_id ORDER BY l.from_trip_id,l.to_trip_id"
+    ))?;
     for row in statement.query_map([], |r| {
         Ok(Candidate {
             from: r.get(0)?,
@@ -761,9 +759,27 @@ fn compile(
     a: &mut ServiceTimetableResult,
     names: &mut TimetableNames,
 ) -> Result<Links> {
-    compile_with_previous(candidates, a, names, None, false, None, None)
+    compile_with_previous(candidates, a, names, None, false, None, None, &mut || false)
 }
 
+/// A timetable column holding `ranges` of `source`, then `rest`.
+fn column<T: Copy>(
+    source: &[T],
+    ranges: &[Range<usize>],
+    length: usize,
+    change: impl Fn(T) -> T,
+    rest: impl IntoIterator<Item = T>,
+) -> Vec<T> {
+    let mut column = Vec::with_capacity(length);
+    for range in ranges {
+        column.extend(source[range.clone()].iter().map(|&v| change(v)));
+    }
+    column.extend(rest);
+    column
+}
+
+/// `release` gives back optional retained work, and says whether it had any.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn compile_with_previous(
     candidates: &Candidates,
     a: &mut ServiceTimetableResult,
@@ -772,6 +788,7 @@ pub(super) fn compile_with_previous(
     live: bool,
     selected: Option<&[bool]>,
     prepared: Option<DatedTrips>,
+    release: &mut dyn FnMut() -> bool,
 ) -> Result<Links> {
     let mut dependencies = live.then(Vec::new);
     if candidates.all().next().is_none() && selected.is_none() {
@@ -795,8 +812,6 @@ pub(super) fn compile_with_previous(
     let sequences = a.sequence.as_ref();
     let origins = a.from_stop.as_ref();
     let destinations = a.to_stop.as_ref();
-    let boarding = a.can_board.as_ref();
-    let alighting = a.can_alight.as_ref();
     let arrivals = a.arrival_seconds.as_ref();
     let departures = a.departure_seconds.as_ref();
     // A trip broken by a cancellation, an untimed discontinuity, or a removed
@@ -824,15 +839,10 @@ pub(super) fn compile_with_previous(
             continue;
         };
         // One pair of IDs suffices to recover all service dates via the
-        // schedule index. If the index exceeds its budget, rebuild on a
-        // terminal change instead of risking an incomplete dependency set.
+        // schedule index.
         if let Some(index) = &mut dependencies {
-            if index.len() + sources.len() + targets.len() > 524_288 {
-                dependencies = None;
-            } else {
-                let pair = (sources[0] as u32, targets[0] as u32);
-                index.extend(sources.iter().chain(targets).map(|&i| (i as u32, pair)));
-            }
+            let pair = (sources[0] as u32, targets[0] as u32);
+            index.extend(sources.iter().chain(targets).map(|&i| (i as u32, pair)));
         }
         for &source in sources {
             let end = starts[source + 1] as usize - 1;
@@ -903,9 +913,45 @@ pub(super) fn compile_with_previous(
     if added > departures.len().max(100_000) * 4 {
         return fail("GTFS linked-trip expansion exceeds the bounded segment limit");
     }
-    // Budget additional preparation allocations before cloning any columns.
-    // Includes spare vector capacity, physical-part records, path storage and
-    // name tables. This is an allocation estimate, not an RSS guarantee.
+    // A through run already serves every call of its physical trips, and a
+    // rider may board or alight at any of them. Keeping the original copies
+    // too doubled the scanned connections on Cities whose blocks link most
+    // trips. Retain each linked trip's identity, but not its segments, as
+    // for a canceled trip; presentation maps through-run rides to its parts.
+    // The new columns hold the unlinked trips' segments in source order, then
+    // one run per chain.
+    let mut trip_start = Vec::with_capacity(starts.len() + chains.len());
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    let mut length = 0;
+    for (trip, &linked) in reached.iter().enumerate() {
+        trip_start.push(length as u32);
+        if !linked && selected.is_none_or(|s| s[trip]) {
+            let (start, end) = (starts[trip] as usize, starts[trip + 1] as usize);
+            length += end - start;
+            match ranges.last_mut() {
+                Some(range) if range.end == start => range.end = end,
+                _ => ranges.push(start..end),
+            }
+        }
+    }
+    trip_start.push(length as u32);
+    let (unlinked, unlinked_length) = (ranges.len(), length);
+    // Keep stable trip slots for excluded runs and preserve all copies
+    // of a predicted physical trip, including branches after a split.
+    let visible = |chain: &[usize]| selected.is_none_or(|s| chain.iter().any(|&t| s[t]));
+    ranges.extend(
+        chains
+            .iter()
+            .filter(|chain| visible(chain))
+            .flatten()
+            .map(|&t| starts[t] as usize..starts[t + 1] as usize),
+    );
+    let total: usize = ranges.iter().map(Range::len).sum();
+    // Count what is allocated beside the source before writing any column.
+    // Each column replaces its source before the next is written, so one is
+    // held twice, with what the finished ones have grown by; then the name
+    // tables, and where each physical trip went. This is an allocation
+    // estimate, not an RSS guarantee.
     let name_bytes = chains
         .iter()
         .map(|chain| {
@@ -916,21 +962,21 @@ pub(super) fn compile_with_previous(
                 + names.trip_service_dates[head].len()
         })
         .sum::<usize>();
-    let estimated_bytes = added
-        .saturating_mul(160)
-        .saturating_add(retained.saturating_mul(2 * std::mem::size_of::<Part>()))
+    let name_slots = names.trip_ids.len() + chains.len();
+    let estimated_bytes = (total * size_of::<u32>())
+        .saturating_add(total.saturating_sub(departures.len()) * (7 * size_of::<u32>() + 3))
+        .saturating_add(retained.saturating_mul(2 * size_of::<Part>()))
         .saturating_add(chains.len().saturating_mul(256))
-        .saturating_add(name_bytes.saturating_mul(2));
-    // An eighth of a known memory limit, up to 512 MiB; 512 MiB where the
-    // limit is unknown (macOS, Windows). A large bus network with many
-    // block-linked trips (LA Metro, 2.2 million connections) needs ~146 MB.
-    const CEILING: usize = 512 * 1024 * 1024;
-    let budget =
-        crate::resources::memory_capacity().map_or(CEILING, |capacity| (capacity / 8).min(CEILING));
-    if estimated_bytes > budget {
-        return fail(format!(
-            "GTFS linked-trip expansion needs an estimated {estimated_bytes} additional bytes, exceeding its {budget}-byte preparation budget"
-        ));
+        .saturating_add(name_slots.saturating_mul(4 * size_of::<String>()))
+        .saturating_add(name_bytes);
+    while let Some(left) = crate::resources::memory_available()
+        && estimated_bytes > left
+    {
+        if !release() {
+            return fail(format!(
+                "GTFS linked-trip expansion needs an estimated {estimated_bytes} additional bytes, and {left} bytes of memory are left"
+            ));
+        }
     }
     // Nothing below fails: move the name strings instead of copying them.
     let original_trips = names.trip_ids.len();
@@ -946,92 +992,21 @@ pub(super) fn compile_with_previous(
         &chains,
         previous.map(|t| &t.trip_service_dates),
     );
-    // A through run already serves every call of its physical trips, and a
-    // rider may board or alight at any of them. Keeping the original copies
-    // too doubled the scanned connections on Cities whose blocks link most
-    // trips. Retain each linked trip's identity, but not its segments, as
-    // for a canceled trip; presentation maps through-run rides to its parts.
-    // Write each column once at its final length: the unlinked trips'
-    // segments in source order, then one run per chain.
-    let mut trip_start = Vec::with_capacity(original_trips + chains.len() + 1);
-    let mut kept: Vec<(usize, usize)> = Vec::new();
-    let mut length = 0;
-    for (trip, &linked) in reached.iter().enumerate() {
-        trip_start.push(length as u32);
-        if !linked && selected.is_none_or(|s| s[trip]) {
-            let (start, end) = (starts[trip] as usize, starts[trip + 1] as usize);
-            length += end - start;
-            match kept.last_mut() {
-                Some(range) if range.1 == start => range.1 = end,
-                _ => kept.push((start, end)),
-            }
-        }
-    }
-    trip_start.push(length as u32);
-    // Keep stable trip slots for excluded runs and preserve all copies
-    // of a predicted physical trip, including branches after a split.
-    let visible = |chain: &[usize]| selected.is_none_or(|s| chain.iter().any(|&t| s[t]));
-    let total = length
-        + if selected.is_none() {
-            added
-        } else {
-            chains
-                .iter()
-                .filter(|c| visible(c))
-                .flatten()
-                .map(|&t| (starts[t + 1] - starts[t]) as usize)
-                .sum()
-        };
-    macro_rules! column {($($field:ident),*) => {$(
-        let mut $field = Vec::with_capacity(total);
-        let source = a.$field.as_ref();
-        for &(start, end) in &kept {
-            $field.extend_from_slice(&source[start..end]);
-        }
-    )*};}
-    column!(
-        departure_seconds,
-        arrival_seconds,
-        from_stop,
-        to_stop,
-        sequence,
-        segment_trip,
-        segment_run,
-        continuity_break,
-        can_board,
-        can_alight
-    );
-    // Every kernel run must keep at least one segment: renumber only the unlinked runs
-    // that remain, preserving their order.
-    let mut run_ids = vec![u32::MAX; a.run_count as usize];
-    for &run in &segment_run {
-        run_ids[run as usize] = 0;
-    }
-    let mut next_run = 0;
-    for id in &mut run_ids {
-        if *id == 0 {
-            *id = next_run;
-            next_run += 1;
-        }
-    }
-    for run in &mut segment_run {
-        *run = run_ids[*run as usize];
-    }
-    a.run_count = next_run;
     let mut links = HashMap::with_capacity(chains.len());
     let mut numbers = vec![];
+    // The trip and length of each through run, in order.
+    let mut through = Vec::with_capacity(chains.len());
     for (index, chain) in chains.into_iter().enumerate() {
         if !visible(&chain) {
-            trip_start.push(departure_seconds.len() as u32);
+            trip_start.push(length as u32);
             continue;
         }
         let trip = (original_trips + index) as u32;
         let mut parts = Vec::with_capacity(chain.len());
         let mut next = 1;
         for physical in chain {
-            let range = starts[physical] as usize..starts[physical + 1] as usize;
-            let count = range.len();
-            let own = &sequences[range.clone()];
+            let own = &sequences[starts[physical] as usize..starts[physical + 1] as usize];
+            let count = own.len();
             let consecutive = own
                 .windows(2)
                 .all(|pair| pair[0].checked_add(1) == Some(pair[1]));
@@ -1047,36 +1022,56 @@ pub(super) fn compile_with_previous(
                     }
                 },
             });
-            departure_seconds.extend_from_slice(&departures[range.clone()]);
-            arrival_seconds.extend_from_slice(&arrivals[range.clone()]);
-            from_stop.extend_from_slice(&origins[range.clone()]);
-            to_stop.extend_from_slice(&destinations[range.clone()]);
-            can_board.extend_from_slice(&boarding[range.clone()]);
-            can_alight.extend_from_slice(&alighting[range]);
-            sequence.extend(next..next + count as u32);
             next += count as u32;
-            segment_trip.extend(std::iter::repeat_n(trip, count));
-            segment_run.extend(std::iter::repeat_n(a.run_count, count));
-            continuity_break.extend(std::iter::repeat_n(0, count));
         }
-        a.run_count += 1;
-        trip_start.push(departure_seconds.len() as u32);
+        length += next as usize - 1;
+        trip_start.push(length as u32);
+        through.push((trip, next - 1));
         links.insert(trip, parts);
     }
-    macro_rules! install {($($field:ident),*) => {$ (a.$field=$field.into();)*};}
-    install!(
+    // Every kernel run must keep at least one segment: renumber only the unlinked runs
+    // that remain, preserving their order.
+    let mut run_ids = vec![u32::MAX; a.run_count as usize];
+    for range in &ranges[..unlinked] {
+        for &run in &runs[range.clone()] {
+            run_ids[run as usize] = 0;
+        }
+    }
+    let mut next_run = 0;
+    for id in &mut run_ids {
+        if *id == 0 {
+            *id = next_run;
+            next_run += 1;
+        }
+    }
+    a.run_count = next_run + through.len() as u32;
+    // Each column is written once at its final length, and its source goes
+    // before the next is written.
+    macro_rules! copy {($($field:ident),*) => {$(
+        a.$field = column(a.$field.as_ref(), &ranges, total, |v| v, []).into();
+    )*};}
+    copy!(
         departure_seconds,
         arrival_seconds,
         from_stop,
         to_stop,
-        sequence,
-        segment_trip,
-        segment_run,
-        continuity_break,
         can_board,
-        can_alight,
-        trip_start
+        can_alight
     );
+    let kept = &ranges[..unlinked];
+    let lengths = || through.iter().map(|&(_, n)| n);
+    let numbered = lengths().flat_map(|n| 1..=n);
+    a.sequence = column(a.sequence.as_ref(), kept, total, |v| v, numbered).into();
+    let trips_of = through.iter().flat_map(|&(t, n)| repeat_n(t, n as usize));
+    a.segment_trip = column(a.segment_trip.as_ref(), kept, total, |v| v, trips_of).into();
+    let runs_of = (next_run..)
+        .zip(lengths())
+        .flat_map(|(run, n)| repeat_n(run, n as usize));
+    let renumber = |run: u32| run_ids[run as usize];
+    a.segment_run = column(a.segment_run.as_ref(), kept, total, renumber, runs_of).into();
+    let whole = repeat_n(0, total - unlinked_length);
+    a.continuity_break = column(a.continuity_break.as_ref(), kept, total, |v| v, whole).into();
+    a.trip_start = trip_start.into();
     *names = TimetableNames::new(names.stop_ids.clone(), trips, routes, directions, dates);
     numbers.shrink_to_fit();
     Ok(Links {
@@ -1164,6 +1159,7 @@ mod tests {
                 true,
                 Some(&keep),
                 None,
+                &mut || false,
             )
             .unwrap();
             assert_eq!(&*a.trip_start, &[0, 0, 0, expected]);

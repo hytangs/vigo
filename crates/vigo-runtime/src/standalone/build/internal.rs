@@ -13,6 +13,7 @@ pub(crate) fn run(command: &str, arguments: &Arguments) -> Result<Option<Js>> {
         "_build-street-store" => street_store(arguments)?,
         "_build-static-topology" => static_topology(arguments)?,
         "_compact-gtfs-store" => raw::compact_gtfs(&required(arguments, "store", command)?)?,
+        "_repack-gtfs-store" => repack(arguments)?,
         "_stop-access-roles" => {
             raw::ensure_stop_access_roles(&required(arguments, "store", command)?)?
         }
@@ -265,6 +266,64 @@ fn street_store(arguments: &Arguments) -> Result<Js> {
         .set("cch", summary)
         .set("terminalAccess", terminal_access);
     Ok(result)
+}
+
+/// Keep the departures of a store compactly, or with `--original` as a table
+/// of every departure again, and prepare what depended on the file anew. The
+/// timetable stays the same. A City's `--manifest` names its access profile
+/// and is updated too. It edits the files in place: pass a copy.
+fn repack(arguments: &Arguments) -> Result<Js> {
+    let command = "_repack-gtfs-store";
+    let store = required(arguments, "store", command)?;
+    let street = required(arguments, "street-store", command)?;
+    vigo_gtfs::store::admit_compiler_input(&store)?;
+    let before = std::fs::metadata(&store)?.len();
+    let changed = {
+        let mut db = rusqlite::Connection::open(&store)?;
+        let transaction = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = if arguments.enabled("original") {
+            vigo_format::departures::expand(&transaction)?
+        } else {
+            vigo_format::departures::compact(&transaction)?
+        };
+        transaction.commit()?;
+        db.execute_batch("ANALYZE; VACUUM;")?;
+        changed
+    };
+    let topology = raw::refresh_topology(&store, &Progress::new("topology"))?;
+    // The access profile is named after the file it was prepared for.
+    let profiles = format!("{}.native-access-profile.", super::file_name(&store));
+    for entry in std::fs::read_dir(store.parent().ok_or("The store has no directory")?)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with(&profiles) {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    let mut kernel = open_street_kernel(&street)?;
+    let identity = super::street_identity_of(&street)?;
+    super::reserve_workspaces(&mut kernel)?;
+    let (access, profile, _) = super::prepare_coordinate_access(&store, &mut kernel, &identity)?;
+    if let Some(manifest) = arguments.value("manifest") {
+        let manifest = absolute(manifest)?;
+        let mut city = Js::parse(&std::fs::read_to_string(&manifest)?)?;
+        let mut routing = city.get("routingStore").cloned().unwrap_or(Js::Null);
+        let mut access = routing
+            .get("nativeCoordinateAccess")
+            .cloned()
+            .ok_or("The City manifest names no access profile")?;
+        access.set("profileKey", profile.as_str());
+        routing.set("nativeCoordinateAccess", access);
+        city.set("routingStore", routing);
+        std::fs::write(&manifest, format!("{}\n", city.stringify_pretty(2)))?;
+    }
+    for date in arguments.values("prepare-date") {
+        super::timetable::prepare_date(&access, date)?;
+    }
+    Ok(Js::object()
+        .with("changed", changed)
+        .with("beforeBytes", before as f64)
+        .with("afterBytes", std::fs::metadata(&store)?.len() as f64)
+        .with("derivedArtifacts", topology))
 }
 
 /// The static topology sidecar of a routing store.

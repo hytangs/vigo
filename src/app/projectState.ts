@@ -2,6 +2,8 @@ import type { FeedSummary, MapPreview, TableProfile, TidesSummary, VigoProject }
 import { scopePreviewToFeed } from '../networkTruth'
 
 export const bundleFeedId = '__bundle__'
+/** Stands in while no City is loaded. The server knows nothing about it. */
+export const emptyCityId = '__empty_city__'
 export const requiredTableNames = ['agency.txt', 'stops.txt', 'routes.txt', 'trips.txt', 'stop_times.txt']
 const optionalTableNames = ['shapes.txt', 'calendar.txt', 'calendar_dates.txt', 'frequencies.txt', 'transfers.txt', 'pathways.txt', 'feed_info.txt']
 
@@ -13,7 +15,7 @@ export function emptyCityProject(storageRoot = 'Vigo Cities'): VigoProject {
   const createdAt = new Date().toISOString()
   return {
     schemaVersion: 'vigo.project.v1',
-    id: '__empty_city__',
+    id: emptyCityId,
     name: 'No Cities yet',
     region: 'Build a City from GTFS and OSM',
     createdAt,

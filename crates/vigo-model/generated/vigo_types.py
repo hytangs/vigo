@@ -121,7 +121,8 @@ AlternativeSearch = TypedDict(
     "AlternativeSearch",
     {
         "arrivalSlackMinutes": float,
-        # `requested_time` for requested alternatives, `sampled` for a window.
+        # `requested_time` for requested alternatives. For a window, `complete`
+        # when one search weighed all of it, or how its minutes were sampled.
         "coverage": str,
         # Window sampling direction.
         "direction": NotRequired[str],
@@ -132,6 +133,9 @@ AlternativeSearch = TypedDict(
         "reason": NotRequired[str],
         # Window samples answered by a previously certified search.
         "reusedSamples": NotRequired[int],
+        # Why a window meant for one search was sampled:
+        # `too_many_ways_to_compare`.
+        "sampledBecause": NotRequired[str],
         "searches": NotRequired[int],
         # `complete` or `unavailable`.
         "status": NotRequired[str],

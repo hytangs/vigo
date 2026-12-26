@@ -143,11 +143,11 @@ One searchable, offline guide, [`docs/guide.html`](docs/guide.html): the page th
 - [Public route planner](docs/guides/public-routing.md): serve routing-only access to prepared Cities through a restricted gateway.
 - [Developer resources](docs/developer.md#developer-resources): architecture, performance measurement and routing accuracy.
 
-## VIGO 1.0.6
+## VIGO 1.1.0
 
-VIGO 1.0.6 fixes authorized endpoint builds on closed elevator outlines and long street segments. Existing Cities still open. Rebuild from the original inputs to apply the updated gate, direction and vehicle access rules. The engine, compiler, Studio and Python package ship together. API 1.0, City format 1 and Result schema 1 are unchanged.
+VIGO 1.1.0 stores timetables in a fraction of the space, answers the first request on a City sooner, and refreshes Studio. Existing Cities still open, and earlier versions open new Cities. Build again from the original inputs for the smaller layout. The engine, compiler, Studio and Python package ship together. API 1.0, City format 1 and Result schema 1 are unchanged.
 
-[Release notes](docs/releases/1.0.6.md) · [Changelog](CHANGELOG.md) · [Prepared-data contract](docs/reference/city-format.md)
+[Release notes](docs/releases/1.1.0.md) · [Changelog](CHANGELOG.md) · [Prepared-data contract](docs/reference/city-format.md)
 
 ## Contribute
 

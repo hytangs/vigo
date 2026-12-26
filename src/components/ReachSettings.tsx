@@ -1,5 +1,9 @@
 import { BikeRoutingSettings } from './BikeRoutingSettings'
+import { ReachAreaCurve, reachWithin } from './ReachAreaCurve'
 import { reachExtent } from '../app/reachExtent'
+import type { ReachResult, ScenarioView } from '../reach'
+import { reachBudget } from '../reachAt'
+import type { ReachTravelMode } from '../state/analyze'
 import type { RoutingBikeOptions } from '../routingModel'
 import { useId, useState, type CSSProperties } from 'react'
 import type { RoutingTimePreference } from '../routingModel'
@@ -42,12 +46,16 @@ export function AnalysisNumberField({ label, value, min, max, unit, integer = fa
 
 const reachBudgetPresets = [15, 30, 45, 60, 90, 120]
 
-export function ReachSettings({ travelMode = 'transit', bike = {profile:'balanced',speedKph:18}, onBikeChange, timePreference = 'depart', cutoffMinutes, maxWalkKm, walkSpeedKph, maxTransfers, surfaceSampling, hasScenarioChanges,
+export function ReachSettings({ travelMode = 'transit', bike = {profile:'balanced',speedKph:18}, onBikeChange, timePreference = 'depart', cutoffMinutes, analysis, view = 'baseline', maxWalkKm, walkSpeedKph, maxTransfers, surfaceSampling, hasScenarioChanges,
   onCutoffChange, onMaxWalkKmChange, onWalkSpeedChange, onMaxTransfersChange, onSurfaceSamplingChange }: {
-  travelMode?: 'transit' | 'drive' | 'bike'
+  travelMode?: ReachTravelMode
   bike?: RoutingBikeOptions; onBikeChange?: (value: RoutingBikeOptions) => void
   timePreference?: RoutingTimePreference
-  cutoffMinutes: number; maxWalkKm: number; walkSpeedKph: number; maxTransfers?: number
+  /** The time shown, and the time to ask for when there is no answer yet. */
+  cutoffMinutes: number
+  /** The answer the time slider moves through. */
+  analysis?: ReachResult | null; view?: ScenarioView
+  maxWalkKm: number; walkSpeedKph: number; maxTransfers?: number
   surfaceSampling: 'street' | 'cell-center'; hasScenarioChanges: boolean
   onCutoffChange: (value: number) => void; onMaxWalkKmChange: (value: number) => void
   onWalkSpeedChange: (value: number) => void; onMaxTransfersChange?: (value: number | undefined) => void
@@ -55,19 +63,25 @@ export function ReachSettings({ travelMode = 'transit', bike = {profile:'balance
 }) {
   // Arrive-by walks first to transit; depart-at walks last from it.
   const arriveBy = timePreference === 'arrive'
+  // An answer holds every time up to the one asked for, so the slider then runs
+  // to that time and asks nothing; a longer time starts a new question.
+  const answer = analysis?.surface.mapTimes && reachBudget(analysis) > 1 ? analysis : null
+  const longest = answer ? reachBudget(answer) : 240
   const gridText = (mode: 'drive' | 'bike') => {
-    const { radiusKm, cellMeters } = reachExtent(mode, cutoffMinutes, bike)
+    const { radiusKm, cellMeters } = reachExtent(mode, answer ? longest : cutoffMinutes, bike)
     return `about ${cellMeters < 1000 ? `${Math.round(cellMeters / 10) * 10} m` : `${(cellMeters / 1000).toFixed(1)} km`} apart within ${Math.round(radiusKm)} km`
   }
   return <section className="reach-settings-list" aria-label="Travel limits">
+    {travelMode === 'walk' ? <small>Walks along streets and paths as far as the time budget allows, without transit.</small> : null}
     {travelMode === 'drive' ? <small>Road-speed estimates, without live traffic. Routes {arriveBy ? 'from' : 'to'} grid points {gridText('drive')} of the {arriveBy ? 'destination' : 'origin'}, as far as the time budget can drive.</small> : null}
     {travelMode === 'bike' ? <><BikeRoutingSettings value={bike} onChange={onBikeChange} arrive={arriveBy} /><small>Routes {arriveBy ? 'from' : 'to'} grid points {gridText('bike')}, as far as the time budget can cycle. Times include cycling, pushing and endpoint walks.</small></> : null}
     <div className="reach-time-budget">
       <AnalysisNumberField label="Time budget" value={cutoffMinutes} min={1} max={240} unit="min"
         onChange={value => { if (value !== undefined) onCutoffChange(value) }} />
-      <input className="reach-budget-slider" type="range" min={1} max={240} step={0.25} value={cutoffMinutes}
-        style={{ '--range-progress': `${(cutoffMinutes - 1) / 239 * 100}%` } as CSSProperties}
-        aria-label="Adjust time budget" aria-valuetext={`${cutoffMinutes} minutes`}
+      {answer ? <ReachAreaCurve analysis={answer} view={view} minutes={cutoffMinutes} /> : null}
+      <input className="reach-budget-slider" type="range" min={1} max={longest} step={0.25} value={cutoffMinutes}
+        style={{ '--range-progress': `${(cutoffMinutes - 1) / (longest - 1) * 100}%` } as CSSProperties}
+        aria-label="Adjust time budget" aria-valuetext={`${cutoffMinutes} minutes${answer ? `, ${reachWithin(answer, view, cutoffMinutes)}` : ''}`}
         onChange={event => onCutoffChange(Number(event.currentTarget.value))} />
       <div className="studio-tabs reach-budget-presets" role="group" aria-label="Time budget presets">
         {reachBudgetPresets.map(minutes => (
@@ -97,6 +111,7 @@ export function ReachSettings({ travelMode = 'transit', bike = {profile:'balance
         </label> : null}
       </div>
     </details> : null}
+    {travelMode === 'walk' ? <AnalysisNumberField label="Walking speed" value={walkSpeedKph} min={1} max={8} unit="km/h" onChange={value => { if (value !== undefined) onWalkSpeedChange(value) }} /> : null}
     {travelMode === 'bike' ? <><AnalysisNumberField label="Endpoint walk limit" value={maxWalkKm} min={0.2} max={5} unit="km" onChange={value => { if (value !== undefined) onMaxWalkKmChange(value) }} /><AnalysisNumberField label="Endpoint walking speed" value={walkSpeedKph} min={1} max={8} unit="km/h" onChange={value => { if (value !== undefined) onWalkSpeedChange(value) }} /></> : null}
   </section>
 }

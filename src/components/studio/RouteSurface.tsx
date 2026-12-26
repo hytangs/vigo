@@ -142,8 +142,8 @@ function ReachLegend({ result, cutoffMinutes, view }: { result: ReachResult; cut
     <div className="reach-legend" role="img" aria-label={arriveBy ? `Minutes before the arrival deadline, up to ${cutoffMinutes}` : `Travel time bands up to ${cutoffMinutes} minutes`}>
       <span className="reach-legend-title">{arriveBy ? 'Leave before' : 'Travel time'}</span>
       <span className="reach-legend-scale">
-        {bands.map((band, index) => (
-          <span key={band} className="reach-legend-band" style={{ '--reach-band': reachBandColor(bands, index) } as CSSProperties}>
+        {bands.map((band) => (
+          <span key={band} className="reach-legend-band" style={{ '--reach-band': reachBandColor(result, band) } as CSSProperties}>
             <small>{band}</small>
           </span>
         ))}
@@ -467,7 +467,7 @@ export function RouteSurfaceView({
           />
         ) : null}
         {agencyFocus && (!isNetworkMap || routingFocus || analysisFocus) ? (
-          <div className="agency-map-context">
+          <div className="agency-map-context" data-map-occluder="top">
             <div>
               <span>{routingFocus ? 'Journey' : designFocus ? 'Scenario' : analysisFocus ? 'Reachable area' : isNetworkMap ? vehicleMode === 'live' ? 'Live network' : 'Scheduled network' : `Route ${selectedRoute?.shortName || selectedRoute?.longName || ''}`}</span>
               <small aria-live="polite">
@@ -515,14 +515,14 @@ function scenarioLinesFilter(feedIds: string[]): FilterSpecification {
 
 /** The map's on-map Reach hint and the clicked point's journey. */
 const ReachInspectorOverlay = memo(function ReachInspectorOverlay() {
-  const inspection = useStore(analyze, (state) => state.inspection)
+  const { inspection, scenarioCutoffMinutes } = useStore(analyze, (state) => ({ inspection: state.inspection, scenarioCutoffMinutes: state.scenarioCutoffMinutes }), shallowEqual)
   const pointPicking = useStudio(scenarioPointPicking)
   if (!inspection) return null
   return (
     <>
       {!inspection.point && inspection.sources.length > 0 && !pointPicking
         ? <div className="reach-map-hint">Click a place to see travel time and the journey</div> : null}
-      <ReachPointInspector inspection={inspection} />
+      <ReachPointInspector inspection={inspection} cutoffMinutes={scenarioCutoffMinutes} />
     </>
   )
 })

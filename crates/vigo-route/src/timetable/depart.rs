@@ -38,9 +38,37 @@ impl ScalarWorkspace {
     }
 }
 
+/// A single earliest-arrival proof can use a tight deadline. A subsequent
+/// search for later alternatives needs all reachable runs instead.
+pub(super) enum ScalarGoal<'a> {
+    Point,
+    /// As `Point`, without telling why there is no journey.
+    Within,
+    Frontier,
+    Deadline(&'a arrive::DeadlineBounds),
+}
+
 impl TimetableKernel {
     pub fn route_scalar_csa(&mut self, input: TimetableQueryInput) -> Result<TimetableQueryResult> {
-        self.route_scalar_csa_impl::<true>(&input, None)
+        self.route_scalar_csa_impl::<true>(&input, ScalarGoal::Point)
+    }
+
+    /// The journey [`Self::route_scalar_csa`] finds. If there is none within
+    /// the boarding limit, this does not look for one beyond it to tell why.
+    pub fn route_within_limit_csa(
+        &mut self,
+        input: &TimetableQueryInput,
+    ) -> Result<TimetableQueryResult> {
+        self.route_scalar_csa_impl::<true>(input, ScalarGoal::Within)
+    }
+
+    /// Certify a journey and retain the forward reachability envelope for a
+    /// following Pareto search on the same endpoints with positive slack.
+    pub fn route_scalar_for_frontier_csa(
+        &mut self,
+        input: &TimetableQueryInput,
+    ) -> Result<TimetableQueryResult> {
+        self.route_scalar_csa_impl::<true>(input, ScalarGoal::Frontier)
     }
 
     /// Earliest arrival without retaining a journey, for Flex pruning probes.
@@ -48,15 +76,11 @@ impl TimetableKernel {
         &mut self,
         input: &TimetableQueryInput,
     ) -> Result<Option<TimetableQueryResult>> {
-        self.route_scalar_csa_impl::<false>(input, None).map(Some)
+        self.route_scalar_csa_impl::<false>(input, ScalarGoal::Point)
+            .map(Some)
     }
 
-    pub(super) fn route_scalar_csa_impl<const RETAIN_JOURNEY: bool>(
-        &mut self,
-        input: &TimetableQueryInput,
-        bounds: Option<&arrive::DeadlineBounds>,
-    ) -> Result<TimetableQueryResult> {
-        let started = Instant::now();
+    pub(super) fn validate_scalar(&self, input: &TimetableQueryInput) -> Result<()> {
         if input.origin_stops.len() != input.origin_walk_seconds.len()
             || input.origin_stops.len() != input.origin_candidate_indices.len()
             || input.destination_stops.len() != input.destination_walk_seconds.len()
@@ -81,12 +105,115 @@ impl TimetableKernel {
             ));
         }
 
+        Ok(())
+    }
+
+    fn certify_bound(
+        &mut self,
+        input: &TimetableQueryInput,
+        bound: lines::Bound,
+        slack: f64,
+    ) -> Result<TimetableParetoQueryResult> {
+        self.point_rounds(
+            TimetableParetoQueryInput {
+                origin_stops: input.origin_stops.clone(),
+                origin_walk_seconds: input.origin_walk_seconds.clone(),
+                origin_candidate_indices: input.origin_candidate_indices.clone(),
+                destination_stops: input.destination_stops.clone(),
+                destination_walk_seconds: input.destination_walk_seconds.clone(),
+                destination_candidate_indices: input.destination_candidate_indices.clone(),
+                departure: input.departure,
+                horizon: input.horizon,
+                allow_pre_ride_transfers: input.allow_pre_ride_transfers,
+                allow_post_ride_transfers: input.allow_post_ride_transfers,
+                earliest_arrival: bound.arrival,
+                boarding_upper_bound: bound.boardings,
+                candidate_destination_index: 0,
+                candidate_walking_seconds: f64::MAX,
+                arrival_slack_seconds: slack,
+                transfer_penalty_seconds: 0.0,
+                walk_reluctance: 0.0,
+                collect_alternatives: (slack > 0.).then_some(true),
+                alternative_ranking: None,
+                alternative_limit: None,
+                restriction_mode: None,
+                deadline_objective: None,
+            },
+            None,
+            bound.corridor,
+        )
+    }
+
+    /// Return a capped window sample in one set of exact rounds. A missing
+    /// grouped index or insufficient workspace leaves the ordinary scan in
+    /// charge. A proved no-route result needs no scan beyond the cap.
+    pub fn grouped_window_sample(
+        &mut self,
+        input: &TimetableQueryInput,
+        slack: f64,
+    ) -> Result<Option<TimetableParetoQueryResult>> {
+        let started = Instant::now();
+        let Some(maximum) = input.maximum_boardings else {
+            return Ok(None);
+        };
+        if !slack.is_finite() || slack <= 0. {
+            return Ok(None);
+        }
+        self.validate_scalar(input)?;
+        let Some(bound) = self.point_bound(input, maximum, slack) else {
+            return Ok(None);
+        };
+        self.query.forward_workspace.scalar_identity = None;
+        let arrival = bound.arrival;
+        let boardings = bound.boardings;
+        let scanned = bound.scans;
+        if !arrival.is_finite() {
+            let mut result = empty_pareto_result(
+                started,
+                true,
+                "no_path_within_transfer_limit",
+                ParetoRestrictionMode::Both,
+            );
+            result.status = "blocked".to_owned();
+            result.scanned_departures = scanned;
+            return Ok(Some(result));
+        }
+        let mut r = self.certify_bound(input, bound, slack)?;
+        if !r.supported
+            || !r.improved_candidate
+            || r.best_arrival != Some(arrival)
+            || r.best_boardings != Some(boardings)
+        {
+            return Ok(None);
+        }
+        r.scanned_departures = r.scanned_departures.saturating_add(scanned);
+        r.query_ns = started.elapsed().as_nanos() as f64;
+        Ok(Some(r))
+    }
+
+    pub(super) fn route_scalar_csa_impl<const RETAIN_JOURNEY: bool>(
+        &mut self,
+        input: &TimetableQueryInput,
+        goal: ScalarGoal<'_>,
+    ) -> Result<TimetableQueryResult> {
+        let started = Instant::now();
+        self.validate_scalar(input)?;
         if let Some(maximum) = input.maximum_boardings {
             boarding_layers(Some(maximum))?;
             self.query.forward_workspace.scalar_identity = None;
-            let proof = self.point_bound(input, maximum);
+            // The grouped corridor admits only arrivals at the optimum. For
+            // a wider follow-up, start with the reusable scalar scan. The
+            // cap check and exact tie certification below apply to both.
+            let proof = match goal {
+                ScalarGoal::Frontier => None,
+                _ => self.point_bound(input, maximum, 0.),
+            };
             let bound = match proof {
-                Some(complete) if complete.arrival.is_finite() => complete,
+                Some(complete)
+                    if complete.arrival.is_finite() || matches!(goal, ScalarGoal::Within) =>
+                {
+                    complete
+                }
                 proof => {
                     // Distinguish no path at all from a binding boarding cap.
                     // The unrestricted scan also provides an envelope when no
@@ -96,7 +223,7 @@ impl TimetableKernel {
                             maximum_boardings: None,
                             ..input.clone()
                         },
-                        None,
+                        ScalarGoal::Point,
                     )?;
 
                     let scans = unrestricted
@@ -113,14 +240,14 @@ impl TimetableKernel {
                         (unrestricted.best_arrival, unrestricted.best_boardings)
                         && boardings <= maximum
                     {
-                        patterns::Bound {
+                        lines::Bound {
                             arrival,
                             boardings,
                             scans,
                             corridor: None,
                         }
                     } else if let Some(no_path) = proof {
-                        patterns::Bound { scans, ..no_path }
+                        lines::Bound { scans, ..no_path }
                     } else {
                         let times = self.route_many_csa(TimetableManyQueryInput {
                             origin_stops: input.origin_stops.clone(),
@@ -138,7 +265,7 @@ impl TimetableKernel {
                             maximum_boardings: Some(maximum),
                         })?;
 
-                        patterns::Bound {
+                        lines::Bound {
                             arrival: times.best_arrivals[0],
                             boardings: maximum,
                             scans: scans.saturating_add(times.scanned_departures),
@@ -147,14 +274,9 @@ impl TimetableKernel {
                     }
                 }
             };
-            let patterns::Bound {
-                arrival,
-                boardings: boarding_bound,
-                scans: initial_scanned,
-                corridor,
-            } = bound;
+            let initial_scanned = bound.scans;
             let initial_query_ns = started.elapsed().as_nanos() as f64;
-            if !arrival.is_finite() {
+            if !bound.arrival.is_finite() {
                 let mut result = empty_result(started, true, "no_path_within_transfer_limit");
                 result.status = "blocked".to_owned();
                 result.scanned_departures = initial_scanned;
@@ -163,34 +285,7 @@ impl TimetableKernel {
             // The shared capped scan supplies a proven feasible arrival. Its
             // worst-case walking bound admits every witness at that arrival;
             // exact rounds recover the least-boardings/least-walking chain.
-            let result = self.point_rounds(
-                TimetableParetoQueryInput {
-                    origin_stops: input.origin_stops.clone(),
-                    origin_walk_seconds: input.origin_walk_seconds.clone(),
-                    origin_candidate_indices: input.origin_candidate_indices.clone(),
-                    destination_stops: input.destination_stops.clone(),
-                    destination_walk_seconds: input.destination_walk_seconds.clone(),
-                    destination_candidate_indices: input.destination_candidate_indices.clone(),
-                    departure: input.departure,
-                    horizon: input.horizon,
-                    allow_pre_ride_transfers: input.allow_pre_ride_transfers,
-                    allow_post_ride_transfers: input.allow_post_ride_transfers,
-                    earliest_arrival: arrival,
-                    boarding_upper_bound: boarding_bound,
-                    candidate_destination_index: 0,
-                    candidate_walking_seconds: f64::MAX,
-                    arrival_slack_seconds: 0.0,
-                    transfer_penalty_seconds: 0.0,
-                    walk_reluctance: 0.0,
-                    collect_alternatives: None,
-                    alternative_ranking: None,
-                    alternative_limit: None,
-                    restriction_mode: None,
-                    deadline_objective: None,
-                },
-                None,
-                corridor,
-            )?;
+            let result = self.certify_bound(input, bound, 0.)?;
             if !result.improved_candidate {
                 return Err(Error::from_reason(
                     "Capped timetable arrival has no matching exact journey witness.",
@@ -224,20 +319,16 @@ impl TimetableKernel {
                 explicit_transfer_checks: result.explicit_transfer_checks,
             });
         }
+        let bounds = match goal {
+            ScalarGoal::Deadline(bounds) => Some(bounds),
+            _ => None,
+        };
         let transfer_buffer_seconds = self.minimum_transfer_buffer_seconds;
         let Self {
             stop_count,
             run_count: _,
-            departure_seconds: _,
-            arrival_seconds: _,
-            from_stop: _,
-            to_stop: _,
-            sequence,
-            segment_trip,
-            segment_run: _,
-            continuity_break: _,
-            can_board: _,
-            can_alight: _,
+            calls,
+            lines: _,
             trip_start: _,
             departure_offset,
             departure_events,
@@ -251,8 +342,7 @@ impl TimetableKernel {
             scan_time_offsets,
             scan_time_needs_closure,
             scan_arrivals,
-            scan_segments,
-            run_start: _,
+            run_start,
             run_end: _,
             reverse_transfer_offset: _,
             reverse_transfer_edges: _,
@@ -266,10 +356,9 @@ impl TimetableKernel {
                     profile_workspace: _,
                     journey_workspace: _,
                     terminals: _,
+                    kept_scans: _,
                 },
         } = self;
-        let sequence = sequence.view();
-        let segment_trip = segment_trip.view();
         let forbidden_same_stop = forbidden_same_stop.as_ref();
         forward_workspace.scalar_identity = None;
         // The set of active runs is exactly the reachability envelope.
@@ -394,7 +483,6 @@ impl TimetableKernel {
             let end = scan_time_offsets[time_index + 1] as usize;
             let bucket_events = &scan_events[start..end];
             let bucket_arrivals = &scan_arrivals[start..end];
-            let bucket_segments = &scan_segments[start..end];
             // Within a zero-time bucket, a later segment can be boarded first.
             // Its lower boarding count does not dominate a newly reachable
             // earlier segment. Retain both until this timestamp is closed.
@@ -459,7 +547,8 @@ impl TimetableKernel {
                         // than this visit; its own run changes are not.
                         workspace.instant_stamp = workspace.closure_tick + 1;
                     }
-                    let segment = bucket_segments[offset];
+                    let arrival = bucket_arrivals[offset];
+                    let place = arrival.place();
                     let mut boarding_state = NO_STATE;
                     // Outside a zero-time bucket an active run was boarded at
                     // a strictly earlier event. No later segment can move its
@@ -467,7 +556,7 @@ impl TimetableKernel {
                     let boarding_dominated = can_reach_boarding
                         && run_active
                         && !closure
-                        && segment >= forward_workspace.scalar_first_boarding[run]
+                        && place >= forward_workspace.scalar_first_boarding[run]
                         && workspace.labels[workspace.run_predecessor_state[run] as usize]
                             .boardings
                             <= workspace.minimum_stop_boardings[stop];
@@ -551,8 +640,8 @@ impl TimetableKernel {
                                 true,
                                 ScanStep::Ride {
                                     state: predecessor,
-                                    board: scan_segments[boarding],
-                                    alight: segment - 1,
+                                    board: run_start[run] + scan_arrivals[boarding].place(),
+                                    alight: run_start[run] + place - 1,
                                     bridge: true,
                                 },
                             );
@@ -574,8 +663,8 @@ impl TimetableKernel {
                         }
                     }
                     if boarding_state >= 0 {
-                        if segment < forward_workspace.scalar_first_boarding[run] {
-                            forward_workspace.scalar_first_boarding[run] = segment;
+                        if place < forward_workspace.scalar_first_boarding[run] {
+                            forward_workspace.scalar_first_boarding[run] = place;
                             workspace.run_closure_tick[run] = workspace.closure_tick;
                         }
                         let candidate_boardings = workspace.labels[boarding_state as usize]
@@ -642,15 +731,14 @@ impl TimetableKernel {
                     else {
                         continue;
                     };
-                    let arrival = bucket_arrivals[offset];
-                    let connection_arrival = arrival.arrival as f64;
+                    let connection_arrival = connection_departure + f64::from(arrival.duration());
                     if scan_flags & SCAN_CAN_ALIGHT == 0
                         || connection_arrival > input.horizon
                         || connection_arrival > best.arrival
                     {
                         continue;
                     }
-                    let alight_stop = arrival.to as usize;
+                    let alight_stop = arrival.to();
                     // A feasible run can have many unusable exits. Staying on
                     // board is still legal when a particular exit misses its deadline.
                     if bounds.is_some_and(|b| connection_arrival > b.exit[alight_stop])
@@ -670,8 +758,8 @@ impl TimetableKernel {
                         true,
                         ScanStep::Ride {
                             state: predecessor,
-                            board: scan_segments[boarding],
-                            alight: segment,
+                            board: run_start[run] + scan_arrivals[boarding].place(),
+                            alight: run_start[run] + place,
                             bridge: false,
                         },
                     );
@@ -772,9 +860,10 @@ impl TimetableKernel {
                         } => (
                             2,
                             state,
-                            segment_trip[board as usize] as i32,
-                            f64::from(sequence[board as usize]),
-                            f64::from(sequence[alight as usize]) + if bridge { 0.5 } else { 0. },
+                            calls.trip(board as usize) as i32,
+                            f64::from(calls.at(board as usize).sequence),
+                            f64::from(calls.at(alight as usize).sequence)
+                                + if bridge { 0.5 } else { 0. },
                             0,
                         ),
                         ScanStep::Unreached => unreachable!(),

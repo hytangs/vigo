@@ -23,10 +23,10 @@ function exerciseNative(directory) {
   assert(Number.isFinite(result.distanceM))
   // Leave native objects and external typed arrays alive until environment
   // teardown, as a resident City does when its routing worker is retired.
-  // The timetable now retains its array owners through the pure Rust core.
-  // Its source fixture goes out of scope before environment retirement.
+  // The timetable keeps its own compact copy of the schedule, so its source
+  // fixture may go out of scope before environment retirement.
   const timetable = new binding.TimetableKernel(timetableQueryFixture(4))
-  assert.equal(timetable.diagnostics().zeroCopyArrays, true)
+  assert.equal(timetable.diagnostics().zeroCopyArrays, false)
   assert.deepEqual(timetable.routeMatrixCsa(timetableMatrixRequest([0], [31])).times, [910])
   const retained = [kernel, timetable]
   for (let i = 0; i < 2048; i++) {

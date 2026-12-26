@@ -360,7 +360,7 @@ try {
   zip.file('trips.txt', await zip.file('trips.txt').async('string') + 'R2,WKD,REV,1,1\n')
   zip.file('stop_times.txt', await zip.file('stop_times.txt').async('string')
     + 'REV,08:00:00,08:00:00,B,1\nREV,08:15:00,08:15:00,P,2\n')
-  for (const variant of ['accessible-gates', 'narrow-gates', 'denied-gate-node', 'unknown-gate-node', 'zero-wheelchair-length', 'different-levels']) {
+  for (const variant of ['accessible-gates', 'exit-only', 'narrow-gates', 'denied-gate-node', 'unknown-gate-node', 'zero-wheelchair-length', 'different-levels']) {
     let stops = variant === 'denied-gate-node' ? gateStops.replace('3,S,0\nQ,Paid', '3,S,2\nQ,Paid')
       : variant === 'unknown-gate-node' ? gateStops.replace('3,S,0\nQ,Paid', '3,,0\nQ,Paid') : gateStops
     stops = stops.trimEnd().split('\n').map((line, i) => line + (i === 0 ? ',level_id'
@@ -369,9 +369,11 @@ try {
     zip.remove('transfers.txt')
     const width = variant === 'narrow-gates' ? '.5' : ''
     const zeroLength = ['zero-wheelchair-length', 'different-levels'].includes(variant)
+    const exitOnly = variant === 'exit-only'
     zip.file('pathways.txt', 'pathway_id,from_stop_id,to_stop_id,pathway_mode,is_bidirectional,wheelchair_traversal_time,wheelchair_length,min_width,length\n'
       + 'lift,E,N,5,1,60,,,\n'
-      + `entry,N,Q,6,0,,,${width},\nexit,Q,N,7,0,,,${width},\n`
+      + (exitOnly ? '' : `entry,N,Q,6,0,,,${width},\n`)
+      + `exit,Q,N,7,${exitOnly ? 1 : 0},,,${width},\n`
       + `walk,Q,P,1,1,,${zeroLength ? 0 : 10},,10\n`
       // An unpriced parallel stair must not erase a valid gate in either order.
       + 'stairs,N,Q,2,0,,,\n')
@@ -386,12 +388,16 @@ try {
       if (ready) assert.equal(result.journey.arrivalTime, '08:30:00')
     }
     const egress = run(city, 'route', { ...base, origin: { stopId: 'B' }, destination: { coordinate: [-77.04, 38.905] }, wheelchair: true })
-    assert.equal(egress.status, ready ? 'ok' : 'not_found', `${variant}: reverse gate and elevator egress`)
-    if (ready) {
+    assert.equal(egress.status, ready || exitOnly ? 'ok' : 'not_found', `${variant}: reverse gate and elevator egress`)
+    if (ready || exitOnly) {
       const db = new DatabaseSync(path.join(city, 'routing/project.sqlite'), { readOnly: true })
       try {
         for (const [from, to] of [['N', 'Q'], ['Q', 'N']]) {
           const gate = db.prepare('SELECT min_transfer_time, provenance FROM transfers JOIN transfer_provenance USING(from_stop_id,to_stop_id) WHERE from_stop_id=? AND to_stop_id=?').get(from, to)
+          if (exitOnly && from === 'N') {
+            assert.equal(gate.min_transfer_time, null, 'Only the excluded stair remains in the entry direction')
+            continue
+          }
           assert.equal(gate.min_transfer_time, 5)
           assert.equal(gate.provenance, 'gtfs_pathway_estimated')
         }

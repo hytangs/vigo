@@ -83,6 +83,7 @@ pub struct CchBundle {
     cch_arc_count: usize,
     customization_offset: Option<usize>,
     input_arc_count: usize,
+    names: crate::path::NameTable,
 }
 
 impl CchBundle {
@@ -207,7 +208,12 @@ impl CchBundle {
             cch_arc_count,
             customization_offset,
             input_arc_count,
+            names: Default::default(),
         };
+        // Validation reads every section. Ask for the file up front: on a cold
+        // file cache, faulting it in page by page is many times slower.
+        #[cfg(unix)]
+        let _ = bundle.mmap.advise(memmap2::Advice::WillNeed);
         bundle.validate_semantics()?;
         // Validation read every section through this mapping. Serve from a
         // fresh one, so the process keeps resident only the pages its searches
@@ -263,6 +269,14 @@ impl CchBundle {
                 ),
             }
         }
+    }
+
+    /// The names path queries give their nodes. Every query on this bundle
+    /// shares one table, if any of them needs it. `open` already checked the
+    /// ranks and heads, so neither section is checked again here.
+    #[must_use]
+    pub fn names(&self) -> crate::NodeNames {
+        crate::NodeNames::new(&self.view(), self.names.clone())
     }
 
     /// Number of nodes in the CCH.
@@ -367,9 +381,6 @@ impl CchBundle {
         // An opening caller may hold a shared-bundle admission lock. Use
         // scoped readers, never a global pool whose threads could be waiting
         // for that lock. A denied spawn just leaves more work for the caller.
-        if self.node_count < 100_000 {
-            return (0..self.node_count).try_for_each(check);
-        }
         use std::sync::atomic::{AtomicUsize, Ordering};
         const BATCH: usize = 16_384;
         let next = AtomicUsize::new(0);
@@ -380,7 +391,9 @@ impl CchBundle {
             }
             (start..self.node_count.min(start + BATCH)).try_for_each(check)?;
         };
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get().min(4))
+            .min(self.node_count.div_ceil(BATCH));
         std::thread::scope(|scope| {
             let readers: Vec<_> = (1..workers)
                 .filter_map(|_| {

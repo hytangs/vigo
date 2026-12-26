@@ -41,8 +41,9 @@ import { Map, AttributionControl } from '../../src/app/mapRuntime.ts';
 import { checkCityFirstRender } from '../../test/fixtures/city-first-render.tsx';
 window.checkCityFirstRender = checkCityFirstRender;
 import 'maplibre-gl/dist/maplibre-gl.css';
-import { setMapSourceData, setStreetMapSourceData } from '../../src/app/mapSourceUpdates.ts';
-import { ensureVehicleDirectionSprite, vehicleHeadingLayer, vehicleMarkerLayer } from '../../src/app/mapDirections.ts';
+import { setMapSourceData } from '../../src/app/mapSourceUpdates.ts';
+import { drawVehicles, ensureVehicleMarkers, setVehicleGround, vehicleMarkerLayerIds } from '../../src/map/vehicleMarkers.ts';
+import { drawReachedStreets, ensureReachedStreets, reachedStreetsLayerId } from '../../src/map/reachedStreets.ts';
 import { baseCanvasColor, ensureLocalBasemapLayers, syncBasemap, removeLocalBasemap, installLocalBasemap } from '../../src/map/basemaps.ts';
 import { applyLayerVisibility, ensureLayers } from '../../src/map/layers.ts';
 import { routingLineFeatures } from '../../src/map/journeyFeatures.ts';
@@ -63,36 +64,101 @@ window.checkMap = async () => {
   await waitForRender();
   console.log('Map fixture: initial GeoJSON rendered');
   if (!map.queryRenderedFeatures({layers:['fixture']}).length) throw Error('GeoJSON worker did not render the fixture');
-  ensureVehicleDirectionSprite(map);
-  map.addSource('vigo-service-vehicles',{type:'geojson',data:{type:'FeatureCollection',features:[
-    {type:'Feature',properties:{hasBearing:true,bearing:90,selectedRoute:false,routeColor:'#ffc72c'},geometry:{type:'Point',coordinates:[0,0]}},
-    {type:'Feature',properties:{hasBearing:false,bearing:0,selectedRoute:false,routeColor:'#da291c'},geometry:{type:'Point',coordinates:[0,0.0005]}}
-  ]}});
-  map.addLayer(vehicleMarkerLayer);
-  map.addLayer(vehicleHeadingLayer);
+  // The colour and strength drawn this many pixels right of and below the centre.
+  const drawnAt = points => new Promise(resolve => {
+    map.once('render', () => {
+      const gl = map.painter.context.gl, canvas = map.getCanvas(), ratio = canvas.width / canvas.clientWidth;
+      resolve(points.map(([x, y]) => {
+        const rgba = new Uint8Array(4);
+        gl.readPixels(Math.round((canvas.clientWidth / 2 + x) * ratio), Math.round((canvas.clientHeight / 2 - y) * ratio), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+        return [...rgba];
+      }));
+    });
+    map.triggerRepaint();
+  });
+  const close = (rgba, color) => color.every((part, i) => Math.abs(rgba[i] - part) <= 12);
+  const expectColor = (rgba, color, message) => { if (!close(rgba, color)) throw Error(message + ': ' + rgba); };
+  const vehicles = {type:'FeatureCollection',features:[
+    {type:'Feature',properties:{hasBearing:true,bearing:90,routeColor:'#ffc72c'},geometry:{type:'Point',coordinates:[0,0]}},
+    {type:'Feature',properties:{hasBearing:false,bearing:0,routeColor:'#0a0a0a'},geometry:{type:'Point',coordinates:[0,0.0005]}},
+    {type:'Feature',properties:{hasBearing:false,bearing:0,routeColor:'#ffc72c',waiting:true},geometry:{type:'Point',coordinates:[0,-0.0005]}},
+    {type:'Feature',properties:{pair:true,gapSeverity:'warning'},geometry:{type:'LineString',coordinates:[[0,0],[0,0.0005]]}}
+  ]};
+  const words = [213,221,230], amber = [255,199,44], apart = 0.0005 / 360 * 512 * 2 ** 16;
+  map.addSource('vigo-service-vehicles',{type:'geojson',data:vehicles});
+  setVehicleGround(map,'#0a111d');
+  ensureVehicleMarkers(map);
+  drawVehicles(map,vehicles);
   await waitForRender();
   console.log('Map fixture: vehicle markers rendered');
-  if (map.queryRenderedFeatures({layers:['vigo-vehicle-headings']}).length !== 1) throw Error('Network vehicles need a heading only when the bearing is known');
-  if (map.queryRenderedFeatures({layers:['vigo-vehicles']}).length !== 2) throw Error('Colored discs must remain visible with and without a heading');
+  if (map.queryRenderedFeatures({layers:['vigo-vehicles']}).length !== 3) throw Error('Every vehicle, and no line between vehicles, can be picked');
+  const shapes = async () => {
+    const [body, heading, dark, unknown, waiting] = await drawnAt([[0,0],[8.3,0],[0,-apart],[8.3,-apart],[0,apart]]);
+    expectColor(body, amber, 'A vehicle takes its route color');
+    expectColor(heading, words, 'A mark beside a vehicle shows where it heads');
+    expectColor(dark, [10,10,10], 'A dark route keeps its color');
+    if (unknown[3]) throw Error('A vehicle without a heading has no mark: ' + unknown);
+    expectColor(waiting, [10,17,29], 'A vehicle waiting to start is an open circle');
+  };
+  await shapes();
+  // The edge is thinner than a pixel on some screens, so look for it all round the vehicle.
+  const around = Array.from({length:64}, (_, i) => [4.5 + i % 4 / 2, i / 64 * 2 * Math.PI]).map(([r, angle]) => [r * Math.cos(angle), r * Math.sin(angle) - apart]);
+  const edge = Math.max(...(await drawnAt(around)).map(rgba => rgba[0]));
+  if (edge < 60) throw Error('A dark map needs a paler edge around dark route colors: ' + edge);
+  setVehicleGround(map,'#eceef1');
+  expectColor((await drawnAt([[0,apart]]))[0], [236,238,241], 'Vehicles follow the color of the map');
+  setVehicleGround(map,'#0a111d');
+  map.jumpTo({zoom:10});
+  await waitForRender();
+  if (close((await drawnAt([[8.3,0]]))[0], words)) throw Error('Zoomed out, vehicles are plain dots');
+  map.jumpTo({zoom:16});
   map.setBearing(90);
   await waitForRender();
   console.log('Map fixture: map rotation rendered');
-  if (map.getLayoutProperty('vigo-vehicle-headings','icon-rotation-alignment') !== 'map') throw Error('Vehicle compass bearings must rotate with the map');
+  expectColor((await drawnAt([[0,-8.3]]))[0], words, 'Vehicle headings must rotate with the map');
+  map.setBearing(0);
+  // A street reached from 0 to 10 minutes along its length, and one side of a comparison.
+  const pack = values => btoa(String.fromCharCode(...new Uint8Array(values.buffer)));
+  const street = (from, to, y) => ({schemaVersion:'vigo.street.edge-bundle.v2',encoding:'indexed-f64-le',count:1,nodeCount:2,
+    nodes:pack(new Float64Array([-0.001,y,0.001,y])),endpoints:pack(new Uint32Array([0,1])),edgeIds:pack(new Uint32Array([1])),
+    fromDurationMinutes:pack(new Float64Array([from])),durationMinutes:pack(new Float64Array([to])),
+    startFractions:pack(new Float64Array([0])),endFractions:pack(new Float64Array([1]))});
+  const reach = (baseline, scenario) => ({request:{cutoffsMinutes:[10]},surface:{edges:{baseline,scenario}}});
+  const single = reach(street(0,10,-0.00025), street(0,10,-0.00025));
+  ensureReachedStreets(map);
+  const along = [[-60,apart/2],[-10,apart/2],[10,apart/2],[60,apart/2]];
+  const reachedAt = async (answer, view, minutes) => { drawReachedStreets(map,answer,view,minutes); return drawnAt(along); };
+  const drawnStrengths = colors => colors.map(rgba => rgba[3] > 200 ? 1 : rgba[3] ? '?' : 0).join('');
+  for (const [minutes, expected] of [[5,'1100'],[10,'1111'],[1,'0000'],[5,'1100']]) {
+    const found = drawnStrengths(await reachedAt(single,'baseline',minutes));
+    if (found !== expected) throw Error('A street ends where its time runs out: ' + found + ' at ' + minutes + ' min');
+  }
+  const [near,,,far] = await reachedAt(single,'baseline',10);
+  if (close(near, far)) throw Error('Reached streets are colored by time');
+  const compared = reach(street(9,9,-0.00025), street(2,2,-0.00025));
+  const faster = (await reachedAt(compared,'comparison',10))[0];
+  if (!(faster[1] > faster[0] + 20)) throw Error('A faster street is green: ' + faster);
+  const slower = (await reachedAt(reach(street(2,2,-0.00025), street(9,9,-0.00025)),'comparison',5))[0];
+  if (!(slower[0] > slower[1] + 20)) throw Error('A street lost within the time shown is red: ' + slower);
+  if (drawnStrengths(await reachedAt(null,'baseline',10)) !== '0000') throw Error('Cleared streets stayed on the map');
+  drawReachedStreets(map,single,'baseline',5);
+  console.log('Map fixture: reached streets follow the time shown');
+  // MapLibre brings its own layers back after lost graphics; ours must return too.
+  const graphics = map.painter.context.gl.getExtension('WEBGL_lose_context');
+  const restored = new Promise(resolve => map.once('webglcontextrestored', resolve));
+  graphics.loseContext();
+  await new Promise(resolve => setTimeout(resolve, 50));
+  graphics.restoreContext();
+  await restored;
+  await waitForRender();
+  await shapes();
+  if (drawnStrengths(await drawnAt(along)) !== '1100') throw Error('Reached streets did not return after lost graphics');
+  console.log('Map fixture: vehicles and streets return after lost graphics');
   const next = waitForRender();
   setMapSourceData(map.getSource('fixture'), {...data,features:[{...data.features[0],geometry:{type:'LineString',coordinates:[[0,-0.001],[0,0.001]]}}]});
   await next;
   if (!map.queryRenderedFeatures({layers:['fixture']}).length) throw Error('GeoJSON source update did not render');
   console.log('Map fixture: source update rendered');
-  const source = map.getSource('fixture');
-  setStreetMapSourceData(source, data);
-  setStreetMapSourceData(source, {...data, features:[]});
-  const deadline = Date.now()+10000;
-  while((await source.getData()).features.length) {
-    if(Date.now()>deadline) throw Error('Cleared street data reappeared');
-    await new Promise(resolve=>setTimeout(resolve,20));
-  }
-  await new Promise(resolve=>setTimeout(resolve,100));
-  if((await source.getData()).features.length) throw Error('Superseded street data reappeared');
   // MapLibre keeps allow-listed attribution markup without event handlers and
   // drops any other element with its content.
   const attribution = document.querySelector('.maplibregl-ctrl-attrib');
@@ -103,7 +169,7 @@ window.checkMap = async () => {
   await new Promise(resolve=>setTimeout(resolve,50));
   if (window.attributionExecuted) throw Error('Attribution markup executed script');
   map.removeLayer('fixture'); map.removeSource('fixture');
-  map.removeLayer('vigo-vehicle-headings'); map.removeLayer('vigo-vehicles'); map.removeSource('vigo-service-vehicles');
+  for (const id of [...vehicleMarkerLayerIds, reachedStreetsLayerId]) map.removeLayer(id); map.removeSource('vigo-service-vehicles');
   map.addLayer({id:'vigo-offline-bg',type:'background',paint:{'background-color':baseCanvasColor('offline','light')}});
   map.setBearing(0);
   map.jumpTo({center:[0,0],zoom:14.3});
@@ -167,7 +233,7 @@ window.checkMap = async () => {
     if(map.getSource('vigo-local-basemap') || map.getLayer('vigo-local-water')) throw Error('Local basemap resources leaked after removal');
     map.remove();document.getElementById('map').remove();
   };
-  return {rendered:true,sourceUpdate:true,sanitizedAttribution:true,offlineDirections:true,networkHeadings:true,mapRotation:true,offlineBasemap:true,vectorTiles:true,latestCityGeometry:true,networkTiles:true};
+  return {rendered:true,sourceUpdate:true,sanitizedAttribution:true,offlineDirections:true,vehicleShapes:true,reachedStreets:true,lostGraphics:true,mapRotation:true,offlineBasemap:true,vectorTiles:true,latestCityGeometry:true,networkTiles:true};
 };
 `)
   await build({ configFile: false, root: temporary, cacheDir: path.join(temporary, 'vite-cache'), plugins: [react()], publicDir: false, logLevel: 'warn', build: { chunkSizeWarningLimit: 1500 } })

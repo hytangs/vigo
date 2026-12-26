@@ -1,22 +1,21 @@
 import type { LngLat } from '../domain'
-import type { ReachResult, ScenarioSurface } from '../reach'
+import type { ReachResult, ScenarioRaster, ScenarioSurface } from '../reach'
 import type { RoutingPoint } from '../routingModel'
 
 export type ReachPointSample = { status: 'sampled'; minutes: number; estimatedBlock?: boolean } | { status: 'outside' | 'unsampled' }
 
 export function reachPointSample(result: ReachResult, coordinate: LngLat, surface: ScenarioSurface): ReachPointSample {
-  const raster = result.surface.raster
+  const { raster, mapTimes } = result.surface
   const sample = sampleRaster(raster, raster[surface], coordinate)
-  if (sample.status === 'sampled') return sample
-  const blocks = result.surface.blockEstimates?.[surface]
-  if (blocks) {
-    const estimate = sampleRaster(blocks, blocks.values, coordinate)
-    if (estimate.status === 'sampled') return { ...estimate, estimatedBlock: true }
-  }
-  return sample
+  if (sample.status === 'sampled' || !mapTimes) return sample
+  // The map shades the land beside streets, and streets beyond the raster.
+  const shaded = mapTimes[surface]
+  const code = sampleRaster({ ...shaded, scale: 1 }, shaded.values, coordinate)
+  if (code.status !== 'sampled') return code
+  return { status: 'sampled', minutes: (code.minutes & ~shaded.offStreetBit) / shaded.scale, ...(code.minutes & shaded.offStreetBit ? { estimatedBlock: true } : {}) }
 }
 
-function sampleRaster(raster: Pick<ReachResult['surface']['raster'], 'bounds' | 'width' | 'height' | 'scale' | 'nodata'>, encoded: string, coordinate: LngLat): ReachPointSample {
+function sampleRaster(raster: Pick<ScenarioRaster, 'bounds' | 'width' | 'height' | 'scale' | 'nodata'>, encoded: string, coordinate: LngLat): ReachPointSample {
   const [west, south, east, north] = raster.bounds
   const [lon, lat] = coordinate
   if (!Number.isFinite(lon) || !Number.isFinite(lat)) return { status: 'unsampled' }
@@ -35,7 +34,7 @@ function sampleRaster(raster: Pick<ReachResult['surface']['raster'], 'bounds' | 
 export type ReachInspectionSource = { id: string; label: string; result: ReachResult; feedId?: string }
 
 export function reachInspectionSources(result: ReachResult | null): ReachInspectionSource[] {
-  return result ? [{ id: result.request.baselineIdentity, label: result.request.mode === 'drive' ? 'Driving' : result.request.mode === 'bike' ? 'Bicycle' : 'Scheduled service', result }] : []
+  return result ? [{ id: result.request.baselineIdentity, label: { transit: 'Scheduled service', walk: 'Walking', drive: 'Driving', bike: 'Bicycle' }[result.request.mode ?? 'transit'], result }] : []
 }
 
 export function reachHasServiceChanges(result: ReachResult) {
@@ -58,6 +57,8 @@ export function reachPointRouteRequest(source: ReachInspectionSource, point: Rou
     serviceDate: request.serviceDate, serviceDay: request.serviceDay,
     maxWalkKm: request.maxWalkKm, maxTransfers: request.maxTransfers,
     ...(request.mode === 'bike' ? {maxStreetKm:750,walkSpeedKph:request.walkSpeedKph} : {}),
+    // A point past the budget still says how far past it lies.
+    ...(request.mode === 'walk' ? {maxStreetKm:50,walkSpeedKph:request.walkSpeedKph} : {}),
     allowServiceDateFallback: false, objective: 'earliest_arrival', departureWindowMinutes: 0,
     // Inspect destinations under the map's walking limit, including direct walks.
     allowLongWalk: false, requireTransitRide: false,

@@ -87,10 +87,16 @@
   z-index: 6;
   display: flex;
   overflow: hidden;
-  border: 1px solid rgba(220, 232, 244, 0.18);
+  border: 1px solid var(--line-2);
   border-radius: var(--radius-sm);
-  background: rgba(7, 12, 18, 0.86);
-  backdrop-filter: blur(18px) saturate(1.1);
+  background: var(--material-strong);
+  backdrop-filter: var(--material-blur);
+}
+
+/* A bar along the top of the map keeps its corner; the buttons sit below it. */
+.route-map-shell:has(> .agency-map-context) .map-zoom-controls { top: 84px; }
+@media (min-width: 900px) {
+  .route-surface:has(.routing-detail-panel) .map-zoom-controls { right: calc(var(--routing-detail-width) + 2 * var(--stage-gutter)); }
 }
 
 .map-zoom-controls > button {
@@ -100,13 +106,13 @@
   place-items: center;
   padding: 0;
   border: 0;
-  color: #e6edf3;
+  color: var(--text-1);
   background: transparent;
   cursor: pointer;
 }
 
-.map-zoom-controls > button + button { border-left: 1px solid rgba(220, 232, 244, 0.18); }
-.map-zoom-controls > button:hover { background: rgba(220, 232, 244, 0.12); }
+.map-zoom-controls > button + button { border-left: 1px solid var(--line-2); }
+.map-zoom-controls > button:hover { background: var(--fill-2); }
 
 /* The offline map announces itself only while loading or when it fails. */
 .map-basemap-status {
@@ -197,10 +203,6 @@
 
 .map-live-card.is-vehicle {
   border-left-color: #ffffff;
-}
-
-.map-live-card.is-segment {
-  border-left-color: var(--watch);
 }
 
 .map-live-card.is-stop {

@@ -2,7 +2,7 @@
 //!
 //! A project built with `vigo build --output .vigo` already is a City. A
 //! project assembled by Studio imports names its routing store
-//! (`routing/current.sqlite`, `routing/feed_*.sqlite`) and has no
+//! (`routing/current.sqlite`, `routing/<feed>.sqlite`) and has no
 //! `network.json`. Its manifest is derived from the project record, the store
 //! and the store's prepared sidecars; every identity check of a City still
 //! applies, so a stale or incomplete store fails exactly as a stale City does.

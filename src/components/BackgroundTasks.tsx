@@ -1,6 +1,7 @@
-import { useEffect, useRef } from 'react'
+import { useCallback, useRef } from 'react'
 import { Activity, AlertCircle, CheckCircle2, Clock3, LoaderCircle, X } from 'lucide-react'
 import { isActiveTask, type PreparationTask } from '../app/preparation'
+import { useDismiss } from '../app/useDismiss'
 import { OperationProgress } from './OperationProgress'
 
 export function BackgroundTasks({ tasks, open, onOpenChange, onOpenData, onReconnect }: {
@@ -14,18 +15,7 @@ export function BackgroundTasks({ tasks, open, onOpenChange, onOpenData, onRecon
   const trigger = useRef<HTMLButtonElement>(null)
   const active = tasks.filter(isActiveTask)
   const attention = tasks.some((task) => task.status === 'failed' || task.statusError)
-  useEffect(() => {
-    if (!open) return
-    const outside = (event: PointerEvent) => {
-      if (!container.current?.contains(event.target as Node)) onOpenChange(false)
-    }
-    const escape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') { onOpenChange(false); trigger.current?.focus() }
-    }
-    document.addEventListener('pointerdown', outside)
-    document.addEventListener('keydown', escape)
-    return () => { document.removeEventListener('pointerdown', outside); document.removeEventListener('keydown', escape) }
-  }, [open, onOpenChange])
+  useDismiss(open, container, trigger, useCallback(() => onOpenChange(false), [onOpenChange]))
   return (
     <div className="background-tasks" ref={container}>
       <button ref={trigger} type="button" className="background-tasks-trigger" aria-expanded={open} aria-controls="background-task-list" aria-label={`Background tasks${active.length ? `, ${active.length} active` : attention ? ', needs attention' : ''}`} onClick={() => onOpenChange(!open)}>

@@ -47,15 +47,11 @@ impl<T: Copy> PagedVec<T> {
             + self.spare.capacity() * std::mem::size_of::<Box<[T; PAGE]>>()
     }
 
-    /// Reset query scratch, retaining at most one MiB of pages for reuse.
-    /// This bounds retention by a query rather than the union of past queries.
+    /// Reset query scratch, retaining at most 1024 pages for reuse. This
+    /// bounds retention by a query rather than the union of past queries.
     pub fn recycle(&mut self, value: T) {
-        let limit = (1024 * 1024 / (PAGE * std::mem::size_of::<T>()).max(1)).max(1);
         for index in self.populated.drain(..) {
-            if let Some(page) = self.pages[index]
-                .take()
-                .filter(|_| self.spare.len() < limit)
-            {
+            if let Some(page) = self.pages[index].take().filter(|_| self.spare.len() < 1024) {
                 self.spare.push(page);
             }
         }
@@ -87,21 +83,27 @@ impl<T: Copy> Index<usize> for PagedVec<T> {
 }
 
 impl<T: Copy> IndexMut<usize> for PagedVec<T> {
-    #[inline]
+    #[inline(always)]
     fn index_mut(&mut self, index: usize) -> &mut T {
         assert!(index < self.len);
         let page = self.pages[index / PAGE].get_or_insert_with(|| {
             self.allocated += 1;
             self.populated.push(index / PAGE);
-            if let Some(mut page) = self.spare.pop() {
-                page.fill(self.default);
-                page
-            } else {
-                Box::new([self.default; PAGE])
-            }
+            fresh_page(&mut self.spare, self.default)
         });
         &mut page[index % PAGE]
     }
+}
+
+/// Most writes find their page.
+#[cold]
+#[inline(never)]
+fn fresh_page<T: Copy>(spare: &mut Vec<Box<[T; PAGE]>>, value: T) -> Box<[T; PAGE]> {
+    let Some(mut page) = spare.pop() else {
+        return Box::new([value; PAGE]);
+    };
+    page.fill(value);
+    page
 }
 
 #[cfg(test)]

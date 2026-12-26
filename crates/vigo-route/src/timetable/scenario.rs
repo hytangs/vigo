@@ -4,7 +4,7 @@
 //! transfer index. The scheduled arrays are borrowed and never edited, and
 //! original trip indices survive, so journeys reconstruct exactly as before.
 use super::preparation::departure_index;
-use super::{TimetableKernel, TimetableKernelInput};
+use super::{TimetableKernel, TimetableKernelInput, calls};
 use crate::types::*;
 
 const MAX_ADDED_STOPS: u32 = 4_096;
@@ -434,31 +434,39 @@ pub struct ScenarioView {
     pub added_trip_departures: U32Buffer,
 }
 
-fn column<T: Copy>(column: &super::SourceColumn<T>) -> Buffer<T> {
-    let view = column.view();
-    (0..column.len())
-        .map(|index| view[index])
-        .collect::<Vec<_>>()
-        .into()
-}
-
 impl TimetableKernel {
     /// The timetable `plan` routes on, derived from this resident one. Its
     /// stops, trips and transfers keep their indices; this one is unchanged.
     pub fn scenario_view(&self, plan: ScenarioPlan) -> Result<ScenarioView> {
+        let segment_count = self.calls.len();
+        let column = |field: fn(calls::Segment) -> u32| -> U32Buffer {
+            let mut values = Vec::with_capacity(segment_count);
+            values.extend(self.calls.segments(0..segment_count).map(|s| field(s.1)));
+            values.into()
+        };
+        let flags = |field: fn(calls::Segment) -> bool| -> U8Buffer {
+            let mut values = Vec::with_capacity(segment_count);
+            let flags = self.calls.segments(0..segment_count);
+            values.extend(flags.map(|s| u8::from(field(s.1))));
+            values.into()
+        };
+        let mut segment_run = vec![0; segment_count];
+        for run in 0..self.run_count {
+            segment_run[self.run_start[run] as usize..self.run_end[run] as usize].fill(run as u32);
+        }
         let compiled = compile_scenario_timetable(ScenarioTimetableInput {
             stop_count: self.stop_count as u32,
             added_stop_count: plan.added_stop_count,
-            departure_seconds: column(&self.departure_seconds),
-            arrival_seconds: column(&self.arrival_seconds),
-            from_stop: column(&self.from_stop),
-            to_stop: column(&self.to_stop),
-            sequence: column(&self.sequence),
-            segment_run: column(&self.segment_run),
-            continuity_break: column(&self.continuity_break),
-            can_board: column(&self.can_board),
-            can_alight: column(&self.can_alight),
-            trip_start: column(&self.trip_start),
+            departure_seconds: column(|s| s.departure),
+            arrival_seconds: column(|s| s.arrival),
+            from_stop: column(|s| s.from),
+            to_stop: column(|s| s.to),
+            sequence: column(|s| s.sequence),
+            segment_run: segment_run.into(),
+            continuity_break: flags(|s| s.gap),
+            can_board: flags(|s| s.can_board),
+            can_alight: flags(|s| s.can_alight),
+            trip_start: self.trip_start.to_vec().into(),
             canceled: plan.canceled,
             canceled_spans: plan.canceled_spans,
             transfer_offset: self.transfer_offset.to_vec().into(),
@@ -681,25 +689,27 @@ mod tests {
         let expected = compile_scenario_timetable(input()).unwrap();
         let kernel = &view.kernel;
         assert_eq!(kernel.stop_count, 4);
+        let segments = |kernel: &TimetableKernel, field: fn(calls::Segment) -> u32| {
+            let calls = &kernel.calls;
+            let segments = calls.segments(0..calls.len());
+            segments.map(|s| field(s.1)).collect::<Vec<_>>()
+        };
         assert_eq!(
-            column(&kernel.departure_seconds).to_vec(),
+            segments(kernel, |s| s.departure),
             expected.departure_seconds.to_vec()
         );
         assert_eq!(
-            column(&kernel.arrival_seconds).to_vec(),
+            segments(kernel, |s| s.arrival),
             expected.arrival_seconds.to_vec()
         );
-        assert_eq!(column(&kernel.to_stop).to_vec(), expected.to_stop.to_vec());
-        assert_eq!(
-            column(&kernel.trip_start).to_vec(),
-            expected.trip_start.to_vec()
-        );
+        assert_eq!(segments(kernel, |s| s.to), expected.to_stop.to_vec());
+        assert_eq!(kernel.trip_start.to_vec(), expected.trip_start.to_vec());
         assert_eq!(view.added_trip_departures.to_vec(), vec![600, 1_200, 1_800]);
         assert_eq!(kernel.minimum_transfer_buffer_seconds, 45);
         // The resident kernel is unchanged.
         assert_eq!(base.stop_count, 3);
         assert_eq!(
-            column(&base.departure_seconds).to_vec(),
+            segments(&base, |s| s.departure),
             vec![100, 200, 1_000, 1_100]
         );
     }

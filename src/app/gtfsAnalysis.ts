@@ -12,6 +12,8 @@ export type GtfsRouteAnalysis = {
   stops: StopMetric[]
   stopPairs: StopPairMetric[]
   coverage: NonNullable<MapPreview['coverage']>
+  /** Routes whose timetable was read for this date and holds no stops. */
+  emptyRoutes?: { serviceDate: string; routeIds: string[] }
 }
 
 function localRouteServiceKey(route: RouteMetric) {
@@ -36,6 +38,14 @@ function replaceAnalyzedRouteGroup(source: RouteMetric[], analysis: GtfsRouteAna
   return next
 }
 
+/** Without this a route that publishes no stop times would be asked for again and again. */
+function markEmptyRoutes(routes: RouteMetric[], { emptyRoutes }: GtfsRouteAnalysis): RouteMetric[] {
+  if (!emptyRoutes?.routeIds.length) return routes
+  const ids = new Set(emptyRoutes.routeIds)
+  return routes.map((route) => ids.has(localRouteServiceKey(route))
+    ? { ...route, analysisSource: 'empty', analysisServiceDate: emptyRoutes.serviceDate, scheduledTrips: [] } : route)
+}
+
 function mergeAnalyzedStops(source: StopMetric[], analyzed: StopMetric[]) {
   const merged = new Map(source.map((stop) => [stop.id, stop]))
   for (const stop of analyzed) {
@@ -57,7 +67,7 @@ function mergeFeedAnalysis(feed: FeedSummary, analysis: GtfsRouteAnalysis): Feed
     ...analysis,
     routes: analysis.routes.map((route) => ({ ...route, analysisSource: 'focused' })),
   }
-  const routes = replaceAnalyzedRouteGroup(mapPreview.routes, focusedAnalysis)
+  const routes = markEmptyRoutes(replaceAnalyzedRouteGroup(mapPreview.routes, focusedAnalysis), analysis)
   const stops = mergeAnalyzedStops(mapPreview.stops, analysis.stops)
   const analysisKeys = new Set(focusedAnalysis.routes.map(localRouteServiceKey))
   const analyzedPatternIds = new Set([
@@ -70,7 +80,7 @@ function mergeFeedAnalysis(feed: FeedSummary, analysis: GtfsRouteAnalysis): Feed
   ]
   return {
     ...feed,
-    routeMetrics: replaceAnalyzedRouteGroup(feed.routeMetrics ?? [], focusedAnalysis),
+    routeMetrics: markEmptyRoutes(replaceAnalyzedRouteGroup(feed.routeMetrics ?? [], focusedAnalysis), analysis),
     stopMetrics: mergeAnalyzedStops(feed.stopMetrics ?? [], analysis.stops),
     mapPreview: {
       ...mapPreview,
@@ -93,9 +103,26 @@ export function mergeGtfsRouteAnalysis(project: VigoProject, feedId: string, ana
   }
 }
 
+const serviceVariantCounts = new WeakMap<RouteMetric[], Map<string, number>>()
+
+/** Patterns of each service, counted once for a preview's list of routes. */
+function serviceVariantCount(routes: RouteMetric[], key: string) {
+  let counts = serviceVariantCounts.get(routes)
+  if (!counts) {
+    counts = new Map()
+    for (const route of routes) {
+      const service = scopedRouteServiceKey(route)
+      counts.set(service, (counts.get(service) ?? 0) + 1)
+    }
+    serviceVariantCounts.set(routes, counts)
+  }
+  return counts.get(key) ?? 0
+}
+
 export function routeHasCompleteGtfsAnalysis(route: RouteMetric, preview: MapPreview, serviceDate = '') {
+  if (serviceDate && route.analysisServiceDate !== serviceDate) return false
+  if (route.analysisSource === 'empty') return true
   return route.analysisSource === 'focused'
-    && (!serviceDate || route.analysisServiceDate === serviceDate)
     && Array.isArray(route.scheduledTrips)
     && route.stopIds.length >= 2
     && (route.coordinates?.length ?? 0) >= 2
@@ -104,5 +131,5 @@ export function routeHasCompleteGtfsAnalysis(route: RouteMetric, preview: MapPre
       && Number.isFinite(route.lastArrivalMinutes)
       && route.lastArrivalMinutes! >= route.firstDepartureMinutes!
     ))
-    && route.serviceVariantCount === preview.routes.filter((candidate) => scopedRouteServiceKey(candidate) === scopedRouteServiceKey(route)).length
+    && route.serviceVariantCount === serviceVariantCount(preview.routes, scopedRouteServiceKey(route))
 }

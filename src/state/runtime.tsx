@@ -1,6 +1,6 @@
 import { wheelchairSelectionKey } from './route'
 import { publicRouting } from '../app/publicRouting'
-import { startTransition, useEffect, useLayoutEffect, useRef } from 'react'
+import { startTransition, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
 import { apiJson } from '../app/api'
 import { subscribeDesktopCommands, syncDesktopChromeState } from '../app/desktopBridge'
 import { mergeGtfsRouteAnalysis, routeHasCompleteGtfsAnalysis } from '../app/gtfsAnalysis'
@@ -9,7 +9,7 @@ import type { NetworkScheduleResult } from '../app/networkScheduleCollection'
 import { findNetworkRoute, findNetworkStop } from '../app/networkSelection'
 import { startPolling } from '../app/polling'
 import type { PreparationTask } from '../app/preparation'
-import { bundleFeedId, needsProjectDetail } from '../app/projectState'
+import { bundleFeedId, emptyCityId, needsProjectDetail } from '../app/projectState'
 import { realtimeRefreshMs } from '../app/realtime'
 import { saveRoutingDataModePreference } from '../app/routingDataMode'
 import { shallowEqual, useStore } from '../app/store'
@@ -32,6 +32,7 @@ import { useStudio, useStudioRecord, usePublish } from './hooks'
 import { beginCitySelection, handleCityShortcut, handleDesktopCommand, loadProjects } from './navigation'
 import {
   loadGtfsRouteAnalysis,
+  missingScheduleRequests,
   network,
   refreshRealtimeRequest,
   resetNetwork,
@@ -305,8 +306,8 @@ function NetworkRuntime() {
   const requestsKey = useStudio(scheduleRequestsKey)
   const needsSchedules = page === 'project' && activeRouteTool === 'agency'
     && vehicleMode === 'schedule' && !cityPreviewLoading && !isRealtimeLoading
-  const allSchedulesReady = currentPreview.routes.length > 0
-    && currentPreview.routes.every(entry => routeHasCompleteGtfsAnalysis(entry, currentPreview, serviceDate))
+  const allSchedulesReady = useMemo(() => currentPreview.routes.length > 0
+    && currentPreview.routes.every(entry => routeHasCompleteGtfsAnalysis(entry, currentPreview, serviceDate)), [currentPreview, serviceDate])
 
   // Network shows a full day of scheduled vehicles; load every route's day at once.
   useEffect(() => {
@@ -321,14 +322,19 @@ function NetworkRuntime() {
 
   useEffect(() => {
     if (!needsSchedules || allSchedulesReady || !scheduleLoadRequest || scheduleLoadRequest.projectId !== projectId) return
-    const { label, requests } = scheduleLoadRequest
+    const { label } = scheduleLoadRequest
+    // A retry, or a return to Network, keeps the routes that are already loaded.
+    const requests = missingScheduleRequests(scheduleLoadRequest)
+    if (!requests.length) return
+    const total = scheduleLoadRequest.requests.length
+    const loaded = total - requests.length
     const requestProjectId = scheduleLoadRequest.projectId
     const requestServiceDate = scheduleLoadRequest.serviceDate
     const controller = new AbortController()
     const taskKey = `${requestProjectId}:vehicle-schedules`
     scheduleLoadRequests.set(taskKey, scheduleLoadRequest)
-    const task: PreparationTask = { id: taskKey, kind: 'vehicle-schedules', label: `${label} · ${requestServiceDate}`, status: 'running', progress: 0,
-      work: { completed: 0, total: requests.length, unit: 'routes' }, phase: 'Loading full-day schedules', createdAt: new Date().toISOString() }
+    const task: PreparationTask = { id: taskKey, kind: 'vehicle-schedules', label: `${label} · ${requestServiceDate}`, status: 'running', progress: loaded / total,
+      work: { completed: loaded, total, unit: 'routes' }, phase: 'Loading full-day schedules', createdAt: new Date().toISOString() }
     updatePendingPreparations((current) => ({ ...current, [taskKey]: task }))
     network.set({ scheduleLoadStatus: task.phase || '' })
     const worker = new Worker(new URL('../app/networkSchedules.worker.ts', import.meta.url), { type: 'module' })
@@ -341,7 +347,8 @@ function NetworkRuntime() {
     worker.onerror = () => fail('The background schedule worker could not finish. Retry loading.')
     worker.onmessage = (event: MessageEvent<{ type: string; completed: number; failures: number; firstError?: string; results?: NetworkScheduleResult[]; error?: string }>) => {
       if (controller.signal.aborted) return
-      const { type, completed, failures, firstError, results } = event.data
+      const { type, failures, firstError, results } = event.data
+      const completed = loaded + event.data.completed
       if (type === 'error') { fail(event.data.error || 'Could not load vehicle schedules.'); return }
       const done = type === 'complete'
       const phase = !done ? 'Loading full-day schedules'
@@ -354,8 +361,8 @@ function NetworkRuntime() {
         worker.terminate()
       }
       network.set({ scheduleLoadStatus: phase })
-      updatePendingPreparations((current) => ({ ...current, [taskKey]: { ...task, phase, progress: completed / requests.length,
-        work: { completed, total: requests.length, unit: 'routes' }, updatedAt: new Date().toISOString(),
+      updatePendingPreparations((current) => ({ ...current, [taskKey]: { ...task, phase, progress: completed / total,
+        work: { completed, total, unit: 'routes' }, updatedAt: new Date().toISOString(),
         status: !done ? 'running' : failures ? 'failed' : 'complete' } }))
     }
     worker.postMessage({ endpoint: new URL(`/api/projects/${encodeURIComponent(requestProjectId)}/gtfs-route-analysis`, window.location.href).href, requests, serviceDate: requestServiceDate })
@@ -379,7 +386,7 @@ function NetworkRuntime() {
 
   // Drop a selection the scoped preview no longer contains.
   useEffect(() => {
-    if (cityPreviewLoading || projectId === '__empty_city__') return
+    if (cityPreviewLoading || projectId === emptyCityId) return
     if (selectedRouteId && !findNetworkRoute(currentPreview.routes, selectedRouteId)) {
       network.set({ selectedRouteId: '' })
       navigation.memory = rememberRoute(projectId, '')

@@ -51,7 +51,11 @@ In a terminal, Route prints a short itinerary. Pipes, `--output` and `--format j
 | `legs` | The chronological legs |
 | `expandedWalkingLimitKm` | Present on a choice found with a wider walking limit |
 
-Durations are whole seconds, rounded at the public boundary; the search keeps full precision. Waiting is the gaps between legs, not a reliability margin. An arrive-by journey can arrive before the deadline.
+The search keeps fractional seconds. Results report whole seconds. Waiting covers gaps between legs. An arrive-by journey can arrive before the deadline.
+
+For a single direct walk, VIGO rounds elapsed time once, keeping the requested departure or arrival fixed. A 90.5-second walk ending at 08:00:00 starts at 07:58:29 and lasts 91 seconds in both the Matrix cell and its journey. Adjacent walks through a waypoint share their boundary time.
+
+To inspect a Matrix cell, request `includeJourneys: true`. A separate Route query can differ by one second near a rounding boundary. Route sums the lengths along its path, while a street Matrix can use prepared weights in units of 0.0001 metres.
 
 `alternatives` holds further distinct journeys, without the primary or duplicates, and is omitted when there are none. `alternativeSearch` records how they were found: requested alternatives (`coverage: "requested_time"`) or a journey window (with its sampling direction). See [alternative journeys](../guides/rust-standalone.md#alternative-journeys) and [journey windows](../guides/rust-standalone.md#journey-windows).
 

@@ -23,7 +23,10 @@ impl TimetableKernel {
     #[napi(constructor)]
     pub fn new(input: TimetableKernelInput) -> Result<Self> {
         vigo_route::timetable::TimetableKernel::new(input.into())
-            .map(|inner| Self { inner })
+            .map(|inner| {
+                inner.sort_lines();
+                Self { inner }
+            })
             .map_err(node_error)
     }
     #[napi]

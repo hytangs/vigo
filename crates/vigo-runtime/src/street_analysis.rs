@@ -5,7 +5,6 @@ use super::{ReciprocalEdgeSnap, Snap, SnapWorkspace, street_attachment_with_work
 use crate::standalone_types as napi;
 use crate::street_snapshot::Snapshot;
 use crate::terminal_access::TerminalAccessGraph;
-use cch::paged::PagedVec;
 use napi::bindgen_prelude::*;
 #[cfg(feature = "node")]
 use napi_derive::napi;
@@ -14,6 +13,10 @@ use std::cmp::Ordering;
 #[cfg(feature = "standalone")]
 use std::collections::BinaryHeap;
 use std::collections::{HashMap, VecDeque};
+
+/// Attachments retained, and the bytes of their street nodes.
+const RETAINED: usize = 16_384;
+const RETAINED_SNAP_BYTES: usize = 2 * 1024 * 1024;
 
 /// Exact graph-only attachments, after scenario-specific station exits have
 /// been resolved. This cache can follow the shared immutable street graph.
@@ -39,18 +42,15 @@ impl SurfaceSnapCache {
             return Ok(value.clone());
         }
         let value = street_attachment_with_workspace(snapshot, reciprocal, workspace, lon, lat)?;
-        // Oversized fallback attachments are returned without retention.
-        if value.0.len() <= 8 {
-            if self.entries.len() == 16_384
-                && let Some(old) = self.order.pop_front()
-                && let Some(retired) = self.entries.remove(&old)
-            {
-                self.snap_bytes -= retired.0.capacity() * std::mem::size_of::<Snap>();
-            }
-            let cached = value.clone();
-            self.snap_bytes += cached.0.capacity() * std::mem::size_of::<Snap>();
-            self.entries.insert(key, cached);
-            self.order.push_back(key);
+        let retained = value.clone();
+        self.snap_bytes += retained.0.capacity() * std::mem::size_of::<Snap>();
+        self.entries.insert(key, retained);
+        self.order.push_back(key);
+        while (self.entries.len() > RETAINED || self.snap_bytes > RETAINED_SNAP_BYTES)
+            && let Some(oldest) = self.order.pop_front()
+            && let Some(retired) = self.entries.remove(&oldest)
+        {
+            self.snap_bytes -= retired.0.capacity() * std::mem::size_of::<Snap>();
         }
         Ok(value)
     }
@@ -307,11 +307,21 @@ use surface_records::SurfaceRecords;
 #[derive(Clone, Copy)]
 struct SurfaceLabel {
     node: u32,
+    /// Node this label was walked from, or none at a seed.
+    from_node: u32,
+    seed_index: u32,
+    /// Next label on the node's frontier, or that this one has left it.
+    frontier_next: u32,
     duration_minutes: f64,
     walk_distance_m: f64,
-    seed_index: u32,
-    frontier_next: u32,
-    active: bool,
+}
+
+impl SurfaceLabel {
+    const RETIRED: u32 = u32::MAX - 1;
+
+    fn active(&self) -> bool {
+        self.frontier_next != Self::RETIRED
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -348,6 +358,10 @@ impl Ord for LabelQueueEntry {
             .then_with(|| other.label_index.cmp(&self.label_index))
     }
 }
+
+#[path = "surface_reached.rs"]
+mod surface_reached;
+use surface_reached::{Reached, ReachedNodes};
 
 #[path = "surface_queue.rs"]
 mod surface_queue;
@@ -391,101 +405,124 @@ fn validate_common_limits(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Limits shared by every label of one surface search.
+#[derive(Clone, Copy)]
+struct SurfaceLimits {
+    maximum_walk_m: f64,
+    maximum_duration_minutes: f64,
+    minutes_per_meter: f64,
+    independent_terminal_walk: bool,
+}
+
+/// Add a label unless one at its node already covers it, and retire those it
+/// covers. `label.frontier_next` is assigned here.
 fn push_surface_label(
-    frontier_heads: &mut PagedVec<u32>,
+    nodes: &mut ReachedNodes,
     labels: &mut SurfaceRecords<SurfaceLabel>,
     queue: &mut SurfaceQueue,
     seed_arrivals_minutes: &[f64],
-    node: u32,
-    duration_minutes: f64,
-    walk_distance_m: f64,
-    maximum_walk_m: f64,
-    maximum_duration_minutes: f64,
-    seed_arrival_minutes: f64,
-    seed_index: u32,
-    independent_terminal_walk: bool,
-    minutes_per_meter: f64,
+    limits: SurfaceLimits,
+    label: SurfaceLabel,
 ) -> bool {
+    let SurfaceLimits {
+        maximum_walk_m,
+        maximum_duration_minutes,
+        minutes_per_meter,
+        independent_terminal_walk,
+    } = limits;
+    let SurfaceLabel {
+        node,
+        duration_minutes,
+        walk_distance_m,
+        seed_index,
+        ..
+    } = label;
     if walk_distance_m > maximum_walk_m + DISTANCE_EPSILON_M
         || duration_minutes > maximum_duration_minutes + DURATION_EPSILON_MINUTES
     {
         return false;
     }
+    let state = nodes.get(node);
+    if state.covers(walk_distance_m) {
+        return false;
+    }
+    let seed_arrival_minutes = seed_arrivals_minutes[seed_index as usize];
+    // With an independent terminal-walk budget, a label's map value is
+    // the transit arrival time, not transit arrival plus walk time.
+    // Earlier transit arrival and no farther walking distance therefore
+    // dominate exactly; comparing total elapsed time retains labels
+    // that can never improve a downstream surface cell.
+    //
     // With dependent walking, a label can still walk the lesser of its walk
     // budget and its remaining time at walking pace, and every continuation
     // adds the same time and distance to every label at a node. A label no
     // later than another therefore covers it when its walk budget reaches as
     // far as the other's remaining time, even if it has walked farther: beyond
     // that point the later label has run out of time too.
-    let time_reach_m = (maximum_duration_minutes - duration_minutes) / minutes_per_meter;
-    let mut node_label = frontier_heads[node as usize];
-    while node_label != u32::MAX {
-        let label = labels[node_label as usize];
-        if label.active
-            && if independent_terminal_walk {
-                // With an independent terminal-walk budget, a label's map value is
-                // the transit arrival time, not transit arrival plus walk time.
-                // Earlier transit arrival and no farther walking distance therefore
-                // dominate exactly; comparing total elapsed time retains labels
-                // that can never improve a downstream surface cell.
+    let covers = |arrival: [f64; 3], other: [f64; 3]| {
+        let ([seed, duration, walk], [other_seed, other_duration, other_walk]) = (arrival, other);
+        if independent_terminal_walk {
+            seed <= other_seed + DURATION_EPSILON_MINUTES && walk <= other_walk + DISTANCE_EPSILON_M
+        } else {
+            duration <= other_duration + DURATION_EPSILON_MINUTES
+                && (walk <= other_walk + DISTANCE_EPSILON_M
+                    || maximum_walk_m - walk
+                        >= (maximum_duration_minutes - other_duration) / minutes_per_meter
+                            + DISTANCE_EPSILON_M)
+        }
+    };
+    let arrival = |label: &SurfaceLabel| {
+        [
+            if independent_terminal_walk {
                 seed_arrivals_minutes[label.seed_index as usize]
-                    <= seed_arrival_minutes + DURATION_EPSILON_MINUTES
-                    && label.walk_distance_m <= walk_distance_m + DISTANCE_EPSILON_M
             } else {
-                label.duration_minutes <= duration_minutes + DURATION_EPSILON_MINUTES
-                    && (label.walk_distance_m <= walk_distance_m + DISTANCE_EPSILON_M
-                        || maximum_walk_m - label.walk_distance_m
-                            >= time_reach_m + DISTANCE_EPSILON_M)
-            }
-        {
+                0.0
+            },
+            label.duration_minutes,
+            label.walk_distance_m,
+        ]
+    };
+    let candidate = arrival(&label);
+    let mut retires = false;
+    let mut next = state.frontier;
+    while next != u32::MAX {
+        let label = &labels[next as usize];
+        let existing = arrival(label);
+        if covers(existing, candidate) {
             return false;
         }
-        node_label = label.frontier_next;
+        retires |= covers(candidate, existing);
+        next = label.frontier_next;
     }
-    let mut node_label = frontier_heads[node as usize];
-    let mut previous: Option<usize> = None;
-    while node_label != u32::MAX {
-        let index = node_label as usize;
-        let label = &mut labels[index];
-        let next = label.frontier_next;
-        let dominates = label.active
-            && if independent_terminal_walk {
-                seed_arrival_minutes
-                    <= seed_arrivals_minutes[label.seed_index as usize] + DURATION_EPSILON_MINUTES
-                    && walk_distance_m <= label.walk_distance_m + DISTANCE_EPSILON_M
+    let state = nodes.get_mut(node);
+    if retires {
+        let mut previous: Option<u32> = None;
+        let mut index = state.frontier;
+        while index != u32::MAX {
+            let label = &mut labels[index as usize];
+            let next = label.frontier_next;
+            if covers(candidate, arrival(label)) {
+                // Queue entries still refer to this label, but future dominance
+                // checks need only the live frontier, not every retired label.
+                label.frontier_next = SurfaceLabel::RETIRED;
+                state.retire(index);
+                if let Some(previous) = previous {
+                    labels[previous as usize].frontier_next = next;
+                } else {
+                    state.frontier = next;
+                }
             } else {
-                duration_minutes <= label.duration_minutes + DURATION_EPSILON_MINUTES
-                    && (walk_distance_m <= label.walk_distance_m + DISTANCE_EPSILON_M
-                        || maximum_walk_m - walk_distance_m
-                            >= (maximum_duration_minutes - label.duration_minutes)
-                                / minutes_per_meter
-                                + DISTANCE_EPSILON_M)
-            };
-        if dominates {
-            label.active = false;
-            // Queue entries still refer to this label, but future dominance
-            // checks need only the live frontier, not every retired label.
-            if let Some(previous) = previous {
-                labels[previous].frontier_next = next;
-            } else {
-                frontier_heads[node as usize] = next;
+                previous = Some(index);
             }
-        } else {
-            previous = Some(index);
+            index = next;
         }
-        node_label = next;
     }
     let label_index = labels.len();
     labels.push(SurfaceLabel {
-        node,
-        duration_minutes,
-        walk_distance_m,
-        seed_index,
-        frontier_next: frontier_heads[node as usize],
-        active: true,
+        frontier_next: state.frontier,
+        ..label
     });
-    frontier_heads[node as usize] = label_index as u32;
+    state.frontier = label_index as u32;
     queue.push(LabelQueueEntry {
         label_index,
         duration_minutes: if independent_terminal_walk {
@@ -563,6 +600,15 @@ fn rasterize_surface_edge_scratch(
     let [west, south, east, north] = bounds else {
         return;
     };
+    // Nothing beside the grid can fall in a cell. The margin exceeds any
+    // rounding of the positions interpolated below.
+    if from_longitude.max(to_longitude) < west - 1e-9
+        || from_longitude.min(to_longitude) > east + 1e-9
+        || from_latitude.max(to_latitude) < south - 1e-9
+        || from_latitude.min(to_latitude) > north + 1e-9
+    {
+        return;
+    }
     let from_x = (from_longitude - west) / (east - west) * width as f64;
     let from_y = (north - from_latitude) / (north - south) * height as f64;
     let to_x = (to_longitude - west) / (east - west) * width as f64;
@@ -708,6 +754,7 @@ mod raster_coverage_tests {
 #[path = "street_surface.rs"]
 mod surface;
 pub(crate) use surface::SurfaceReuseCache;
+use surface::{Profiles, Segment};
 
 pub(super) use surface::compute as street_surface;
 
@@ -1156,24 +1203,30 @@ mod surface_label_tests {
     #[test]
     fn earlier_labels_cover_later_ones_that_run_out_of_time_first() {
         // 1,000 m of walking and 60 minutes at 0.0125 minutes per metre.
-        let mut heads = PagedVec::new(1, u32::MAX);
+        let mut nodes = ReachedNodes::new(1);
+        let limits = SurfaceLimits {
+            maximum_walk_m: 1_000.0,
+            maximum_duration_minutes: 60.0,
+            minutes_per_meter: 0.0125,
+            independent_terminal_walk: false,
+        };
         let mut labels = SurfaceRecords::new();
         let mut queue = SurfaceQueue::new();
         let mut push = |labels: &mut SurfaceRecords<SurfaceLabel>, duration: f64, walk: f64| {
             push_surface_label(
-                &mut heads,
+                &mut nodes,
                 labels,
                 &mut queue,
                 &[0.0],
-                0,
-                duration,
-                walk,
-                1_000.0,
-                60.0,
-                0.0,
-                0,
-                false,
-                0.0125,
+                limits,
+                SurfaceLabel {
+                    node: 0,
+                    from_node: u32::MAX,
+                    seed_index: 0,
+                    frontier_next: u32::MAX,
+                    duration_minutes: duration,
+                    walk_distance_m: walk,
+                },
             )
         };
         assert!(push(&mut labels, 50.0, 900.0));
@@ -1187,7 +1240,7 @@ mod surface_label_tests {
         assert!(push(&mut labels, 52.0, 50.0));
         let active: Vec<_> = labels
             .iter()
-            .filter(|label| label.active)
+            .filter(|label| label.active())
             .map(|label| (label.duration_minutes, label.walk_distance_m))
             .collect();
         assert_eq!(active, [(50.0, 500.0), (52.0, 50.0)]);

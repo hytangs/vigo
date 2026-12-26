@@ -6,6 +6,7 @@ use crate::{Error, Result};
 use rusqlite::{Connection, OptionalExtension};
 use std::io::Read;
 use std::path::Path;
+use vigo_format::departures;
 use vigo_format::js::{Js, quote};
 
 pub const STATIC_TOPOLOGY_SOURCE_IDENTITY_VERSION: &str = "vigo.routing.static-topology-source.v3";
@@ -371,6 +372,16 @@ pub fn admit_store(db: &Connection, store: &Path) -> Result<Js> {
                     &format!("Required table \"{table}\" is missing."),
                 ));
             }
+            // Compact departures are read through a view of their name.
+            Some((kind, _)) if *table == "connections" && kind == "view" => {
+                if !departures::is_compact(db)? {
+                    return Err(admission_error(
+                        store,
+                        "required_table_wrong_type",
+                        "Required table \"connections\" is an unknown view.",
+                    ));
+                }
+            }
             Some((kind, owner)) if kind != "table" || owner != table => {
                 return Err(admission_error(
                     store,
@@ -439,11 +450,7 @@ pub fn read_store_metadata(store: &Path) -> Result<Js> {
 
 /// Open an existing store read-only, never creating it.
 fn open_read_only(store: &Path) -> Result<Connection> {
-    Connection::open_with_flags(
-        store,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|e| {
+    vigo_format::open_reader(store).map_err(|e| {
         admission_error(
             store,
             "sqlite_open_failed",

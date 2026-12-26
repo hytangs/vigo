@@ -1,10 +1,10 @@
-# VIGO 1.0.6 guide
+# VIGO 1.1.0 guide
 
 The source of the [VIGO guide](guide.html), one offline page that also contains the [engine reference](guides/rust-standalone.md), the [public results reference](reference/results.md), [how VIGO computes answers](reference/methodology.md), [VIGO Python](../python/docs/guide.md) and the [developer guide](developer.md). `docs/navigation.json` arranges the chapters into pages. Edit a chapter, then run `npm run docs:build`.
 
 ## Build a network. Answer a transport question.
 
-VIGO 1.0.6 turns GTFS timetables and OpenStreetMap streets into a reusable City, then answers three questions about it: how to make a journey, how long every trip takes, and how far people can get. It runs on your own machine, explains each answer, and never needs an internet connection to route.
+VIGO 1.1.0 turns GTFS timetables and OpenStreetMap streets into a reusable City, then answers three questions about it: how to make a journey, how long every trip takes, and how far people can get. It runs on your own machine, explains each answer, and never needs an internet connection to route.
 
 ### Start here
 
@@ -57,7 +57,7 @@ Every answer carries its evidence. A Route Result says whether each walk follows
 
 ### Get help
 
-Search this guide with `/`. Check [Troubleshooting](#troubleshooting) and [Known limits](#known-limits) first. Report reproducible problems on [GitHub issues](https://github.com/hytangs/vigo/issues), following [Report a reproducible issue](#report-a-reproducible-issue), and report vulnerabilities through the [security policy](../SECURITY.md). Release history is in the [release notes](releases/1.0.6.md) and the [changelog](../CHANGELOG.md).
+Search this guide with `/`. Check [Troubleshooting](#troubleshooting) and [Known limits](#known-limits) first. Report reproducible problems on [GitHub issues](https://github.com/hytangs/vigo/issues), following [Report a reproducible issue](#report-a-reproducible-issue), and report vulnerabilities through the [security policy](../SECURITY.md). Release history is in the [release notes](releases/1.1.0.md) and the [changelog](../CHANGELOG.md).
 
 ## Install VIGO
 
@@ -128,7 +128,7 @@ From a source checkout, point them at `target/release/vigo` and `public/vigo.mjs
 
 **VIGO Studio** is the desktop workspace. It imports GTFS and OSM into its own project library and opens this guide offline under **Settings → Documentation**. See [VIGO Studio](#vigo-studio). macOS Studio builds are ad hoc signed, not notarized: if macOS blocks the first launch, verify the download's checksum, then choose **Open Anyway** under **System Settings → Privacy & Security**.
 
-**VIGO Python** is versioned separately. Platform wheels run the included Rust executable directly. If you installed an earlier 1.0.6 wheel, [reinstall the updated package](../python/docs/releases/1.0.6.md). Follow [your first Python query](../python/docs/guide.md#your-first-python-query).
+**VIGO Python** is versioned separately. Platform wheels run the included Rust executable directly. Follow [your first Python query](../python/docs/guide.md#your-first-python-query).
 
 ### Supported platforms
 
@@ -513,7 +513,7 @@ Via-point routes compare complete journeys, so walking a segment can replace a s
 ### Several journeys
 
 - **Alternatives.** `"alternatives": 3` asks a depart-at transit Route for more journeys at the requested time. The default `pareto` ranking keeps genuine trade-offs between arrival, boardings and walking; `"alternativeRanking": "ranked"` lists the earliest distinct journeys, even when one beats another in every respect. At equal arrival, ranked puts less walking before fewer boardings, so a journey that walks less becomes the primary journey, even with one more boarding. See [alternative journeys](guides/rust-standalone.md#alternative-journeys).
-- **Departure windows.** The engine's `windowMinutes` repeats the search every minute toward later departures (or earlier deadlines) and keeps up to five distinct choices. The compiler's `departureWindowMinutes` is a centered depart-at window of ±0–30 minutes. Windows sample whole minutes; they are not continuous timetable profiles. See [journey windows](guides/rust-standalone.md#journey-windows).
+- **Departure windows.** The engine's `windowMinutes` repeats the search every minute toward later departures (or earlier deadlines) and keeps up to five distinct choices. The compiler's `departureWindowMinutes` is a centered depart-at window of ±0–30 minutes. Windows sample whole minutes; they are not continuous timetable profiles. `"windowChoices": "tradeoffs"` instead lists every journey in the window that no other beats on departure, arrival, boardings and walking. See [journey windows](guides/rust-standalone.md#journey-windows).
 - **Services on the same leg.** `sharedLegs: true` lists other trips that could replace one leg, with their observed frequency. See [shared-leg services](guides/rust-standalone.md#shared-leg-services).
 
 ### Read the Result
@@ -1142,11 +1142,11 @@ Choose a travel mode. Realtime transit departs now; Scheduled shows the date, ti
 
 #### Journey choices
 
-Sort journeys by **Earliest**, **Fewer transfers** or **Less walking**. Each card shows arrival, total time from your requested departure, transfers, walking, and its trade-off against the earliest arrival. Sorting keeps the selected journey and does not search again; arrow keys, Home and End select another, and **Details** opens its itinerary.
+Sort journeys by **Earliest**, **Fewer transfers**, **Less walking** or **Shortest**. Each card shows arrival, total time from your requested departure, transfers, walking, and its trade-off against the earliest arrival. Sorting keeps the selected journey and does not search again; arrow keys, Home and End select another, and **Details** opens its itinerary.
 
-Later departures add the engine's ranked search at the requested time to the window: up to 64 candidate vehicle chains within fifteen minutes of the earliest arrival, of which at most ten are shown, distinct lines and stops first. A journey is removed when another leaves no earlier, arrives no later, walks no more and boards no more, in the whole minutes Studio shows. Services are grouped only when their stops, ride geometry and access paths match. This is a bounded search, not every possible itinerary.
+**Later departures** lists every journey in the next 20 minutes that no other beats. A journey is left out when another leaves no earlier, arrives no later, walks no more and boards no more, in the whole minutes Studio shows, or when it arrives more than fifteen minutes after another that leaves as late. At most ten different journeys are listed; when there are more, those that differ most stay. Services are grouped only when their stops, ride geometry and access paths match.
 
-With **Arrive by**, Route options offers **Exact time** or **Earlier arrivals**. Earlier arrivals searches each deadline in the 20 minutes before the requested arrival and lists up to five distinct journeys, the latest departure first, plus a walk when possible. A deadline close to midnight searches the previous service day.
+With **Arrive by**, Route options offers **Exact time** or **Earlier arrivals**. Earlier arrivals chooses among the journeys that arrive in the 20 minutes before the requested time in the same way, the latest departure first, plus a walk when possible. A deadline shortly after midnight also searches the previous service day.
 
 #### Save a journey
 
@@ -1160,9 +1160,9 @@ Reopen recent Route Results for the current City revision, with their request, s
 
 #### Reach
 
-Choose an origin on the map, or use **Choose origin** to search imported stops by name or ID or to enter coordinates. Run Reach, then switch between **Reachable area**, **Reached streets** and cutoffs; changing the displayed cutoff reuses the Result. **Arrive by** maps where a destination can be reached from by a deadline; the clock becomes the **Deadline**.
+Choose an origin on the map, or use **Choose origin** to search imported stops by name or ID or to enter coordinates. Run Reach, then switch between **Reachable area** and **Reached streets**. Drag **Time budget** to see any earlier time: the map, the curve of the area by minute, and the area and stop counts follow without a new request. A longer time starts a new one. **Transit** includes walking to and from stops; **Walk**, **Drive** and **Bike** travel that way alone. A walking Reach goes as far as its time budget allows at the walking speed. **Arrive by** maps where a destination can be reached from by a deadline; the clock becomes the **Deadline**.
 
-With street sampling, the map also shades the land beside reached streets: each cell within a straight walk of 100 m takes its fastest nearby street plus that walk, never across mapped water, so the area narrows where time runs out and land farther from every reached street stays empty. The inspector labels these values as off-street estimates. Shading is display only; area metrics and the saved raster keep the street samples.
+With street sampling, the map also shades the land beside reached streets: each cell within a straight walk of 100 m takes its fastest nearby street plus that walk, never across mapped water, so the area narrows where time runs out and land farther from every reached street stays empty. The inspector labels these values as off-street estimates. The areas in the panel and in exports measure this shaded land; the cell counts and the saved raster keep the street samples.
 
 Click a destination to see its estimate and request a journey there; with the map focused, Enter inspects its center. The journey keeps the analysis origin, date, time, timetable and limits. Planned service changes affect the scenario map but are not rebuilt in the destination journey; the panel labels the difference.
 
@@ -1200,7 +1200,7 @@ Check the affected trips and stops. If your version offers **Repair GTFS**, revi
 
 #### Street preparation reports a node mismatch
 
-With 1.0.6, retry **Add streets** or **Replace** using the original OSM file. Earlier versions could disagree about closed elevator outlines and long street segments. If a replacement fails validation, Studio keeps the previous streets and access settings. If the error persists, check that the file stayed unchanged during preparation. Keep the original GTFS and OSM files so you can reproduce the build.
+Retry **Add streets** or **Replace** using the original OSM file. Versions before 1.0.6 could disagree about closed elevator outlines and long street segments. If a replacement fails validation, Studio keeps the previous streets and access settings. If the error persists, check that the file stayed unchanged during preparation. Keep the original GTFS and OSM files so you can reproduce the build.
 
 #### Playback shows no trips
 
@@ -1279,7 +1279,7 @@ Run the engine as the HTTP service. It opens a prepared City or scenario collect
 From the repository root with Docker installed:
 
 ```sh
-docker build -f deploy/Dockerfile -t vigo:1.0.6 .
+docker build -f deploy/Dockerfile -t vigo:1.1.0 .
 ```
 
 The image contains the engine with this guide embedded, license notices and a Debian glibc runtime, and runs as UID/GID 65532. Its compiler matches `rust-toolchain.toml`; City data, JavaScript dependencies, desktop bundles and build caches are excluded. Check the image before using it:
@@ -1287,7 +1287,7 @@ The image contains the engine with this guide embedded, license notices and a De
 ```sh
 npm ci
 npm run build:cli-runtime
-npm run check:deployment -- --image vigo:1.0.6
+npm run check:deployment -- --image vigo:1.1.0
 ```
 
 The check builds public synthetic inputs and exercises the real Compose service: a read-only City, authentication, Route, Matrix, Reach, scenario switching, readiness, restart and resource limits, and it confirms that queries never change City files. CI runs it on Linux x64 and ARM64. The small fixture is not a metropolitan memory or latency result: measure your own City and requests before choosing production limits.
@@ -1297,7 +1297,7 @@ The check builds public synthetic inputs and exercises the real Compose service:
 Make the City directory readable by UID 65532, and keep every referenced directory inside the mounted City or collection.
 
 ```sh
-export VIGO_IMAGE=vigo:1.0.6
+export VIGO_IMAGE=vigo:1.1.0
 export VIGO_CITY=/absolute/path/to/prepared-city
 # Set VIGO_API_TOKEN through your shell or deployment secret store (16+ characters).
 docker compose -f deploy/compose.yml up -d --wait
@@ -1339,7 +1339,7 @@ Compose defaults to 2 CPUs, 2 GiB of memory and no swap, two native threads, two
 
 Other engine variables, such as `VIGO_RESIDENT_HEAP_BYTES` and `VIGO_PREPARE`, keep their [defaults](guides/rust-standalone.md#environment-variables) unless you add them to the Compose file. Before raising limits, read [Resource limits](guides/resource-limits.md): extra processes are not a free speedup, and swap is never counted as RAM.
 
-The worker keeps its City and workspaces, puts short queries first, and gives waiting analytical work a bounded turn. A deadline or cancellation stops running work and restarts the worker, and readiness is unavailable meanwhile. A full queue returns 503 instead of accepting unbounded work. Responses are limited to 64 MiB; split large matrices or omit geometry.
+The worker keeps its City and workspaces, lets quick queries pass longer ones that are waiting, and gives those a bounded turn. A deadline or cancellation stops running work and restarts the worker, and readiness is unavailable meanwhile. A full queue returns 503 instead of accepting unbounded work. Responses are limited to 64 MiB; split large matrices or omit geometry.
 
 `GET /healthz` checks the HTTP process and `GET /readyz` the worker. The container runs `vigo health` against `/readyz`; the probe loads no City and needs no shell or curl. The restart policy restarts exited containers, not merely unhealthy ones.
 
@@ -1398,7 +1398,7 @@ vigo info --city ./city-next
 vigo route --city ./city-next --request route.json
 ```
 
-The runtime checks timetable, transfer, street, access and index formats separately, so the outer `vigo.city.v1` manifest is not enough, and editing a format marker cannot migrate contents. Some fixes, such as improved station or wheelchair preparation, apply only to Cities built after them; the [release notes](releases/1.0.6.md) say when to rebuild.
+The runtime checks timetable, transfer, street, access and index formats separately, so the outer `vigo.city.v1` manifest is not enough, and editing a format marker cannot migrate contents. Some fixes, such as improved station or wheelchair preparation, apply only to Cities built after them; the [release notes](releases/1.1.0.md) say when to rebuild.
 
 ### Validate, switch and recover
 

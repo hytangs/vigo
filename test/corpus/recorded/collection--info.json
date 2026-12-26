@@ -110,18 +110,12 @@
               "retainedBytes": 0
             },
             "timetableCoverageEndSeconds": null,
-            "timetablePreparations": 0,
-            "timetableSharedColumns": null
+            "timetablePreparations": 0
           }
         }
       ],
       "sharedStreetGraphs": 1,
-      "timetableBlockIndexBytes": 0,
-      "timetableBlockReferences": 0,
-      "timetableColumnViewBytes": 0,
       "timetableQueryWorkspaces": 0,
-      "timetableSharedBlockBytes": 0,
-      "timetableUniqueBlocks": 0,
       "timetableWorkspaceBytes": 0
     },
     "resourcePolicy": {

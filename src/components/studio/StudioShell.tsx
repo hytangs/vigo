@@ -1,4 +1,4 @@
-import { ArrowLeft, XCircle, Moon, Sun, ExternalLink } from 'lucide-react'
+import { XCircle, Moon, Sun, ExternalLink } from 'lucide-react'
 import { publicRouting } from '../../app/publicRouting'
 import { memo, useDeferredValue, useMemo } from 'react'
 import type { PreparationTask } from '../../app/preparation'
@@ -16,6 +16,7 @@ import {
   runCommandCenter,
   showProjects,
   openProject,
+  openProjectData,
   submitProjectDialog,
   submitSetup,
 } from '../../state/navigation'
@@ -27,6 +28,7 @@ import { BackgroundTasks } from '../BackgroundTasks'
 import { RoutingDetailPanel } from '../PathfinderPanel'
 import { FirstRunSetupDialog, ProjectEditorDialog } from '../ProjectDialogs'
 import { IconButton, VigoBrandMark } from '../UiPrimitives'
+import { CitySwitcher } from './CitySwitcher'
 import { quietMapLabel } from './presentation'
 
 const reconnectTask = (task: PreparationTask) => { void reconnectPreparation(task) }
@@ -60,14 +62,12 @@ export const StudioTopbar = memo(function StudioTopbar() {
   const page = useStore(shell, (state) => state.page)
   const appearance = useStore(shell, state => state.appearance)
   const projects = useStore(city, state => state.projects)
-  const projectId = useStudio(() => selectedProject().id)
+  const project = useStudio(selectedProject)
+  const projectId = project.id
   const tool = useStore(shell, state => state.activeRouteTool)
-  const title = useStudio(() => {
-    const { activeRouteTool, dataSection } = shell.get()
-    return shell.get().page === 'projects'
-      ? 'Cities'
-      : activeRouteTool === 'data' && dataSection === 'preferences' ? 'Settings' : quietMapLabel(selectedProject().name)
-  })
+  const settings = useStore(shell, state => state.dataSection === 'preferences')
+  const inCity = page === 'project'
+  const known = projects.some(item => item.id === projectId)
   return (
     <header className="topbar">
       <div role="group" className="topbar-brand" aria-label="City header">
@@ -80,8 +80,9 @@ export const StudioTopbar = memo(function StudioTopbar() {
               openProject(event.target.value)
               const url = new URL(location.href); url.searchParams.set('city', event.target.value); history.replaceState(null, '', url)
             }}>{projects.map(project => <option key={project.id} value={project.id}>{quietMapLabel(project.name)}</option>)}</select>
-          </label> : <b>{title}</b>}
-          {page === 'project' && tool !== 'data' ? <span className="topbar-crumb">{tool === 'pathfinder' ? 'Route' : tool === 'analyze' ? 'Analyze' : tool === 'scenarios' ? 'Scenarios' : 'Network'}</span> : null}
+          </label> : inCity && known ? <CitySwitcher cities={projects} current={project} onOpen={openProject} onOpenData={openProjectData} onShowAll={showProjects} />
+            : <b>{!inCity ? 'Cities' : tool === 'data' && settings ? 'Settings' : quietMapLabel(project.name)}</b>}
+          {inCity && known ? <span className="topbar-crumb">{tool === 'data' ? settings ? 'Settings' : 'Data' : tool === 'pathfinder' ? 'Route' : tool === 'analyze' ? 'Analyze' : tool === 'scenarios' ? 'Scenarios' : 'Network'}</span> : null}
         </div>
       </div>
 
@@ -94,18 +95,6 @@ export const StudioTopbar = memo(function StudioTopbar() {
         </button> : null}
         {publicRouting ? <a className="public-site-link" href="https://vigo.city" aria-label="VIGO website" title="VIGO website"><ExternalLink size={18} /></a> : null}
         {!publicRouting && page === 'project' ? <StudioBackgroundTasks key={projectId} /> : null}
-        {!publicRouting && page === 'project' ? (
-          <button
-            type="button"
-            className="topbar-project-action surface-exit-action"
-            onClick={showProjects}
-            title="Back to all Cities"
-            aria-label="Switch City"
-          >
-            <ArrowLeft size={14} />
-            <span>Cities</span>
-          </button>
-        ) : null}
       </div>
     </header>
   )

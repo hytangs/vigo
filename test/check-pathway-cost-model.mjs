@@ -21,19 +21,48 @@ try {
     + 'N,Inside,,,3,S\nP,Platform,38.9,-77.049,0,S\nB,Destination,38.91,-77.03,0,\n')
   zip.file('stop_times.txt', 'trip_id,arrival_time,departure_time,stop_id,stop_sequence\n'
     + 'T1,07:59:00,07:59:00,O,1\nT1,08:00:00,08:00:00,C,2\nT2,08:01:00,08:01:00,P,1\nT2,08:10:00,08:10:00,B,2\n')
-  for (const variant of ['modeled', 'published', 'unknown', 'reverse']) {
-    const gate = variant === 'unknown' ? 1 : 6
+  // Only 60 seconds separate the two rides. A zero supplied for a long
+  // walkway or an unpriced link must not let a rider make this transfer.
+  const variants = [
+    // Name, first pathway, stored minimum, estimated, feasible.
+    ['modeled', 'gate,A,N,6,0,,,', 5, true, true],
+    ['published', 'gate,A,N,6,0,,70,', 70, false, false],
+    ['unknown', 'walk,A,N,1,0,,,', null, false, false],
+    ['reverse', 'gate,A,N,6,0,,,', 5, true, false],
+    ['zero-gate', 'gate,A,N,6,0,0,0,', 5, true, true],
+    ['zero-long', 'walk,A,N,1,0,400,0,', null, true, false],
+    ['zero-short', 'walk,A,N,1,0,12,0,', null, true, true],
+    ['zero-missing', 'walk,A,N,1,0,,0,', null, false, false],
+    ['zero-both', 'lift,A,N,5,0,0,0,', null, false, false],
+    ['unpriced-lift', 'lift,A,N,5,0,0,,', null, false, false],
+    ['timed-lift', 'lift,A,N,5,0,0,15,', 15, false, true],
+    ['fare-reverse', 'fare,N,A,6,1,,5,', 5, false, true],
+    // Exit gates are directional. Check both row orders against a slower entrance.
+    ['exit-reverse', 'exit,N,A,7,1,,5,', undefined, false, false],
+    ['exit-forward', 'exit,A,N,7,1,,5,', 5, false, true],
+    ['exit-first', 'exit,N,A,7,1,,5,\nentry,A,N,1,0,,100,', 100, false, false],
+    ['exit-last', 'entry,A,N,1,0,,100,\nexit,N,A,7,1,,5,', 100, false, false],
+    ['zero-parallel', 'walk,A,N,1,0,400,0,\nother,A,N,1,0,400,70,', 70, false, false],
+    ['zero-parallel-last', 'other,A,N,1,0,400,70,\nwalk,A,N,1,0,400,0,', 70, false, false],
+  ]
+  for (const [variant, firstPath, minimum, estimated, ready] of variants) {
     zip.file('pathways.txt', 'pathway_id,from_stop_id,to_stop_id,pathway_mode,is_bidirectional,length,traversal_time,stair_count\n'
-      + `gate,A,N,${gate},0,,${variant === 'published' ? 70 : ''},\n`
+      + firstPath + '\n'
       + (variant === 'reverse' ? 'stairs,P,N,2,0,,,-20\n' : 'stairs,N,P,2,0,,,20\n'))
     fs.writeFileSync(gtfsPath, await zip.generateAsync({ type: 'nodebuffer' }))
     const city = path.join(folder, variant)
     execFileSync(process.execPath, ['public/vigo.mjs', 'build', '--gtfs', gtfsPath, '--osm', osmPath, '--output', city], { cwd: root, stdio: 'pipe' })
     const db = new DatabaseSync(path.join(city, 'routing/project.sqlite'), { readOnly: true })
-    const gateRow = db.prepare("SELECT min_transfer_time,provenance FROM transfers JOIN transfer_provenance USING(from_stop_id,to_stop_id) WHERE from_stop_id='A' AND to_stop_id='N'").get()
-    assert.equal(gateRow.min_transfer_time, variant === 'unknown' ? null : variant === 'published' ? 70 : 5)
-    assert.equal(gateRow.provenance, ['unknown', 'published'].includes(variant) ? 'gtfs_pathway' : 'gtfs_pathway_estimated')
+    const gateRow = db.prepare("SELECT min_transfer_time,provenance,path_distance_m FROM transfers JOIN transfer_provenance USING(from_stop_id,to_stop_id) WHERE from_stop_id='A' AND to_stop_id='N'").get()
+    const reverseRow = db.prepare("SELECT min_transfer_time FROM transfers WHERE from_stop_id='N' AND to_stop_id='A'").get()
     db.close()
+    assert.equal(gateRow?.min_transfer_time, minimum, variant)
+    if (gateRow) assert.equal(gateRow.provenance, estimated ? 'gtfs_pathway_estimated' : 'gtfs_pathway', variant)
+    if (['zero-gate', 'timed-lift'].includes(variant)) assert.equal(gateRow.path_distance_m, 0, variant)
+    if (['zero-both', 'unpriced-lift'].includes(variant)) assert.equal(gateRow.path_distance_m, null, variant)
+    const bidirectionalExit = variant.startsWith('exit-')
+    const reverseAllowed = variant === 'fare-reverse' || (bidirectionalExit && variant !== 'exit-forward')
+    assert.equal(reverseRow?.min_transfer_time, reverseAllowed ? 5 : undefined, variant)
     for (const arrive of [false, true]) for (const runtime of ['node', 'rust']) {
       const body = { origin: { stopId: 'O' }, destination: { stopId: 'B' }, serviceDate: '2026-07-15', time: arrive ? '08:10' : '07:55', timePreference: arrive ? 'arrive_by' : 'depart_at', requireTransitRide: true, maxTransfers: 1 }
       const prefix = runtime === 'node' ? [process.execPath, 'public/vigo.mjs'] : [standaloneBinary]
@@ -42,7 +71,12 @@ try {
       expected.set(`${variant}/${runtime}/${arrive}/route`, raw)
       const trace = raw.trace ?? raw
       const result = trace.result ?? trace
-      const ready = variant === 'modeled'
+      if (runtime === 'rust') {
+        const warningCount = code => result.warnings?.find(w => w.code === code)?.count ?? 0
+        assert.equal(warningCount('zero_pathway_traversal_time'), Number(variant.startsWith('zero-')), variant)
+        assert.equal(warningCount('bidirectional_exit_gate'), Number(bidirectionalExit), variant)
+        assert.equal(warningCount('unpriced_pathways'), Number(['unknown', 'zero-missing', 'zero-both', 'unpriced-lift'].includes(variant)), variant)
+      }
       assert.equal(result.status, ready ? 'ready' : 'blocked', `${variant}/${runtime}/${arrive}: ${JSON.stringify(result).slice(0,400)}`)
       if (ready) {
         const text = JSON.stringify(result)
@@ -97,7 +131,7 @@ try {
           const reference = expected.get(`${variant}/${runtime}/${arrive}/route`)
           assert.equal(route.status, reference.status)
           assert.deepEqual(route.journey, reference.journey, `${variant}/${runtime}/${arrive}: HTTP/CLI journey`)
-          if (variant === 'modeled') assert(route.journey.legs.some(leg => leg.quality?.stationTime === 'estimated'))
+          if (ready) assert(route.journey.legs.some(leg => leg.quality?.stationTime === 'estimated'))
           assert.equal(Object.hasOwn(route, 'trace'), false, 'Estimated station time must be visible without trace diagnostics.')
           httpChecks++
           const { origin, destination, ...options } = body
@@ -108,7 +142,7 @@ try {
             assert.equal(matrix.status, matrixReference.status)
             assert.deepEqual(matrix.durationsSeconds, matrixReference.durationsSeconds)
             assert.deepEqual(matrix.journeys, matrixReference.journeys)
-            if (variant === 'modeled' && includeJourneys) {
+            if (ready && includeJourneys) {
               assert(matrix.journeys?.[0]?.[0]?.legs.some(leg => leg.quality?.stationTime === 'estimated'),
                 'Detailed HTTP matrices must expose estimated station time without diagnostics.')
             }

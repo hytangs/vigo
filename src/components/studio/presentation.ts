@@ -10,6 +10,10 @@ export function quietMapLabel(value: string) {
     .trim() || value
 }
 
+/** The picture of a City's own network, drawn once per timetable. */
+export const citySignatureUrl = (id: string, updatedAt: string, routes: number) =>
+  `/api/projects/${encodeURIComponent(id)}/signature?v=2:${encodeURIComponent(`${updatedAt}:${routes}`)}`
+
 export function liveVehicleDiagnostics(vehicleCount: number, connected = false): ReturnType<typeof scheduledVehicleDiagnostics> {
   return {
     tone: vehicleCount > 0 ? 'good' : connected ? 'watch' : 'empty',

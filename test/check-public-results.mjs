@@ -187,6 +187,25 @@ try {
     assert.deepEqual(defaultMatrix.journeys[0][0].legs[0].from.stop, base.origin.stop)
     assert.deepEqual(defaultMatrix.journeys[0][0].legs[0].to.stop, base.destination.stop)
     checks += 5
+    // Choose a speed at a half-second boundary using this City's actual
+    // Matrix distance. Either side of the tie must produce a coherent trip.
+    const walkGrid = { serviceDate: base.serviceDate, time: '08:00', mode: 'walk',
+      origins: [base.origin], destinations: [base.destination], maxWalkKm: 5, includeJourneys: true }
+    const metres = cli(runtime, 'matrix', walkGrid).distancesMeters[0][0]
+    for (const timePreference of ['depart_at', 'arrive_by']) {
+      const q = { ...walkGrid, timePreference, walkSpeedKph: metres * 3.6 / 3100.5 }
+      const grid = cli(runtime, 'matrix', q)
+      assertPublic(grid, q)
+      const duration = grid.durationsSeconds[0][0]
+      const trip = grid.journeys[0][0]
+      assert.equal(grid.query.timePreference, timePreference)
+      assert([3100, 3101].includes(duration))
+      assert.equal(trip.durationSeconds, duration)
+      assert.equal(trip.walkingSeconds, duration)
+      assert.equal(trip.legs[0].durationSeconds, duration)
+      assert.equal(trip.legs[0].departureTime, trip.departureTime)
+      assert.equal(trip.legs[0].arrivalTime, trip.arrivalTime)
+    }
     const reach = cli(runtime, 'reach', { serviceDate: base.serviceDate, time: base.time, origin: base.origin, rasterSize: 48, cutoffsMinutes: [15, 30], maxWalkKm: .2 })
     assertPublic(reach, { rasterSize: 48 })
     const stops = cli(runtime, 'reach', { serviceDate: base.serviceDate, time: base.time, origin: base.origin, rasterSize: 48, cutoffsMinutes: [15, 30], maxWalkKm: .2, reachFormat: 'stops' })

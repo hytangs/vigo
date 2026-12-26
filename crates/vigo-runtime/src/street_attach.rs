@@ -230,11 +230,11 @@ fn push_projected_edges(
 /// when one is used. `components` restricts both nodes and edges.
 pub(crate) fn attach(
     layout: &StreetLayout,
-    for_each_long_edge: impl FnOnce(&mut dyn FnMut([u32; 2])),
+    for_each_long_edge_node: impl FnOnce(&mut dyn FnMut(u32)),
     workspace: &mut SnapWorkspace,
     longitude: f64,
     latitude: f64,
-    components: Option<&HashSet<i32>>,
+    components: Option<&vigo_format::IdSet<i32>>,
 ) -> (Vec<Snap>, Option<ReciprocalEdgeSnap>) {
     let eligible =
         |node: u32| components.is_none_or(|c| c.contains(&layout.components[node as usize]));
@@ -290,7 +290,7 @@ pub(crate) fn attach(
         }
     }
     // Long edges reach the snap radius from endpoints outside it.
-    for_each_long_edge(&mut |nodes| long_nodes.extend(nodes));
+    for_each_long_edge_node(&mut |node| long_nodes.push(node));
     long_nodes.sort_unstable();
     long_nodes.dedup();
     for &node in long_nodes.iter() {
@@ -383,7 +383,7 @@ mod tests {
         long_edges: &[[u32; 2]],
         longitude: f64,
         latitude: f64,
-        components: Option<&HashSet<i32>>,
+        components: Option<&vigo_format::IdSet<i32>>,
     ) -> (Vec<Snap>, Option<ReciprocalEdgeSnap>) {
         let mut ordered = Vec::new();
         if let Some(scan) = RadiusScan::new(layout, longitude, latitude, RECOVERY_SNAP_RADIUS_M) {
@@ -658,7 +658,7 @@ mod tests {
             let layout = layout(&network);
             let mut rng = Rng(seed);
             let mut workspace = SnapWorkspace::default();
-            let restricted: HashSet<i32> = [0, 2].into_iter().collect();
+            let restricted: vigo_format::IdSet<i32> = [0, 2].into_iter().collect();
             for q in 0..1500 {
                 // Random points, points on nodes, edge midpoints and points
                 // just outside the grid.
@@ -704,7 +704,7 @@ mod tests {
                     let expected = reference(&layout, &near, lon, lat, components);
                     let actual = attach(
                         &layout,
-                        |add| near.iter().for_each(|&nodes| add(nodes)),
+                        |add| near.iter().flatten().for_each(|&node| add(node)),
                         &mut workspace,
                         lon,
                         lat,

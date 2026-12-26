@@ -66,7 +66,7 @@ try {
     allowStreetTransfers: true, wheelchair: false, minimumTransferBufferMinutes: 1, objective: 'earliest_arrival', maxStreetKm: 50,
     departureWindowMinutes: 0, ...changes,
   })
-  const studio = { departureWindowMinutes: 20, includeRankedAlternatives: true, sharedLegs: true, includeEarliestTransit: true }
+  const studio = { departureWindowMinutes: 20, sharedLegs: true, includeEarliestTransit: true }
   const cases = {
     transit: body(),
     window: body(studio),

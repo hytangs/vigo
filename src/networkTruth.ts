@@ -1,4 +1,4 @@
-import type { FeedSummary, MapPreview, RouteMetric, ScheduledTrip, StopMetric } from './domain'
+import type { FeedSummary, MapPreview, RouteMetric, ScheduledStop, ScheduledTrip, StopMetric } from './domain'
 
 type ScopedEntity = {
   feedId: string
@@ -31,13 +31,19 @@ function scopedStopRoutes(feedId: string, stop: StopMetric) {
 }
 
 function scopedScheduledTrips(feedId: string, route: RouteMetric, scopedRouteId: string): ScheduledTrip[] | undefined {
+  const lists = new Map<ScheduledStop[], ScheduledStop[]>()
+  const scopedStops = (stops: ScheduledStop[]) => {
+    let scoped = lists.get(stops)
+    if (!scoped) {
+      scoped = stops.map((stop) => ({ ...stop, stopId: scopedEntityId(feedId, stop.stopId) }))
+      lists.set(stops, scoped)
+    }
+    return scoped
+  }
   return route.scheduledTrips?.map((trip) => ({
     ...trip,
     patternId: trip.patternId ? scopedEntityId(feedId, trip.patternId) : scopedRouteId,
-    stopTimes: trip.stopTimes.map((stopTime) => ({
-      ...stopTime,
-      stopId: scopedEntityId(feedId, stopTime.stopId),
-    })),
+    stops: scopedStops(trip.stops),
   }))
 }
 

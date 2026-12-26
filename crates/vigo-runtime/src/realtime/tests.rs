@@ -14,6 +14,23 @@ fn names(stops: &[&str], trips: usize) -> TimetableNames {
     )
 }
 
+#[test]
+fn scoped_trip_matches_preserve_source_order_between_dates() {
+    let trips = ids(&["b\u{1f}T", "a\u{1f}T", "a\u{1f}X", "b\u{1f}T", "a\u{1f}T"]);
+    let dates = ids(&["2026-04-01", "2026-04-01", "", "2026-04-02", "invalid"]);
+    let index = TripIndex::new(&trips, &dates);
+    let matches = |id| index.matches(&trips, id).collect::<Vec<_>>();
+    assert_eq!(matches("T"), [1, 4, 0, 3]);
+    assert_eq!(matches("b\u{1f}T"), [0, 3]);
+    assert_eq!(index.instance_dates.len(), 2);
+    assert_eq!(
+        index.instance_dates["2026-04-02"],
+        NaiveDate::from_ymd_opt(2026, 4, 2).unwrap()
+    );
+    assert!(!index.instance_dates.contains_key("invalid"));
+    assert!(!index.instance_dates.contains_key(""));
+}
+
 // A four-call trip in whole minutes: stops A..D at sequences 10..40, with a
 // five-minute dwell at B.
 const ROWS: [(u32, f64, f64); 4] = [
@@ -1588,4 +1605,35 @@ fn large_snapshot_preserves_feed_order_and_global_duplicate_checks() {
     let result = resolve_updates(&schedule, &input_of(&excessive), clock, 1000., &[]).unwrap();
     assert_eq!(result.outcomes[510], Outcome::Invalid);
     assert_eq!(result.canceled[128], 1);
+}
+
+#[test]
+fn identifiers_match_exactly_or_without_their_scope() {
+    let ids = [
+        "",
+        "7",
+        "17",
+        "a\u{1f}7",
+        "b\u{1f}7",
+        "a\u{1f}17",
+        "a\u{1f}",
+        "a\u{1f}b\u{1f}7",
+        "b",
+        "\u{1f}7",
+        "\u{e9}7",
+    ];
+    for supplied in ids {
+        for actual in ids {
+            let expected = if supplied.contains('\u{1f}') {
+                supplied == actual
+            } else {
+                local_id(actual) == supplied
+            };
+            assert_eq!(
+                same_id(supplied, actual),
+                expected,
+                "{supplied:?} {actual:?}"
+            );
+        }
+    }
 }

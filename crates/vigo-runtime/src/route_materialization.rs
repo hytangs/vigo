@@ -5,7 +5,7 @@ use crate::standalone_types as napi;
 use napi::bindgen_prelude::*;
 #[cfg(feature = "node")]
 use napi_derive::napi;
-use rusqlite::{Connection, OpenFlags, types::ValueRef};
+use rusqlite::{Connection, types::ValueRef};
 use std::collections::{HashMap, VecDeque};
 use vigo_route::geo::{EARTH_RADIUS_KM, haversine_km};
 
@@ -142,11 +142,7 @@ fn coordinate_number(value: ValueRef<'_>) -> Option<f64> {
 
 impl ShapeGeometrySource {
     pub fn new(store_path: String) -> Result<Self> {
-        let db = Connection::open_with_flags(
-            store_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(source_error)?;
+        let db = vigo_format::open_reader(store_path).map_err(source_error)?;
         db.execute_batch("PRAGMA mmap_size=0; PRAGMA cache_size=-2048; PRAGMA query_only=ON;")
             .map_err(source_error)?;
         db.set_prepared_statement_cache_capacity(1);

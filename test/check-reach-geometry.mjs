@@ -136,17 +136,57 @@ const bundle = segments => ({ schemaVersion: 'vigo.street.edge-bundle.v2', count
   fromDurationMinutes: pack(new Float64Array(segments.map(s => s[2]))), durationMinutes: pack(new Float64Array(segments.map(s => s[3]))),
   startFractions: pack(new Float64Array(segments.map(s => s[0]))), endFractions: pack(new Float64Array(segments.map(s => s[1]))) })
 try {
-  const { scenarioEdgeFeatures } = await server.ssrLoadModule('/src/map/reachFeatures.ts')
+  // Studio traces an earlier time from the times it holds, exactly as the engine
+  // traces a requested one.
+  const { reachPolygons } = await server.ssrLoadModule('/src/reachAt.ts')
+  const mapTimes = (values, width, height, bounds) => ({ width, height, bounds, scale: 100, nodata: 65535, offStreetBit: 0x8000,
+    values: pack(Uint16Array.from(values, value => Number.isFinite(value) ? value * 100 : 65535)) })
+  // Rings may start anywhere, polygons and holes come in any order, and only the
+  // engine leaves out the points along a straight edge.
+  const corners = ring => ring.slice(0, -1).filter((point, i, points) => {
+    const [a, b] = [points.at(i - 1), points[(i + 1) % points.length]]
+    const [ax, ay, bx, by] = [point[0] - a[0], point[1] - a[1], b[0] - point[0], b[1] - point[1]]
+    const [left, right] = [ax * by, ay * bx]
+    return Math.abs(left - right) > 1e-8 * (Math.abs(left) + Math.abs(right)) || ax * bx + ay * by < 0
+  })
+  const canonical = polygons => polygons.map(([outer, ...holes]) => [outer, ...holes].map(ring => {
+    const points = corners(ring).map(point => point.map(degrees => (degrees + 0).toFixed(9)).join())
+    const first = points.indexOf([...points].sort()[0])
+    return [...points.slice(first), ...points.slice(0, first)].join(' ')
+  })).map(([outer, ...holes]) => [outer, ...holes.sort()].join(' | ')).sort()
+  const sameAsEngine = (values, width, height, cutoff, bounds = [0, 0, width, height]) => assert.deepEqual(
+    canonical(reachPolygons(mapTimes(values, width, height, bounds), cutoff)),
+    canonical(polygonsOf(rasterAreas(values, width, height, bounds, [cutoff], 'baseline'))), `Studio outlines at ${cutoff} min`)
+  for (let mask = 0; mask < 512; mask++) sameAsEngine(Float64Array.from({ length: 9 }, (_, i) => mask & (1 << i) ? 0 : Infinity), 3, 3, 1)
+  sameAsEngine(nested, 11, 11, 1)
+  for (const cutoff of [.25, 1, 2.5, 6]) sameAsEngine(slope, 4, 4, cutoff)
+  for (let sample = 0; sample < 200; sample++) {
+    const values = Array.from({ length: 120 }, () => contourRandom() < .2 ? Infinity : Math.floor(contourRandom() * 16) / 2)
+    for (const cutoff of [1, 2.25, 3, 4.5]) sameAsEngine(values, 12, 10, cutoff, [-71.12, 42.28, -71.1, 42.3])
+  }
+  console.log('Studio Reach outlines: 512 masks, nested islands, slopes and 200 seeded surfaces match the engine at any time.')
+
+  const { eachReachedStreet } = await server.ssrLoadModule('/src/map/reachedStreets.ts')
   const baseline = bundle([[.2, .4, 2, 4], [.4, .8, 8, 12]])
   const scenario = bundle([[.3, .9, 3, 9]])
-  const analysis = { surface: { edges: { baseline, scenario } } }
-  const lines = (view, cutoff) => scenarioEdgeFeatures(analysis, view, cutoff).features.flatMap(f => f.geometry.coordinates)
-  assert.deepEqual(lines('baseline', 3).map(l => l.map(p => p.map(v => +v.toFixed(12)))), [[[.2, 0], [.3, 0]]], 'Earlier cutoffs retain a partial segment.')
-  assert.deepEqual(lines('baseline', 7), [[[.2, 0], [.4, 0]]], 'Later but farther labels do not appear before their arrival.')
-  const compared = lines('comparison', 6).sort((a, b) => a[0][0] - b[0][0])
-  assert.equal(compared.length, 3)
-  const expected = [[.2, .3], [.3, .4], [.4, .6]]
-  compared.forEach((line, i) => line.forEach((point, j) => assert(Math.abs(point[0] - expected[i][j]) < 1e-12)))
-  assert.throws(() => scenarioEdgeFeatures({ surface: { edges: { baseline: bundle([[.2, .6, 2, 6], [.4, .8, 8, 12]]), scenario } } }, 'comparison', 10), /non-overlapping/)
-  console.log('Reach geometry: partial cutoff clipping, separate arrival intervals, scenario interval alignment and overlap rejection passed.')
+  const never = [1e6, 1e6]
+  const rounded = values => values.map(value => +value.toFixed(9))
+  const stretches = (edges, view) => {
+    const found = []
+    eachReachedStreet(edges, view, (from, to, times, before) => found.push([rounded([from[0], to[0]]), rounded(times), rounded(before)]))
+    return found
+  }
+  assert.deepEqual(stretches({ baseline, scenario }, 'baseline'), [[[.2, .4], [2, 4], never], [[.4, .8], [8, 12], never]],
+    'Each stretch keeps the times at both ends, so the map ends a street where its time runs out.')
+  assert.deepEqual(stretches({ baseline, scenario }, 'comparison'), [
+    [[.2, .3], never, [2, 3]],
+    [[.3, .4], [3, 4], [3, 4]],
+    [[.4, .8], [4, 8], [8, 12]],
+    [[.8, .9], [8, 9], never],
+  ], 'A comparison splits a street wherever either side starts or stops reaching it.')
+  assert.deepEqual(stretches({ baseline, scenario: { schemaVersion: 'vigo.street.edge-ref.v1', source: 'baseline' } }, 'scenario'),
+    stretches({ baseline, scenario }, 'baseline'), 'A scenario may refer to the baseline streets.')
+  assert.throws(() => stretches({ baseline: bundle([[.2, .6, 2, 6], [.4, .8, 8, 12]]), scenario }, 'comparison'), /non-overlapping/)
+  assert.throws(() => stretches({ baseline: bundle([[.2, .6, 6, 2]]), scenario }, 'baseline'), /invalid street interval/)
+  console.log('Reached streets: times at both ends, separate arrival intervals, scenario interval alignment and overlap rejection passed.')
 } finally { await server.close(); delete globalThis.window }

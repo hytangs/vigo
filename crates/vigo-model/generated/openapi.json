@@ -426,7 +426,7 @@
             "type": "number"
           },
           "coverage": {
-            "description": "`requested_time` for requested alternatives, `sampled` for a window.",
+            "description": "`requested_time` for requested alternatives. For a window, `complete`\nwhen one search weighed all of it, or how its minutes were sampled.",
             "type": "string"
           },
           "direction": {
@@ -453,6 +453,10 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "sampledBecause": {
+            "description": "Why a window meant for one search was sampled:\n`too_many_ways_to_compare`.",
+            "type": "string"
           },
           "searches": {
             "format": "uint32",
@@ -5770,7 +5774,7 @@
   "info": {
     "description": "Route, Matrix, Reach and Compare over a prepared City. Generated from the vigo-model types. Bearer authentication is optional only on a loopback listener without a configured token.",
     "title": "VIGO API",
-    "version": "1.0.6"
+    "version": "1.1.0"
   },
   "openapi": "3.1.0",
   "paths": {

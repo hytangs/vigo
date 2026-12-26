@@ -58,6 +58,21 @@ export function subscribeDesktopCommands(onCommand: (command: DesktopChromeComma
   })
 }
 
+/** Whether Studio draws the window's controls: the macOS app has no others. */
+export function drawsWindowControls() {
+  return Boolean(desktopBridge()) && document.documentElement.dataset.vigoDesktop === 'macos'
+}
+
+export function sendWindowCommand(command: 'minimize' | 'toggleFullScreen' | 'close') {
+  desktopBridge()?.postMessage({ action: 'window', command })
+}
+
+export function subscribeWindowState(onState: (state: { fullScreen: boolean }) => void) {
+  const unsubscribe = subscribeDesktopEvent('window', onState)
+  desktopBridge()?.postMessage({ action: 'window', command: 'state' })
+  return unsubscribe
+}
+
 export function reportDesktopMapReady(payload: {
   feedName: string
   state: 'network' | 'stops-only'

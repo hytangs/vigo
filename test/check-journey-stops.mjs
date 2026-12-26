@@ -52,7 +52,7 @@ try {
   assert.match(linkedHtml, /onboard layover/)
   assert.doesNotMatch(linkedHtml, /No time between vehicles|wait at Destination/)
   const routeHtml = renderToStaticMarkup(createElement(RoutingItinerary, { plan }))
-  const reachHtml = renderToStaticMarkup(createElement(ReachPointInspector, { inspection: {
+  const reachHtml = renderToStaticMarkup(createElement(ReachPointInspector, { cutoffMinutes: 45, inspection: {
     point: destination, source: { id: 'fixture', result }, plan, loading: false, error: '', close() {}, retry() {},
   } }))
   for (const html of [routeHtml, reachHtml]) {

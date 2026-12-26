@@ -4,7 +4,7 @@ use super::{Result, access::AccessContext, fail, flag, number};
 use crate::realtime::{self, TimetableNames};
 use crate::*;
 use chrono::{Datelike, NaiveDate};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -408,16 +408,13 @@ impl TransferInputs {
     }
 }
 impl SharedTransferIndex {
-    fn build(
-        transfers: Arc<TransferInputs>,
-        source: &ServiceTimetableResult,
-        speed: f64,
-        retained: Vec<u8>,
-    ) -> Result<Self> {
+    fn build(transfers: Arc<TransferInputs>, speed: f64, retained: Vec<u8>) -> Result<Self> {
         let view = crate::TimetablePreparationView {
-            departure_seconds: &source.departure_seconds,
-            from_stop: &source.from_stop,
-            can_board: &source.can_board,
+            // Only the retained stop mask depends on the active services.
+            // The kernel constructor validates the timetable columns.
+            departure_seconds: &[],
+            from_stop: &[],
+            can_board: &[],
             retained_stops: &retained,
             coordinates: &transfers.coords,
             transfer_from: &transfers.transfer_from,
@@ -528,8 +525,7 @@ impl OpeningSchedule {
     }
 
     fn build(mut input: ServiceTimetableInput, expected: u64, key: String) -> Option<Self> {
-        let db = Connection::open_with_flags(&input.store_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .ok()?;
+        let db = vigo_format::open_reader(&input.store_path).ok()?;
         input.stop_ids = db
             .prepare("SELECT stop_id FROM stops ORDER BY stop_id")
             .ok()?
@@ -621,6 +617,12 @@ pub struct City {
     pub(super) flex_witness: Option<super::flex_search::Witness>,
     /// While an arrive-by window samples, its choices' deferred shared services.
     pub(super) window_shared_legs: Option<Vec<super::shared_legs::DeferredSharedLegs>>,
+    /// Whether the current search is only wanted if a ride can leave on the
+    /// requested date: the preceding date is searched otherwise.
+    pub(super) ride_on_the_day: bool,
+    /// How many seconds later the last collected depart-at search could start
+    /// and still find and settle the same journeys.
+    pub(super) window_catch: f64,
     pub(crate) calendar: std::sync::OnceLock<super::calendar::CalendarIndex>,
     pub(crate) transfer_inputs: OnceLock<Arc<TransferInputs>>,
     transfer_index: Option<SharedTransferIndex>,
@@ -646,12 +648,17 @@ pub struct City {
     pub(crate) full_access_evidence: bool,
     pub(crate) indexed_matrix_journeys: bool,
     pub(crate) public_matrix_encoding: Option<vigo_model::MatrixArrayEncoding>,
+    /// The caller takes a Matrix's journeys as text, and this Matrix has some.
+    pub(super) write_matrix_journeys: bool,
+    pub(super) share_matrix_rides: bool,
+    pub(super) written_journeys: Option<crate::presentation::WrittenJourneys>,
     /// Only the outer public fixed-time Route may discard unpublished candidates.
     pub(super) select_public_choices: bool,
     pub(super) profile_point_search: bool,
     pub(super) omit_leg_lines: bool,
     pub(super) omit_intermediate_stops: bool,
-    pub(crate) timetable_blocks: Option<TimetableBlockPool>,
+    /// The caller leaves them out, whether or not a comparison needs them.
+    pub(super) unwanted_intermediate_stops: bool,
     pub(crate) speed: f64,
     pub(crate) padding: f64,
     pub(crate) overhead: f64,
@@ -716,11 +723,12 @@ impl City {
     /// The timetable needs service and transfer metadata but never
     /// touches the pedestrian graph. Validate and load that graph while the
     /// caller builds the entire first timetable, including its search indexes.
-    pub(super) fn activate_with_streets(&mut self, request: &Value) -> Result<()> {
-        if self.pending_pedestrian_profile.is_none()
-            || self.timetable.is_some()
-            || !std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
-        {
+    pub(super) fn activate_with_streets(
+        &mut self,
+        request: &Value,
+        materialize: bool,
+    ) -> Result<()> {
+        if self.pending_pedestrian_profile.is_none() || self.timetable.is_some() {
             self.ensure_pedestrian_hierarchy()?;
             return self.activate(request);
         }
@@ -731,8 +739,20 @@ impl City {
         let mut pending = self.pending_pedestrian_profile.take();
         let opening = self.opening_hierarchy.take();
         let (streets, timetable) = std::thread::scope(|scope| {
-            let load = || {
-                Self::load_pedestrian(&mut street, &directory, &mut pending, member_count, opening)
+            let load = || -> Result<()> {
+                Self::load_pedestrian(
+                    &mut street,
+                    &directory,
+                    &mut pending,
+                    member_count,
+                    opening,
+                )?;
+                // The first point route needs the inverse pedestrian ranks
+                // to unpack its walks. Build them alongside the timetable.
+                if materialize {
+                    street.prepare_street_path_query();
+                }
+                Ok(())
             };
             let worker = std::thread::Builder::new()
                 .name("vigo-pedestrian".into())
@@ -856,10 +876,7 @@ impl City {
         if db_path.with_extension("sqlite-wal").exists() {
             return fail("City must be immutable and checkpointed (unexpected SQLite WAL)");
         }
-        let db = Connection::open_with_flags(
-            &db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
+        let db = vigo_format::open_reader(&db_path)?;
         db.execute_batch("PRAGMA query_only=ON; PRAGMA cache_size=-2048;")?;
         let mut metadata = json!({});
         for row in db
@@ -986,14 +1003,10 @@ impl City {
             let _ = calendar.set(index);
         }
         let access_path = layout.sidecar(".access-context.bin");
-        let (context, mut access, cached_stops) =
+        let ((context, access, stops), ready) =
             match live_cache.as_ref().and_then(|c| c.access(&access_path)) {
-                Some((context, access, stops)) => (context, access, Some(stops)),
-                None => {
-                    let (context, access) =
-                        Image::open_with_metadata::<AccessContext>(&access_path)?;
-                    (context, access, None)
-                }
+                Some(cached) => (cached, true),
+                None => super::access_columns::open(&access_path)?,
             };
         if access.schema_version != "vigo.routing.access-context.v2"
             || !access.materialized.stop_access_index.ready
@@ -1041,37 +1054,11 @@ impl City {
         let speed = number(&policy, "walkingSpeedKph", 4.8, 1., 8.)?;
         let padding = number(&policy, "accessPaddingFactor", 1., 0.75, 3.)?;
         let overhead = number(&policy, "accessOverheadSeconds", 0., 0., 900.)?;
-        let save_access = cached_stops.is_none();
-        let stops = if let Some(stops) = cached_stops {
-            stops
-        } else {
-            let records = std::mem::take(&mut access.materialized.stop_records);
-            let mut stops = Vec::with_capacity(records.len());
-            for (id, s) in records {
-                let location = s.location_type.as_u64().unwrap_or(0) as u32;
-                let coordinate = |value: &Value| -> Result<f64> {
-                    match value.as_f64() {
-                        Some(value) => Ok(value),
-                        None if value.is_null() && [3, 4].contains(&location) => Ok(f64::NAN),
-                        _ => fail("Invalid stop coordinate"),
-                    }
-                };
-                stops.push(Stop {
-                    id,
-                    name: s.name.as_str().unwrap_or("").to_owned(),
-                    lon: coordinate(&s.lon)?,
-                    lat: coordinate(&s.lat)?,
-                    parent: s.parent_station.as_str().unwrap_or("").to_owned(),
-                    location,
-                });
-            }
-            stops
-        };
         if Some(stops.len() as u64) != metadata["stopCount"].as_u64() {
             return fail("Prepared stop count mismatch");
         }
         let access = Arc::new(access);
-        if save_access
+        if !ready
             && let Some(cache) = &live_cache
             && let Ok(header) = serde_json::to_vec(&context.header)
         {
@@ -1100,10 +1087,7 @@ impl City {
             .filter(|s| s.location != 1 && (eligible.contains(s.id.as_str()) || s.location != 0))
             .map(|s| s.id.clone())
             .collect();
-        let street_db = Connection::open_with_flags(
-            path.join("osm/street-index.sqlite"),
-            OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
+        let street_db = vigo_format::open_reader(path.join("osm/street-index.sqlite"))?;
         let street_profile: Option<String> = street_db
             .query_row(
                 "SELECT value FROM metadata WHERE key='accessibility'",
@@ -1209,9 +1193,9 @@ impl City {
         let transfer_rows = access
             .materialized
             .transfers
-            .iter()
+            .origins()
             .enumerate()
-            .map(|(i, (id, _))| (id.clone(), i))
+            .map(|(i, id)| (id.clone(), i))
             .collect();
         let transfer_shortcut_rows = access
             .materialized
@@ -1278,6 +1262,8 @@ impl City {
             flex_overlay: None,
             flex_witness: None,
             window_shared_legs: None,
+            ride_on_the_day: false,
+            window_catch: 0.,
             calendar,
             transfer_inputs,
             transfer_index: None,
@@ -1294,11 +1280,14 @@ impl City {
             full_access_evidence: false,
             indexed_matrix_journeys: false,
             public_matrix_encoding: None,
+            write_matrix_journeys: false,
+            share_matrix_rides: false,
+            written_journeys: None,
             select_public_choices: false,
             profile_point_search: false,
             omit_leg_lines: false,
             omit_intermediate_stops: false,
-            timetable_blocks: Some(Default::default()),
+            unwanted_intermediate_stops: false,
             speed,
             padding,
             overhead,
@@ -1317,10 +1306,6 @@ impl City {
             "timetable":self.timetable.as_ref().map(|t| t.kernel.diagnostics()),
             "timetablePreparations":self.timetable_preparations,
             "calendarIndexBytes":self.calendar.get().map_or(0, |c| c.heap_bytes()),
-            "timetableSharedColumns":self.timetable_blocks.as_ref().map(|p| json!({
-                "uniqueBytes":p.unique_bytes(), "indexBytes":p.index_bytes(),
-                "uniqueBlocks":p.unique_blocks(),
-                "references":self.timetable.iter().chain(self.timetable_cache.entries()).map(|t| t.kernel.source_block_references()).sum::<usize>()})),
             "timetableCache":{"entries":self.timetable_cache.entries().count(),
                 "retainedBytes":self.timetable_cache.bytes,"budgetBytes":self.timetable_cache.budget,
                 "hits":self.timetable_cache.hits,"evictions":self.timetable_cache.evictions},
@@ -1587,11 +1572,7 @@ impl City {
                 }
             }
         }
-        let edges = saved
-            .transfers
-            .iter()
-            .map(|(_, rows)| rows.len())
-            .sum::<usize>()
+        let edges = saved.transfers.edge_count()
             + saved
                 .transfer_shortcuts
                 .iter()
@@ -1600,12 +1581,12 @@ impl City {
         let mut transfer_from = Vec::with_capacity(edges);
         let mut transfer_to = Vec::with_capacity(edges);
         let mut transfer_seconds = Vec::with_capacity(edges);
-        for (from, edges) in &saved.transfers {
+        for (row, from) in saved.transfers.origins().enumerate() {
             let Some(&a) = index.get(from) else {
                 continue;
             };
-            for edge in edges {
-                if let Some(&b) = index.get(&*edge.to_stop_id) {
+            for edge in saved.transfers.row(row) {
+                if let Some(&b) = index.get(edge.to_stop_id) {
                     // The shared transfer index applies forbidden pairs to
                     // all edges, including station shortcuts and fallbacks.
                     let duration = edge.min_transfer_time.unwrap_or(0.);
@@ -1679,7 +1660,7 @@ impl City {
             station_members,
         }
     }
-    fn connection_permissions(db: &Connection) -> Result<bool> {
+    pub(super) fn connection_permissions(db: &Connection) -> Result<bool> {
         Ok(db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='connection_permissions')",
             [],
@@ -1781,6 +1762,7 @@ impl City {
             self.adopt_prepared_timetable(request["serviceDate"].as_str());
         }
         let started = std::time::Instant::now();
+        let _preparation = crate::resources::Preparation::begin();
         let result = self
             .activate_inner(request)
             .and_then(|()| self.apply_transfer_buffer(request));
@@ -1861,11 +1843,7 @@ impl City {
         });
         // Limit the search index, never the scheduled source or feed resolution.
         // Both the view key and correction context include these bounds.
-        let live_bounds = if clocked
-            && snapshot.is_some()
-            && inline_snapshot.is_none()
-            && self.stops.len() >= 1000
-        {
+        let live_bounds = if clocked && snapshot.is_some() && inline_snapshot.is_none() {
             super::live_window::bounds(request)
         } else {
             None
@@ -2154,11 +2132,7 @@ impl City {
                     let source =
                         self.read_schedule(services, instances, coverage_end, source_key, slot)?;
                     let base = Arc::new(source);
-                    if self.timetable_cache.insert_source(base.clone())
-                        && let Some(pool) = &mut self.timetable_blocks
-                    {
-                        pool.prune();
-                    }
+                    self.timetable_cache.insert_source(base.clone());
                     base
                 }
             };
@@ -2167,11 +2141,7 @@ impl City {
             let stations = self.transfers_for(&base.names.stop_ids);
             // Predictions usually preserve the scheduled stop set. Overlap walking
             // preparation with the first overlay and check the exact final inputs below.
-            if self.transfer_index.is_none()
-                && self.timetable.is_none()
-                && base.arrays.stop_count >= 1000
-                && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
-            {
+            if self.transfer_index.is_none() && self.timetable.is_none() {
                 pending_links = self.linked_candidates.prepare_first(
                     &self.routing_db,
                     &linked_services,
@@ -2193,7 +2163,7 @@ impl City {
                     .name("vigo-live-transfers".into())
                     .spawn(move || {
                         let retained = inputs.retained(&base.arrays);
-                        SharedTransferIndex::build(inputs, &base.arrays, speed, retained).ok()
+                        SharedTransferIndex::build(inputs, speed, retained).ok()
                     })
                     .ok();
             }
@@ -2221,23 +2191,18 @@ impl City {
             let context: [u8; 32] = hash.clone().finalize().into();
             let publication_key = publication.map(|l| l.cache_key);
             if let Some((delta, reading)) = correction
-                && let (Some(active), Some(pool)) =
-                    (&mut self.timetable, &mut self.timetable_blocks)
+                && let Some(active) = &mut self.timetable
                 && let Some(n) = active.with_predictions(|previous, view| {
                     let n = previous.correct(
                         context,
                         (delta, &input, clock),
                         &base.schedule(),
                         view,
-                        pool,
                     )?;
                     previous.publication = publication_key;
                     Some(n)
                 })
             {
-                if active.kernel.source_block_references() > 0 {
-                    pool.prune();
-                }
                 active.key = key;
                 active.realtime_validity = Some(RealtimeValidity {
                     observed_at: now,
@@ -2284,15 +2249,11 @@ impl City {
             let mut patched = None;
             if !reused
                 && eligible
-                && let (Some(active), Some(pool)) =
-                    (&mut self.timetable, &mut self.timetable_blocks)
+                && let Some(active) = &mut self.timetable
             {
                 patched = active.with_predictions(|previous, view| {
-                    previous.patch(context, &changes, &base.schedule(), view, pool)
+                    previous.patch(context, &changes, &base.schedule(), view)
                 });
-                if patched.is_some() && active.kernel.source_block_references() > 0 {
-                    pool.prune();
-                }
             }
             if reused || patched.is_some() {
                 let resident = self.timetable.as_mut().unwrap();
@@ -2379,7 +2340,7 @@ impl City {
                 slot,
             )?;
             source_read_ms = source_started.elapsed().as_secs_f64() * 1000.;
-            if self.timetable.is_none() && arrays.stop_count >= 1000 {
+            if self.timetable.is_none() {
                 pending_links = self.linked_candidates.prepare_first(
                     &self.routing_db,
                     &linked_services,
@@ -2406,6 +2367,17 @@ impl City {
         // physical trip appears in at least one run before window filtering.
         let transfers = self.transfers_for(&names.stop_ids);
         let retained = transfers.retained(&source);
+        if pending_transfers.is_none() && self.transfer_index.is_none() {
+            // The scheduled service is already final. Resolve its footpaths
+            // while compiling through trips, before assembling the scan.
+            let inputs = transfers.clone();
+            let stops = retained.clone();
+            let speed = self.speed;
+            pending_transfers = std::thread::Builder::new()
+                .name("vigo-scheduled-transfers".into())
+                .spawn(move || SharedTransferIndex::build(inputs, speed, stops).ok())
+                .ok();
+        }
         let selected =
             live_bounds.map(|span| super::live_window::selected(&source, &realtime_trips, span));
         let links = super::linked_trips::compile_with_previous(
@@ -2416,6 +2388,18 @@ impl City {
             predictions.is_some(),
             selected.as_deref(),
             pending_dates.and_then(|job| job.join().ok()),
+            &mut || {
+                // What earlier requests left behind counts as used too.
+                if super::release_memory_due() {
+                    return true;
+                }
+                let released =
+                    self.timetable_cache.evict_oldest() || vigo_format::release_service_stores();
+                if released {
+                    super::release_preparation_memory();
+                }
+                released
+            },
         )?;
         if snapshot.is_some() {
             self.retire_timetable();
@@ -2438,8 +2422,7 @@ impl City {
                 shared.index.clone()
             }
             _ => {
-                let shared =
-                    SharedTransferIndex::build(transfers.clone(), &source, self.speed, retained)?;
+                let shared = SharedTransferIndex::build(transfers.clone(), self.speed, retained)?;
                 self.transfer_index.insert(shared).index.clone()
             }
         };
@@ -2721,29 +2704,10 @@ impl City {
             if self.query_workspace.is_none() {
                 self.query_workspace = Some(workspace);
             }
-            if self.timetable_cache.budget > 0
-                && timetable.coverage_end.is_some()
-                && let Some(pool) = &mut self.timetable_blocks
-            {
-                timetable.kernel.share_source_columns(pool);
-            }
-            let released = self.timetable_cache.insert(timetable);
-            if released && let Some(pool) = &mut self.timetable_blocks {
-                pool.prune();
-            }
+            self.timetable_cache.insert(timetable);
         }
     }
     pub(super) fn install_query_workspace(&mut self) {
-        if let Some(pool) = &mut self.timetable_blocks {
-            // Keep the first-date hot path contiguous. Sharing starts only
-            // when another date is retained and may reuse these columns.
-            if self.timetable_cache.entries().next().is_some()
-                && let Some(timetable) = &mut self.timetable
-                && timetable.kernel.share_source_columns(pool)
-            {
-                pool.prune();
-            }
-        }
         if let (Some(timetable), Some(query)) = (&mut self.timetable, self.query_workspace.take()) {
             timetable.kernel.install_query_workspace(query);
         }
@@ -2775,6 +2739,7 @@ impl City {
             self.bike = Some(bike);
             return Ok(());
         }
+        let _preparation = crate::resources::Preparation::begin();
         self.bike = Some(Arc::new(crate::bike::BikeKernel::open(
             &self.bike_source()?,
         )?));
@@ -2830,6 +2795,7 @@ impl City {
         std::thread::Builder::new()
             .name("vigo-bike-prepare".into())
             .spawn(move || {
+                let _preparation = crate::resources::Preparation::begin();
                 let Ok(bike) = crate::bike::BikeKernel::open(&source).map(Arc::new) else {
                     let _ = opened.send(None);
                     return;
@@ -2863,6 +2829,7 @@ impl City {
             self.drive = Some(drive);
             return Ok(());
         }
+        let _preparation = crate::resources::Preparation::begin();
         self.drive = Some(open_drive(&self.path)?);
         Ok(())
     }
@@ -2905,6 +2872,7 @@ impl City {
         std::thread::Builder::new()
             .name("vigo-drive-prepare".into())
             .spawn(move || {
+                let _preparation = crate::resources::Preparation::begin();
                 let drive = open_drive(&path).ok().map(|mut drive| {
                     drive.kernel.prepare_road_index();
                     drive.kernel.prepare_path_query();
@@ -2931,6 +2899,19 @@ impl City {
     ) {
         self.timetable_opening = Some((date, opening));
     }
+    /// Sort the timetable's lines behind the requests that could use them.
+    pub(crate) fn sort_lines_in_background(&self) {
+        let timetable = self.timetable.as_ref();
+        if let Some(sort) = timetable.and_then(|t| t.kernel.lines_to_sort(false)) {
+            // Without the thread, searches keep scanning the timetable.
+            let _ = std::thread::Builder::new()
+                .name("vigo-line-index".into())
+                .spawn(move || {
+                    let _preparation = crate::resources::Preparation::begin();
+                    sort();
+                });
+        }
+    }
     pub(crate) fn take_timetable(&mut self) -> Option<Timetable> {
         self.timetable.take()
     }
@@ -2953,6 +2934,7 @@ impl City {
     }
     /// Loads the pedestrian hierarchy and its path query before a request.
     pub(crate) fn prepare_streets(&mut self) -> Result<()> {
+        let _preparation = crate::resources::Preparation::begin();
         self.ensure_pedestrian_hierarchy()?;
         self.street.prepare_street_path_query();
         Ok(())

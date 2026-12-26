@@ -151,19 +151,23 @@ impl TimetableKernel {
             ));
         }
         let transfer_buffer_seconds = self.minimum_transfer_buffer_seconds;
+        // An earlier scan of the same request is free to reuse. Otherwise the
+        // lines find what can still arrive in time sooner than a new scan.
+        let scanned = || {
+            let identity = &self.query.forward_workspace.scalar_identity;
+            identity.as_ref().is_some_and(|it| it.matches(&input))
+        };
+        let supplied = match supplied {
+            None if restriction_mode == ParetoRestrictionMode::Both && !scanned() => {
+                self.corridor_within(&input)
+            }
+            supplied => supplied,
+        };
         let Self {
             stop_count,
             run_count,
-            departure_seconds,
-            arrival_seconds,
-            from_stop,
-            to_stop,
-            sequence,
-            segment_trip,
-            segment_run,
-            continuity_break,
-            can_board,
-            can_alight,
+            calls,
+            lines: _,
             trip_start: _,
             departure_offset,
             departure_events,
@@ -177,7 +181,6 @@ impl TimetableKernel {
             scan_time_offsets,
             scan_time_needs_closure,
             scan_arrivals,
-            scan_segments: _,
             run_start,
             run_end,
             reverse_transfer_offset,
@@ -192,18 +195,9 @@ impl TimetableKernel {
                     profile_workspace,
                     journey_workspace: _,
                     terminals: _,
+                    kept_scans: _,
                 },
         } = self;
-        let departure_seconds = &departure_seconds.view();
-        let arrival_seconds = &arrival_seconds.view();
-        let from_stop = &from_stop.view();
-        let to_stop = &to_stop.view();
-        let sequence = &sequence.view();
-        let segment_trip = &segment_trip.view();
-        let segment_run = &segment_run.view();
-        let continuity_break = &continuity_break.view();
-        let can_board = &can_board.view();
-        let can_alight = &can_alight.view();
         let forbidden_same_stop = forbidden_same_stop.as_ref();
         let destination_epoch = destination_workspace.begin_query();
         destination_workspace.allow_post_ride_transfers =
@@ -398,9 +392,7 @@ impl TimetableKernel {
                 // incoming footpath. Keep all intermediate transfer layers.
                 input.allow_post_ride_transfers.unwrap_or(true),
                 input.allow_pre_ride_transfers,
-                departure_seconds,
-                from_stop,
-                can_board,
+                calls,
                 run_start,
                 run_end,
                 scan_events.len(),
@@ -557,16 +549,7 @@ impl TimetableKernel {
                 destination_epoch,
                 &mut best,
                 &mut stats,
-                departure_seconds,
-                arrival_seconds,
-                from_stop,
-                to_stop,
-                sequence,
-                segment_trip,
-                segment_run,
-                continuity_break,
-                can_board,
-                can_alight,
+                calls,
                 departure_offset,
                 departure_events,
                 transfer_offset,

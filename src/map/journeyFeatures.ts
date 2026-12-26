@@ -43,6 +43,8 @@ export function serviceVehicleFeatures(frame: ServiceVehicleFrame, preview: MapP
         routeId: vehicle.routeId,
         routeShortName: vehicle.routeShortName,
         routeColor: vehicle.routeColor,
+        stale: vehicle.stale || false,
+        waiting: vehicle.waiting || false,
         selectedRoute: selectedRouteMatch,
         bearing: hasBearing ? vehicle.bearing : 0,
         hasBearing,

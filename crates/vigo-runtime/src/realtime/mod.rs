@@ -8,7 +8,7 @@ pub(crate) mod alerts;
 
 use chrono::NaiveDate;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use vigo_route::timetable::{
     RealtimeCallInput, RealtimeTimetableResult, RealtimeTimetableView, RealtimeTripInput,
@@ -37,27 +37,24 @@ pub(crate) struct TripIndex {
     exact: Vec<u32>,
     local: Vec<u32>,
     // Distinct dated service instances; most views hold only a few.
-    instance_dates: Vec<NaiveDate>,
+    instance_dates: HashMap<String, NaiveDate>,
 }
 fn local_id(id: &str) -> &str {
     id.rsplit('\u{1f}').next().unwrap()
 }
 /// Feed records name local identifiers; a scoped identifier must match exactly.
 fn same_id(supplied: &str, actual: &str) -> bool {
-    if supplied.contains('\u{1f}') {
-        supplied == actual
-    } else {
-        local_id(actual) == supplied
-    }
+    // Few identifiers end alike, so settle most by that alone.
+    actual.strip_suffix(supplied).is_some_and(|scope| {
+        scope.is_empty() || (scope.ends_with('\u{1f}') && !supplied.contains('\u{1f}'))
+    })
 }
 impl TripIndex {
     fn new(trip_ids: &[String], trip_service_dates: &[String]) -> Self {
         let mut exact: Vec<u32> = (0..trip_ids.len() as u32).collect();
-        exact.sort_unstable_by(|&a, &b| {
-            trip_ids[a as usize]
-                .cmp(&trip_ids[b as usize])
-                .then(a.cmp(&b))
-        });
+        // Stable ordering preserves the original trip index on tied days and
+        // lets a schedule already ordered by ID take the linear path.
+        exact.sort_by(|&a, &b| trip_ids[a as usize].cmp(&trip_ids[b as usize]));
         // An unscoped City has the same numeric order for both lookups.
         // Scoped IDs use a stable sort to keep their exact tie order.
         let mut local = Vec::new();
@@ -67,12 +64,18 @@ impl TripIndex {
                 local_id(&trip_ids[a as usize]).cmp(local_id(&trip_ids[b as usize]))
             });
         }
-        let instance_dates = trip_service_dates
-            .iter()
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .filter_map(|text| NaiveDate::parse_from_str(text, "%Y-%m-%d").ok())
-            .collect();
+        // Service days normally occupy contiguous runs. Parse each day here
+        // so a full feed needn't parse it for each candidate trip.
+        let mut instance_dates = HashMap::new();
+        for run in trip_service_dates.chunk_by(|a, b| a == b) {
+            let day = &run[0];
+            if !day.is_empty()
+                && !instance_dates.contains_key(day)
+                && let Ok(date) = NaiveDate::parse_from_str(day, "%Y-%m-%d")
+            {
+                instance_dates.insert(day.clone(), date);
+            }
+        }
         Self {
             exact,
             local,
@@ -139,7 +142,12 @@ impl TimetableNames {
     pub(crate) fn trip_index_bytes(&self) -> usize {
         self.trip_index.get().map_or(0, |index| {
             (index.exact.capacity() + index.local.capacity()) * size_of::<u32>()
-                + index.instance_dates.capacity() * size_of::<NaiveDate>()
+                + index.instance_dates.capacity() * size_of::<(String, NaiveDate)>()
+                + index
+                    .instance_dates
+                    .keys()
+                    .map(String::capacity)
+                    .sum::<usize>()
         })
     }
     /// Trips by local route identifier, for alerts that select a route.
@@ -147,10 +155,12 @@ impl TimetableNames {
         self.route_trips.get_or_init(|| {
             let mut routes: HashMap<String, Vec<u32>> = HashMap::new();
             for (trip, route) in self.route_ids.iter().enumerate() {
-                routes
-                    .entry(local_id(route).to_owned())
-                    .or_default()
-                    .push(trip as u32);
+                let id = local_id(route);
+                if let Some(trips) = routes.get_mut(id) {
+                    trips.push(trip as u32);
+                } else {
+                    routes.insert(id.to_owned(), vec![trip as u32]);
+                }
             }
             routes
         })
@@ -416,8 +426,8 @@ pub(crate) fn resolve_updates(
             let instance_date = names
                 .trip_service_dates
                 .get(i)
-                .filter(|s| !s.is_empty())
-                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+                .and_then(|day| trips.instance_dates.get(day))
+                .copied()
                 .unwrap_or(date);
             (if supplied_start(update).is_some() || start_date.is_some() {
                 date_matches(update, &instance_date, start_date)
@@ -430,7 +440,7 @@ pub(crate) fn resolve_updates(
     };
     // Resolve each fresh ID and service day once. Count all identities
     // before applying anything, so duplicate rejection is order independent.
-    let mut identities = HashMap::with_capacity(updates.len().min(names.trip_ids.len()));
+    let mut identities = vigo_format::IdMap::default();
     let mut added_identities = HashMap::new();
     let resolved: Vec<_> = updates
         .iter()
@@ -444,7 +454,7 @@ pub(crate) fn resolve_updates(
             if !date_matches(update, &date, start_date)
                 && !trips
                     .instance_dates
-                    .iter()
+                    .values()
                     .any(|day| date_matches(update, day, start_date))
             {
                 return Err(Outcome::DateMismatch);
@@ -475,19 +485,9 @@ pub(crate) fn resolve_updates(
             Ok(Target::Trip(trip))
         })
         .collect();
-    // Identities are global. Once counted, independent scheduled trips can
-    // be predicted together. Additions receive sequential trip numbers and
-    // an over-budget feed rejects calls in order, so keep those serial.
-    let parallel = updates.len() >= 256
-        && added_identities.is_empty()
-        && updates
-            .iter()
-            .map(|u| u["stopTimeUpdates"].as_array().map_or(0, Vec::len))
-            .sum::<usize>()
-            <= MAX_STOP_UPDATES;
-    // Avoid scanning every frequency trip for every record in a large feed.
-    let frequency_ids = (headways.len() > 8 && updates.len() > 8)
-        .then(|| headways.iter().map(String::as_str).collect::<HashSet<_>>());
+    // Identities are global. Once counted, the updates of one part of a feed
+    // resolve without the others.
+    let headways: vigo_format::IdSet<&str> = headways.iter().map(String::as_str).collect();
     let batch = |range: &std::ops::Range<usize>| {
         let mut replacements = Vec::new();
         let mut added = Vec::new();
@@ -556,10 +556,7 @@ pub(crate) fn resolve_updates(
                 Err(reason) => return *reason,
             };
             let trip_id = &names.trip_ids[trip];
-            if frequency_ids.as_ref().map_or_else(
-                || headways.contains(trip_id),
-                |ids| ids.contains(trip_id.as_str()),
-            ) {
+            if headways.contains(trip_id.as_str()) {
                 return Outcome::Unsupported;
             }
             if identities[&trip] > 1 {
@@ -613,23 +610,39 @@ pub(crate) fn resolve_updates(
             added_names,
         }
     };
-    let mut result = if parallel {
-        let count = crate::ENDPOINT_ACCESS_THREAD_COUNT;
-        let size = updates.len().div_ceil(count);
-        let ranges: Vec<_> = (0..updates.len())
-            .step_by(size)
-            .map(|i| i..(i + size).min(updates.len()))
-            .collect();
-        let mut batches = crate::map_on_endpoint_pool(&ranges, batch).into_iter();
-        let mut first = batches.next().unwrap();
-        for tail in batches {
-            first.replacements.extend(tail.replacements);
-            first.outcomes.extend(tail.outcomes);
-        }
-        first
+    // Past its budget a feed rejects further calls in order, as one part.
+    let calls: usize = updates
+        .iter()
+        .map(|u| u["stopTimeUpdates"].as_array().map_or(0, Vec::len))
+        .sum();
+    let parts = if calls <= MAX_STOP_UPDATES {
+        crate::ENDPOINT_ACCESS_THREAD_COUNT
     } else {
-        batch(&(0..updates.len()))
+        1
     };
+    let ranges: Vec<_> = (0..parts)
+        .map(|i| updates.len() * i / parts..updates.len() * (i + 1) / parts)
+        .collect();
+    let mut batches = crate::map_on_endpoint_pool(&ranges, batch).into_iter();
+    let mut result = batches.next().unwrap();
+    for mut part in batches {
+        // Added trips are numbered in the order of the feed.
+        let before = result.added.len() as u32;
+        for outcome in &mut part.outcomes {
+            if let Outcome::Added { trip } = outcome {
+                *trip += before;
+            }
+        }
+        result
+            .added
+            .extend(part.added.into_iter().map(|added| RealtimeTripInput {
+                trip: added.trip + before,
+                ..added
+            }));
+        result.added_names.extend(part.added_names);
+        result.replacements.extend(part.replacements);
+        result.outcomes.extend(part.outcomes);
+    }
     result.canceled.resize(names.trip_ids.len(), 0);
     for outcome in &result.outcomes {
         if let Outcome::Canceled { trip } = *outcome {
@@ -1050,6 +1063,33 @@ impl<'a> Stations<'a> {
     }
 }
 
+/// The parts of a reported stop update that a prediction uses, found in one
+/// pass over the update.
+#[derive(Clone, Copy, Default)]
+struct StopUpdate<'a> {
+    relationship: Option<&'a Value>,
+    sequence: Option<&'a Value>,
+    stop: Option<&'a Value>,
+    arrival: Option<&'a Value>,
+    departure: Option<&'a Value>,
+}
+impl<'a> StopUpdate<'a> {
+    fn read(update: &'a Value) -> Self {
+        let mut read = Self::default();
+        for (key, value) in update.as_object().into_iter().flatten() {
+            *match key.as_str() {
+                "scheduleRelationship" => &mut read.relationship,
+                "stopSequence" => &mut read.sequence,
+                "stopId" => &mut read.stop,
+                "arrival" => &mut read.arrival,
+                "departure" => &mut read.departure,
+                _ => continue,
+            } = Some(value);
+        }
+        read
+    }
+}
+
 /// Applies one trip update to its scheduled calls. Arrival and departure stay
 /// distinct; a delay propagates forward until a new prediction or NO_DATA.
 /// A feed may leave out the calls a vehicle has already passed. When the
@@ -1081,18 +1121,14 @@ fn predict(
         .all(|pair| pair[0].sequence < pair[1].sequence);
     let mut cursor = 0;
     let mut last_sequence = None;
-    // Numbered updates use the cursor. For a long series of unnumbered or
-    // shifted calls, index each exact and local ID once. A loop makes a key
-    // ambiguous even if the earlier visit already received a prediction.
+    // Numbered updates use the cursor. The first unnumbered or shifted one
+    // indexes each exact and local ID. A loop makes a key ambiguous even if
+    // the earlier visit already received a prediction.
     let mut by_stop = None;
     let mut unique_call = |id: &str, calls: &[RealtimeCallInput]| {
-        if calls.len() < 16 || stop_updates.len() < 4 {
-            return only(
-                (0..calls.len()).filter(|&i| same_id(id, &stop_ids[calls[i].stop as usize])),
-            );
-        }
         let index = by_stop.get_or_insert_with(|| {
-            let mut index = HashMap::with_capacity(calls.len());
+            let mut index =
+                vigo_format::IdMap::with_capacity_and_hasher(calls.len(), Default::default());
             for (i, call) in calls.iter().enumerate() {
                 let name = stop_ids[call.stop as usize].as_str();
                 let mut insert = |key| {
@@ -1112,14 +1148,15 @@ fn predict(
     };
     let mut last_index = None;
     for u in stop_updates {
-        if u.get("scheduleRelationship").is_some_and(|v| {
+        let u = StopUpdate::read(u);
+        if u.relationship.is_some_and(|v| {
             v != "SCHEDULED" && v != "SKIPPED" && v != "NO_DATA" && v != 0 && v != 1 && v != 2
         }) {
             return Err(Unsupported);
         }
         // GTFS stop sequences are native 32-bit values.
         let sequence = u
-            .get("stopSequence")
+            .sequence
             .map(|v| {
                 v.as_u64()
                     .filter(|&n| n <= u64::from(u32::MAX))
@@ -1133,7 +1170,7 @@ fn predict(
             last_sequence = Some(n);
         }
         let stop_id = u
-            .get("stopId")
+            .stop
             .map(|id| id.as_str().filter(|s| !s.is_empty()).ok_or(Invalid))
             .transpose()?;
         let stop_matches = |c: &RealtimeCallInput| {
@@ -1212,17 +1249,16 @@ fn predict(
     let mut omitted = 0;
     for (mut call, update) in calls.into_iter().zip(matched) {
         used += usize::from(update.is_some());
-        let state = update.and_then(|u| u.get("scheduleRelationship"));
+        let state = update.and_then(|u: StopUpdate| u.relationship);
         let no_data = state.is_some_and(|v| v == "NO_DATA" || v == 2);
         if no_data {
             delay = None;
         }
         // An absolute time takes precedence over a conflicting delay.
-        let event = |name: &str, scheduled: f64| -> std::result::Result<Option<f64>, Rejection> {
-            if no_data {
-                return Ok(None);
-            }
-            let Some(e) = update.and_then(|v| v.get(name)) else {
+        let event = |event: Option<&Value>,
+                     scheduled: f64|
+         -> std::result::Result<Option<f64>, Rejection> {
+            let Some(e) = event.filter(|_| !no_data) else {
                 return Ok(None);
             };
             if !e.is_object() {
@@ -1236,12 +1272,12 @@ fn predict(
                 .map(|v| v.as_i64().map(|n| n as f64).ok_or(Invalid))
                 .transpose()
         };
-        let arrival_delay = event("arrival", call.arrival)?;
+        let arrival_delay = event(update.and_then(|u| u.arrival), call.arrival)?;
         if arrival_delay.is_some() {
             delay = arrival_delay;
         }
         call.arrival += delay.unwrap_or(0.);
-        let departure_delay = event("departure", call.departure)?;
+        let departure_delay = event(update.and_then(|u| u.departure), call.departure)?;
         if departure_delay.is_some() {
             delay = departure_delay;
         }

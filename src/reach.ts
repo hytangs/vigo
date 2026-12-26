@@ -323,7 +323,7 @@ export const reachDifferenceCapMinutes = 15
 // Luminance falls monotonically with travel time, so "nearer" always reads
 // brighter on the dark canvas and the ramp survives greyscale and colour-vision
 // deficiency. It starts at the VIGO signal chartreuse and ends in deep violet.
-const reachTimeRamp: ReadonlyArray<readonly [number, Rgb]> = [
+export const reachTimeRamp: ReadonlyArray<readonly [number, Rgb]> = [
   [0, [236, 255, 140]],
   [0.2, [184, 242, 92]],
   [0.4, [70, 214, 150]],
@@ -331,14 +331,13 @@ const reachTimeRamp: ReadonlyArray<readonly [number, Rgb]> = [
   [0.8, [66, 102, 214]],
   [1, [108, 60, 182]],
 ]
-const reachDifferenceSlow: Rgb = [255, 111, 111]
-const reachDifferenceSame: Rgb = [139, 149, 164]
-const reachDifferenceFast: Rgb = [74, 222, 154]
+/** Slower, the same and faster. */
+export const reachDifferenceRamp: readonly [Rgb, Rgb, Rgb] = [[255, 111, 111], [139, 149, 164], [74, 222, 154]]
 
 // Legends draw from the same stops the map paints with.
 const rgb = ([red, green, blue]: Rgb) => `rgb(${red}, ${green}, ${blue})`
 export const reachTimeGradient = `linear-gradient(90deg, ${reachTimeRamp.map(([stop, color]) => `${rgb(color)} ${stop * 100}%`).join(', ')})`
-export const reachDifferenceGradient = `linear-gradient(90deg, ${rgb(reachDifferenceSlow)} 0%, ${rgb(reachDifferenceSame)} 50%, ${rgb(reachDifferenceFast)} 100%)`
+export const reachDifferenceGradient = `linear-gradient(90deg, ${reachDifferenceRamp.map(rgb).join(', ')})`
 
 function blendRgb(left: Rgb, right: Rgb, progress: number): [number, number, number] {
   const bounded = Math.max(0, Math.min(1, progress))
@@ -379,20 +378,17 @@ export function reachDisplayedBands(analysis: ReachResult | null | undefined, cu
   return [...bands, cutoffMinutes]
 }
 
-/** A band covers (previous, band]; colour it by its midpoint on the elapsed-time ramp. */
-export function reachBandColor(bands: readonly number[], index: number): string {
+/**
+ * The colour of the band a time falls in. A band covers (previous, band] of the
+ * times asked for, coloured by its midpoint on the elapsed-time ramp, so a place
+ * keeps its colour whichever part of the answer is shown.
+ */
+export function reachBandColor(analysis: ReachResult, minutes: number): string {
+  const bands = analysis.request.cutoffsMinutes
+  const index = bands.findIndex((band) => band >= minutes)
+  const upper = bands[index] ?? minutes
   const lower = index > 0 ? bands[index - 1] : 0
-  const upper = bands[index]
-  const top = bands.at(-1) ?? upper
-  return rgb(reachTimeColor(top > 0 ? (lower + upper) / 2 / top : 1))
-}
-
-export function reachDifferenceColor(deltaMinutes: number): [number, number, number] {
-  const normalized = Number.isFinite(deltaMinutes)
-    ? Math.max(-1, Math.min(1, deltaMinutes / reachDifferenceCapMinutes))
-    : 0
-  if (normalized < 0) return blendRgb(reachDifferenceSlow, reachDifferenceSame, normalized + 1)
-  return blendRgb(reachDifferenceSame, reachDifferenceFast, normalized)
+  return rgb(reachTimeColor((lower + upper) / 2 / (bands.at(-1) ?? upper)))
 }
 
 export type ScenarioStopDraft = {
@@ -503,9 +499,20 @@ export type ScenarioRaster = {
   scenario: string
 }
 
+export type ReachMapTimes = {
+  width: number; height: number; bounds: [number, number, number, number]
+  scale: number; nodata: number
+  /** Set on a cell shaded from the street beside it. */
+  offStreetBit: number
+  /** Little-endian uint16, base64: minutes times `scale`, rounded up. */
+  values: string
+}
+
 export type ScenarioAreaMetric = {
   cutoffMinutes: number
+  /** Street-sampled cells; their size follows the grid, so they compare only on one grid. */
   reachablePixels: number
+  /** The area the map shades, the land beside reached streets included. */
   areaKm2: number
 }
 
@@ -550,7 +557,7 @@ export type ScenarioStreetEdgeSource =
   | ScenarioStreetEdgeReference
 
 export type ScenarioReachMethod = {
-  mode: 'total-elapsed-walk-transit-walk' | 'total-elapsed-drive' | 'total-elapsed-bike'
+  mode: 'total-elapsed-walk-transit-walk' | 'total-elapsed-walk' | 'total-elapsed-drive' | 'total-elapsed-bike'
   cutoffMinutes: number
   baselineTerminalWalkKm: number
   scenarioTerminalWalkKm: number
@@ -571,14 +578,15 @@ export type ReachTransitStatus = {
   reachedStops?: number
 }
 
-type CompactReachSurface = Omit<ReachResult['surface'], 'contours' | 'areas' | 'raster'> & {
+type CompactReachSurface = Omit<ReachResult['surface'], 'contours' | 'areas' | 'raster' | 'mapTimes'> & {
+  mapTimes?: { baseline: ReachMapTimes; scenario?: ReachMapTimes }
   raster: Omit<ScenarioRaster, 'scenario'> & { scenario?: string }
   areas?: { baseline: FeatureCollection<Geometry, GeoJsonProperties>; scenario?: FeatureCollection<Geometry, GeoJsonProperties> }
   contours?: ReachResult['surface']['contours']
   compact?: { contours: 'from-areas'; scenario: 'baseline' | 'own' }
 }
 
-function contoursFromAreas(areas: FeatureCollection<Geometry, GeoJsonProperties>): FeatureCollection<Geometry, GeoJsonProperties> {
+export function contoursFromAreas(areas: FeatureCollection<Geometry, GeoJsonProperties>): FeatureCollection<Geometry, GeoJsonProperties> {
   return {
     type: 'FeatureCollection',
     features: areas.features.map((feature) => {
@@ -610,14 +618,13 @@ export function inflateReachResult(result: ReachResult): ReachResult {
       }
     : surface.areas?.scenario
   const areas = baselineAreas && scenarioAreas ? { baseline: baselineAreas, scenario: scenarioAreas } : undefined
-  const blocks = surface.blockEstimates
-  const { compact: _compact, areas: _areas, contours, ...rest } = surface
+  const { compact: _compact, areas: _areas, contours, mapTimes: times, ...rest } = surface
   return {
     ...result,
     surface: {
       ...rest,
       raster: { ...surface.raster, scenario: surface.raster.scenario ?? surface.raster.baseline },
-      ...(blocks ? { blockEstimates: { ...blocks, scenario: blocks.scenario ?? blocks.baseline } } : {}),
+      ...(times ? { mapTimes: { ...times, scenario: times.scenario ?? times.baseline } } : {}),
       ...(areas
         ? { areas, contours: { baseline: contoursFromAreas(areas.baseline), scenario: contoursFromAreas(areas.scenario) } }
         : { contours: contours ?? { baseline: { type: 'FeatureCollection', features: [] }, scenario: { type: 'FeatureCollection', features: [] } } }),
@@ -677,15 +684,17 @@ export type ReachResult = {
     transitStopSeeds: number
     transitStopsByCutoff?: Array<{ cutoffMinutes: number; stops: number }>
     scenarioTransitStopsByCutoff?: Array<{ cutoffMinutes: number; stops: number }>
+    /** Stops reached within every quarter minute: entry `i` is for `i / 4` minutes. */
+    transitStopsByQuarterMinute?: number[]
+    /** Left out when the scenario reaches the baseline's stops. */
+    scenarioTransitStopsByQuarterMinute?: number[]
     transitStatus?: ReachTransitStatus | null
     scenarioTransitStatus?: ReachTransitStatus | null
   }
   surface: {
     raster: ScenarioRaster
-    blockEstimates?: Partial<Record<ScenarioSurface, {
-      width: number; height: number; bounds: [number, number, number, number]
-      values: string; scale: number; nodata: number
-    }>>
+    /** The time of every cell the map shades, over the whole of what is reached. */
+    mapTimes?: Record<ScenarioSurface, ReachMapTimes>
     displayBounds?: [number, number, number, number]
     areaMetrics?: {
       baseline: ScenarioAreaMetrics
@@ -778,7 +787,7 @@ export type ReachResult = {
   }
 }
 
-function decodeScenarioRaster(base64: string) {
+export function decodeTimes(base64: string) {
   const binary = atob(base64)
   const values = new Uint16Array(binary.length / 2)
   for (let index = 0; index < values.length; index += 1) {
@@ -801,7 +810,7 @@ function scenarioRasterValues(
   const encoded = raster[surface]
   let values = decoded.get(encoded)
   if (!values) {
-    values = decodeScenarioRaster(encoded)
+    values = decodeTimes(encoded)
     decoded.set(encoded, values)
   }
   return values
@@ -885,5 +894,8 @@ export function scenarioReachedAreaKm2(
 export function reachPlace(request: ReachResult['request']): ReachPlace {
   return (request.timePreference === 'arrive' ? request.destination : request.origin)!
 }
+
+/** Whether a Reach counts transit stops: a sampled one, or one without transit, does not. */
+export const reachesTransitStops = ({ request }: ReachResult) => !request.monteCarlo && (request.mode ?? 'transit') === 'transit'
 
 export const reachArrivesBy = (request: ReachResult['request']) => request.timePreference === 'arrive'

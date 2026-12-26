@@ -1,5 +1,51 @@
 # Version history
 
+## 1.1.0 — 2026-12-25
+
+[Release notes](docs/releases/1.1.0.md) · API 1.0 · City format 1 · Result schema 1
+
+- **Compact Cities.** A new City stores each stop pattern, each set of running times and each boarding rule once, and for every trip only its first departure. The timetable takes a fraction of the space and gives every departure back exactly. City format 1 is unchanged: earlier versions open these Cities and return the same answers, though their first request takes longer. A timetable that could not be given back exactly keeps the original table. Existing Cities keep working; build or import again for the smaller layout.
+- **Faster first requests.** The engine reads compact departures straight from the file, without SQLite and without expanding them first. Beside the access context, a City carries a copy that is ready to read, so opening it no longer unpacks and parses the original.
+- **Studio opens and switches faster.** Network loads a whole service day in one request instead of one per route, the overview reads only the trips it shows, opening a City no longer redraws its library picture, and a request no longer rereads the City's whole record.
+- **Clearer Studio.** The City name in the header opens a list of Cities with their networks. A map button shows the whole network, journey or result again. Bus routes draw thinner than rail, and dark line colors are lightened on the dark map. A trip that nobody reports on shows its timetable without empty prediction columns. The bar over a route's map no longer covers the route.
+- **Clearer vehicles on the map.** Each vehicle is a small circle in its line's color, clear of the lines beneath it. Close up, a small arrow beside it shows where it heads. A late or bunched vehicle has an amber or red ring, one waiting to start its trip is an open circle, and one with an old report fades. An edge keeps dark lines visible on the dark map and pale ones on the light map.
+- **Walking Reach.** Analyze has a **Walk** mode. It walks as far as the time budget allows at the chosen speed, without transit. A Reach request with `mode: "walk"` and no `maxWalkKm` does the same in Studio's API.
+- **Drag through a Reach.** The **Time budget** slider shows any earlier time of the Reach on the map at once, with a curve of the area by minute and the area and stops at the time shown. A place keeps its color while you drag. Nothing is computed again: an answer now holds the time of every place it shades. Clicking a place more than 8 km from the start gives its time too.
+- Reach paints every time band at one strength, so the map matches its legend. The area in the panel and in exports now measures the land the map shades; before, it counted only cells that a street crosses. Cell counts are unchanged.
+- A scenario based on a timetable that has since been replaced says so, and **Use current timetables** repairs it.
+
+- Direct walking journeys round elapsed time once and preserve the requested departure or arrival. Matrix details use the same seconds as the matching cell. Legs on either side of a waypoint share one clock.
+- A zero GTFS pathway time triggers a warning and uses the missing-time rules. Build rejects fractional seconds. A lift with zero horizontal length and no timing or distance evidence no longer allows an instant transfer.
+- Exit gates keep their declared direction even when a feed marks them bidirectional. Build reports the conflict. Rebuild a City from its source feeds to apply the pathway fixes. Existing Cities retain their prepared connections.
+- Departure windows search a sampled minute only when a journey found by the previous search can no longer be caught. `alternativeSearch.reusedSamples` counts the rest. The journeys are unchanged.
+- Point, arrive-by and alternative routes and departure windows skip rides that cannot improve the journey, using a grouped index of the timetable built while the first requests run. The journeys are unchanged.
+- Studio's Later departures and Earlier arrivals list the journeys that no other beats on departure, arrival, boardings and walking. One search covers the whole window, longer walks included, instead of one search per minute. A long window is searched in stretches, the latest first, which takes a fraction of the work of searching it at once. The engine offers the same choices as `windowChoices: "tradeoffs"`; `"supported"` and sampled windows are unchanged.
+- An arrive-by journey shortly after midnight is found on the requested date when it leaves after midnight, without preparing the previous date's timetable. Its Result then states the requested date and its clocks instead of the previous date's.
+- Arrive-by requests do not repeat a search that an earlier step of the same request made, and choices are put together without copying each finished journey.
+- The checks that refuse a timetable or keep a second service day compare the memory it needs with the memory the process has left under its container and system limits. A small container no longer refuses a City that fits.
+- Imports pack their tables, leave out two lookup indexes that repeat a table's columns, and store the shared transfer evidence once. Feeds imported in Studio get shorter IDs.
+- Network finds a route's scheduled departures from its trips instead of a separate index of every departure, and looks each stop up once per refresh instead of rereading every trip.
+- The first request on a City does less work. Rows of frequency-based trips are read beside the others instead of sending every trip through SQLite, stop names and stop patterns are recognized without hashing each one, and the index of long streets is built by counting. A service date on which most trips run is read from the timetable's pages in parallel.
+- A window search keeps only as many partial journeys as fit in the memory that is left, stops at the request's deadline, and says so when it samples instead: `alternativeSearch.sampledBecause`.
+- The HTTP service runs the request that has waited longest for its size, by what requests like it took before. A point route no longer waits behind detailed matrices. `Server-Timing` states the time to install a live snapshot apart from the queue, and several workers divide the room for inactive timetables.
+- Matrix compares with walking before it builds a journey, and a departure window leaves out intermediate stops that the request does not want.
+- A Matrix with journeys builds and writes each ride once, however many of its journeys take it, so a large detailed Matrix takes less processor time and memory. The street search that finds the stops within walking distance does less work as well. The answers are unchanged.
+- A fixed size no longer decides which method answers a request. Matrix walks, bicycle tables, live updates, Reach and the timetable index each use one exact method for small and large requests. The answers are unchanged.
+- The index that skips rides now also serves requests that allow more than three transfers.
+- A dated bicycle route close to its distance limit finds its bounds on the streets it can still use. It no longer builds distance metrics for the whole City, which the first such request for each bicycle profile waited for and which stayed in memory.
+- Walks from many places to many places share one pass over the street hierarchy for up to 16 starting places, so large walking tables take a fraction of the work.
+- Freed memory is returned after an answer is sent, not before.
+- Network's full-day schedules start the next route as soon as one is read, so a slow route holds up nothing else. An import that has no room to pack its tables keeps them as they are.
+- The first request on a City opens its files in parallel and reads street files ahead of validation. This matters most when the files are not in the system's file cache.
+- Long-lived processes use less memory: kernels on one street network share its hierarchy order, and walking transfers and search scratch take less space.
+- Drive attachment keeps its street grid as compact edge lists, and the process returns the memory that preparation frees. Prepared Cities and their caches are unchanged and stay readable by earlier versions.
+- Reach derives the streets it has reached from its node times instead of recording each one, so a request does less work and holds less memory. Results are unchanged.
+- Studio opens a City with less work. Route patterns are now read in Rust, the route list and place names take fewer passes over the City's files, and local map tiles read each feature once.
+- The local map draws the sea again where a street extract cut the coastline. The added closure is never drawn as shore, and a closure that would put roads under water is not used.
+- Studio holds a loaded day's trips compactly, so its window uses less than half the memory it did in a large City. Switching between Network, Route, Analyze and Scenarios no longer rechecks every pair of route patterns.
+- On macOS the Studio window starts with the VIGO mark, which opens Cities, and has its own minimize, full screen and close controls on the right. They stay in reach over a dialog.
+- Studio no longer repeats timetable requests for a route that publishes no stop times. Opening such a route requested it without end, and one in a City made each return to Network load the whole day again. A retry now asks only for the routes that are missing.
+
 ## 1.0.6 — 2026-12-21
 
 [Release notes](docs/releases/1.0.6.md) · API 1.0 · City format 1 · Result schema 1

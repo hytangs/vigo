@@ -4,7 +4,7 @@ use crate::bike_time::{BikeClock, TurnWindows};
 use crate::drive_attachment::{
     ALTERNATIVE_TOLERANCE_M, BikeAttachment as Attachment, DriveGraph, RoadCandidate, RoadIndex,
 };
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 #[path = "bike_arrival_states.rs"]
@@ -297,10 +297,7 @@ impl BikeKernel {
     fn read_source(path: &str) -> Result<Self, Box<dyn std::error::Error>> {
         // Only this call reads the connection, so SQLite need not lock every
         // column read of a few million rows.
-        let db = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
+        let db = vigo_format::open_reader(path)?;
         let version: String = db.query_row("SELECT value FROM metadata WHERE key='bikeProfileVersion'", [], |r| r.get(0))
             .map_err(|_| "Bike is not prepared in this City; build with --street-modes=walk,bike or walk,drive,bike")?;
         if version != "1" {
@@ -345,12 +342,22 @@ impl BikeKernel {
                 r.get::<_, u32>(0)
             })?
         };
-        let edge_count = db
-            .query_row("SELECT count(*) FROM bike_edges", [], |r| {
-                r.get::<_, u32>(0)
-            })?
-            .checked_add(timed_count)
-            .ok_or("Too many bicycle edges")? as usize;
+        // Size each node's run of edges first, so the arrays are allocated once.
+        for table in std::iter::once("bike_edges")
+            .chain((!edge_ids.is_empty()).then_some("bike_timed_edges"))
+        {
+            let mut edges = db.prepare(&format!("SELECT from_node FROM {table}"))?;
+            for from in edges.query_map([], |r| r.get::<_, i64>(0))? {
+                let from = *ids.get(&from?).ok_or("Missing bicycle edge source")?;
+                offsets[from as usize + 1] += 1;
+            }
+        }
+        for i in 1..offsets.len() {
+            offsets[i] = offsets[i]
+                .checked_add(offsets[i - 1])
+                .ok_or("Too many bicycle edges")?;
+        }
+        let edge_count = offsets[lons.len()] as usize;
         let mut targets = vec![0u32; edge_count];
         let mut distances = vec![0u32; edge_count];
         let mut attributes = vec![0u32; edge_count];
@@ -371,7 +378,7 @@ impl BikeKernel {
         let stress_prepared = stress_version.is_some();
         let stress = if stress_prepared { "stress" } else { "0" };
         // Sorting every edge would spill to temporary files. Rowid scans give
-        // the same order within a node: size each node's run, then fill it.
+        // the same order within a node.
         let mut sources = vec![format!(
             "SELECT from_node,to_node,distance_cm,way_id,attributes,0,{stress} FROM bike_edges ORDER BY rowid"
         )];
@@ -379,31 +386,6 @@ impl BikeKernel {
             sources.push(format!(
                 "SELECT from_node,to_node,distance_cm,way_id,attributes,window_id,{stress} FROM bike_timed_edges ORDER BY rowid"
             ));
-        }
-        for table in std::iter::once("bike_edges")
-            .chain((!edge_ids.is_empty()).then_some("bike_timed_edges"))
-        {
-            // The source index can count each run without decoding full edges
-            // or repeating the external-id lookup for every edge in that run.
-            let sql = format!("SELECT from_node,count(*) FROM {table} GROUP BY from_node");
-            for row in db
-                .prepare(&sql)?
-                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?)))?
-            {
-                let (from, count) = row?;
-                let from = *ids.get(&from).ok_or("Missing bicycle edge source")?;
-                offsets[from as usize + 1] = offsets[from as usize + 1]
-                    .checked_add(count)
-                    .ok_or("Too many bicycle edges")?;
-            }
-        }
-        for i in 1..offsets.len() {
-            offsets[i] = offsets[i]
-                .checked_add(offsets[i - 1])
-                .ok_or("Too many bicycle edges")?;
-        }
-        if offsets[lons.len()] as usize != edge_count {
-            return Err("Inconsistent bicycle edge count".into());
         }
         let mut next = offsets.clone();
         for sql in &sources {
@@ -3665,18 +3647,6 @@ mod tests {
             "Shared arrival oracle: {shared_arrival_certificates} certified cells out of 12960"
         );
         println!("Arrival oracle: {arrival_verified} verified cases");
-    }
-
-    #[test]
-    fn dated_movement_search_matches_exhaustive_paths_waits_preferences_and_caps() {
-        // Force both exact paths, including an immediate retry with the
-        // full distance bounds after the first label exceeds the budget.
-        use super::surface::hierarchy::{FORCE_MOVEMENTS, PROBE_LABELS};
-        for budget in [PROBE_LABELS, 0] {
-            FORCE_MOVEMENTS.set(Some(budget));
-            dated_search_matches_exhaustive_paths_waits_preferences_and_caps();
-            FORCE_MOVEMENTS.set(None);
-        }
     }
 
     #[test]

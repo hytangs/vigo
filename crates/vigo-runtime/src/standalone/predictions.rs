@@ -5,9 +5,7 @@ use super::city::{ScheduleSource, Timetable};
 use crate::realtime::{Clock, Input, Outcome, ResolvedUpdates, Schedule, corrected_calls};
 use std::collections::{HashMap, HashSet};
 use vigo_route::Buffer;
-use vigo_route::timetable::{
-    RealtimeTimetableResult, RealtimeTripInput, SegmentClock, TimetableBlockPool,
-};
+use vigo_route::timetable::{RealtimeTimetableResult, RealtimeTripInput, SegmentClock};
 
 impl ScheduleSource {
     /// Publish each immutable column independently. A live view can retain
@@ -160,7 +158,6 @@ impl Predictions {
         correction: (&super::realtime_poll::Correction, &Input, Clock),
         schedule: &Schedule,
         timetable: &mut Timetable,
-        pool: &mut TimetableBlockPool,
     ) -> Option<usize> {
         let (delta, input, clock) = correction;
         if self.publication != Some(delta.previous)
@@ -180,7 +177,7 @@ impl Predictions {
             })
             .collect::<Option<Vec<_>>>()?;
         let pairs = positions.iter().map(|&i| &self.replacements[i]).zip(&next);
-        let n = self.repair(pairs, &next, schedule, timetable, pool)?;
+        let n = self.repair(pairs, &next, schedule, timetable)?;
         for (i, r) in positions.into_iter().zip(next) {
             // Reuse the original allocation. The shape check guarantees equal lengths.
             let stops = &mut self.replacements[i].stops;
@@ -200,7 +197,6 @@ impl Predictions {
         next: &ResolvedUpdates,
         schedule: &Schedule,
         timetable: &mut Timetable,
-        pool: &mut TimetableBlockPool,
     ) -> Option<usize> {
         if self.context != context
             || timetable.reuse_fingerprint != self.fingerprint
@@ -216,7 +212,6 @@ impl Predictions {
             &next.replacements,
             schedule,
             timetable,
-            pool,
         )
     }
 
@@ -226,11 +221,9 @@ impl Predictions {
         next: &[RealtimeTripInput],
         schedule: &Schedule,
         timetable: &mut Timetable,
-        pool: &mut TimetableBlockPool,
     ) -> Option<usize> {
         let mut edits = HashMap::<u32, Vec<SegmentClock>>::new();
         let mut boundaries = HashSet::new();
-        let mut total = 0;
         for (a, b) in pairs {
             if a.trip != b.trip || a.stops.len() != b.stops.len() {
                 return None;
@@ -255,10 +248,6 @@ impl Predictions {
             for (j, (u, v)) in a.stops.windows(2).zip(b.stops.windows(2)).enumerate() {
                 if u[0].departure == v[0].departure && u[1].arrival == v[1].arrival {
                     continue;
-                }
-                total += 1;
-                if total > 256 {
-                    return None;
                 }
                 if (j == 0 && u[0].departure != v[0].departure)
                     || (j + 2 == a.stops.len() && u[1].arrival != v[1].arrival)
@@ -291,7 +280,7 @@ impl Predictions {
             }
             for (trip, part) in copies {
                 for c in &changes {
-                    if c.offset >= part.len || plan.len() >= 256 {
+                    if c.offset >= part.len {
                         return None;
                     }
                     plan.push(SegmentClock {
@@ -304,7 +293,7 @@ impl Predictions {
         }
         timetable
             .kernel
-            .retime_segments(&plan, pool)
+            .retime_segments(&plan)
             .then_some(plan.len())
     }
 }

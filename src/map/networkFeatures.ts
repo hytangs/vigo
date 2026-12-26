@@ -2,7 +2,7 @@ import { emptyCollection, isFiniteLngLat, pointToLngLat, stopLngLat, type Featur
 
 import { cityPublicRouteKey } from '../app/cityPreview'
 import { coordinateDistanceKm } from '../app/geometry'
-import { inferredRouteJumpThresholdKm, routeStopPairCoordinates } from '../app/mapPresentation'
+import { inferredRouteJumpThresholdKm } from '../app/mapPresentation'
 import { findNetworkStop } from '../app/networkSelection'
 import type { LngLat, MapPreview, RouteMetric, StopMetric } from '../domain'
 import { type NetworkPerformanceProfile } from '../networkPerformance'
@@ -37,8 +37,6 @@ type LineGeometry =
 
 const maxTrustedShapeJumpKm = 18
 
-const maxInferredSegmentKm = 4.5
-
 function splitLineAtJumps(coordinates: LngLat[], maxJumpKm: number) {
   const segments: LngLat[][] = []
   let segment: LngLat[] = []
@@ -71,31 +69,6 @@ function lineGeometryFromSegments(segments: LngLat[][]): LineGeometry | null {
   return { type: 'MultiLineString', coordinates: drawableSegments }
 }
 
-function downsampleCoordinates(coordinates: LngLat[], maxPoints: number) {
-  const boundedLimit = Math.max(2, Math.floor(maxPoints))
-  if (coordinates.length <= boundedLimit) return coordinates
-  const sampled = Array.from({ length: boundedLimit }, (_value, index) => (
-    coordinates[Math.round(index * (coordinates.length - 1) / (boundedLimit - 1))]
-  ))
-  return sampled.filter((coordinate, index) => index === 0 || coordinate !== sampled[index - 1])
-}
-
-function segmentKey(patternId: string, sequence: number, fromStopId: string, toStopId: string) {
-  return `${patternId}::${sequence}::${fromStopId}::${toStopId}`
-}
-
-function fallbackSegmentCoordinates(pair: StopMetric[], preferred?: LngLat[]) {
-  const fallback = pair.map(stopLngLat)
-  const directDistance = coordinateDistanceKm(fallback[0], fallback[1])
-  if (!preferred?.length) return directDistance <= maxInferredSegmentKm ? fallback : []
-
-  const preferredDistance = pathDistanceKm(preferred)
-  const maximumExpectedDistance = Math.max(0.45, directDistance * 7)
-
-  if (preferredDistance <= maximumExpectedDistance) return preferred
-  return directDistance <= maxInferredSegmentKm ? fallback : []
-}
-
 function routeLineSegments(route: RouteMetric, stopsById: Map<string, StopMetric>) {
   const coordinates = routeCoordinates(route, stopsById) as LngLat[]
   const source = route.geometrySource ?? (route.coordinates?.length ? 'shape' : 'stop_sequence')
@@ -105,28 +78,6 @@ function routeLineSegments(route: RouteMetric, stopsById: Map<string, StopMetric
     : inferredRouteJumpThresholdKm(inferredDistancesKm)
 
   return splitLineAtJumps(coordinates, maxJumpKm)
-}
-
-function routeStopPairPaths(preview: MapPreview, stopsById: Map<string, StopMetric>, allowedPatternIds?: Set<string>) {
-  const paths = new Map<string, LngLat[]>()
-
-  for (const route of preview.routes) {
-    const routeId = cityPublicRouteKey(route)
-    if (allowedPatternIds && !allowedPatternIds.has(routeId)) continue
-    const coordinates = routeCoordinates(route, stopsById)
-    if (coordinates.length < 2 || route.stopIds.length < 2) continue
-
-    const stops = route.stopIds.map((stopId) => stopsById.get(stopId))
-    if (stops.some((stop) => !stop)) continue
-    const intervals = routeStopPairCoordinates(coordinates, stops.map((stop) => stopLngLat(stop!)))
-    intervals.forEach((interval, index) => {
-      if (!interval) return
-      const key = segmentKey(routeId, index + 1, route.stopIds[index], route.stopIds[index + 1])
-      paths.set(key, downsampleCoordinates(interval, 90))
-    })
-  }
-
-  return paths
 }
 
 export function routeFeatures(
@@ -167,6 +118,7 @@ export function routeFeatures(
             shortName: route.shortName,
             longName: route.longName,
             color: route.color,
+            routeType: route.routeType ?? null,
             tripCount: route.tripCount,
             status: route.status,
             headwayMinutes: route.headwayMinutes,
@@ -184,54 +136,6 @@ export function routeFeatures(
           },
         }]
       }),
-  }
-}
-
-export function segmentFeatures(preview: MapPreview, performanceProfile: NetworkPerformanceProfile): FeatureCollection {
-  const stopsById = new Map(preview.stops.map((stop) => [stop.id, stop]))
-  const visiblePairs = [...(preview.stopPairs ?? [])]
-    .sort((left, right) => right.tripCount - left.tripCount)
-    .slice(0, performanceProfile.segmentBudget)
-  const visiblePatternIds = new Set(visiblePairs.map((pair) => pair.patternId))
-  const pathsBySegment = routeStopPairPaths(preview, stopsById, visiblePatternIds)
-
-  return {
-    type: 'FeatureCollection',
-    features: visiblePairs
-      .map((pair) => {
-        const fromStop = stopsById.get(pair.fromStopId)
-        const toStop = stopsById.get(pair.toStopId)
-        const segmentPath = pathsBySegment.get(segmentKey(pair.patternId, pair.sequence, pair.fromStopId, pair.toStopId))
-        const rawCoordinates = fromStop && toStop
-          ? segmentPath ?? fallbackSegmentCoordinates([fromStop, toStop], pair.coordinates)
-          : []
-        const coordinates = downsampleCoordinates(rawCoordinates, performanceProfile.segmentPointBudget)
-
-        return {
-          type: 'Feature' as const,
-          geometry: {
-            type: 'LineString' as const,
-            coordinates: coordinates as LngLat[],
-          },
-          properties: {
-            segmentId: pair.id,
-            routeId: pair.routeId,
-            patternId: pair.patternId,
-            directionId: pair.directionId ?? '',
-            fromStopId: pair.fromStopId,
-            toStopId: pair.toStopId,
-            fromStopName: pair.fromStopName,
-            toStopName: pair.toStopName,
-            sequence: pair.sequence,
-            tripCount: pair.tripCount,
-            headwayMinutes: pair.headwayMinutes,
-            medianRuntimeMinutes: pair.medianRuntimeMinutes,
-            distanceKm: pair.distanceKm,
-            speedKph: pair.speedKph,
-          },
-        }
-      })
-      .filter((feature) => feature.geometry.coordinates.length >= 2),
   }
 }
 

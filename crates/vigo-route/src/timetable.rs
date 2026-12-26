@@ -1,14 +1,10 @@
 mod transfer_rule;
 pub use transfer_rule::TransferRule;
-mod columns;
-mod patterns;
-pub use columns::TimetableBlockPool;
-type SourceU32 = columns::Column<u32>;
-type SourceU8 = columns::Column<u8>;
+mod calls;
+use calls::Calls;
 /// Immutable schedule arrays. Forks of a kernel share them; each fork
 /// searches with its own query workspace.
 type Shared<T> = Arc<Vec<T>>;
-type SourceColumn<T> = columns::Column<T>;
 use crate::types::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -32,10 +28,17 @@ pub use preparation::*;
 mod transfer_paths;
 pub use transfer_paths::*;
 
+mod arrays;
+use arrays::Array;
+pub use arrays::release_search_arrays;
 mod interchange;
 mod journeys;
+mod latest;
+mod lines;
 mod shared_legs;
+mod tradeoffs;
 pub use shared_legs::*;
+pub use tradeoffs::*;
 mod overlay_quality;
 pub use journeys::{RideSegment, RideVisit, TimetableMatrixJourney, TimetableMatrixLeg};
 
@@ -92,7 +95,10 @@ fn retain_scalar_bucket_boarding(
 const SCAN_CAN_BOARD: u8 = 1;
 const SCAN_CAN_ALIGHT: u8 = 2;
 const SCAN_BRIDGE_EXIT: u8 = 4;
-const SCAN_RUN_MASK: u32 = (1 << 29) - 1;
+// A scan event packs its run, stop and flags into 48 bits.
+const SCAN_RUN_BITS: u32 = 23;
+const SCAN_RUN_MASK: u32 = (1 << SCAN_RUN_BITS) - 1;
+const SCAN_STOP_MASK: u32 = (1 << 22) - 1;
 const EXIT_TIME_MASK: u32 = (1 << 20) - 1;
 const EXIT_RELATIVE_SEGMENT_MASK: u32 = (1 << 15) - 1;
 const MAX_PARETO_LABELS: usize = 2_000_000;
@@ -103,30 +109,77 @@ const MAX_OVERLAY_STOPS: usize = 4_096;
 const MAX_OVERLAY_CONNECTIONS: usize = 1_000_000;
 type JourneyChainStep = (u32, i32, i32, i32, f64, f64, u32, f64);
 
-#[derive(Clone, Copy)]
-struct ScanEvent(u64);
+/// 48 bits in six bytes. The day's largest arrays hold one per segment.
+#[repr(C, packed(2))]
+#[derive(Clone, Copy, PartialEq)]
+struct Packed48(u32, u16);
 
-impl ScanEvent {
+impl Packed48 {
     #[inline(always)]
-    fn source_stop(self) -> usize {
-        self.0 as u32 as usize
+    fn new(value: u64) -> Self {
+        debug_assert!(value < 1 << 48);
+        Self(value as u32, (value >> 32) as u16)
     }
 
     #[inline(always)]
-    fn run(self) -> usize {
-        ((self.0 >> 32) as u32 & SCAN_RUN_MASK) as usize
-    }
-
-    #[inline(always)]
-    fn flags(self) -> u8 {
-        ((self.0 >> 61) & 7) as u8
+    fn get(self) -> u64 {
+        u64::from(self.0) | u64::from(self.1) << 32
     }
 }
 
 #[derive(Clone, Copy)]
-struct ScanArrival {
-    arrival: u32,
-    to: u32,
+struct ScanEvent(Packed48);
+
+impl ScanEvent {
+    fn new(stop: u32, run: u32, flags: u8) -> Self {
+        debug_assert!(stop <= SCAN_STOP_MASK && run <= SCAN_RUN_MASK && flags < 8);
+        Self(Packed48::new(
+            u64::from(run) | u64::from(stop) << SCAN_RUN_BITS | u64::from(flags) << 45,
+        ))
+    }
+
+    #[inline(always)]
+    fn source_stop(self) -> usize {
+        (self.0.get() >> SCAN_RUN_BITS) as usize & SCAN_STOP_MASK as usize
+    }
+
+    #[inline(always)]
+    fn run(self) -> usize {
+        (self.0.get() as u32 & SCAN_RUN_MASK) as usize
+    }
+
+    #[inline(always)]
+    fn flags(self) -> u8 {
+        (self.0.get() >> 45) as u8
+    }
+}
+
+/// Where a scan event's segment leads: its stop (24 bits), its duration (20)
+/// and its place in its run (15).
+#[derive(Clone, Copy)]
+struct ScanArrival(u64);
+
+impl ScanArrival {
+    fn new(to: u32, duration: u32, place: u32) -> Self {
+        debug_assert!(duration <= EXIT_TIME_MASK && place <= EXIT_RELATIVE_SEGMENT_MASK);
+        Self(u64::from(to) | u64::from(duration) << 24 | u64::from(place) << 44)
+    }
+
+    #[inline(always)]
+    fn to(self) -> usize {
+        self.0 as usize & 0xff_ffff
+    }
+
+    #[inline(always)]
+    fn duration(self) -> u32 {
+        (self.0 >> 24) as u32 & EXIT_TIME_MASK
+    }
+
+    /// The segment's place in its run: the first is 0.
+    #[inline(always)]
+    fn place(self) -> u32 {
+        (self.0 >> 44) as u32
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -148,10 +201,25 @@ impl TransferEdge {
     }
 }
 
+/// A departure's time (20 bits) and run.
 #[derive(Clone, Copy)]
-struct DepartureEvent {
-    departure: u32,
-    run: u32,
+struct DepartureEvent(Packed48);
+
+impl DepartureEvent {
+    fn new(departure: u32, run: u32) -> Self {
+        debug_assert!(departure <= EXIT_TIME_MASK && run <= SCAN_RUN_MASK);
+        Self(Packed48::new(u64::from(departure) | u64::from(run) << 20))
+    }
+
+    #[inline(always)]
+    fn departure(self) -> u32 {
+        self.0.get() as u32 & EXIT_TIME_MASK
+    }
+
+    #[inline(always)]
+    fn run(self) -> usize {
+        (self.0.get() >> 20) as usize
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1050,7 +1118,7 @@ fn departure_event_lower_bound(
 ) -> usize {
     while low < high {
         let middle = (low + high) >> 1;
-        if (events[middle].departure as f64) < value {
+        if f64::from(events[middle].departure()) < value {
             low = middle + 1;
         } else {
             high = middle;
@@ -1080,7 +1148,7 @@ fn earliest_boardable_departure(
                 departure + walk_seconds,
             );
             if cursor < end {
-                Some(departure_events[cursor].departure as f64)
+                Some(f64::from(departure_events[cursor].departure()))
             } else {
                 None
             }
@@ -2008,16 +2076,7 @@ fn execute_marked_run_round(
     destination_epoch: u32,
     best: &mut ParetoBest,
     stats: &mut ParetoStats,
-    departure_seconds: &columns::View<'_, u32>,
-    arrival_seconds: &columns::View<'_, u32>,
-    from_stop: &columns::View<'_, u32>,
-    to_stop: &columns::View<'_, u32>,
-    sequence: &columns::View<'_, u32>,
-    segment_trip: &columns::View<'_, u32>,
-    segment_run: &columns::View<'_, u32>,
-    continuity_break: &columns::View<'_, u8>,
-    can_board: &columns::View<'_, u8>,
-    can_alight: &columns::View<'_, u8>,
+    calls: &Calls,
     departure_offset: &[u32],
     departure_events: &[DepartureEvent],
     transfer_offset: &[u32],
@@ -2114,47 +2173,39 @@ fn execute_marked_run_round(
         while cursor < end {
             let event = departure_events[cursor];
             cursor += 1;
-            if event.departure as f64 > ride_upper_bound.min(latest_objective_departure) {
+            let departure = event.departure();
+            if f64::from(departure) > ride_upper_bound.min(latest_objective_departure) {
                 break;
             }
-            let run = event.run as usize;
+            let run = event.run();
             if feasible_runs[run] == 0 {
                 continue;
             }
             if workspace.run_generation[run] == epoch {
                 workspace.first_run_departure[run] =
-                    workspace.first_run_departure[run].min(event.departure);
+                    workspace.first_run_departure[run].min(departure);
                 continue;
             }
             workspace.run_generation[run] = epoch;
-            workspace.first_run_departure[run] = event.departure;
+            workspace.first_run_departure[run] = departure;
             touched_runs.push(run);
         }
     }
     let round_label_start = workspace.labels.len();
-    touched_runs.sort_unstable_by_key(|run| (departure_seconds[run_start[*run] as usize], *run));
+    touched_runs.sort_by_cached_key(|&run| (calls.departure(run_start[run] as usize), run));
     for run in touched_runs {
         let mut predecessor = NO_STATE;
         let mut predecessor_walking = f64::INFINITY;
-        let mut boarding = 0_usize;
+        let mut boarding_sequence = 0.0;
+        let trip = calls.run_trip(run) as i32;
         // No surviving label can board the preceding portion of this run.
         // Keep all segments at the first boardable second, including ties.
-        let mut first = run_start[run] as usize;
-        let end = run_end[run] as usize;
-        let earliest = workspace.first_run_departure[run];
-        if departure_seconds[first] < earliest {
-            let mut hi = end;
-            while first < hi {
-                let mid = first + (hi - first) / 2;
-                if departure_seconds[mid] < earliest {
-                    first = mid + 1;
-                } else {
-                    hi = mid;
-                }
-            }
-        }
-        for connection in first..end {
-            let connection_departure = departure_seconds[connection] as f64;
+        let run_segments = run_start[run] as usize..run_end[run] as usize;
+        let first = calls.departing(run_segments.clone(), workspace.first_run_departure[run]);
+        // The stop before `first` cannot matter: nobody is aboard there.
+        let mut previous: Option<calls::Segment> = None;
+        for (_, segment) in calls.segments(first..run_segments.end) {
+            let connection_departure = f64::from(segment.departure);
             let latest_objective_departure = best.pruning_bound()
                 - f64::from(round.saturating_sub(1)) * transfer_penalty_seconds
                 - global_minimum_walking * walk_reluctance;
@@ -2162,18 +2213,17 @@ fn execute_marked_run_round(
                 break;
             }
             stats.scanned_departures += 1;
-            let stop = from_stop[connection] as usize;
+            let stop = segment.from as usize;
+            let before = previous.replace(segment);
             // An incoming bridge ends before a rider boards this segment.
             // A shorter walk to the new stop can replace the predecessor
             // downstream, but it cannot supply a ride to the stop itself.
-            let trip = segment_trip[connection] as i32;
             if predecessor >= 0
-                && connection > boarding
-                && continuity_break[connection] == 0
-                && segment_run[connection - 1] as usize == run
-                && to_stop[connection - 1] != from_stop[connection]
+                && let Some(before) = before
+                && !segment.gap
+                && before.to != segment.from
             {
-                let bridge_stop = from_stop[connection] as usize;
+                let bridge_stop = stop;
                 if deadline_allows(stop_deadlines[bridge_stop], connection_departure) {
                     add_round_label(
                         workspace,
@@ -2190,8 +2240,8 @@ fn execute_marked_run_round(
                         predecessor,
                         2,
                         trip,
-                        sequence[boarding] as f64,
-                        sequence[connection - 1] as f64 + 0.5,
+                        boarding_sequence,
+                        f64::from(before.sequence) + 0.5,
                         0,
                         arrival_upper_bound,
                         boarding_upper_bound,
@@ -2200,7 +2250,7 @@ fn execute_marked_run_round(
                     );
                 }
             }
-            if can_board[connection] == 1 {
+            if segment.can_board {
                 let mut candidate = NO_STATE;
                 let mut candidate_walking = predecessor_walking;
                 // Skip a stop whose labels are all too late to board here, or
@@ -2243,7 +2293,7 @@ fn execute_marked_run_round(
                 if candidate >= 0 {
                     predecessor = candidate;
                     predecessor_walking = candidate_walking;
-                    boarding = connection;
+                    boarding_sequence = f64::from(segment.sequence);
                     stats.expanded_trip_runs = stats.expanded_trip_runs.saturating_add(1);
                 } else if predecessor >= 0 {
                     stats.dominated_trip_boardings =
@@ -2253,13 +2303,10 @@ fn execute_marked_run_round(
             if predecessor < 0 {
                 continue;
             }
-            if can_alight[connection] == 1 && arrival_seconds[connection] as f64 <= ride_upper_bound
-            {
-                let alight_stop = to_stop[connection] as usize;
-                if deadline_allows(
-                    stop_deadlines[alight_stop],
-                    arrival_seconds[connection] as f64,
-                ) {
+            let arrival = f64::from(segment.arrival);
+            if segment.can_alight && arrival <= ride_upper_bound {
+                let alight_stop = segment.to as usize;
+                if deadline_allows(stop_deadlines[alight_stop], arrival) {
                     add_round_label(
                         workspace,
                         epoch,
@@ -2268,15 +2315,15 @@ fn execute_marked_run_round(
                         best,
                         stats,
                         alight_stop,
-                        arrival_seconds[connection] as f64,
+                        arrival,
                         true,
                         true,
                         true,
                         predecessor,
                         2,
                         trip,
-                        sequence[boarding] as f64,
-                        sequence[connection] as f64,
+                        boarding_sequence,
+                        f64::from(segment.sequence),
                         0,
                         arrival_upper_bound,
                         boarding_upper_bound,
@@ -2346,8 +2393,8 @@ fn execute_marked_run_round(
 }
 
 struct ExactDeadlineCorridor {
-    stop_deadlines: Vec<Vec<u32>>,
-    run_layers: Vec<Vec<u8>>,
+    stop_deadlines: Vec<Array<u32>>,
+    run_layers: Vec<Array<u8>>,
     exit_events_scanned: u64,
     run_segments_scanned: u64,
     transfer_edges_scanned: u64,
@@ -2432,7 +2479,7 @@ fn build_open_deadline_corridor(
     run_end: &[u32],
 ) -> ExactDeadlineCorridor {
     let stop_deadlines = (0..=boarding_upper_bound)
-        .map(|_| vec![u32::MAX; stop_count])
+        .map(|_| Array::filled(stop_count, u32::MAX))
         .collect();
     let mut structure =
         CorridorStructureStats::new(stop_count, run_count, segment_count, boarding_upper_bound);
@@ -2441,7 +2488,7 @@ fn build_open_deadline_corridor(
     let mut run_layers = Vec::with_capacity(boarding_upper_bound);
     for remaining in 0..boarding_upper_bound {
         if !apply_forward_filter {
-            run_layers.push(vec![1; run_count]);
+            run_layers.push(Array::filled(run_count, 1));
             structure.retained_run_layer_memberships += run_count as u64;
             structure.retained_segment_layer_memberships += segment_count as u64;
             structure.retained_unique_runs = run_count as u32;
@@ -2449,24 +2496,22 @@ fn build_open_deadline_corridor(
         }
         let forward_round = boarding_upper_bound - remaining - 1;
         let forward_runs = forward_run_layers.map(|layers| &layers[forward_round]);
-        run_layers.push(
-            (0..run_count)
-                .map(|run| {
-                    let retained = bit_is_set(forward_universal_runs, run)
-                        || forward_runs.is_some_and(|runs| runs[run] != 0);
-                    if retained {
-                        structure.retained_run_layer_memberships += 1;
-                        structure.retained_segment_layer_memberships +=
-                            u64::from(run_end[run].saturating_sub(run_start[run]));
-                        if !retained_runs[run] {
-                            retained_runs[run] = true;
-                            structure.retained_unique_runs += 1;
-                        }
-                    }
-                    u8::from(retained)
-                })
-                .collect(),
-        );
+        let mut mask = Array::filled(run_count, 0);
+        for (run, kept) in mask.iter_mut().enumerate() {
+            let retained = bit_is_set(forward_universal_runs, run)
+                || forward_runs.is_some_and(|runs| runs[run] != 0);
+            if retained {
+                *kept = 1;
+                structure.retained_run_layer_memberships += 1;
+                structure.retained_segment_layer_memberships +=
+                    u64::from(run_end[run].saturating_sub(run_start[run]));
+                if !retained_runs[run] {
+                    retained_runs[run] = true;
+                    structure.retained_unique_runs += 1;
+                }
+            }
+        }
+        run_layers.push(mask);
     }
     ExactDeadlineCorridor {
         stop_deadlines,
@@ -2488,7 +2533,10 @@ fn corridor_structure_stats(
 ) -> CorridorStructureStats {
     let run_count = run_start.len();
     let boarding_upper_bound = corridor.run_layers.len();
-    let stop_count = corridor.stop_deadlines.first().map_or(0, Vec::len);
+    let stop_count = corridor
+        .stop_deadlines
+        .first()
+        .map_or(0, |stops| stops.len());
     let segment_count = run_start
         .iter()
         .zip(run_end)
@@ -2542,7 +2590,6 @@ struct ForwardRunEnvelope {
 }
 
 struct ForwardWorkspace {
-    patterns: patterns::Cache,
     run_layers: Vec<Vec<u8>>,
     changed_stops: Vec<usize>,
     layer_earliest: Vec<u32>,
@@ -2551,6 +2598,7 @@ struct ForwardWorkspace {
     run_layer_mask: Vec<u32>,
     scalar_runs: Vec<u64>,
     /// Earliest boardable source segment in each run, or u32::MAX.
+    /// The place in its run where each run is first boardable.
     scalar_first_boarding: Vec<u32>,
     scalar_identity: Option<ScalarEnvelopeIdentity>,
     envelope_revision: u64,
@@ -2625,7 +2673,6 @@ impl ScalarEnvelopeIdentity {
 impl ForwardWorkspace {
     fn new(stop_count: usize, run_count: usize) -> Self {
         Self {
-            patterns: patterns::Cache::default(),
             run_layers: Vec::new(),
             changed_stops: Vec::new(),
             layer_earliest: Vec::new(),
@@ -2650,7 +2697,6 @@ impl ForwardWorkspace {
             + self.stop_layer_mask.capacity() * std::mem::size_of::<u32>()
             + self.run_layer_mask.capacity() * std::mem::size_of::<u32>()
             + self.scalar_runs.capacity() * std::mem::size_of::<u64>()
-            + self.patterns.byte_length()
             + self.scalar_first_boarding.capacity() * std::mem::size_of::<u32>()
             + self
                 .scalar_identity
@@ -2935,8 +2981,8 @@ fn scan_forward_run_envelope_connection(
                         workspace,
                         stop_count,
                         layer,
-                        arrival.to as usize,
-                        arrival.arrival,
+                        arrival.to(),
+                        departure + arrival.duration(),
                         maximum_time,
                         transfer_offset,
                         transfer_edges,
@@ -3114,9 +3160,7 @@ fn build_exact_deadline_corridor(
     destination_walk_seconds: &[f64],
     expand_terminal_transfers: bool,
     expand_origin_transfers: bool,
-    departure_seconds: &columns::View<'_, u32>,
-    from_stop: &columns::View<'_, u32>,
-    can_board: &columns::View<'_, u8>,
+    calls: &Calls,
     run_start: &[u32],
     run_end: &[u32],
     segment_count: usize,
@@ -3131,7 +3175,7 @@ fn build_exact_deadline_corridor(
     walk_reluctance: f64,
 ) -> ExactDeadlineCorridor {
     let minimum_time = departure_lower_bound.floor().max(0.0) as u32;
-    let mut initial_deadlines = vec![0_u32; stop_count];
+    let mut initial_deadlines = Array::filled(stop_count, 0_u32);
     let mut initial_stops = Vec::new();
     for index in 0..destination_stops.len() {
         let stop = destination_stops[index] as usize;
@@ -3172,7 +3216,7 @@ fn build_exact_deadline_corridor(
 
     let mut stop_deadlines = vec![initial_deadlines];
     let mut stop_lists = vec![initial_stops];
-    let mut run_layers: Vec<Vec<u8>> = Vec::with_capacity(boarding_upper_bound);
+    let mut run_layers: Vec<Array<u8>> = Vec::with_capacity(boarding_upper_bound);
     let mut structure =
         CorridorStructureStats::new(stop_count, run_count, segment_count, boarding_upper_bound);
     // Layer masks only grow in the incremental case; otherwise retain a union.
@@ -3184,15 +3228,15 @@ fn build_exact_deadline_corridor(
     // Per-round forward envelopes can change eligibility, so retain a fresh
     // reverse scan for that case.
     let incremental = forward_run_layers.is_none();
-    let mut run_through = vec![0_u32; run_count];
-    let mut processed_through = vec![0_u32; run_count];
-    let mut transfer_seed_deadlines = vec![0_u32; stop_count];
+    let mut run_through = Array::filled(run_count, 0_u32);
+    let mut processed_through = Array::filled(run_count, 0_u32);
+    let mut transfer_seed_deadlines = Array::filled(stop_count, 0_u32);
     // Exit events are sorted by time at each stop. A stop's first range
     // starts at the minimum time. Incremental deadlines only grow, and a stop
     // is processed whenever its deadline does, so each later range starts
     // where the stop's previous range ended. Otherwise every round restarts
     // at the minimum time.
-    let mut range_start = vec![u32::MAX; stop_count];
+    let mut range_start = Array::filled(stop_count, u32::MAX);
     for remaining in 0..boarding_upper_bound {
         let forward_round = boarding_upper_bound - remaining - 1;
         let forward_runs = forward_run_layers.map(|layers| &layers[forward_round]);
@@ -3201,7 +3245,7 @@ fn build_exact_deadline_corridor(
         let mut run_mask = if incremental && remaining > 0 {
             run_layers[remaining - 1].clone()
         } else {
-            vec![0_u8; run_count]
+            Array::filled(run_count, 0)
         };
         if !incremental {
             run_through.fill(0);
@@ -3266,36 +3310,32 @@ fn build_exact_deadline_corridor(
                 // is boardable from these origins. A later alighting event
                 // cannot make that unreachable prefix useful in reverse.
                 if first_boarding[run] != u32::MAX {
-                    start = start.max(first_boarding[run] as usize).min(end);
+                    start = start
+                        .max((run_start[run] + first_boarding[run]) as usize)
+                        .min(end);
                 }
             }
             run_segments_scanned = run_segments_scanned.saturating_add((end - start) as u64);
             let carried = run_mask[run] != 0;
             let mut boardable = carried;
-            for segment in (start..end).rev() {
-                if departure_seconds[segment] < layer_minimum_time {
-                    break;
-                }
-                if can_board[segment] == 1 {
-                    boardable = true;
-                    let stop = from_stop[segment] as usize;
-                    let deadline = departure_seconds[segment].saturating_add(1);
-                    // Keep the run-specific episode boundary even when a carried
-                    // deadline is later; only this boundary permits one ingress edge.
-                    if need_transfers {
-                        if transfer_seed_deadlines[stop] == 0 {
-                            transfer_seed_stops.push(stop);
-                        }
-                        transfer_seed_deadlines[stop] = transfer_seed_deadlines[stop].max(deadline);
+            calls.boardings_back(start..end, layer_minimum_time, |stop, departure| {
+                boardable = true;
+                let deadline = departure + 1;
+                // Keep the run-specific episode boundary even when a carried
+                // deadline is later; only this boundary permits one ingress edge.
+                if need_transfers {
+                    if transfer_seed_deadlines[stop] == 0 {
+                        transfer_seed_stops.push(stop);
                     }
-                    if deadline > next_deadlines[stop] {
-                        if next_deadlines[stop] == 0 {
-                            next_stops.push(stop);
-                        }
-                        next_deadlines[stop] = deadline;
-                    }
+                    transfer_seed_deadlines[stop] = transfer_seed_deadlines[stop].max(deadline);
                 }
-            }
+                if deadline > next_deadlines[stop] {
+                    if next_deadlines[stop] == 0 {
+                        next_stops.push(stop);
+                    }
+                    next_deadlines[stop] = deadline;
+                }
+            });
             run_mask[run] = u8::from(boardable);
             processed_through[run] = run_through[run];
             if boardable && !carried {
@@ -3414,17 +3454,10 @@ fn boarding_ready_time(
 pub struct TimetableKernel {
     stop_count: usize,
     run_count: usize,
-    departure_seconds: Arc<SourceU32>,
-    arrival_seconds: Arc<SourceU32>,
-    from_stop: Arc<SourceU32>,
-    to_stop: Arc<SourceU32>,
-    sequence: Arc<SourceU32>,
-    segment_trip: Arc<SourceU32>,
-    segment_run: Arc<SourceU32>,
-    continuity_break: Arc<SourceU8>,
-    can_board: Arc<SourceU8>,
-    can_alight: Arc<SourceU8>,
-    trip_start: Arc<SourceU32>,
+    calls: Arc<Calls>,
+    /// The runs by line, once they are sorted.
+    lines: Arc<lines::Sorted>,
+    trip_start: Shared<u32>,
     // These offsets index native-owned compact event arrays, so keep them in
     // the same immutable ownership domain instead of retaining JS views.
     departure_offset: Shared<u32>,
@@ -3439,10 +3472,6 @@ pub struct TimetableKernel {
     scan_time_offsets: Shared<u32>,
     scan_time_needs_closure: Shared<bool>,
     scan_arrivals: Shared<ScanArrival>,
-    // Departure order maps scan events back to their original segments.
-    // Trip and stop sequence stay in the source columns, including for
-    // bridge exits that need the previous segment in physical order.
-    scan_segments: Shared<u32>,
     run_start: Shared<u32>,
     run_end: Shared<u32>,
     reverse_transfer_offset: Shared<u32>,
@@ -3461,6 +3490,7 @@ pub struct TimetableQueryWorkspace {
     profile_workspace: ProfileWorkspace,
     journey_workspace: Option<journeys::JourneyWorkspace>,
     terminals: many::Terminals,
+    kept_scans: [Option<arrive::KeptScan>; 2],
 }
 
 impl TimetableQueryWorkspace {
@@ -3472,6 +3502,7 @@ impl TimetableQueryWorkspace {
             profile_workspace: ProfileWorkspace::new(stops * STATE_STRIDE, runs),
             journey_workspace: None,
             terminals: many::Terminals::default(),
+            kept_scans: [None, None],
         }
     }
     pub fn byte_length(&self) -> usize {
@@ -3488,6 +3519,7 @@ impl TimetableQueryWorkspace {
     fn rebind(&mut self, stops: usize, runs: usize, trips: usize) {
         // Epochs must invalidate all labels, even when two schedules have the
         // same dimensions. Scalar continuation belongs to one request only.
+        self.kept_scans = [None, None];
         let w = &mut self.workspace;
         w.ensure_dimensions(
             stops.max(w.active_state_mask.len()),
@@ -3529,7 +3561,6 @@ impl TimetableQueryWorkspace {
         w.scalar_runs.resize(runs.div_ceil(u64::BITS as usize), 0);
         w.scalar_first_boarding.resize(runs, u32::MAX);
         w.scalar_identity = None;
-        w.patterns = patterns::Cache::default();
         if let Some(w) = &mut self.journey_workspace {
             w.rebind(stops, runs);
         }
@@ -3553,58 +3584,12 @@ impl Default for TimetableQueryWorkspace {
     }
 }
 impl TimetableKernel {
-    /// Pool this kernel's source columns. A column a live fork still reads
-    /// stays as it is.
-    pub fn share_source_columns(&mut self, pool: &mut TimetableBlockPool) -> bool {
-        let mut changed = false;
-        for column in [
-            &mut self.departure_seconds,
-            &mut self.arrival_seconds,
-            &mut self.from_stop,
-            &mut self.to_stop,
-            &mut self.sequence,
-            &mut self.segment_trip,
-            &mut self.segment_run,
-            &mut self.trip_start,
-        ] {
-            changed |= Arc::get_mut(column).is_some_and(|column| pool.share_u32(column));
-        }
-        for column in [
-            &mut self.continuity_break,
-            &mut self.can_board,
-            &mut self.can_alight,
-        ] {
-            changed |= Arc::get_mut(column).is_some_and(|column| pool.share_u8(column));
-        }
-        changed
-    }
-    pub fn source_block_references(&self) -> usize {
-        self.departure_seconds.block_references()
-            + self.arrival_seconds.block_references()
-            + self.from_stop.block_references()
-            + self.to_stop.block_references()
-            + self.sequence.block_references()
-            + self.segment_trip.block_references()
-            + self.segment_run.block_references()
-            + self.trip_start.block_references()
-            + self.continuity_break.block_references()
-            + self.can_board.block_references()
-            + self.can_alight.block_references()
-    }
-    pub fn owned_source_bytes(&self) -> usize {
-        self.departure_seconds.allocated_bytes()
-            + self.arrival_seconds.allocated_bytes()
-            + self.from_stop.allocated_bytes()
-            + self.to_stop.allocated_bytes()
-            + self.sequence.allocated_bytes()
-            + self.segment_trip.allocated_bytes()
-            + self.segment_run.allocated_bytes()
-            + self.trip_start.allocated_bytes()
-            + self.continuity_break.allocated_bytes()
-            + self.can_board.allocated_bytes()
-            + self.can_alight.allocated_bytes()
+    /// The segments and stop rules, without the indexes built over them.
+    pub fn source_bytes(&self) -> usize {
+        self.calls.byte_length()
+            + self.trip_start.capacity() * size_of::<u32>()
             + self.forbidden_same_stop.capacity()
-            + self.same_stop_transfer_minimum.capacity() * 4
+            + self.same_stop_transfer_minimum.capacity() * size_of::<u32>()
     }
     pub fn take_query_workspace(&mut self) -> TimetableQueryWorkspace {
         std::mem::take(&mut self.query)
@@ -3615,19 +3600,7 @@ impl TimetableKernel {
         self.minimum_transfer_buffer_seconds = seconds;
     }
     pub fn retained_schedule_bytes(&self) -> usize {
-        self.owned_source_bytes()
-            + self.diagnostics().native_index_bytes as usize
-            + self.departure_seconds.shared_retained_bytes()
-            + self.arrival_seconds.shared_retained_bytes()
-            + self.from_stop.shared_retained_bytes()
-            + self.to_stop.shared_retained_bytes()
-            + self.sequence.shared_retained_bytes()
-            + self.segment_trip.shared_retained_bytes()
-            + self.segment_run.shared_retained_bytes()
-            + self.trip_start.shared_retained_bytes()
-            + self.continuity_break.shared_retained_bytes()
-            + self.can_board.shared_retained_bytes()
-            + self.can_alight.shared_retained_bytes()
+        self.source_bytes() + self.diagnostics().native_index_bytes as usize
     }
     pub fn install_query_workspace(&mut self, mut query: TimetableQueryWorkspace) {
         query.rebind(
@@ -3641,19 +3614,17 @@ impl TimetableKernel {
     /// workspace, so another thread can search beside this one. The schedule
     /// is shared, not copied, and the fork keeps this kernel's transfer buffer.
     pub fn fork(&self, query: Option<TimetableQueryWorkspace>) -> Self {
+        let query = TimetableQueryWorkspace::for_schedule(
+            query,
+            self.stop_count,
+            self.run_count,
+            self.trip_start.len().saturating_sub(1),
+        );
         Self {
             stop_count: self.stop_count,
             run_count: self.run_count,
-            departure_seconds: Arc::clone(&self.departure_seconds),
-            arrival_seconds: Arc::clone(&self.arrival_seconds),
-            from_stop: Arc::clone(&self.from_stop),
-            to_stop: Arc::clone(&self.to_stop),
-            sequence: Arc::clone(&self.sequence),
-            segment_trip: Arc::clone(&self.segment_trip),
-            segment_run: Arc::clone(&self.segment_run),
-            continuity_break: Arc::clone(&self.continuity_break),
-            can_board: Arc::clone(&self.can_board),
-            can_alight: Arc::clone(&self.can_alight),
+            calls: Arc::clone(&self.calls),
+            lines: Arc::clone(&self.lines),
             trip_start: Arc::clone(&self.trip_start),
             departure_offset: Arc::clone(&self.departure_offset),
             departure_events: Arc::clone(&self.departure_events),
@@ -3667,19 +3638,13 @@ impl TimetableKernel {
             scan_time_offsets: Arc::clone(&self.scan_time_offsets),
             scan_time_needs_closure: Arc::clone(&self.scan_time_needs_closure),
             scan_arrivals: Arc::clone(&self.scan_arrivals),
-            scan_segments: Arc::clone(&self.scan_segments),
             run_start: Arc::clone(&self.run_start),
             run_end: Arc::clone(&self.run_end),
             reverse_transfer_offset: Arc::clone(&self.reverse_transfer_offset),
             reverse_transfer_edges: Arc::clone(&self.reverse_transfer_edges),
             exit_event_offset: Arc::clone(&self.exit_event_offset),
             exit_events: Arc::clone(&self.exit_events),
-            query: TimetableQueryWorkspace::for_schedule(
-                query,
-                self.stop_count,
-                self.run_count,
-                self.trip_start.len().saturating_sub(1),
-            ),
+            query,
         }
     }
 }

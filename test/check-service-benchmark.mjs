@@ -122,8 +122,11 @@ async function run(name, queries, args = []) {
   return { code, report: JSON.parse(await fs.readFile(output, 'utf8')) }
 }
 try {
-  const success = await run('success', [queries.route, queries.matrix, queries.reach, { ...queries.reach, reachFormat: 'map' }, { ...queries.route, unreachable: true }])
+  const success = await run('success', [queries.route, queries.matrix, queries.reach, { ...queries.reach, reachFormat: 'map' }, { ...queries.route, unreachable: true }], ['--engine', process.execPath])
   assert.equal(success.code, 0)
+  // Builds between releases share a version, so a report names what it measured.
+  assert.equal(success.report.engine.binaries[0].name, path.basename(process.execPath))
+  assert.match(success.report.engine.binaries[0].sha256, /^[0-9a-f]{64}$/)
   assert.equal(success.report.samples.length, 15)
   assert.equal(success.report.health.status, 'ready')
   assert.equal(success.report.readiness.status, 'ready')

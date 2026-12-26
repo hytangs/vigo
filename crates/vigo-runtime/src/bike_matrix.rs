@@ -80,71 +80,31 @@ impl BikeKernel {
             unique_origins: unique_origins.len(),
             unique_destinations: width,
         };
-        // A full field must amortize its bounded construction. Smaller batches
-        // still benefit from exact coordinate deduplication without a field.
-        const MIN_SHARED_TARGETS: usize = 64;
-        let shared = (!arrive && width >= MIN_SHARED_TARGETS)
-            || (arrive && unique_origins.len() >= MIN_SHARED_TARGETS);
-        if shared {
-            use surface::hierarchy::batch::{Batch, Request};
-            let batch = Batch::new(
-                Request {
-                    kernel: self,
-                    options: opt,
-                    max_walk,
-                    walk_speed,
-                    max_meters: max_distance,
-                    clock,
-                    arrive,
-                    max_elapsed,
-                },
-                &unique_origins,
-                &unique_destinations,
-            )?;
-            let row_count = if arrive { width } else { unique_origins.len() };
-            for i in 0..row_count {
-                let row = batch.row(i)?;
-                result.shared_fields += 1;
-                result.point_queries += row.guards;
-                result.certified_pairs += row.seconds.len() - row.guards;
-                for (j, (seconds, meters)) in row.seconds.into_iter().zip(row.meters).enumerate() {
-                    let index = if arrive { j * width + i } else { i * width + j };
-                    result.seconds[index] = seconds;
-                    result.meters[index] = meters;
-                }
-            }
-        } else {
-            for (i, &origin) in unique_origins.iter().enumerate() {
-                for (j, &destination) in unique_destinations.iter().enumerate() {
-                    let route = if arrive {
-                        self.route_arrive_limited(
-                            origin,
-                            destination,
-                            opt,
-                            max_walk,
-                            walk_speed,
-                            max_distance,
-                            clock,
-                            max_elapsed,
-                        )?
-                    } else {
-                        self.route_at(
-                            origin,
-                            destination,
-                            opt,
-                            max_walk,
-                            walk_speed,
-                            max_distance,
-                            clock,
-                        )?
-                    };
-                    result.point_queries += 1;
-                    if route.status == "ready" {
-                        result.seconds[i * width + j] = route.elapsed_seconds();
-                        result.meters[i * width + j] =
-                            route.legs.iter().map(|leg| leg.meters).sum();
-                    }
-                }
+        use surface::hierarchy::batch::{Batch, Request};
+        let batch = Batch::new(
+            Request {
+                kernel: self,
+                options: opt,
+                max_walk,
+                walk_speed,
+                max_meters: max_distance,
+                clock,
+                arrive,
+                max_elapsed,
+            },
+            &unique_origins,
+            &unique_destinations,
+        )?;
+        let row_count = if arrive { width } else { unique_origins.len() };
+        for i in 0..row_count {
+            let row = batch.row(i)?;
+            result.shared_fields += 1;
+            result.point_queries += row.guards;
+            result.certified_pairs += row.seconds.len() - row.guards;
+            for (j, (seconds, meters)) in row.seconds.into_iter().zip(row.meters).enumerate() {
+                let index = if arrive { j * width + i } else { i * width + j };
+                result.seconds[index] = seconds;
+                result.meters[index] = meters;
             }
         }
         if unique_origins.len() != origins.len() || width != destinations.len() {
@@ -324,9 +284,9 @@ mod tests {
             (
                 batch.unique_origins,
                 batch.unique_destinations,
-                batch.point_queries
+                batch.shared_fields
             ),
-            (2, 2, 4)
+            (2, 2, 2)
         );
         assert_eq!(batch.seconds[0], batch.seconds[2]);
         assert_eq!(batch.seconds[..3], batch.seconds[6..]);

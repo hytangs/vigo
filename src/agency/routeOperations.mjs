@@ -40,8 +40,8 @@ function routePatterns(context, routeId, serviceDates) {
   if (cache.has(key)) return cache.get(key)
   const patterns = new Map(), byTrip = new Map()
   const active = new Set(serviceDates.flatMap(date => [...context.activeServices(date)]))
-  for (const trip of context.trips) {
-    if (trip.route_id !== routeId || !active.has(trip.service_id)) continue
+  for (const trip of context.trips.ofRoute(routeId)) {
+    if (!active.has(trip.service_id)) continue
     const { calls, continuous } = tripCalls(context, trip.trip_id)
     if (!continuous || calls.length < 2) continue
     const stops = calls.map(call => station(context, call.stopId))
@@ -281,7 +281,7 @@ function routeTripTimetable(context, snapshot, routeId, serviceDate, tripId, now
   if (!validDate(serviceDate)) throw new Error('Choose a valid service date.')
   const epoch = serviceEpoch(serviceDate, context.timezone)
   const active = context.activeServices(serviceDate)
-  const trips = context.trips.filter(trip => trip.route_id === routeId && active.has(trip.service_id) && !context.frequencyTrips.has(trip.trip_id)).flatMap(trip => {
+  const trips = context.trips.ofRoute(routeId).filter(trip => active.has(trip.service_id) && !context.frequencyTrips.has(trip.trip_id)).flatMap(trip => {
     const { calls, continuous } = tripCalls(context, trip.trip_id)
     if (!continuous || !calls.length) return []
     return [{ id: trip.trip_id, directionId: trip.direction_id ?? null, destination: station(context, calls.at(-1).stopId).name,

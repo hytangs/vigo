@@ -211,6 +211,15 @@ function makeId(prefix) {
   return `${prefix}_${crypto.randomBytes(5).toString('hex')}`
 }
 
+// Every departure of a merged City names its feed five times, so new names are
+// short. AnalysisOriginPicker recognizes this form.
+async function newFeedId(projectId, feeds) {
+  for (;;) {
+    const id = `f${crypto.randomInt(10)}${crypto.randomInt(36 ** 3).toString(36).padStart(3, '0')}`
+    if (!feeds.some((feed) => feed.id === id) && !await exists(routingStoreFile(projectId, id))) return id
+  }
+}
+
 function slugify(value) {
   const slug = value
     .trim()
@@ -1017,6 +1026,26 @@ async function gtfsAnalysisStoreContext(projectId, feedId) {
   }
 }
 
+/**
+ * The compact analyses of a feed's routes as response text, null for a route
+ * the feed lacks. Studio's Network page asks for a City's whole day this way.
+ */
+async function analyzeGtfsRoutes(projectId, body, signal) {
+  const feedId = String(body.feedId || '').trim()
+  const routeIds = body.routeIds.map((id) => String(id ?? '').trim())
+  if (!feedId || !routeIds.length || routeIds.length > 1000 || routeIds.some((id) => !id)) {
+    const error = new Error('feedId and 1 to 1000 routeIds are required for GTFS route analysis.')
+    error.statusCode = 400
+    throw error
+  }
+  const context = await gtfsAnalysisStoreContext(projectId, feedId)
+  const { json } = await nationalRouteWorkerPool.dispatch(context.storePath, 'gtfs-route-analysis', {
+    routeIds, sourceScope: context.sourceScope, compact: true,
+    serviceDate: String(body.serviceDate || '').trim() || undefined,
+  }, signal)
+  return `{"feedId":${JSON.stringify(context.feed.id)},"analyses":${json}}`
+}
+
 async function analyzeGtfsRoute(projectId, body = {}, signal) {
   const feedId = String(body.feedId || '').trim()
   const routeId = String(body.routeId || '').trim()
@@ -1034,7 +1063,7 @@ async function analyzeGtfsRoute(projectId, body = {}, signal) {
     // Full-day pattern traversal must not block map tiles, readiness or routing.
     // Reuse the bounded preparation pool; no second analysis runtime is needed.
     analysis = await nationalRouteWorkerPool.dispatch(context.storePath, 'gtfs-route-analysis', {
-      routeId, sourceScope: context.sourceScope,
+      routeIds: [routeId], sourceScope: context.sourceScope,
       serviceDate: serviceDate || undefined,
     }, signal)
     if (!analysis) {
@@ -1105,15 +1134,34 @@ async function markStorageInitialized(reason) {
   })
 }
 
+// Every request reads its City's record, and one with saved map previews takes
+// megabytes. Keep the part that requests need for as long as the file is the
+// same, as text: each reader gets its own copy.
+const compactProjectTexts = new Map()
+
+async function readCompactProject(projectFile) {
+  const identity = stats => [stats.dev, stats.ino, stats.size, stats.mtimeNs, stats.ctimeNs].join(':')
+  const current = identity(await fs.stat(projectFile, { bigint: true }))
+  const known = compactProjectTexts.get(projectFile)
+  if (known?.identity === current) return compactProjectMetadata(JSON.parse(known.text))
+  const project = compactProjectMetadata(await readJson(projectFile))
+  // A record replaced while it was read is not kept.
+  if (identity(await fs.stat(projectFile, { bigint: true })) === current) {
+    compactProjectTexts.set(projectFile, { identity: current, text: JSON.stringify(project) })
+  }
+  return project
+}
+
 async function readProjectMetadata(projectId) {
   const projectFile = path.join(projectMetaDir(projectId), 'project.json')
   if (!(await exists(projectFile))) {
+    compactProjectTexts.delete(projectFile)
     const error = new Error(`Project ${projectId} was not found.`)
     error.statusCode = 404
     throw error
   }
 
-  const project = compactProjectMetadata(await readJson(projectFile))
+  const project = await readCompactProject(projectFile)
   project.feeds = await Promise.all((project.feeds ?? []).map(async (feed) => {
     // Keep each feed's own store metadata authoritative in the project record.
     // Hydrated previews may use the merged project store below, but replacing a
@@ -1161,7 +1209,7 @@ async function listProjectsRaw({ hydrate = true } = {}) {
     try {
       // The City library needs saved summaries only. Opening a City still
       // validates its stores before exposing them to routing or analysis.
-      return hydrate ? await readProject(entry.name) : compactProjectMetadata(await readJson(projectFile))
+      return hydrate ? await readProject(entry.name) : await readCompactProject(projectFile)
     } catch {
       // Corrupt project metadata should not prevent the workbench opening.
       return null
@@ -1204,15 +1252,16 @@ function cacheProjectSignature(projectId, project) {
   const entry = { revision, svg: null }
   networkSignatureCache.set(projectId, entry)
   while (networkSignatureCache.size > 32) networkSignatureCache.delete(networkSignatureCache.keys().next().value)
-  entry.pending = nationalRouteWorkerPool.dispatch(feedRoutingStoreFile(projectId, feed), 'network-signature', {
-    previews: project.feeds.map(feed => feed.mapPreview),
-  }).then(async ({ svg }) => {
+  const file = path.join(projectMetaDir(projectId), 'network-signature.json')
+  entry.pending = readJson(file).catch(() => null).then(async (known) => {
+    if (known?.revision === revision) { entry.svg = known.svg; return }
+    const { svg } = await nationalRouteWorkerPool.dispatch(feedRoutingStoreFile(projectId, feed), 'network-signature', {
+      previews: project.feeds.map(feed => feed.mapPreview),
+    })
     if (networkSignatureCache.get(projectId) !== entry) return
     entry.svg = svg
     const saved = await readJson(path.join(projectMetaDir(projectId), 'project.json'))
-    if (projectSignatureRevision(saved) === revision) {
-      await writeJsonAtomic(path.join(projectMetaDir(projectId), 'network-signature.json'), { revision, svg })
-    }
+    if (projectSignatureRevision(saved) === revision) await writeJsonAtomic(file, { revision, svg })
   }).catch(() => {}).finally(() => { delete entry.pending })
 }
 
@@ -2080,12 +2129,11 @@ async function buildProjectRoutingStore(projectId, { job, requestedServiceDate, 
 
 async function commitIndexedFeed(projectId, body, options = {}) {
   const project = await readProjectMetadata(projectId)
-  const feedId = typeof body.id === 'string' && body.id ? body.id : makeId('feed')
+  const feedId = body.id
   const replacedFeedIds = new Set(options.replaceFeedIds ?? [])
   const importedAt = now()
   const feed = {
     ...body,
-    id: feedId,
     importedAt,
     source: body.source ?? 'local-file',
   }
@@ -2433,7 +2481,7 @@ async function startNationalGtfsImport(projectId, body) {
     : ''
   const replaceProjectSchedule = body?.replaceProjectSchedule === true
   const replaceFeedIds = replaceProjectSchedule ? project.feeds.map((feed) => feed.id) : []
-  const feedId = makeId('feed')
+  const feedId = await newFeedId(projectId, project.feeds)
   const job = {
     schemaVersion: jobSchemaVersion,
     id: makeId('national_gtfs'),
@@ -3222,9 +3270,8 @@ function prepareNativeCity(selection, context, publication) {
     allowStreetTransfers: context.allowStreetTransfers !== false,
     minimumTransferBufferMinutes: Number(context.minimumTransferBufferMinutes ?? 0),
   }
-  const arriving = context.timePreference === 'arrive'
   const key = JSON.stringify([selection.layout.key, mode, ...(mode === 'transit'
-    ? [context.serviceDate ?? null, settings, arriving, publication?.id] : [])])
+    ? [context.serviceDate ?? null, settings, publication?.id] : [])])
   let preparation = nativePreparations.get(key)
   if (!preparation) {
     nativePreparationStats.started += 1
@@ -3242,12 +3289,6 @@ function prepareNativeCity(selection, context, publication) {
         queryNativeCity(selection, request, undefined, { afterPreparation: false, publication }),
         Promise.resolve().then(prepareNativeResultRendering),
       ])
-      // An arrive-by deadline within the search horizon of midnight runs on the
-      // preceding service day's clock: open that timetable too.
-      if (activate && arriving) {
-        await queryNativeCity(selection, { ...request, timePreference: 'arrive_by', timeMinutes: 479 }, undefined,
-          { afterPreparation: false })
-      }
       nativePreparationStats.completed += 1
       return {
         ready: true,
@@ -3255,7 +3296,6 @@ function prepareNativeCity(selection, context, publication) {
         mode,
         serviceDate: context.serviceDate ?? null,
         timetableActivated: activate,
-        precedingDayActivated: activate && arriving,
         preparationMs: Number((performance.now() - started).toFixed(1)),
         cityRevision: trace?.cityRevision ?? trace?.revisionId ?? null,
       }
@@ -4613,7 +4653,8 @@ async function route(request, response) {
     if (request.method === 'POST' && action === 'gtfs-route-analysis') {
       const body = await readBody(request)
       await withRequestAbort(request, response, async signal => {
-        sendJson(response, 200, await analyzeGtfsRoute(projectId, body, signal))
+        if (Array.isArray(body?.routeIds)) sendJsonText(response, 200, await analyzeGtfsRoutes(projectId, body, signal))
+        else sendJson(response, 200, await analyzeGtfsRoute(projectId, body, signal))
       })
       return true
     }

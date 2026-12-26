@@ -119,6 +119,14 @@ fn option_kind(command: &str, name: &str) -> Option<Kind> {
             "help",
         ],
         "_compact-gtfs-store" | "_stop-access-roles" => &["store", "help"],
+        "_repack-gtfs-store" => &[
+            "store",
+            "street-store",
+            "original",
+            "manifest",
+            "prepare-date",
+            "help",
+        ],
         "_prepare-transfers" => &["routing-store", "street-store", "progress", "help"],
         "_remove-stop-transfers" => &["routing-store", "progress", "help"],
         "_refresh-topology" => &["store", "progress", "help"],
@@ -136,7 +144,7 @@ fn option_kind(command: &str, name: &str) -> Option<Kind> {
     Some(match name {
         "gtfs" | "gtfs-scope" | "prepare-date" | "merge-store" => Kind::Repeat,
         "wheelchair" | "replace" | "help" | "flex-driving" | "city" | "studio" | "force"
-        | "native" | "require-drive" | "drive-profile" => Kind::Boolean,
+        | "native" | "require-drive" | "drive-profile" | "original" => Kind::Boolean,
         _ => Kind::Value,
     })
 }
@@ -784,8 +792,7 @@ fn check_street_donor(donor: &Path, output: &Path) -> Result<()> {
 }
 
 fn metadata_record(path: &Path) -> Result<Vec<(String, Js)>> {
-    let db =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let db = vigo_format::open_reader(path)?;
     let mut statement = db.prepare("SELECT key, value FROM metadata")?;
     let rows = statement
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
@@ -888,10 +895,7 @@ fn prepare_streets(
     // the strict wheelchair graph. This does not enable Drive queries.
     let mut flex_driving = options.flex_driving;
     if wheelchair && !flex_driving {
-        let db = rusqlite::Connection::open_with_flags(
-            routing,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
+        let db = vigo_format::open_reader(routing)?;
         let catalog: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='flex_catalog')",
             [],
@@ -1501,8 +1505,7 @@ pub(crate) fn prepare_coordinate_access(
 
 /// `osmStopTransferStreetIdentity` of a street store.
 pub(crate) fn street_identity_of(street: &Path) -> Result<String> {
-    let db =
-        rusqlite::Connection::open_with_flags(street, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let db = vigo_format::open_reader(street)?;
     Ok(access::street_identity(&access::read_metadata(&db)?))
 }
 
@@ -1581,10 +1584,7 @@ pub(crate) fn stop_transfers(
         .with("schemaVersion", policy::OSM_TRANSFER_SCHEMA)
         .with("fingerprint", fingerprint.as_str());
     {
-        let db = rusqlite::Connection::open_with_flags(
-            routing,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
+        let db = vigo_format::open_reader(routing)?;
         let retained_edges: f64 = db.query_row(
             "SELECT COUNT(*) FROM transfer_provenance WHERE provenance='osm_certified_radial'",
             [],
@@ -1683,6 +1683,9 @@ pub(crate) fn stop_transfers(
         );
         DELETE FROM transfer_provenance WHERE provenance='osm_certified_radial';",
     )?;
+    // Every row carries the same evidence. The full text is in the metadata, so
+    // a row needs only enough of its digest to identify it.
+    let evidence = &format!("{:x}", Sha256::digest(&fingerprint))[..16];
     let mut inserted = 0usize;
     {
         let mut insert_transfer = transaction.prepare(
@@ -1698,7 +1701,7 @@ pub(crate) fn stop_transfers(
             if insert_transfer.execute(rusqlite::params![from, to, seconds])? != 1 {
                 continue;
             }
-            insert_provenance.execute(rusqlite::params![from, to, fingerprint, distance])?;
+            insert_provenance.execute(rusqlite::params![from, to, evidence, distance])?;
             inserted += 1;
         }
     }
