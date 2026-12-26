@@ -616,13 +616,11 @@ export class NationalRouteWorkerPool {
     // dispatches wait until it is released, then run on a fresh worker.
     this.refreshing = new Map()
     this.pendingDispatches = 0
-    this.pendingLifecycles = 0
     this.clients = new Map()
     this.waiters = new Set()
     this.capacityGeneration = 0
     this.prewarmInFlight = new Map()
     this.routingAccessPrewarmInFlight = new Map()
-    this.routeLifecycleTails = new Map()
     this.residencyLeases = new Map()
     this.prewarmStats = {
       requested: 0,
@@ -814,7 +812,6 @@ export class NationalRouteWorkerPool {
     return {
       maxWorkers: this.maxWorkers,
       pendingDispatches: this.pendingDispatches,
-      pendingLifecycles: this.pendingLifecycles,
       maxPendingRequests,
       maxQueuedJobs,
       workerCount: workers.length,
@@ -954,43 +951,6 @@ export class NationalRouteWorkerPool {
     })
   }
 
-  #withRouteLifecycle(storePath, signal, action) {
-    if (this.closed) return Promise.reject(runtimeCapacityError('The routing runtime is closed.', 'VIGO_ROUTE_CLOSED'))
-    if (this.pendingLifecycles >= maxPendingRequests) return Promise.reject(runtimeCapacityError('Too many pending routing preparations. Retry shortly.'))
-    this.pendingLifecycles += 1
-    const epoch = this.epoch
-    const previous = this.routeLifecycleTails.get(storePath)
-    let execution
-    if (previous) {
-      execution = previous.then(() => {
-        if (signal?.aborted) throw makeAbortError()
-        // A lifecycle queued before a reset does not run in the new library.
-        this.#checkEpoch(epoch)
-        return action()
-      })
-    } else {
-      if (signal?.aborted) {
-        this.pendingLifecycles -= 1
-        return Promise.reject(makeAbortError())
-      }
-      try {
-        execution = Promise.resolve(action())
-      } catch (error) {
-        execution = Promise.reject(error)
-      }
-    }
-    const tail = execution.then(() => undefined, () => undefined)
-    this.routeLifecycleTails.set(storePath, tail)
-    tail.finally(() => {
-      this.pendingLifecycles -= 1
-      if (this.routeLifecycleTails.get(storePath) !== tail) return
-      this.routeLifecycleTails.delete(storePath)
-      const client = this.clients.get(storePath)
-      if (client?.isIdle) this.#trimIdleForPressure(client).catch(() => {})
-    })
-    return waitForPromiseWithSignal(execution, signal)
-  }
-
   #createClient(storePath) {
     let client
     client = new NationalRouteWorkerClient(storePath, {
@@ -1006,7 +966,7 @@ export class NationalRouteWorkerPool {
       onIdle: (client) => {
         if (this.clients.get(storePath) === client) this.#touch(storePath, client)
         this.#notifyCapacity()
-        if (!this.routeLifecycleTails.has(storePath)) this.#trimIdleForPressure(client).catch(() => {})
+        this.#trimIdleForPressure(client).catch(() => {})
       },
       onExpire: (client) => {
         this.#withLock(async () => {

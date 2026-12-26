@@ -35,18 +35,19 @@ impl TimetableKernel {
         Self::build(input, query, false, Inline)
     }
 
-    /// Build stop departures directly from the chronological scan. Both
-    /// departure index arrays must be empty. Supplied indexes still go
-    /// through the ordinary constructor and its full validation.
-    pub fn from_unindexed_departures(
+    /// As [`Self::from_unindexed_departures_on`], on this thread.
+    #[cfg(test)]
+    pub(crate) fn from_unindexed_departures(
         input: TimetableKernelInput,
         query: Option<TimetableQueryWorkspace>,
     ) -> Result<Self> {
         Self::from_unindexed_departures_on(input, query, Inline)
     }
 
-    /// As [`Self::from_unindexed_departures`], with caller-managed
-    /// parallelism for large forward and reverse indexes.
+    /// Build stop departures directly from the chronological scan, with
+    /// caller-managed parallelism for large forward and reverse indexes. Both
+    /// departure index arrays must be empty. Supplied indexes still go
+    /// through the ordinary constructor and its full validation.
     pub fn from_unindexed_departures_on(
         input: TimetableKernelInput,
         query: Option<TimetableQueryWorkspace>,

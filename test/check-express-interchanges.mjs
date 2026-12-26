@@ -74,5 +74,31 @@ try {
       assert.equal(rides[1].arrivalTime, '08:50:00')
     }
   }
+  // A published 90 s minimum does not shorten the 251 s walk between its stops:
+  // the 08:02 vehicle is out of reach, whichever end fixes the time.
+  const coordinates = { O: -77.05, A: -77.04, B: -77.03614, D: -77.02 }
+  zip.file('stops.txt', 'stop_id,stop_name,stop_lat,stop_lon\n' + Object.entries(coordinates).map(([id, lon]) => `${id},${id},38.9,${lon}`).join('\n') + '\n')
+  const runs = [['early', 'O', 'A', '07:55:00', '07:56:00'], ['feed', 'O', 'A', '07:59:00', '08:00:00'],
+    ['tight', 'B', 'D', '08:02:00', '08:06:00'], ['late', 'B', 'D', '08:05:00', '08:10:00']]
+  zip.file('trips.txt', 'route_id,service_id,trip_id\n' + runs.map(([trip]) => `E,WKD,${trip}`).join('\n') + '\n')
+  zip.file('stop_times.txt', 'trip_id,arrival_time,departure_time,stop_id,stop_sequence\n' + runs.flatMap(([trip, from, to, start, end]) =>
+    [`${trip},${start},${start},${from},1`, `${trip},${end},${end},${to},2`]).join('\n') + '\n')
+  zip.file('transfers.txt', 'from_stop_id,to_stop_id,transfer_type,min_transfer_time\nA,B,2,90\n')
+  const floorPath = path.join(directory, 'walking-floor.zip'), floorCity = path.join(directory, 'walking-floor')
+  await fs.writeFile(floorPath, await zip.generateAsync({ type: 'nodebuffer' }))
+  execFileSync(process.execPath, ['public/vigo.mjs', 'build', '--gtfs', floorPath, '--osm', osmPath, '--output', floorCity], { stdio: 'pipe' })
+  for (const [extra, departure, arrival, trips] of [[{ time: '07:58' }, '07:59:00', '08:10:00', ['feed', 'late']],
+    [{ time: '08:06', timePreference: 'arrive_by' }, '07:55:00', '08:06:00', ['early', 'tight']]]) {
+    const route = { ...query, ...extra, allowStreetTransfers: true, minimumTransferBufferMinutes: 0 }
+    const matrix = { ...route, kind: 'matrix', origins: [route.origin], destinations: [route.destination], origin: undefined, destination: undefined, includeJourneys: true }
+    const rows = execFileSync(standaloneBinary, ['stream', '--city', floorCity], { input: [route, matrix].map(q => JSON.stringify(q)).join('\n') + '\n', encoding: 'utf8' }).trim().split('\n').map(JSON.parse)
+    for (const row of rows) {
+      const journey = row.journeys?.[0]?.[0] ?? row.journey
+      const rides = journey.legs.filter(l => l.type === 'transit')
+      assert.deepEqual(rides.map(r => r.trip.id), trips)
+      assert.equal(rides[0].departureTime, departure)
+      assert.equal(rides[1].arrivalTime, arrival)
+    }
+  }
   console.log('Express interchanges: native and CLI Route, departure window, arrive-by and detailed Matrix retain vehicles, arrival and transfer buffer; a met published minimum at the later platform still moves the interchange.')
 } finally { await fs.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) }

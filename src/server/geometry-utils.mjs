@@ -15,11 +15,3 @@ function haversineCoordinateKm(leftLon, leftLat, rightLon, rightLat) {
 export function haversineKm(left, right) {
   return haversineCoordinateKm(left[0], left[1], right[0], right[1])
 }
-
-export function lineDistanceKm(coordinates) {
-  let distanceKm = 0
-  for (let index = 1; index < coordinates.length; index += 1) {
-    distanceKm += haversineKm(coordinates[index - 1], coordinates[index])
-  }
-  return distanceKm
-}

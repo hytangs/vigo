@@ -27,11 +27,6 @@ if (!worker) {
   }
 }
 
-function writeMetadata(database, values) {
-  const insert = database.prepare('INSERT INTO metadata VALUES(?,?)')
-  for (const [key, value] of Object.entries(values)) insert.run(key, JSON.stringify(value))
-}
-
 function createCurrentStore() {
   const storePath = path.join(root, 'street-v3.sqlite')
   const database = new DatabaseSync(storePath)

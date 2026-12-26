@@ -103,6 +103,7 @@ pub fn main() -> i32 {
             "_build-static-topology",
             "_compact-gtfs-store",
             "_repack-gtfs-store",
+            "_repack-street-store",
             "_stop-access-roles",
             "_prepare-transfers",
             "_remove-stop-transfers",
@@ -490,6 +491,9 @@ fn run_stream(command: &str, city_path: &str, options: &HashMap<String, String>)
     let mut idle_released = false;
     let mut pending_line = None;
     loop {
+        // Behind the last answer, also when the next request already waits:
+        // a client that asks without a pause leaves no idle moment.
+        city.sort_lines_in_background();
         if streets_pending && pending_line.is_none() {
             match received.recv_timeout(IDLE) {
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -507,16 +511,13 @@ fn run_stream(command: &str, city_path: &str, options: &HashMap<String, String>)
                 }
             }
         }
-        if pending_line.is_none() {
-            city.sort_lines_in_background();
-            if super::memory_due() {
-                match received.recv_timeout(IDLE) {
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        super::release_memory_due();
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    Ok(line) => pending_line = Some(line),
+        if pending_line.is_none() && super::memory_due() {
+            match received.recv_timeout(IDLE) {
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    super::release_memory_due();
                 }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Ok(line) => pending_line = Some(line),
             }
         }
         let next = if let Some(line) = pending_line.take() {

@@ -218,6 +218,19 @@ try {
   const roadVia=run('route',{...dated,via:[[-77.04,38.905]]},roadCity)
   assert.equal(roadVia.journey.durationSeconds,roadWait.journey.durationSeconds)
   disposeNationalOsmStore(roadStore)
+  // A departure's clock time does not limit how long its ride may take.
+  const nightInputs=path.join(directory,'night-inputs');fs.mkdirSync(nightInputs)
+  const nightCity=path.join(directory,'night-city')
+  const night=await writeCliFixtureInputs(nightInputs,{terminalWayTags:{10:{'bicycle:conditional':'no @ (Mo-Fr 00:00-01:00)'}}})
+  execFileSync(process.execPath,['public/vigo.mjs','build',`--gtfs=${night.gtfsPath}`,`--osm=${night.osmPath}`,
+    '--street-modes=walk,bike',`--output=${nightCity}`],{cwd:root,stdio:['ignore','ignore','pipe']})
+  for (const time of ['00:00','00:05']) {
+    const ride=run('route',{...dated,time},nightCity)
+    assert.equal(ride.status,'ok')
+    assert.equal(ride.journey.waitingSeconds,time==='00:00'?3600:3300)
+    const cell=run('matrix',{...dated,time,origin:undefined,destination:undefined,origins:[dated.origin],destinations:[dated.destination]},nightCity)
+    assert.equal(cell.durationsSeconds[0][0],ride.journey.durationSeconds,`Matrix departure at ${time}`)
+  }
   const viaInputs=path.join(directory,'via-inputs');fs.mkdirSync(viaInputs)
   const viaCity=path.join(directory,'via-city')
   const viaFiles=await writeCliFixtureInputs(viaInputs,{bikeConditionalTurn:'via'})

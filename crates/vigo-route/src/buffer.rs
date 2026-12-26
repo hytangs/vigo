@@ -15,10 +15,6 @@ impl<T> Buffer<T> {
         Self::External(Arc::new(owner))
     }
 
-    pub fn is_external(&self) -> bool {
-        matches!(self, Self::External(_))
-    }
-
     /// Allocation charged to the owner; external storage is charged in full.
     pub fn capacity(&self) -> usize {
         match self {

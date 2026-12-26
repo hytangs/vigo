@@ -2781,7 +2781,9 @@ impl City {
                     opt.street_m,
                     clock,
                     opt.arrive,
-                    Some(opt.time),
+                    // An arrival can start no earlier than its service day.
+                    // A departure has no such limit.
+                    opt.arrive.then_some(opt.time),
                 )?;
                 let diagnostics = json!({"algorithm":"bike_movement_cch_matrix",
                     "sharedFields":r.shared_fields,

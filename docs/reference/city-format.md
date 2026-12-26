@@ -66,6 +66,7 @@ Each extension below is optional: readers that predate it ignore it, and Cities 
 | [Scenario street bases](#scenario-street-bases-and-endpoint-overlays) | `streets/<osm-sha256>/` | Shared streets in scenario collections |
 | [Feed timezones](#feed-timezones) | `timezone`, `sourceStores[].timezone` metadata | Feeds in different timezones on one City clock |
 | [Compact departures](#compact-departures) | `connections` as a view over `connection_trips` | Smaller timetables and faster first requests |
+| [Compact bicycle network](#compact-bicycle-network) | `bike_edges` as a view over `bike_runs` | Smaller street stores and faster first bicycle requests |
 | [Ready access context](#ready-access-context) | `*.access-context.columns.bin`, magic `VIGOAC01` | Opening a City without parsing its access context |
 
 ### Bicycle profile
@@ -222,6 +223,30 @@ table exactly. A reader that decodes the tables itself must first check that
 their definitions match, and otherwise read the view. Prepared files beside the
 store are bound to the store file, so changing the layout of an existing store
 means preparing them again.
+
+### Compact bicycle network
+
+A street store may hold its bicycle edges in two tables instead of the
+`bike_edges` table. `bike_edges` is then a view with the same columns, units and
+rows. Its `rowid` column puts the rows in the order of the original table. The
+walking links move into a fourth, nullable column of `bike_nodes`, `walk_node`,
+and `bike_walk_nodes` is a view over it.
+
+| Table | Columns |
+| --- | --- |
+| `bike_runs` | `point`, `edges`, `two_way`, `way_id`, `attributes`, `stress`, `back_attributes`, `back_stress` |
+| `bike_points` | `point`, `node_id`, `distance_cm` |
+
+A run is a stretch of one way whose edges follow each other and share their
+values. It covers the points from `point` to `point + edges`, and each point
+but the last holds the length of the edge to the next one. Points count from
+one without gaps, and runs follow each other in that order. When `two_way` is
+1, each edge is followed by its opposite, with `back_attributes` and
+`back_stress` where they are not null and the values of the run otherwise.
+
+A writer uses this layout only when it gives back every row of the original
+table in its order. Timed edges, turns and their windows keep their tables.
+Readers refuse runs and points that do not match.
 
 ### Ready access context
 

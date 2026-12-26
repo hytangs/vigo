@@ -26,30 +26,6 @@ pub struct RideVisit {
     pub board: bool,
 }
 impl TimetableKernel {
-    pub fn ride_calls(&self, trip: u32) -> Vec<RideCall> {
-        let trip = trip as usize;
-        let mut calls: Vec<RideCall> = vec![];
-        for (_, s) in self
-            .calls
-            .segments(self.trip_start[trip] as usize..self.trip_start[trip + 1] as usize)
-        {
-            if let Some(last) = calls.last_mut().filter(|last| last.stop == s.from) {
-                last.departure = Some(s.departure);
-            } else {
-                calls.push(RideCall {
-                    stop: s.from,
-                    arrival: None,
-                    departure: Some(s.departure),
-                });
-            }
-            calls.push(RideCall {
-                stop: s.to,
-                arrival: Some(s.arrival),
-                departure: None,
-            });
-        }
-        calls
-    }
     /// A single run is strictly sequence-ordered by construction. Linked
     /// runs normally use contiguous numbers, but a cancellation can leave a
     /// gap. Multiple runs of one trip need not have a common sequence order.
@@ -222,16 +198,6 @@ impl TimetableKernel {
         }
         count
     }
-    pub fn ride_stop_sequence(
-        &self,
-        trip: u32,
-        board: f64,
-        alight: f64,
-    ) -> Result<(Vec<u32>, usize, usize)> {
-        let (calls, first, last) = self.ride_leg_calls(trip, board, alight, None)?;
-        Ok((calls.into_iter().map(|c| c.stop).collect(), first, last))
-    }
-
     /// Find both selected endpoints as we read the physical trip's calls
     /// for display and shape alignment. The span excludes other trips in a
     /// linked block, even when they share its first or last stop.
@@ -1480,14 +1446,16 @@ mod workspace_tests {
             assert_eq!(journey.arrival, 30.0);
             let leg = journey.legs.iter().find(|l| l.kind == "ride").unwrap();
             assert_eq!(leg.alight_sequence, Some(1.5));
-            let (stops, start, end) = kernel
-                .ride_stop_sequence(
+            let (calls, start, end) = kernel
+                .ride_leg_calls(
                     leg.trip.unwrap(),
                     leg.board_sequence.unwrap(),
                     leg.alight_sequence.unwrap(),
+                    None,
                 )
                 .unwrap();
-            assert_eq!(&stops[start..=end], &[0, 1, 2]);
+            let stops: Vec<_> = calls[start..=end].iter().map(|call| call.stop).collect();
+            assert_eq!(stops, [0, 1, 2]);
         }
         let (calls, first, last) = kernel.ride_leg_calls(0, 2., 2., Some([2., 2.])).unwrap();
         assert_eq!((calls.len(), first, last), (2, 0, 1));
@@ -1506,7 +1474,7 @@ mod workspace_tests {
             u32::MAX
         );
         assert_eq!(kernel.ride_departure(0, f64::from(u32::MAX)).unwrap(), 30.);
-        assert!(kernel.ride_stop_sequence(0, 1.0, 1.25).is_err());
+        assert!(kernel.ride_leg_calls(0, 1.0, 1.25, None).is_err());
     }
     #[test]
     fn opposite_bounds_preserve_complete_journeys() {

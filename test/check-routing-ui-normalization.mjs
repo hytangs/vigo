@@ -75,9 +75,6 @@ assert.equal(sharedPlan.sharedLegAlternatives.frequencies[0].legIndex,1)
 assert.equal(sharedNormalized.sharedLegAlternatives.options[0].legIndex,0,'Removing the zero-time access walk remaps the shared leg')
 assert.equal(sharedNormalized.sharedLegAlternatives.options[0].plan.legs[0].tripId,'Branch-trip','The replacement uses the same normalized itinerary layout')
 assert.equal(sharedPlan.sharedLegAlternatives.options[0].legIndex,1,'Normalization must not mutate engine evidence')
-const withRealtime = (realtimeRouting, legs = exactStopPlan.legs) => ({ ...exactStopPlan, legs,
-  diagnostics: { ...exactStopPlan.diagnostics, realtimeRouting } })
-const liveLegs = exactStopPlan.legs.map(leg => leg.tripId === 'Line A-trip' ? { ...leg, scheduleMode: 'realtime-adjusted' } : leg)
 const provenance = {
   schemaVersion: 'vigo.routing.data-provenance.v1', mode: 'scheduled',
   staticTimetableIdentity: 'fixture-static-fingerprint', streetIdentity: 'fixture-street-fingerprint',

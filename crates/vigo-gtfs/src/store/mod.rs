@@ -79,8 +79,6 @@ pub struct Work {
     pub rows: u64,
 }
 
-pub type ProgressFn<'a> = &'a mut dyn FnMut(&Progress);
-
 pub(crate) fn report(progress: &mut dyn FnMut(&Progress), phase: &str, value: f64, detail: &str) {
     progress(&Progress {
         phase: phase.to_owned(),

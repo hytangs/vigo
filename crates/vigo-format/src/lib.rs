@@ -2,6 +2,7 @@
 pub mod timetable;
 pub use timetable::*;
 
+pub mod bicycle;
 pub mod departures;
 
 mod error;

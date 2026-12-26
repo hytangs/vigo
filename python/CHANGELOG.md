@@ -2,6 +2,11 @@
 
 ## 1.1.0 — 2026-12-25
 
+The corrected download replaces `build-5bca2e7c7b67`, in which transit queries
+sent in a loop without a pause could run without the index that skips useless
+rides, and in which a dated bicycle Matrix could leave out rides shortly after
+midnight.
+
 VIGO Python 1.1.0 bundles Engine 1.1.0 and keeps the same Python API. Builds
 write compact Cities, which take a fraction of the space for their timetables,
 and the first query on a City does less work. Existing Cities open unchanged.
