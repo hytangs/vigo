@@ -89,7 +89,7 @@ try {
   execFileSync(process.execPath, ['public/vigo.mjs', 'build', '--gtfs', floorPath, '--osm', osmPath, '--output', floorCity], { stdio: 'pipe' })
   for (const [extra, departure, arrival, trips] of [[{ time: '07:58' }, '07:59:00', '08:10:00', ['feed', 'late']],
     [{ time: '08:06', timePreference: 'arrive_by' }, '07:55:00', '08:06:00', ['early', 'tight']]]) {
-    const route = { ...query, ...extra, minimumTransferBufferMinutes: 0 }
+    const route = { ...query, ...extra, allowStreetTransfers: true, minimumTransferBufferMinutes: 0 }
     const matrix = { ...route, kind: 'matrix', origins: [route.origin], destinations: [route.destination], origin: undefined, destination: undefined, includeJourneys: true }
     const rows = execFileSync(standaloneBinary, ['stream', '--city', floorCity], { input: [route, matrix].map(q => JSON.stringify(q)).join('\n') + '\n', encoding: 'utf8' }).trim().split('\n').map(JSON.parse)
     for (const row of rows) {
