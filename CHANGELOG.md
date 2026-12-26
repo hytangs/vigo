@@ -1,6 +1,6 @@
 # Version history
 
-## 1.1.0 (in development)
+## 1.1.0 — 2026-12-25
 
 [Release notes](docs/releases/1.1.0.md) · API 1.0 · City format 1 · Result schema 1
 
