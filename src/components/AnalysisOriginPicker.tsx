@@ -7,7 +7,7 @@ import '../styles/analysis-origin.css'
 const pageSize = 20
 
 export function analysisStopDisplayId(id: string): string {
-  // City feed IDs are f, a digit and three letters or digits; before 1.0.7 they
+  // City feed IDs are f, a digit and three letters or digits; before 1.1.0 they
   // were feed_ and ten hexadecimal characters. Strip only those namespaces,
   // leaving separators inside original GTFS IDs.
   return id.replace(/^(?:f[0-9][0-9a-z]{3}|feed_[0-9a-f]{10})(?:::|\u001f)(.+)$/, '$1')

@@ -33,9 +33,6 @@ pub use store::{
 };
 pub use terminal::build_terminal_access_store;
 
-/// Store metadata as parsed JSON (`readNationalOsmStoreMetadata`).
-pub type StoreMetadata = serde_json::Map<String, serde_json::Value>;
-
 /// A compiler failure; the message matches the JavaScript compiler's.
 #[derive(Debug)]
 pub struct Error {

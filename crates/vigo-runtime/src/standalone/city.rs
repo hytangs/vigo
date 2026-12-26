@@ -677,11 +677,6 @@ impl City {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_shared(path.as_ref(), &[])
     }
-    /// Opens one routing store of a Studio project.
-    pub fn open_project(path: impl AsRef<Path>, store: Option<&Path>) -> Result<Self> {
-        let path = fs::canonicalize(path)?;
-        Self::open_layout(super::project::Layout::project(&path, store)?, &[], None)
-    }
     pub(crate) fn open_shared(
         path: &Path,
         residents: &[(&Path, &CoordinateKernel)],

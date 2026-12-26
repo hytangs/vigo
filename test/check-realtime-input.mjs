@@ -84,12 +84,6 @@ try {
   // Only the source that names the prefix marks its trips as non-revenue.
   const marked = await inspectRealtimeFeed({ sources: [{ ...sources[0], nonRevenueTripIdPrefixes: ['same-'] }, sources[1]] })
   assert.deepEqual(marked.tripUpdates.map(update => update.nonRevenue), [true, undefined])
-  // The native overlay applies the decoded prediction to its scheduled trip.
-  const u32 = values => Uint32Array.from(values)
-  const trip = { stopIds: ['S0', 'S1', 'S2'], tripIds: ['north\u001fsame-trip'], routeIds: ['north\u001fR'], directionIds: [''],
-    departureSeconds: u32([36000, 36600]), arrivalSeconds: u32([36600, 37200]), fromStop: u32([0, 1]), toStop: u32([1, 2]),
-    sequence: u32([1, 2]), segmentRun: u32([0, 0]), continuityBreak: Uint8Array.of(0, 0), canBoard: Uint8Array.of(1, 1),
-    canAlight: Uint8Array.of(1, 1), tripStart: u32([0, 2]), activeSegmentCount: 2, runCount: 1 }
   const feeds = []
   for (const [scope, longitude] of [['north', 0], ['south', 10]]) {
     const zip = new JSZip()

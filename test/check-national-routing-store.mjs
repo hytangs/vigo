@@ -55,7 +55,6 @@ const folder = await processFixtureDirectory(import.meta.url, 'vigo-national-sto
 const zipPath = path.join(folder, 'fixture.zip')
 const storePath = path.join(folder, 'fixture.sqlite')
 const kernelFallbackStorePath = path.join(folder, 'fixture-kernel-fallback.sqlite')
-const weekdayTemplateStorePath = path.join(folder, 'fixture-weekday-template.sqlite')
 const transferShortcutStorePath = path.join(folder, 'fixture-transfer-shortcut.sqlite')
 const transferOnlyStorePath = path.join(folder, 'fixture-transfer-only.sqlite')
 const legacyAccessStorePath = path.join(folder, 'fixture-legacy-access.sqlite')
@@ -661,15 +660,11 @@ try {
     fs.writeFile(path.join(repairMetaPath, 'project.json'), JSON.stringify(repairProject)),
   ])
   const fixtureApi = await startFixtureApi(repairProjectsPath, repairConfigPath)
-  let firstRepairMs = 0
-  let secondRepairMs = 0
   try {
-    const firstStartedAt = performance.now()
     const firstResponse = await fixtureApi.requestJson(
       `/api/projects/${repairProjectId}`,
     )
     const firstProject = firstResponse.body.project
-    firstRepairMs = performance.now() - firstStartedAt
     assert.equal(firstResponse.status, 200)
     assert.equal(firstProject.feeds[0].routeMetrics.length, result.routeCount, 'Project transport must keep the complete SQLite route catalog.')
     assert.equal(firstProject.feeds[0].mapPreview.routes.length, result.routeCount, 'A drawable but incomplete indexed preview must be repaired from SQLite.')
@@ -680,11 +675,9 @@ try {
       'Project hydration must not recreate a transport JSON sidecar.',
     )
 
-    const secondStartedAt = performance.now()
     const secondResponse = await fixtureApi.requestJson(
       `/api/projects/${repairProjectId}`,
     )
-    secondRepairMs = performance.now() - secondStartedAt
     assert.equal(secondResponse.status, 200)
     await assert.rejects(fs.stat(repairTransportPath), (error) => error?.code === 'ENOENT')
   } finally {
@@ -738,61 +731,6 @@ try {
     true,
     'The Rust exact timetable kernel must not depend on a static-topology sidecar.',
   )
-  for (const departureMinutes of [8 * 60, 8 * 60 + 4, 8 * 60 + 5, 8 * 60 + 6]) {
-  }
-
-  await fs.copyFile(storePath, weekdayTemplateStorePath)
-  const weekdayTemplateStore = new DatabaseSync(weekdayTemplateStorePath)
-  weekdayTemplateStore.prepare("UPDATE metadata SET value='\"weekday-template\"' WHERE key='serviceModel'").run()
-  weekdayTemplateStore.close()
-
-  const denseAccessRequest = {
-    origin: { coordinate: [0, 0], label: 'Dense access origin', source: 'map' },
-    destination: { coordinate: [0.004, 0], label: 'Dense access destination', source: 'map' },
-    departMinutes: 8 * 60,
-    serviceDay: 'weekday',
-    serviceDate: '2026-07-13',
-    maxWalkKm: 1,
-    streetStorePath: denseAccessStreetPath,
-  }
-
-  denseAccessRequest.requireTransitRide = false
-  for (const timePreference of ['depart', 'arrive']) {
-  }
-
-  // A walk can win now while a later departure catches faster transit. Reuse
-  // only the proven interval, including when the moving horizon admits a trip.
-  for (const shortHorizon of [false, true]) {
-    const schedulePath = path.join(folder, `walk-window-${shortHorizon}.json`)
-    const windowStorePath = path.join(folder, `walk-window-${shortHorizon}.sqlite`)
-    const stops = shortTransitSchedule.stops.filter((stop) => stop.id.startsWith('LONG_'))
-      .map((stop) => shortHorizon && stop.id === 'LONG_B' ? { ...stop, lon: 0.001125 } : stop)
-    const trips = [{ id: 'LATER', departure: 485, arrival: shortHorizon ? 485.5 : 487, to: 'LONG_B' }]
-    if (shortHorizon) {
-      stops.push({ id: 'LONG_C', name: 'Direct destination', lat: 0.03, lon: 0.00225, locationType: 0 })
-      trips.push({ id: 'OUTSIDE', departure: 486 + 1 / 60, arrival: 486 + 2 / 60, to: 'LONG_C' })
-    }
-    await fs.writeFile(schedulePath, JSON.stringify({
-      stops,
-      routes: trips.map((trip) => ({
-        id: trip.id, shortName: trip.id, routeType: 3,
-        scheduledTrips: [{
-          tripId: trip.id, serviceId: 'sunday', serviceDays: ['sunday'],
-          stopTimes: [
-            { stopId: 'LONG_A', arrivalMinutes: trip.departure, departureMinutes: trip.departure, sequence: 1 },
-            { stopId: trip.to, arrivalMinutes: trip.arrival, departureMinutes: trip.arrival, sequence: 2 },
-          ],
-        }],
-      })),
-      transferRules: [],
-    }))
-    await buildScheduleFixture({ schedules: [{ feedId: 'walk-window', schedulePath }], outputPath: windowStorePath })
-    try {
-    } finally {
-      disposeNationalGtfsStore(windowStorePath)
-    }
-  }
-
   await fs.copyFile(storePath, cacheTruthStorePath)
   const cacheTruthStore = originalDepartures(new DatabaseSync(cacheTruthStorePath))
   cacheTruthStore.prepare('UPDATE connections SET departure=?, arrival=? WHERE trip_id=?').run(11 * 3600 + 50 * 60, 12 * 3600, 't2')

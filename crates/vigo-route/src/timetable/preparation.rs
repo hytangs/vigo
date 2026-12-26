@@ -127,16 +127,6 @@ pub fn prepare_transfer_index_view(input: &TimetablePreparationView<'_>) -> Resu
     transfer_index(input)
 }
 
-/// [`prepare_timetable_indexes_view`] with a [`TransferIndex`] prepared for
-/// the same stops, transfers and walking speed.
-pub fn prepare_departure_indexes_view(
-    input: &TimetablePreparationView<'_>,
-    transfers: &TransferIndex,
-) -> Result<TimetablePreparationResult> {
-    validate(input)?;
-    departure_indexes(input, transfers)
-}
-
 fn departure_indexes(
     input: &TimetablePreparationView<'_>,
     transfers: &TransferIndex,
@@ -476,19 +466,16 @@ mod index_reuse_tests {
         };
         let full = prepare_timetable_indexes_view(TimetablePreparationView { ..view }).unwrap();
         let index = prepare_transfer_index_view(&view).unwrap();
-        let shared = prepare_departure_indexes_view(&view, &index).unwrap();
         for (a, b) in [
-            (&full.departure_offset, &shared.departure_offset),
-            (&full.departure_order, &shared.departure_order),
-            (&full.transfer_offset, &shared.transfer_offset),
-            (&full.transfer_to, &shared.transfer_to),
-            (&full.transfer_duration, &shared.transfer_duration),
+            (&full.transfer_offset, &index.transfer_offset),
+            (&full.transfer_to, &index.transfer_to),
+            (&full.transfer_duration, &index.transfer_duration),
         ] {
             assert_eq!(a[..], b[..]);
         }
         assert_eq!(
             full.excluded_non_service_transfer_edges,
-            shared.excluded_non_service_transfer_edges
+            index.excluded_non_service_transfer_edges
         );
     }
 }

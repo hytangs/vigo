@@ -41,14 +41,7 @@ try {
       ] }] })) }
   await fs.writeFile(schedulePath, JSON.stringify(schedule))
   await buildScheduleFixture({ schedules: [{ feedId: scope, schedulePath }], outputPath: storePath })
-  const check = () => {
-    for (const [timePreference, departure, arrival, trips] of [
-      ['depart', 478, 490, ['FEED', 'LATER']], ['arrive', 475, 486, ['EARLIER', 'TIGHT']],
-    ]) {
-    }
-    prepareNationalGtfsStore(storePath)
-  }
-  check()
+  prepareNationalGtfsStore(storePath)
   disposeNationalGtfsStore(storePath)
   // Simulate the former v4 cache. It must not be reused after the code fix.
   const oldPolicy = { ...nationalRoutingAccessPolicy, schemaVersion: 'vigo.routing.access-policy.v4' }
@@ -62,10 +55,10 @@ try {
     } else metadata.kernel.accessPolicyIdentity = stableJson(oldPolicy)
     await fs.writeFile(file, encodeRoutingSnapshot(metadata, arrays))
   }
-  check()
+  prepareNationalGtfsStore(storePath)
   const saved = decodeRoutingSnapshot(await fs.readFile(`${storePath}.access-context.bin`))
   assert.equal(saved.metadata.accessPolicyIdentity, nationalRoutingAccessPolicyIdentity)
-  console.log('Transfer walking floor: forward, arrive-by, scalar/journey matrices and stale v4 cache rejection passed.')
+  console.log('Transfer walking floor: station access and stale v4 cache rejection passed.')
 } finally {
   disposeNationalGtfsStore(storePath)
   await fs.rm(folder, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
