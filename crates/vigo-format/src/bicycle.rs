@@ -343,12 +343,10 @@ fn write(db: &Connection) -> Result<()> {
                     _ => false,
                 }
         });
-        if !follows {
-            if let Some(run) = run.take() {
-                add_point.execute(params![point, run.last, None::<u32>])?;
-                point += 1;
-                close(&run)?;
-            }
+        if !follows && let Some(run) = run.take() {
+            add_point.execute(params![point, run.last, None::<u32>])?;
+            point += 1;
+            close(&run)?;
         }
         add_point.execute(params![point, forward.from, forward.distance])?;
         let run = run.get_or_insert(Stretch {

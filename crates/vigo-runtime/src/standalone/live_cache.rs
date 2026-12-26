@@ -422,7 +422,10 @@ mod tests {
         assert!(original.load::<String>(day).is_none());
         original.save(day, "two");
         let temp = directory.join("next");
-        fs::write(&temp, b"other").unwrap();
+        // Windows can give two quick writes the same time, and the stamp has no
+        // file identity there, so the replacement differs in length.
+        let other: &[u8] = if cfg!(unix) { b"other" } else { b"longer" };
+        fs::write(&temp, other).unwrap();
         fs::rename(&temp, &context).unwrap();
         assert!(open().load::<String>(day).is_none());
         assert!(original.load::<String>(day).is_none());
