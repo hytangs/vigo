@@ -11,6 +11,7 @@ import {
   type ScenarioRenderMode,
   type ScenarioView,
 } from '../reach'
+import { reachBudget, reachHolds } from '../reachAt'
 import type { RoutingBikeOptions, RoutingPoint, RoutingTimePreference } from '../routingModel'
 import { buildRoutingPointFromMap } from '../routingUi'
 import { changeServiceDate, clock, serviceDay } from './clock'
@@ -25,13 +26,13 @@ const desktopStreetReachRasterSize = 384
 
 // Walking, drive and bicycle Reach evaluate the whole area their time budget reaches.
 // Transit's street surface grows past its square to every reached street.
-function reachArea(settings: AnalyzeState) {
+function reachArea(settings: AnalyzeState, budgetMinutes: number) {
   const mode = settings.reachTravelMode
   if (mode === 'drive' || mode === 'bike') {
-    const { radiusKm, rasterSize } = reachExtent(mode, settings.scenarioCutoffMinutes, settings.reachBike)
+    const { radiusKm, rasterSize } = reachExtent(mode, budgetMinutes, settings.reachBike)
     return { radiusKm, rasterSize }
   }
-  if (mode === 'walk') return { radiusKm: reachRadiusKm(settings.scenarioCutoffMinutes, settings.scenarioWalkSpeedKph), rasterSize: desktopStreetReachRasterSize }
+  if (mode === 'walk') return { radiusKm: reachRadiusKm(budgetMinutes, settings.scenarioWalkSpeedKph), rasterSize: desktopStreetReachRasterSize }
   return { radiusKm: 8, rasterSize: simulationEnabled(settings) ? 96 : settings.reachSurfaceSampling === 'street' ? desktopStreetReachRasterSize : desktopReachRasterSize }
 }
 
@@ -118,7 +119,10 @@ let analysisAbort: AbortController | null = null
 export function invalidateAnalyzeResult() {
   analysisAbort?.abort()
   analysisAbort = null
+  const { reachResult, scenarioCutoffMinutes } = analyze.get()
   analyze.set({
+    // Looking at an earlier part of an answer does not shorten the next question.
+    scenarioCutoffMinutes: reachResult ? reachBudget(reachResult) : scenarioCutoffMinutes,
     reachResult: null,
     scenarioError: '',
     scenarioLoading: false,
@@ -175,6 +179,7 @@ export function changeMonteCarlo(settings: Partial<Pick<AnalyzeState, 'reachMont
 export async function runSurfaceAnalysis(includeStreetEdges = analyze.get().scenarioRenderMode === 'streets') {
   const settings = analyze.get()
   const { analysisOrigin } = settings
+  const budgetMinutes = settings.reachResult ? reachBudget(settings.reachResult) : settings.scenarioCutoffMinutes
   if (!analysisOrigin || !routingScope().nationalRoutingFeed) return
   const project = selectedProject()
   const grouping = cityGrouping()
@@ -224,8 +229,8 @@ export async function runSurfaceAnalysis(includeStreetEdges = analyze.get().scen
           mode: settings.reachTravelMode,
           ...(settings.reachTravelMode === 'bike' ? {bike:settings.reachBike} : {}),
           surfaceSampling: settings.reachTravelMode === 'transit' ? settings.reachSurfaceSampling : settings.reachTravelMode === 'walk' ? 'street' : 'cell-center',
-          ...reachArea(settings),
-          cutoffsMinutes: reachTimeBands(settings.scenarioCutoffMinutes),
+          ...reachArea(settings, budgetMinutes),
+          cutoffsMinutes: reachTimeBands(budgetMinutes),
           // The final baseline surface is rendered after transit/routing
           // seeds are known. Avoid spending a second full OSM traversal on
           // a provisional walk-only surface for every scenario run.
@@ -307,12 +312,9 @@ export function changeWalkSpeed(scenarioWalkSpeedKph: number) {
 }
 
 export function changeCutoff(scenarioCutoffMinutes: number) {
+  // An answer holds every time up to the one it was asked for.
+  if (!reachHolds(analyze.get().reachResult, scenarioCutoffMinutes)) invalidateAnalyzeResult()
   analyze.set({ scenarioCutoffMinutes })
-  const { reachResult } = analyze.get()
-  // A result already banded at this budget can be redrawn without a new run.
-  if (!reachResult?.request.cutoffsMinutes.includes(scenarioCutoffMinutes)) {
-    invalidateAnalyzeResult()
-  }
 }
 
 export function changeRenderMode(mode: ScenarioRenderMode) {

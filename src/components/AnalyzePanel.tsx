@@ -57,6 +57,7 @@ import {
   type ScenarioRenderMode,
   type ScenarioView,
 } from '../reach'
+import { reachAt, reachBudget } from '../reachAt'
 
 function MonteCarloSettings() {
   const settings = useStore(analyze, state => ({ reachMonteCarlo: state.reachMonteCarlo,
@@ -179,7 +180,7 @@ function ReachSurfaceLegend({
         </div>
         <ol className="reach-band-list">
           {bands.map((band, index) => (
-            <li key={band} style={{ '--reach-band': reachBandColor(bands, index), '--reach-band-share': `${areas[index] / largest * 100}%` } as CSSProperties}>
+            <li key={band} style={{ '--reach-band': reachBandColor(analysis, band), '--reach-band-share': `${areas[index] / largest * 100}%` } as CSSProperties}>
               <span className="reach-band-label">≤ {band} min{arriveBy ? ' before' : ''}</span>
               <span className="reach-band-bar" aria-hidden="true" />
               <b>{reachDecimal(areas[index], areas[index] < 10 ? 1 : 0)} km²</b>
@@ -208,7 +209,7 @@ function ReachSurfaceLegend({
         {difference ? (
           <><span>{reachDifferenceCapMinutes}+ min slower</span><span>same</span><span>{reachDifferenceCapMinutes}+ min faster</span></>
         ) : (
-          <><span>0 min</span><span>{Number((cutoffMinutes / 2).toFixed(2))} min</span><span>{cutoffMinutes} min</span></>
+          <><span>0 min</span><span>{Number((reachBudget(analysis) / 2).toFixed(2))} min</span><span>{reachBudget(analysis)} min</span></>
         )}
       </div>
     </div>
@@ -345,7 +346,7 @@ export function AnalyzePanelView({
   progress,
   error,
   onUpdateTimetables,
-  analysis,
+  analysis: answer,
   routingStoreAvailable,
   streetGraphAvailable,
   preparationTasks,
@@ -365,6 +366,8 @@ export function AnalyzePanelView({
   onRun,
   onCancel,
 }: AnalyzePanelProps) {
+  // The answer at the time shown: every figure below follows the time slider.
+  const analysis = reachAt(answer, cutoffMinutes)
   const activeCase = cases.find((entry) => entry.id === activeCaseId) ?? cases[0]
   const interventions = activeCase?.interventions ?? []
   const hasPolicyChanges = travelMode === 'transit' && interventions.length > 0
@@ -467,7 +470,7 @@ export function AnalyzePanelView({
           </div>
         </div>
 
-        <ReachSettings bike={bike} onBikeChange={onBikeChange} travelMode={travelMode} timePreference={timePreference} cutoffMinutes={cutoffMinutes} maxWalkKm={maxWalkKm} walkSpeedKph={walkSpeedKph}
+        <ReachSettings bike={bike} onBikeChange={onBikeChange} travelMode={travelMode} timePreference={timePreference} cutoffMinutes={cutoffMinutes} analysis={answer} view={view} maxWalkKm={maxWalkKm} walkSpeedKph={walkSpeedKph}
           maxTransfers={maxTransfers} surfaceSampling={surfaceSampling} hasScenarioChanges={hasPolicyChanges}
           onCutoffChange={onCutoffChange} onMaxWalkKmChange={onMaxWalkKmChange} onWalkSpeedChange={onWalkSpeedChange}
           onMaxTransfersChange={onMaxTransfersChange} onSurfaceSamplingChange={onSurfaceSamplingChange} />

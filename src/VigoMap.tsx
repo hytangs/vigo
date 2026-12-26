@@ -35,10 +35,9 @@ import {
   reachBandImage,
   scenarioAreaFeatures,
   scenarioContourFeatures,
-  scenarioEdgeFeatures,
   scenarioSketchFeatures,
 } from './map/reachFeatures'
-import { vehicleHitLayerIds } from './map/vehicleMarkers'
+import { drawVehicles, vehiclePickLayerId } from './map/vehicleMarkers'
 
 import type { GeoJsonProperties, Geometry } from 'geojson'
 import { Focus, Minus, Plus, X } from 'lucide-react'
@@ -51,7 +50,7 @@ import {
   type LngLatBoundsLike,
   type Map as MapLibreMap,
 } from 'maplibre-gl'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { cityPublicRouteKey } from './app/cityPreview'
 import { reportDesktopMapFailed, reportDesktopMapPhase, reportDesktopMapReady } from './app/desktopBridge'
 import {
@@ -70,7 +69,8 @@ import {
   type MapFirstRenderTracker,
 } from './app/mapFirstRenderTelemetry'
 import * as maplibregl from './app/mapRuntime'
-import { setMapSourceData, setStreetMapSourceData } from './app/mapSourceUpdates'
+import { setMapSourceData } from './app/mapSourceUpdates'
+import { drawReachedStreets, reachedStreetsLayerId } from './map/reachedStreets'
 import { renderedStopAtPoint } from './app/mapStopSelection'
 import { mapOcclusion, occludedMapFitPadding, occlusionCenterOffset, previewStopBounds } from './app/mapViewport'
 import { findNetworkStop } from './app/networkSelection'
@@ -87,6 +87,7 @@ import {
   type ScenarioStopDraft,
   type ScenarioView,
 } from './reach'
+import { reachAt } from './reachAt'
 import type { RoutingPlan, RoutingPoint } from './routingModel'
 import { serviceVehicleIsVisible, type ServiceVehicleFrame, type ServiceVehicleCard } from './serviceVehicles'
 const emptyRoutingPoints: RoutingPoint[] = []
@@ -641,27 +642,24 @@ export function VigoMap({
     () => scenarioSketchFeatures(scenarioSketchStops, scenarioSketchGeometry, scenarioSketchStyle),
     [scenarioSketchGeometry, scenarioSketchStops, scenarioSketchStyle],
   )
+  // The map follows the time slider as fast as it can draw; the slider never waits for it.
+  const shownMinutes = useDeferredValue(scenarioCutoffMinutes)
+  const shownReach = useMemo(() => reachAt(reachResult, shownMinutes), [reachResult, shownMinutes])
   const scenarioContoursGeoJson = useMemo(
     () => scenarioRenderMode === 'area'
-      ? scenarioContourFeatures(reachResult, scenarioView, scenarioCutoffMinutes)
+      ? scenarioContourFeatures(shownReach, scenarioView, shownMinutes)
       : emptyCollection,
-    [reachResult, scenarioCutoffMinutes, scenarioRenderMode, scenarioView],
+    [shownReach, shownMinutes, scenarioRenderMode, scenarioView],
   )
   const scenarioAreaGeoJson = useMemo(
     () => scenarioRenderMode === 'area'
-      ? scenarioAreaFeatures(reachResult, scenarioView, scenarioCutoffMinutes)
+      ? scenarioAreaFeatures(shownReach, scenarioView, shownMinutes)
       : emptyCollection,
-    [reachResult, scenarioCutoffMinutes, scenarioRenderMode, scenarioView],
+    [shownReach, shownMinutes, scenarioRenderMode, scenarioView],
   )
   const reachBandImageData = useMemo(
-    () => scenarioRenderMode === 'area' ? reachBandImage(reachResult, scenarioView, scenarioCutoffMinutes) : null,
-    [reachResult, scenarioCutoffMinutes, scenarioRenderMode, scenarioView],
-  )
-  const scenarioAccessEdgesGeoJson = useMemo(
-    () => scenarioRenderMode === 'streets'
-      ? scenarioEdgeFeatures(reachResult, scenarioView, scenarioCutoffMinutes)
-      : emptyCollection,
-    [reachResult, scenarioCutoffMinutes, scenarioRenderMode, scenarioView],
+    () => scenarioRenderMode === 'area' ? reachBandImage(shownReach, scenarioView, shownMinutes) : null,
+    [shownReach, shownMinutes, scenarioRenderMode, scenarioView],
   )
   const focusedAnalysis = reachResult
   const stopBounds = useMemo(() => previewStopBounds(preview), [preview.stops])
@@ -1047,7 +1045,7 @@ export function VigoMap({
       ensureLayers(map)
       setMapSourceData(source(map, 'vigo-scenario-area'), scenarioAreaGeoJson)
       setReachBandImage(map, reachBandImageData)
-      setStreetMapSourceData(source(map, 'vigo-scenario-access-edges'), scenarioAccessEdgesGeoJson)
+      drawReachedStreets(map, scenarioRenderMode === 'streets' ? reachResult : null, scenarioView, shownMinutes)
       setMapSourceData(source(map, 'vigo-scenario-contours'), scenarioContoursGeoJson)
       setMapSourceData(source(map, 'vigo-reach-route'),
         reachResult?.scenario.routes ?? emptyCollection,
@@ -1056,7 +1054,7 @@ export function VigoMap({
       setMapSourceData(source(map, 'vigo-scenario-context'), scenarioContext)
       setVisibility(map, reachResultLayerIds, scenarioFocus)
       setVisibility(map, ['vigo-reach-bands', 'vigo-scenario-area', 'vigo-scenario-contours'], scenarioFocus && scenarioRenderMode === 'area')
-      setVisibility(map, ['vigo-scenario-access-edges'], scenarioFocus && scenarioRenderMode === 'streets')
+      setVisibility(map, [reachedStreetsLayerId], scenarioFocus && scenarioRenderMode === 'streets')
     }
     if (mapReadyRef.current || map.loaded()) update()
     else map.once('load', update)
@@ -1064,7 +1062,7 @@ export function VigoMap({
       if (mapRemovedRef.current) return
       map.off('load', update)
     }
-  }, [scenarioAccessEdgesGeoJson, reachBandImageData, reachResult, scenarioAreaGeoJson, scenarioContext, scenarioContoursGeoJson, scenarioFocus, scenarioRenderMode, scenarioSketchGeoJson])
+  }, [reachBandImageData, reachResult, scenarioAreaGeoJson, scenarioContext, scenarioContoursGeoJson, scenarioFocus, scenarioRenderMode, scenarioSketchGeoJson, scenarioView, shownMinutes])
 
   // Editing overlays or refreshing unrelated state must not reset a user's
   // pan/zoom. Only a newly selected accessibility result changes the viewport.
@@ -1094,6 +1092,7 @@ export function VigoMap({
     const update = () => {
       ensureLayers(map)
       updateDynamicPointSource(map, 'vigo-service-vehicles', vehicleGeoJson, vehicleSourceStateRef)
+      drawVehicles(map, vehicleGeoJson)
     }
     return scheduleMapFrameUpdate(
       map,
@@ -1359,7 +1358,7 @@ export function VigoMap({
       }
       let clickedVehicle: ServiceVehicleFrame['vehicles'][number] | undefined
       if (effectiveLayers.routes && map.getLayer('vigo-vehicles')) {
-        const vehicleHit = map.queryRenderedFeatures(event.point, { layers: vehicleHitLayerIds }).find(feature => textProperty(feature.properties, 'vehicleId'))
+        const vehicleHit = map.queryRenderedFeatures(event.point, { layers: [vehiclePickLayerId] }).find(feature => textProperty(feature.properties, 'vehicleId'))
         if (vehicleHit?.properties) {
           const vehicleIndex = Math.round(numberProperty(vehicleHit.properties, 'vehicleIndex'))
           const vehicleId = textProperty(vehicleHit.properties, 'vehicleId')
@@ -1474,9 +1473,9 @@ export function VigoMap({
         map.getCanvas().style.cursor = onInspectReachPoint ? 'crosshair' : ''
         return
       }
-      const layersToQuery = [...vehicleHitLayerIds, ...routeHitLayerIds].filter((layerId) => map.getLayer(layerId))
+      const layersToQuery = [vehiclePickLayerId, ...routeHitLayerIds].filter((layerId) => map.getLayer(layerId))
       const features = layersToQuery.length ? map.queryRenderedFeatures(event.point, { layers: layersToQuery }) : []
-      const vehicleHit = features.find(feature => vehicleHitLayerIds.includes(feature.layer.id) && textProperty(feature.properties, 'vehicleId'))
+      const vehicleHit = features.find(feature => feature.layer.id === vehiclePickLayerId && textProperty(feature.properties, 'vehicleId'))
       const stop = vehicleHit ? undefined : renderedStopAtPoint(map, event.point)
       map.getCanvas().style.cursor = stop || features.length ? 'pointer' : ''
       if (vehicleHit) {

@@ -43,8 +43,11 @@ function fill(element, value) {
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(element, String(value))
   flushSync(() => element.dispatchEvent(new Event('input', { bubbles: true })))
 }
+const fieldLabel = name => [...document.querySelectorAll('label.reach-setting-row')].find(label => label.querySelector('span')?.textContent === name)
 function field(name) {
-  return [...document.querySelectorAll('label.reach-setting-row')].find(label => label.querySelector('span')?.textContent === name).querySelector('input')
+  const label = fieldLabel(name)
+  if (!label) throw Error('Missing field: ' + name)
+  return label.querySelector('input')
 }
 window.checkAnalysisRequest = async () => {
   await until(() => document.querySelector('.city-card-open'))
@@ -145,7 +148,7 @@ window.checkAnalysisRequest = async () => {
     assert(Boolean(request.destination) === (direction === 'Arrive by'), 'Bike isochrones must preserve their travel direction')
   }
   flushSync(() => document.querySelector('.reach-travel-mode [aria-label="Walk"]').click())
-  assert(!field('First walk limit') && !document.querySelector('[aria-label="Cycling speed"]'), 'Walking has no walk limit or bicycle settings')
+  assert(!fieldLabel('First walk limit') && !document.querySelector('[aria-label="Cycling speed"]'), 'Walking has no walk limit or bicycle settings')
   fill(field('Walking speed'), 5.2)
   timeChoice('Leave at')
   const walkCount = requests.length

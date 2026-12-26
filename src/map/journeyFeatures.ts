@@ -3,8 +3,7 @@ import { emptyCollection, isFiniteLngLat, mapColor, type FeatureCollection } fro
 import { routingLabelAnchor } from '../app/mapPresentation'
 import type { MapPreview } from '../domain'
 import type { RoutingPlan, RoutingPoint } from '../routingModel'
-import { relativeLuminance, shapedRideGeometry } from '../app/presentation'
-import { vehicleMode } from './vehicleMarkers'
+import { shapedRideGeometry } from '../app/presentation'
 import { routingPinLabel } from '../routingPointSequence'
 import { serviceKeyForRoute, serviceVehicleIsVisible, type ServiceVehicleFrame } from '../serviceVehicles'
 
@@ -44,9 +43,8 @@ export function serviceVehicleFeatures(frame: ServiceVehicleFrame, preview: MapP
         routeId: vehicle.routeId,
         routeShortName: vehicle.routeShortName,
         routeColor: vehicle.routeColor,
-        luminance: relativeLuminance(vehicle.routeColor) ?? 0.5,
-        mode: vehicleMode(vehicle.routeType),
         stale: vehicle.stale || false,
+        waiting: vehicle.waiting || false,
         selectedRoute: selectedRouteMatch,
         bearing: hasBearing ? vehicle.bearing : 0,
         hasBearing,

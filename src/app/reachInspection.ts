@@ -1,22 +1,21 @@
 import type { LngLat } from '../domain'
-import type { ReachResult, ScenarioSurface } from '../reach'
+import type { ReachResult, ScenarioRaster, ScenarioSurface } from '../reach'
 import type { RoutingPoint } from '../routingModel'
 
 export type ReachPointSample = { status: 'sampled'; minutes: number; estimatedBlock?: boolean } | { status: 'outside' | 'unsampled' }
 
 export function reachPointSample(result: ReachResult, coordinate: LngLat, surface: ScenarioSurface): ReachPointSample {
-  const raster = result.surface.raster
+  const { raster, mapTimes } = result.surface
   const sample = sampleRaster(raster, raster[surface], coordinate)
-  if (sample.status === 'sampled') return sample
-  const blocks = result.surface.blockEstimates?.[surface]
-  if (blocks) {
-    const estimate = sampleRaster(blocks, blocks.values, coordinate)
-    if (estimate.status === 'sampled') return { ...estimate, estimatedBlock: true }
-  }
-  return sample
+  if (sample.status === 'sampled' || !mapTimes) return sample
+  // The map shades the land beside streets, and streets beyond the raster.
+  const shaded = mapTimes[surface]
+  const code = sampleRaster({ ...shaded, scale: 1 }, shaded.values, coordinate)
+  if (code.status !== 'sampled') return code
+  return { status: 'sampled', minutes: (code.minutes & ~shaded.offStreetBit) / shaded.scale, ...(code.minutes & shaded.offStreetBit ? { estimatedBlock: true } : {}) }
 }
 
-function sampleRaster(raster: Pick<ReachResult['surface']['raster'], 'bounds' | 'width' | 'height' | 'scale' | 'nodata'>, encoded: string, coordinate: LngLat): ReachPointSample {
+function sampleRaster(raster: Pick<ScenarioRaster, 'bounds' | 'width' | 'height' | 'scale' | 'nodata'>, encoded: string, coordinate: LngLat): ReachPointSample {
   const [west, south, east, north] = raster.bounds
   const [lon, lat] = coordinate
   if (!Number.isFinite(lon) || !Number.isFinite(lat)) return { status: 'unsampled' }
