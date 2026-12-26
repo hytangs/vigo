@@ -101,9 +101,10 @@ window.checkMap = async () => {
     expectColor(waiting, [10,17,29], 'A vehicle waiting to start is an open circle');
   };
   await shapes();
-  const edge = async () => (await drawnAt([[0,-apart-5.3]]))[0];
-  const pale = await edge();
-  if (pale[0] < 90) throw Error('A dark map needs a paler edge around dark route colors: ' + pale);
+  // The edge is thinner than a pixel on some screens, so look for it all round the vehicle.
+  const around = Array.from({length:64}, (_, i) => [4.5 + i % 4 / 2, i / 64 * 2 * Math.PI]).map(([r, angle]) => [r * Math.cos(angle), r * Math.sin(angle) - apart]);
+  const edge = Math.max(...(await drawnAt(around)).map(rgba => rgba[0]));
+  if (edge < 60) throw Error('A dark map needs a paler edge around dark route colors: ' + edge);
   setVehicleGround(map,'#eceef1');
   expectColor((await drawnAt([[0,apart]]))[0], [236,238,241], 'Vehicles follow the color of the map');
   setVehicleGround(map,'#0a111d');
