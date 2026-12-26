@@ -402,7 +402,9 @@ impl Point<'_> {
         {
             return Ok(feasible);
         }
-        if feasible.is_none() && self.max_elapsed.is_none() {
+        // The shortest ride settles whether the distance limit allows any, and
+        // when it is legal in time its price bounds the exact search.
+        if feasible.is_none() {
             let (lengths, admitted) = self.prepared.lengths(k, opt, guard);
             let mut metric = scoped::Metric::weighted(h, lengths, &masks).reuse(admitted);
             if !extra.is_empty() {
@@ -423,7 +425,7 @@ impl Point<'_> {
                 return Ok(None);
             }
             feasible = materialize(&shortest, false)?;
-            if feasible.is_none() {
+            if feasible.is_none() && self.max_elapsed.is_none() {
                 return Err("Could not verify a finite bicycle hierarchy bound".into());
             }
         }
