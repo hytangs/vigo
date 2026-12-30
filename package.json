@@ -110,7 +110,7 @@
   "dependencies": {
     "jszip": "^3.10.2",
     "lucide-react": "^1.94.0",
-    "maplibre-gl": "6.23.0",
+    "maplibre-gl": "6.23.1",
     "papaparse": "^5.7.1",
     "pbf": "5.2.1",
     "react": "^19.3.1",
